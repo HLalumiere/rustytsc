@@ -200,7 +200,12 @@ impl Module for Start {
 /// the user said to remember, and at last the user (the app's dialogs, or the
 /// terminal). RFB signs in once a connection, so a password the server turns down is
 /// asked for again on a new one ([`SignIn::again`]), and what was accepted on the first
-/// isn't asked about on the next.
+/// isn't asked about on the next. No password is kept here once the server has
+/// answered. One that was typed is held in the keyring for the session's length
+/// ([`keyring::Held`]: in the keyring's memory, never on disk), so that a session
+/// brought back after its connection broke signs in again with nobody asked, and is
+/// removed from there when the session has ended. A saved one is read again. Where
+/// neither can be (`/public`, no keyring), the user is asked again.
 #[derive(Default)]
 struct SignIn {
     host: String,
@@ -230,14 +235,13 @@ struct SignIn {
     to_save: Option<(Target, keyring::Saved)>,
     /// The certificates and keys accepted so far, by their SHA-256 in hex.
     accepted: Vec<String>,
-    /// What the sign-in under way was given, and what the last one that went through
-    /// was: a session brought back after its connection broke signs in with that, and
-    /// nobody is asked. Kept for as long as the session runs, as an RDP session keeps
-    /// its own for the same.
-    offered: Option<Credentials>,
-    good: Option<Credentials>,
-    /// The session is being brought back.
+    /// The session is being brought back: its new connection signs in as a first one.
     back: bool,
+    /// What the sign-in under way was given, if it wasn't the keyring's saved one: to
+    /// be held in the keyring once the server takes it.
+    to_hold: Option<keyring::Saved>,
+    /// The password that signed the session in, held in the keyring until it ends.
+    held: Option<keyring::Held>,
 }
 
 impl SignIn {
@@ -265,27 +269,27 @@ impl SignIn {
         std::mem::replace(&mut self.privacy, promptproto::Privacy::Unchecked) != promptproto::Privacy::Unchecked
     }
 
-    /// The password, and the name where `name` says the server wants one: what signed
-    /// the session in before, when it is brought back; else as [`ask`](Self::ask) finds.
-    fn credentials(&mut self, name: bool) -> Option<Credentials> {
-        let given = match self.good.clone().filter(|_| self.back) {
-            Some(before) => Some(before),
-            None => self.ask(name),
-        };
-        self.offered.clone_from(&given);
-        given
-    }
-
     /// The password, and the name where `name` says the server wants one: the runner's,
-    /// else the keyring's (once), else typed, with the offer to remember it.
-    fn ask(&mut self, name: bool) -> Option<Credentials> {
+    /// else the one held for this session (when it is brought back), else the keyring's
+    /// saved one (once a connection made or made again), else typed, with the offer to
+    /// remember it.
+    fn credentials(&mut self, name: bool) -> Option<Credentials> {
+        let target = if self.public { None } else { Target::at(Kind::Vnc, &self.host, self.port) };
+        // Asked again: what was given was turned down.
+        self.to_hold = None;
+        let hold = |c: &Credentials| c.password.as_ref().filter(|_| target.is_some()).map(|p| keyring::Saved { user: c.username.clone().unwrap_or_default(), password: p.clone() });
         if let Some(c) = prompt::from_runner() {
             self.given = true;
+            self.to_hold = hold(&c);
             return Some(c);
         }
-        let target = if self.public { None } else { Target::at(Kind::Vnc, &self.host, self.port) };
         if self.public && !std::mem::replace(&mut self.said_unavailable, true) {
             eprintln!("keyring: not used (/public)");
+        }
+        if let (true, 0, Some(t), Some(saved)) = (self.back, self.refused, &target, self.held.as_ref().and_then(keyring::Held::read)) {
+            eprintln!("keyring: signing in again to {} with the password held for this session", t.describe());
+            let username = Some(saved.user.clone()).filter(|u| name && !u.is_empty());
+            return Some(Credentials { username, domain: None, password: Some(saved.password.clone()) });
         }
         let user = self.user.clone().filter(|_| name);
         let mut can_save = false;
@@ -308,31 +312,66 @@ impl SignIn {
                 Found::Unavailable(_) => {}
             }
         }
+        if self.back && self.refused == 0 {
+            eprintln!("vnc: asking for the password, to sign in again: the session keeps none, and none is held for it in the keyring");
+        }
         let kind = if name { AuthKind::Server } else { AuthKind::Password };
         let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
         // A VNC server's names have no domains: what was typed goes as it was typed.
         let username = prompt::account(typed.domain.as_deref(), typed.username.as_deref()).filter(|_| name);
+        let given = Credentials { username, domain: None, password: typed.password.clone() };
+        self.to_hold = hold(&given);
         if let (true, Some(t), Some(password)) = (remember, target, &typed.password) {
-            self.to_save = Some((t, keyring::Saved { user: username.clone().unwrap_or_default(), password: password.clone() }));
+            self.to_save = Some((t, keyring::Saved { user: given.username.clone().unwrap_or_default(), password: password.clone() }));
         }
-        Some(Credentials { username, domain: None, password: typed.password.clone() })
+        Some(given)
+    }
+
+    /// The connection broke and a new one is made: its sign-in is a first one again,
+    /// with the keyring's password offered once more and the tries counted from none.
+    fn anew(&mut self) {
+        self.back = true;
+        self.tried_saved = false;
+        self.refused = 0;
+        self.to_save = None;
+    }
+
+    /// The session has ended: what the keyring held for it is removed.
+    fn ended(&mut self) {
+        self.to_hold = None;
+        if self.held.take().is_some() {
+            trace!("the password held in the keyring for this session is removed");
+        }
     }
 
     /// The server turned the sign-in down: whether to ask again, on a new connection.
     fn again(&mut self) -> bool {
         self.refused += 1;
         self.to_save = None;
+        // (What was held is no longer the server's password either.)
+        (self.to_hold, self.held) = (None, None);
         !self.given && self.refused < Self::MAX_TRIES
     }
 
-    /// Signed in: what was typed is good, and is remembered now if the user said so
-    /// (on a thread: the keyring may ask to be unlocked).
+    /// Signed in: what was typed is good. It is held in the keyring for the session's
+    /// length, and remembered there for the next ones if the user said so (on a thread:
+    /// the keyring may ask to be unlocked).
     fn signed_in(&mut self) {
         self.back = false;
-        if let Some(offered) = self.offered.take() {
-            self.good = Some(offered);
+        if let Some(given) = self.to_hold.take() {
+            let held = Target::at(Kind::Vnc, &self.host, self.port).ok_or_else(|| "the server has no name to hold it under".to_string()).and_then(|t| keyring::hold(&t, &given.user, &given.password));
+            match held {
+                Ok(held) => {
+                    trace!("the password is held in the keyring until the session ends");
+                    self.held = Some(held);
+                }
+                Err(why) => {
+                    self.held = None;
+                    eprintln!("keyring: the password can't be held for this session ({}): it is asked for again if the connection breaks", prompt::clean(&why, false));
+                }
+            }
         }
         if let Some((t, s)) = self.to_save.take() {
             std::thread::spawn(move || match keyring::save(&t, &s.user, &s.password) {
@@ -547,7 +586,7 @@ impl rfb::Handler for Glue {
     /// Tell the Wayland thread, which shows it over the desktop, and the log, in the
     /// lines an RDP session has for the same.
     fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
-        self.sign_in.back = true;
+        self.sign_in.anew();
         // One write for both lines: nothing comes between them.
         eprint!("vnc: {}\nreconnecting: attempt {attempt} of {most}\n", prompt::clean(why, false));
         crate::launcher::status(promptproto::Status::Reconnecting { attempt, max: most });
@@ -573,6 +612,8 @@ impl rfb::Handler for Glue {
 
     fn disconnected(&mut self, reason: EndReason) {
         trace!("ended: {}", prompt::clean(&format!("{reason:?}"), false));
+        // Before the window hears of it: the process may end on that word.
+        self.sign_in.ended();
         let _ = self.tx.send(Event::Ended(reason));
     }
 }
@@ -761,8 +802,69 @@ mod tests {
         }
     }
 
+    /// A sign-in that may use the keyring (the tests' stand-in for it: nothing saved
+    /// there, and what a session holds kept in a list).
+    fn kept(host: &str) -> SignIn {
+        SignIn { host: host.into(), port: 5901, said_unavailable: true, ..SignIn::default() }
+    }
+
     #[test]
-    fn a_session_brought_back_signs_in_with_what_signed_it_in() {
+    fn a_session_brought_back_signs_in_with_what_the_keyring_holds_for_it() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, retry, .. } => {
+                let password = Secret::new(if *retry { "second".into() } else { "first".into() });
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password, remember: false }) })
+            }
+            _ => None,
+        });
+        let held = || keyring::held_for("held-a.example:5901");
+        let mut s = kept("held-a.example");
+        // Turned down once, then signed in with the second: only that one is held, and
+        // only once the server took it.
+        assert_eq!(s.credentials(true).unwrap().password.as_deref(), Some("first"));
+        assert!(s.again());
+        assert_eq!(s.credentials(true).unwrap().password.as_deref(), Some("second"));
+        assert_eq!(held(), 0);
+        s.signed_in();
+        assert_eq!(held(), 1);
+        assert!(s.to_hold.is_none() && s.to_save.is_none());
+        // The connection broke, twice: each new one signs in with what is held, the
+        // name with it where the server wants one, and nobody is asked.
+        for name in [true, false] {
+            s.anew();
+            let c = s.credentials(name).unwrap();
+            assert_eq!((c.username.as_deref(), c.password.as_deref()), (name.then_some("ada"), Some("second")));
+            s.signed_in();
+            assert_eq!(held(), 1);
+        }
+        // The server has another password by then: what was held goes, the user is
+        // asked, and what signs in now is held in its place.
+        s.anew();
+        assert_eq!(s.credentials(true).unwrap().password.as_deref(), Some("second"));
+        assert!(s.again());
+        assert_eq!(held(), 0);
+        assert_eq!(s.credentials(true).unwrap().password.as_deref(), Some("second"));
+        s.signed_in();
+        assert_eq!(held(), 1);
+        // The session ends: nothing of it stays in the keyring.
+        s.ended();
+        assert_eq!(held(), 0);
+        // And one that is dropped without a word leaves nothing either.
+        let mut other = kept("held-a.example");
+        assert_eq!(other.credentials(true).unwrap().password.as_deref(), Some("first"));
+        other.signed_in();
+        assert_eq!(held(), 1);
+        drop(other);
+        assert_eq!(held(), 0);
+        detach();
+        let asked = launcher.join().unwrap();
+        let retries: Vec<bool> = asked.iter().map(|m| matches!(m, ToLauncher::Credentials { retry: true, .. })).collect();
+        assert_eq!(retries, [false, true, true, false]);
+    }
+
+    #[test]
+    fn with_nothing_kept_on_this_machine_a_session_brought_back_asks_again() {
         let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
@@ -771,27 +873,29 @@ mod tests {
             }
             _ => None,
         });
+        // /public: no keyring, so nothing is held either.
         let mut s = public();
-        // Turned down once, then signed in with the second.
+        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
+        assert!(s.to_hold.is_none());
+        s.signed_in();
+        assert!(s.held.is_none());
+        // The connection broke: the new one's sign-in is a first one, asked of the
+        // user as that was (not as a try after a refusal), and turned down as often.
+        s.anew();
+        assert!(s.back && s.refused == 0 && !s.tried_saved);
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
         assert!(s.again());
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
+        assert!(s.again());
+        assert!(!s.again(), "the third refusal is the last");
+        s.anew();
+        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
         s.signed_in();
-        // The connection broke: the new one signs in with that, twice over, and nobody
-        // is asked.
-        for _ in 0..2 {
-            s.back = true;
-            assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
-            s.signed_in();
-            assert!(!s.back);
-        }
-        // A sign-in that nobody was asked for (the server wanted none) leaves it be.
-        s.back = true;
-        s.signed_in();
-        s.back = true;
-        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
+        assert!(!s.back && s.to_save.is_none() && s.held.is_none());
         detach();
-        assert_eq!(launcher.join().unwrap().len(), 2);
+        let asked = launcher.join().unwrap();
+        let retries: Vec<bool> = asked.iter().map(|m| matches!(m, ToLauncher::Credentials { retry: true, .. })).collect();
+        assert_eq!(retries, [false, false, true, false]);
     }
 
     #[test]

@@ -2919,8 +2919,8 @@ group = "vnc-reconnect"
 protocol = "vnc"
 test_server = true
 args = ["/w:1024", "/h:768", "--debug=vnc", "--test-drop=silent:5"]
-require_log = ["TCP socket(s) to the server hear nothing more", "vnc: nothing came from the server for 9 seconds, nor when it was asked", "reconnecting: attempt 1 of 20", "vnc: signed in again", "reconnected"]
-forbid_log = ["reconnecting: attempt 2 of"]
+require_log = ["TCP socket(s) to the server hear nothing more", "vnc: nothing came from the server for 9 seconds, nor when it was asked", "reconnecting: attempt 1 of 20", "with the password held for this session", "vnc: signed in again", "reconnected"]
+forbid_log = ["reconnecting: attempt 2 of", "asking for the password"]
 auto = true
 expect = ["Nothing comes from the server from five seconds in: the session notices, and is back by itself."]
 

@@ -118,7 +118,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
             sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr \
             pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi \
-            gir1.2-gtk-4.0 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
+            gir1.2-gtk-4.0 gir1.2-secret-1 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
             x11-utils x11-xserver-utils ffmpeg
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # The same environment as the test job's when the cache is looked up: rust-cache's

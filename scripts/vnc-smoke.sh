@@ -51,8 +51,11 @@
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
 #   - a server that stands still (Xvnc stopped, not ended) is given up after nine
 #     seconds of nothing, with "Reconnecting to …" over the picture; once it goes on the
-#     session is back at the first attempt, signed in with the password it had, the
-#     picture the server's and the mouse ours again;
+#     session is back at the first attempt, the picture the server's and the mouse
+#     ours again. It keeps no password: the one that signed it in is held in the keyring
+#     for its length (in memory there, never on disk), signs it in again, and is gone
+#     from there once the session has ended; a saved one is read again; with /public,
+#     which keeps off the keyring, the password is asked for again;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
 #     in the window's title;
 #   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);
@@ -828,8 +831,13 @@ fi
 # The server stands still under a session (stopped, not ended: nothing comes from it
 # and nothing is answered, as on a link that died without a word), then goes on. The
 # session notices within its nine seconds, says so over the picture, and is back on a
-# new connection once the server answers: signed in with the password it had (the
-# runner's pipe gave it once), the picture the server's, the mouse ours again.
+# new connection once the server answers, the picture the server's, the mouse ours
+# again. It keeps no password: the one the runner's pipe gave (as one typed and not
+# remembered) is held in the keyring for the session's length, signs it in again, and
+# is gone from there when the session has ended.
+# held_now: how many passwords the keyring holds for running sessions (nothing: no
+# Python binding to ask it with).
+held_now() { python3 "$ROOT/tests/smoke/held.py" 2> /dev/null; }
 file_with back
 if start_session back "$W/back.rustytsc"; then
     has "a connection that breaks is made again, in up to 20 attempts" && pass "the trace says a broken connection is made again" || fail "no word in the trace on a connection that breaks"
@@ -855,7 +863,8 @@ if start_session back "$W/back.rustytsc"; then
         pass "the session is back once the server goes on"
         [ "$(grep -ac "^reconnecting: attempt" "$LOG")" = 1 ] && pass "in one attempt" || fail "$(grep -ac "^reconnecting: attempt" "$LOG") attempts for a server that was there"
         [ "$(grep -ac "the server asks for a password" "$LOG")" = 2 ] && has "signed in again: a desktop of ${DW}x${DH}" \
-            && pass "signed in again with the password it had: nobody was asked" || { fail "the second sign-in"; grep -a "asks for\|signed in" "$LOG" | tail -4; }
+            && has "keyring: signing in again to the VNC server $PLACE with the password held for this session" \
+            && pass "signed in again with the password the keyring held for the session: nobody was asked" || { fail "the second sign-in"; grep -a "asks for\|signed in\|keyring" "$LOG" | tail -6; }
         sleep 1.5
         picture back
         check "the picture is the server's again, without the notice" $PIX "$W/back.ppm" near $NOTICE $BLUE 6 0.99
@@ -867,6 +876,56 @@ if start_session back "$W/back.rustytsc"; then
     else
         fail "the session didn't come back within 20 s of the server going on"
         tail -4 "$LOG"
+    fi
+    HELD=$(held_now)
+    end_session 0
+    if [ -n "$HELD" ]; then
+        [ "$HELD" = 1 ] && pass "while it ran, the keyring held one password for it" || fail "the keyring held $HELD passwords for running sessions, not 1"
+        HELD=$(held_now)
+        [ "$HELD" = 0 ] && pass "and none once it had ended" || fail "the session ended, and the keyring still holds $HELD password(s) for running sessions"
+    elif [ -n "${SMOKE_REQUIRE_GI:-}" ]; then
+        fail "what the keyring holds: Python's binding for it (gir1.2-secret-1) is missing, where SMOKE_REQUIRE_GI requires it"
+    else
+        skip "what the keyring holds for a running session, and after it (gir1.2-secret-1 is missing)"
+    fi
+fi
+kill -CONT "$XVNC_PID" 2> /dev/null
+# A saved password is read from the keyring again. (Saved anew first: --forget removed
+# it. The session that saves it holds what was typed as well, so another one is used.)
+on_terminal kept 60 --answer "Password:" "$PASSWORD" --answer "Remember this password" "y" --
+if signed_in kept; then
+    smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 || { fail "the password wasn't saved again"; grep -a "keyring" "$LOG"; }
+    end_session 0
+fi
+if NO_PIPE=1 start_session saved-back "$W/win.rustytsc"; then
+    sleep 1
+    kill -STOP "$XVNC_PID"
+    smoke_wait "$LOG" "^reconnecting: attempt 1 of 20" 20 || { fail "saved-back: a server that stood still for 20 s wasn't given up"; tail -4 "$LOG"; }
+    kill -CONT "$XVNC_PID"
+    if smoke_wait "$LOG" "^reconnected" 20; then
+        [ "$(grep -ac "keyring: signing in to the VNC server $PLACE with the saved password" "$LOG")" = 2 ] \
+            && pass "a session signed in with a saved password reads it from the keyring again" || { fail "back, but not by the saved password"; grep -a "asks for\|signed in\|keyring" "$LOG" | tail -6; }
+    else
+        fail "signed in with a saved password, the session didn't come back within 20 s"
+        tail -4 "$LOG"
+    fi
+    end_session 0
+fi
+kill -CONT "$XVNC_PID" 2> /dev/null
+# With /public, which keeps off the keyring, nothing is held: the password is asked
+# for again when the session comes back.
+on_terminal asked-again 90 --answer "Password:" "$PASSWORD" --answer "Password:" "$PASSWORD" -- /public
+if signed_in asked-again; then
+    sleep 1
+    kill -STOP "$XVNC_PID"
+    smoke_wait "$LOG" "^reconnecting: attempt 1 of 20" 20 || { fail "asked-again: a server that stood still for 20 s wasn't given up"; tail -4 "$LOG"; }
+    kill -CONT "$XVNC_PID"
+    if smoke_wait "$LOG" "^reconnected" 20; then
+        has "vnc: asking for the password, to sign in again: the session keeps none" && [ "$(grep -ac 'tty: .*Password:.* \[typed' "$LOG")" = 2 ] \
+            && pass "with /public nothing is held: the password is asked for again when the session comes back" || { fail "back, but not by asking for the password again"; grep -a "asking\|Password" "$LOG" | grep -av "typed" | tail -4; }
+    else
+        fail "asked for its password again, the session didn't come back within 20 s"
+        grep -av "typed" "$LOG" | tail -4
     fi
     end_session 0
 fi

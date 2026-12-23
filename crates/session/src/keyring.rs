@@ -105,7 +105,7 @@ pub fn lookup(target: &Target, user: Option<&str>) -> Found {
     };
     let Ok(host) = CString::new(target.host.as_str()) else { return Found::No };
     // The accounts saved for this host (the keyring is unlocked first, which may ask).
-    let accounts = match lib.accounts(target.kind, &host) {
+    let accounts = match lib.accounts(target.kind.attr(), &host) {
         Ok(a) => a,
         Err(e) => return Found::Unavailable(e),
     };
@@ -115,7 +115,7 @@ pub fn lookup(target: &Target, user: Option<&str>) -> Found {
     };
     let Some(account) = account else { return Found::No };
     let Ok(c_account) = CString::new(account.as_str()) else { return Found::No };
-    match lib.password(target.kind, &host, &c_account) {
+    match lib.password(target.kind.attr(), &host, &c_account) {
         Ok(Some(password)) => Found::Yes(Saved { user: account, password }),
         Ok(None) => Found::No,
         Err(e) => Found::Unavailable(e),
@@ -138,9 +138,9 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     let label = if user.is_empty() { format!("Remote Desktop: {}", target.host) } else { format!("Remote Desktop: {user} on {}", target.host) };
     let label = CString::new(label).unwrap_or_default();
     // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
-    lib.unlock(target.kind, &host)?;
-    lib.clear(target.kind, &host)?;
-    let res = lib.store(target.kind, &host, &account, &label, &secret);
+    lib.unlock(target.kind.attr(), &host)?;
+    lib.clear(target.kind.attr(), &host)?;
+    let res = lib.store(target.kind.attr(), None, &host, &account, &label, &secret);
     secret.zeroize();
     res
 }
@@ -149,8 +149,125 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
 pub fn forget(target: &Target) -> Result<bool, String> {
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
-    lib.unlock(target.kind, &host)?;
-    lib.clear(target.kind, &host)
+    lib.unlock(target.kind.attr(), &host)?;
+    lib.clear(target.kind.attr(), &host)
+}
+
+// ---- A password held for one running session -------------------------------------------
+
+/// A password a running session holds for its own length, to sign in again by itself
+/// when its connection broke: not in the session's memory, and not a saved password.
+/// It is in the keyring's "session" collection, which the keyring service keeps in
+/// memory and never writes to disk, under a name of this session's own, so no other
+/// session finds it and no search for a saved password does. Removed when dropped:
+/// when the session has ended. (A session that is killed leaves it in the keyring's
+/// memory until the user logs out.)
+pub struct Held {
+    name: CString,
+}
+
+/// The `kind` of a held password, beside those of [`Kind`].
+#[cfg_attr(test, allow(dead_code))]
+const HELD: &CStr = c"session";
+/// libsecret's SECRET_COLLECTION_SESSION.
+#[cfg_attr(test, allow(dead_code))]
+const IN_MEMORY: &CStr = c"session";
+
+/// Hold `user` and `password` for this running session to `place`. An error where the
+/// keyring has no such collection, or there is no keyring.
+pub fn hold(place: &Target, user: &str, password: &str) -> Result<Held, String> {
+    if user.as_bytes().contains(&0) || password.as_bytes().contains(&0) {
+        return Err("the name or the password holds a NUL".into());
+    }
+    // A name no other running session has (not our process id: two sandboxes count
+    // theirs alike).
+    let mut random = [0u8; 8];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random)).map_err(|e| format!("no name of its own for it ({e})"))?;
+    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let name = CString::new(format!("{}:{}#{random}", place.kind.attr().to_string_lossy(), place.host)).map_err(|_| "the host name holds a NUL".to_string())?;
+    held::put(&name, place, user, password)?;
+    Ok(Held { name })
+}
+
+impl Held {
+    /// What is held, read from the keyring now. `None` if it is gone from there.
+    pub fn read(&self) -> Option<Saved> {
+        held::get(&self.name)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        held::remove(&self.name);
+    }
+}
+
+#[cfg(not(test))]
+mod held {
+    use super::{lib, CStr, CString, Saved, Target, Zeroize, HELD, IN_MEMORY, SCHEMA};
+
+    pub fn put(name: &CStr, place: &Target, user: &str, password: &str) -> Result<(), String> {
+        let lib = lib().map_err(Clone::clone)?;
+        let account = CString::new(user).map_err(|_| "the user name holds a NUL".to_string())?;
+        // Sized for the NUL up front: a push that regrew it would leave a copy behind.
+        let mut secret = Vec::with_capacity(password.len() + 1);
+        secret.extend_from_slice(password.as_bytes());
+        secret.push(0);
+        let label = CString::new(format!("Remote Desktop: a running session to {} (until it ends)", place.host)).unwrap_or_default();
+        let res = lib.store(HELD, Some(IN_MEMORY), name, &account, &label, &secret);
+        secret.zeroize();
+        res
+    }
+
+    pub fn get(name: &CStr) -> Option<Saved> {
+        let lib = lib().ok()?;
+        let user = lib.list(&SCHEMA, 0, HELD, name, true).ok()?.into_iter().next()?;
+        let account = CString::new(user.as_str()).ok()?;
+        let password = lib.password(HELD, name, &account).ok()??;
+        Some(Saved { user, password })
+    }
+
+    pub fn remove(name: &CStr) {
+        if let Ok(lib) = lib() {
+            let _ = lib.clear(HELD, name);
+        }
+    }
+}
+
+/// The tests' stand-in for the keyring's memory: what is held, by name.
+#[cfg(test)]
+mod held {
+    use super::{CStr, CString, Saved, Target};
+    use std::sync::Mutex;
+
+    static HELD: Mutex<Vec<(CString, String, String)>> = Mutex::new(Vec::new());
+    fn held() -> std::sync::MutexGuard<'static, Vec<(CString, String, String)>> {
+        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn put(name: &CStr, _: &Target, user: &str, password: &str) -> Result<(), String> {
+        held().push((name.into(), user.into(), password.into()));
+        Ok(())
+    }
+
+    pub fn get(name: &CStr) -> Option<Saved> {
+        held().iter().find(|(n, ..)| n.as_c_str() == name).map(|(_, user, password)| Saved { user: user.clone(), password: password.clone() })
+    }
+
+    pub fn remove(name: &CStr) {
+        held().retain(|(n, ..)| n.as_c_str() != name);
+    }
+
+    /// The passwords held for `host` (as [`Target`] has it), by any session.
+    pub fn count(host: &str) -> usize {
+        held().iter().filter(|(n, ..)| n.to_string_lossy().contains(&format!(":{host}#"))).count()
+    }
+}
+
+/// The passwords held for `host` now, in the tests' stand-in for the keyring.
+#[cfg(test)]
+pub fn held_for(host: &str) -> usize {
+    held::count(host)
 }
 
 // ---- libsecret, loaded at run time ----------------------------------------------------
@@ -239,12 +356,21 @@ struct Lib {
     error_free: unsafe extern "C" fn(*mut GError),
 }
 
+/// The tests use no keyring: a developer's own isn't read, asked to unlock or written.
+#[cfg(test)]
+fn lib() -> Result<&'static Lib, &'static String> {
+    static NONE: OnceLock<String> = OnceLock::new();
+    Err(NONE.get_or_init(|| "the tests use no keyring".into()))
+}
+
 /// libsecret, loaded once; the error says why it couldn't be.
+#[cfg(not(test))]
 fn lib() -> Result<&'static Lib, &'static String> {
     static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
     LIB.get_or_init(load).as_ref()
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn load() -> Result<Lib, String> {
     // Safety: loading a system library runs its constructors, as linking it would. The
     // types match libsecret 0.19+'s and GLib's headers. GLib's functions resolve
@@ -291,7 +417,7 @@ impl Lib {
     }
 
     /// The accounts saved for this host and kind, the keyring unlocked first.
-    fn accounts(&self, kind: Kind, host: &CStr) -> Result<Vec<String>, String> {
+    fn accounts(&self, kind: &CStr, host: &CStr) -> Result<Vec<String>, String> {
         self.unlock(kind, host)?;
         self.list(&SCHEMA, 0, kind, host, true)
     }
@@ -299,16 +425,16 @@ impl Lib {
     /// Unlock what is saved for this host and kind (which may ask for the keyring's
     /// password). A locked entry shows only hashed attributes and a placeholder schema,
     /// so this finds it by kind and host, ignoring the schema (see SEARCH_SCHEMA).
-    fn unlock(&self, kind: Kind, host: &CStr) -> Result<(), String> {
+    fn unlock(&self, kind: &CStr, host: &CStr) -> Result<(), String> {
         self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, host, false).map(drop)
     }
 
     /// Search by kind and host; with `users`, the `user` of every entry found.
-    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: Kind, host: &CStr, users: bool) -> Result<Vec<String>, String> {
+    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: &CStr, host: &CStr, users: bool) -> Result<Vec<String>, String> {
         let mut err: *mut GError = null_mut();
         // Safety: NULL-terminated name/value pairs of C strings, as the schema declares.
         let list = unsafe {
-            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
+            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
         };
         if !err.is_null() {
             return Err(self.take_error(err));
@@ -341,11 +467,11 @@ impl Lib {
     }
 
     /// The password saved for this account, copied out; libsecret's copy is wiped.
-    fn password(&self, kind: Kind, host: &CStr, user: &CStr) -> Result<Option<String>, String> {
+    fn password(&self, kind: &CStr, host: &CStr, user: &CStr) -> Result<Option<String>, String> {
         let mut err: *mut GError = null_mut();
         // Safety: as in `accounts`; the result is freed with secret_password_free.
         unsafe {
-            let p = (self.lookup)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>());
+            let p = (self.lookup)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>());
             if !err.is_null() {
                 if !p.is_null() {
                     (self.password_free)(p);
@@ -361,12 +487,12 @@ impl Lib {
         }
     }
 
-    /// Save into the default collection (`secret` ends with its NUL).
-    fn store(&self, kind: Kind, host: &CStr, user: &CStr, label: &CStr, secret: &[u8]) -> Result<(), String> {
+    /// Save into `collection`, or the default one (`secret` ends with its NUL).
+    fn store(&self, kind: &CStr, collection: Option<&CStr>, host: &CStr, user: &CStr, label: &CStr, secret: &[u8]) -> Result<(), String> {
         let mut err: *mut GError = null_mut();
         // Safety: as in `accounts`; `secret` is NUL-terminated.
         let ok = unsafe {
-            (self.store)(&SCHEMA.0, null(), label.as_ptr(), secret.as_ptr().cast(), null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>())
+            (self.store)(&SCHEMA.0, collection.map_or(null(), CStr::as_ptr), label.as_ptr(), secret.as_ptr().cast(), null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>())
         };
         if !err.is_null() || ok == 0 {
             return Err(self.take_error(err));
@@ -375,10 +501,10 @@ impl Lib {
     }
 
     /// Remove every entry for this host and kind. True if one was removed.
-    fn clear(&self, kind: Kind, host: &CStr) -> Result<bool, String> {
+    fn clear(&self, kind: &CStr, host: &CStr) -> Result<bool, String> {
         let mut err: *mut GError = null_mut();
         // Safety: as in `accounts`.
-        let removed = unsafe { (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>()) };
+        let removed = unsafe { (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>()) };
         if !err.is_null() {
             return Err(self.take_error(err));
         }
@@ -389,6 +515,25 @@ impl Lib {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Target};
+
+    #[test]
+    fn a_held_password_is_its_sessions_own_and_goes_with_it() {
+        let place = Target::at(Kind::Vnc, "held.example", 5901).unwrap();
+        let first = super::hold(&place, "", "one").unwrap();
+        let second = super::hold(&place, "ada", "two").unwrap();
+        // Two sessions to one server: each reads its own.
+        assert_ne!(first.name, second.name);
+        assert!(first.name.to_string_lossy().starts_with("vnc:held.example:5901#"));
+        let (a, b) = (first.read().unwrap(), second.read().unwrap());
+        assert_eq!((a.user.as_str(), a.password.as_str(), b.user.as_str(), b.password.as_str()), ("", "one", "ada", "two"));
+        assert_eq!(super::held_for("held.example:5901"), 2);
+        drop(first);
+        assert_eq!(super::held_for("held.example:5901"), 1);
+        assert_eq!(second.read().unwrap().password, "two");
+        drop(second);
+        assert_eq!(super::held_for("held.example:5901"), 0);
+        assert!(super::hold(&place, "a\0b", "x").is_err() && super::hold(&place, "a", "x\0").is_err());
+    }
 
     #[test]
     fn targets_are_host_names_without_port_or_case() {

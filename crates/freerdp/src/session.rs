@@ -578,6 +578,7 @@ unsafe fn session_loop(
             DisconnectReason::Error(last_error(ctx))
         };
     }
+    forget_passwords(ctx);
 
     let mut handles = [std::ptr::null_mut::<c_void>(); sys::MAXIMUM_WAIT_OBJECTS as usize];
     // The lock keys the handle last asked for. FreeRDP wants a focus-in after every
@@ -646,6 +647,7 @@ unsafe fn session_loop(
                 break;
             }
             eprintln!("reconnected");
+            forget_passwords(ctx);
             match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
                 Some(reason) => return reason,
                 None => state(ctx).handler().reconnected(),
@@ -686,6 +688,36 @@ pub fn ended_on_purpose(error_info: u32) -> bool {
 /// ERRINFO says the session was logged off (rather than disconnected).
 pub fn logged_off(error_info: u32) -> bool {
     matches!(error_info, 0x2 | 0xC)
+}
+
+/// The connection is up: FreeRDP's settings hold the passwords no longer, neither the
+/// set it works with nor the one it goes back to for a reconnect (FreeRDP wipes a
+/// string it frees). A reconnect then asks the handler for them again, as a first
+/// connection does ([`Handler::authenticate`]), where it took them from here before.
+///
+/// Not reached: what FreeRDP's own sign-in made of them (its NLA object keeps the
+/// identity it signed in with until the connection is taken down), and a system
+/// FreeRDP before 3.12, which has no way to the second set: there the settings keep
+/// the passwords, and a reconnect uses them unasked.
+///
+/// # Safety
+/// `ctx` must be a live context, used only on this thread.
+unsafe fn forget_passwords(ctx: *mut sys::rdpContext) {
+    #[cfg(freerdp_3_12)]
+    {
+        use sys::FreeRDP_Settings_Keys_String as S;
+        let mut settings = SettingsRef::from_raw((*ctx).settings);
+        for key in [S::FreeRDP_Password, S::FreeRDP_GatewayPassword] {
+            if let Err(e) = settings.set_string(key, None) {
+                eprintln!("sign-in: a password stays in FreeRDP's settings ({e})");
+            }
+        }
+        if sys::freerdp_persist_credentials(ctx) == 0 {
+            eprintln!("sign-in: a password stays in the settings FreeRDP keeps for a reconnect");
+        }
+    }
+    #[cfg(not(freerdp_3_12))]
+    let _ = ctx;
 }
 
 /// After a reconnect: drop what was queued for the old connection. Input typed while

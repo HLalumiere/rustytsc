@@ -37,6 +37,8 @@ Only the latest release (betas until 1.0) gets fixes.
   - settings that could weaken security or touch local files are dropped.
 - **Saved passwords:**
   - they go in the desktop keyring;
+  - a running session keeps none: the one it signed in with is held in the keyring's
+    memory until the session ends, for it to sign in again if its connection breaks;
   - the connections directory is encrypted (AES-256-GCM).
 - **Certificates:** they are checked against a trust store you answer once or always;
   `/public` saves nothing.

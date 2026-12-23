@@ -42,7 +42,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SUITE='
 launcher      dialogs  XVNC            launcher-smoke.sh         330
 devices       dialogs  -               devices-smoke.sh          16
-reconnect     dialogs  PIPEWIRE        reconnect-smoke.sh        30
+reconnect     dialogs  PIPEWIRE,GI     reconnect-smoke.sh        30
 sound         sound    PIPEWIRE        sound-smoke.sh            189
 classic       sound    -               classic-smoke.sh          105
 live          live     XVNC            live-smoke.sh             193
@@ -58,7 +58,7 @@ input         screen   PIPEWIRE        input-smoke.sh            85
 outputs       screen   GPU             outputs-smoke.sh          90
 display       screen   GPU             display-smoke.sh          84
 gfx           screen   GPU,H264        gfx-smoke.sh              76
-vnc           vnc      XVNC,GI,FFMPEG  vnc-smoke.sh              131
+vnc           vnc      XVNC,GI,FFMPEG  vnc-smoke.sh              152
 rfb-servers   vnc      XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     240
 '
 # Smoke scripts that aren't in the list, each with its reason.

@@ -41,7 +41,9 @@
 //!
 //! **Brought back** ([`Reconnect`]): a session whose link broke or went silent makes a
 //! new connection and signs in again, a few times over, and goes on with the server's
-//! desktop as it is then ([`Handler::reconnecting`], [`Handler::reconnected`]). Not one
+//! desktop as it is then ([`Handler::reconnecting`], [`Handler::reconnected`]). Nothing
+//! of a sign-in is kept here: the caller is asked for it on each connection, the one
+//! that brings a session back like the first. Not one
 //! the server closed: RFB has no word for why, and a server that closes a connection
 //! has ended the session (its desktop is gone, another viewer took it, its time was up).
 use crate::clipboard::{Clip, Format, Formats};
@@ -512,9 +514,9 @@ where
         });
         let ended = match opened {
             // RFB has no second sign-in on a connection (the server has closed it): a
-            // new one, where we make our own and the caller says so. (Not while the
-            // session is brought back: what signed it in before is turned down.)
-            Err(Error::SignIn(why)) if again && !back && !stopped() && handler.again(&why) => {
+            // new one, where we make our own and the caller says so: on the session's
+            // first connection, and on one that brings it back (the same attempt).
+            Err(Error::SignIn(why)) if again && !stopped() && handler.again(&why) => {
                 *shared.socket.lock().unwrap() = None;
                 continue;
             }

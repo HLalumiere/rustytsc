@@ -8,10 +8,16 @@
 // multi-instance geometry channel that video redirection needs (`pre_connect`).
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(freerdp_3_33)");
+    // `freerdp_3_12`: freerdp_persist_credentials, which reaches the settings FreeRDP
+    // goes back to for a reconnect (`forget_passwords`).
+    println!("cargo::rustc-check-cfg=cfg(freerdp_3_12)");
     if let Ok(dir) = std::env::var("DEP_FREERDP3_LIBDIR") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }
     let minor: u32 = std::env::var("DEP_FREERDP3_VERSION_MINOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if minor >= 12 {
+        println!("cargo:rustc-cfg=freerdp_3_12");
+    }
     if minor >= 33 {
         println!("cargo:rustc-cfg=freerdp_3_33");
     }
