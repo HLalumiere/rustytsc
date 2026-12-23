@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -265,6 +265,114 @@ fn tiles_across_a_desktop_larger_than_one() {
         let report = report.strict();
         assert!(report.played);
         assert!(canvas.bgra == report.framebuffer, "encoding {encoding}");
+    }
+}
+
+#[test]
+fn h264_is_asked_for_only_where_there_is_a_decoder() {
+    use crate::video::fake::FAKE;
+    let asked = |opts: Options| {
+        let (_, report) = against(Server::default(), |stream| drop(Connection::open(stream, &opts, &mut Nobody).unwrap()));
+        report.encodings().expect("SetEncodings")[..8].to_vec()
+    };
+    // After Tight, with a decoder; first (after CopyRect) where it is asked for first.
+    assert_eq!(asked(Options { video: Some(FAKE), ..OPEN }), [1, 7, 50, -260, 16, 5, 2, 0]);
+    assert_eq!(asked(Options { video: Some(FAKE), encoding: Some(50), ..OPEN }), [1, 50, 7, -260, 16, 5, 2, 0]);
+    assert_eq!(asked(Options { video: Some(FAKE), encoding: Some(16), ..OPEN }), [1, 16, 7, 50, -260, 5, 2, 0]);
+    // Without one, not at all, whatever is asked for first.
+    assert!(!asked(OPEN).contains(&50) && !asked(Options { encoding: Some(50), ..OPEN }).contains(&50));
+    // And a rectangle of it is then one we never asked for.
+    let body = crate::decode::h264::tests::body(0, b"K\x64\x80\x80");
+    let script = vec![Step::Sent([&[0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 50][..], &body].concat())];
+    let (end, _) = against(Server { script, ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        loop {
+            match c.read() {
+                Ok(Event::Closed) => panic!("read to the end"),
+                Ok(_) => {}
+                Err(e) => return e,
+            }
+        }
+    });
+    assert!(matches!(&end, Error::Protocol(text) if text.contains("encoding 50, which we never asked for")), "{end}");
+}
+
+#[test]
+fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
+    use crate::decode::h264::tests::body;
+    use crate::video::fake::FAKE;
+    type Place = (u16, u16, u16, u16);
+    let (a, b): (Place, Place) = ((4, 2, 20, 10), (30, 8, 17, 15));
+    // The stand-in's pictures are one grey each: `shows` is that grey.
+    let sent = |(x, y, width, height): Place, flags: u32, data: &[u8], shows: u8| Draw::Sent {
+        x,
+        y,
+        width,
+        height,
+        encoding: 50,
+        body: body(flags, data),
+        shows: vec![[shows; 3]; usize::from(width) * usize::from(height)],
+    };
+    let script = vec![
+        Step::Update(vec![sent(a, 0, b"K\x64\x80\x80", 100), sent(b, 0, b"K\x20\x80\x80", 32)]),
+        // Each context goes on from its own picture; two frames in one rectangle.
+        Step::Update(vec![sent(a, 0, b"D\x0a\0\0", 110), sent(b, 0, b"D\x01\0\0D\x01\0\0", 34)]),
+        // The first one's context is reset, and what comes isn't a key frame: nothing
+        // is drawn there. The other one's is.
+        Step::Update(vec![sent(a, 1, b"D\x0a\0\0", 110), sent(b, 0, b"D\x01\0\0", 35)]),
+        Step::Update(vec![sent(a, 0, b"K\x05\x80\x80", 5), sent(b, 2, b"", 35)]),
+        Step::Update(vec![sent(b, 0, b"D\x01\0\0", 35)]),
+    ];
+    for planes in [false, true] {
+        let ((canvas, said), report) = against(Server { width: 64, height: 32, script: script.clone(), ..Server::default() }, |stream| {
+            let mut c = Connection::open(stream, &Options { video: Some(FAKE), planes, ..OPEN }, &mut Nobody).unwrap();
+            let mut canvas = Canvas::default();
+            canvas.apply(&c.desktop()).unwrap();
+            c.request_update(false).unwrap();
+            frame(&mut c, &mut canvas);
+            let mut said = Vec::new();
+            // The pictures drawn in an update: each one's place and kind.
+            let mut update = |c: &mut Connection<UnixStream>, canvas: &mut Canvas| loop {
+                match c.read().unwrap() {
+                    Event::Frame(f) => {
+                        canvas.apply(&f).unwrap();
+                        return f
+                            .ops
+                            .iter()
+                            .map(|op| match op {
+                                remote::GfxOp::UploadPlanes { rect, planes, .. } => (rect.x, rect.width, Some((planes.across, planes.colours))),
+                                remote::GfxOp::Upload { rect, .. } => (rect.x, rect.width, None),
+                                other => panic!("{other:?}"),
+                            })
+                            .collect::<Vec<_>>();
+                    }
+                    Event::Undecoded(why) => said.push(why),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let kind = planes.then_some((2, remote::Colours::Video { hd: false, full: true }));
+            for drawn in [&[(4, 20), (30, 17)][..], &[(4, 20), (30, 17)], &[(30, 17)]] {
+                c.request_update(true).unwrap();
+                assert_eq!(update(&mut c, &mut canvas), drawn.iter().map(|(x, width)| (*x, *width, kind)).collect::<Vec<_>>());
+            }
+            // What couldn't be decoded makes the next request one for all of the
+            // picture, which the server answers before it goes on.
+            assert!(c.stale());
+            c.request_update(true).unwrap();
+            frame(&mut c, &mut canvas);
+            c.request_update(true).unwrap();
+            assert_eq!(update(&mut c, &mut canvas), [(4, 20, kind)]);
+            // All contexts were reset: the other one's next frame has none before it.
+            c.request_update(true).unwrap();
+            assert_eq!(update(&mut c, &mut canvas), []);
+            (canvas, said)
+        });
+        let report = report.strict();
+        assert!(report.played);
+        assert!(canvas.bgra == report.framebuffer, "planes {planes}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        let whole = report.messages.iter().filter(|m| matches!(m, Message::UpdateRequest { incremental: false, .. })).count();
+        assert_eq!(whole, 2, "the first picture, and the one after what wasn't decoded");
     }
 }
 

@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::wire::Wire;
 use std::io::Read;
 
+pub(crate) mod h264;
 pub(crate) mod hextile;
 pub(crate) mod inflate;
 pub(crate) mod picture;

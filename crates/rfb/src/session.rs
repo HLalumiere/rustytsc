@@ -179,6 +179,11 @@ pub trait Handler: Ask + Send + 'static {
         let _ = relative;
     }
     fn bell(&mut self) {}
+    /// A rectangle of H.264 couldn't be decoded, and why: all of the picture is asked
+    /// for again ([`crate::Event::Undecoded`]).
+    fn undecoded(&mut self, why: &str) {
+        let _ = why;
+    }
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
     fn paced(&mut self, continuous: bool) {
@@ -487,6 +492,7 @@ fn encoding_name(e: Option<i32>, jpeg: Option<u8>) -> &'static str {
         Some(encoding::TIGHT) => "Tight",
         Some(encoding::ZRLE) => "ZRLE",
         Some(encoding::TIGHT_PNG) => "TightPNG",
+        Some(encoding::OPEN_H264) => "H.264",
         _ => "-",
     }
 }
@@ -1156,6 +1162,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 }
             }
             Event::Bell => handler.bell(),
+            Event::Undecoded(why) => handler.undecoded(&why),
             Event::CutText(text) => {
                 self.theirs = Theirs::Text(text);
                 self.list += 1;

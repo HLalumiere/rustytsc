@@ -250,8 +250,8 @@ pub mod fuzz {
 
     fn options(planes: bool) -> Options {
         // Everything we can be made to read: no sign-in refused, JPEG asked for, as
-        // pixels or as its planes.
-        Options { allow_none: true, jpeg: Some(8), planes, ..Options::default() }
+        // pixels or as its planes, and H.264 through the stand-in for a decoder.
+        Options { allow_none: true, jpeg: Some(8), planes, video: Some(crate::video::fake::FAKE), ..Options::default() }
     }
 
     fn run(data: &[u8]) {
@@ -329,6 +329,32 @@ pub mod fuzz {
     pub fn rectangle(encoding: i32, data: &[u8]) {
         let Some((place, rest)) = data.split_first_chunk::<4>() else { return };
         run(&[&begun(encoding, place)[..], rest].concat());
+    }
+
+    /// One rectangle of Open H.264, and then more at the same place: after the place,
+    /// each takes a byte of flags (its two lowest bits are the two there are), a
+    /// length of one byte, and so many bytes for the stand-in decoder
+    /// ([`crate::video::fake`]). What follows the first is in the update too, so
+    /// that contexts are found again, reset and broken.
+    pub fn h264(data: &[u8]) {
+        let Some((place, mut rest)) = data.split_first_chunk::<4>() else { return };
+        let mut stream = begun(crate::encoding::OPEN_H264, place);
+        let header = stream[stream.len() - 12..].to_vec();
+        let mut count = 0u16;
+        while let Some((&[flags, length], after)) = rest.split_first_chunk::<2>() {
+            let (frames, after) = after.split_at(usize::from(length).min(after.len()));
+            if count > 0 {
+                stream.extend_from_slice(&header);
+            }
+            stream.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+            stream.extend_from_slice(&u32::from(flags).to_be_bytes());
+            stream.extend_from_slice(frames);
+            (rest, count) = (after, count + 1);
+        }
+        // The update's count of rectangles stands just before the first one's place.
+        let at = stream.len().min(hello().len() + 2);
+        stream[at..at + 2].copy_from_slice(&count.max(1).to_be_bytes());
+        run(&stream);
     }
 
     /// `data` as one zlib stream, flushed. A fuzzer finds its way through a parser
