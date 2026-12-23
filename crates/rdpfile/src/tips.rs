@@ -42,7 +42,7 @@ const TIPS: &[(&str, &str)] = &[
     ("pinconnectionbar", "On: the connection bar always stays visible.\nOff: it slides away and comes back when the pointer reaches the top of the screen."),
     ("rustytsc statistics", "On: the session opens with its statistics overlay (frame rate, bandwidth, codec) shown.\nOff: it opens without; Ctrl+Alt+Shift+F12 shows it at any time."),
     // Local Resources.
-    ("audiomode", "Play on this computer: you hear the remote computer's sound here.\nPlay on remote computer: sound plays on the remote computer's own speakers."),
+    ("audiomode", "Play on this computer: you hear the remote computer's sound here.\nPlay on remote computer: sound plays on the remote computer's own speakers.\nA VNC connection has sound only where its server sends it: a virtual machine's display (QEMU, Proxmox)."),
     ("audiocapturemode", "Record from this computer: programs there hear your microphone, for calls and dictation."),
     ("audioqualitymode", "Adjust to the connection: better sound on fast connections, lighter on slow ones.\nHigh: always the best quality, using more bandwidth."),
     ("audiooutputdevice", "The speakers or headset here that play the remote sound.\nLeave empty for this computer's default output."),
