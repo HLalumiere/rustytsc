@@ -38,7 +38,8 @@
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
 #   U2   the consent dialog: Clipboard on, "Don't ask me again", Connect; remembered;
 #   U3   the same computer again (the answer seeded as U2 writes it): no question;
-#   U1   the dialog: Show Options, Save As (trusted), Connect; the certificate and the
+#   U1   the dialog: the banner of a file from elsewhere above its rows (not over
+#        them), Show Options, Save As (trusted), Connect; the certificate and the
 #        account asked in the session's window;
 #   U9   the connections directory: --import, --connect, --list, --connect=Nope;
 #   U18  questions show over the window showing the session: in the manager for a tab,
@@ -1215,6 +1216,25 @@ case_U3() {
 # U1: the dialog, Save As, Connect; the file's clipboard (Save As keeps a file from
 # elsewhere untrusted), the certificate and the account asked in the window.
 U1_BOX_DX=-232 U1_BOX_DY=72
+# banner_above NAME: the banner of U1's dialog ends above its rows, in a full-size
+# picture NAME of the output. The banner's band is looked for in the dialog's left edge,
+# which nothing else of it reaches (its content keeps 18 px off, the header's icon 10):
+# the blue pixels there, as pix.py finds the test server's icon (B - R > 40). The strip
+# right under the band is the content's top margin: the window's background from side to
+# side. With the banner drawn over the rows (it took three lines and was given the room
+# of one) the "Protocol" and "Computer" boxes lay in that strip.
+banner_above() {
+    local x y w h n by0 by1 bg
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    ppm "$1"
+    read -r n _ by0 _ by1 <<< "$($PIX "$W/$ID/$1.ppm" icon $(( x + 2 )) "$y" $(( x + 6 )) $(( y + h )))"
+    if [ "${n:-0}" = 0 ]; then fail "$ID: $1: no banner in the ${w}x$h dialog at $x,$y"; return; fi
+    echo "  ($1: the dialog is ${w}x$h, its banner $(( by1 - by0 + 1 )) high from $(( by0 - y )))"
+    bg=$($PIX "$W/$ID/$1.ppm" at $(( x + 3 )) $(( by1 + 5 )))
+    # shellcheck disable=SC2086
+    check "$ID: $1: the banner ends above the dialog's rows" \
+        $PIX "$W/$ID/$1.ppm" near $(( x + 12 )) $(( by1 + 3 )) $(( x + w - 12 )) $(( by1 + 9 )) $bg 2 0.99
+}
 case_U1() {
     case_dirs U1 no-certificate
     # No user name: the account question starts in User name.
@@ -1223,8 +1243,20 @@ case_U1() {
     GDK_DEBUG=no-portals start_app "$W/U1/U1.rdp" /prompt /edit
     if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "U1: no dialog"; return; fi
     sleep 1; picture 1-dialog
+    # The file is from elsewhere, so the dialog says so in a banner, which wraps at the
+    # compact dialog's width: the window has the banner's whole height at once (from
+    # GTK's first size), and again when the options go (from fit, window.rs).
+    local first again
+    first=$(rect_of '^rustytsc - Remote Desktop Connection$')
+    banner_above 1-dialog
     alt 24; sleep 1.5
     picture 2-options
+    alt 24; sleep 1
+    again=$(rect_of '^rustytsc - Remote Desktop Connection$')
+    [ "${again#* * }" = "${first#* * }" ] && pass "U1: the options shown and hidden, the dialog has its first size (${first#* * })" \
+        || fail "U1: after its options the dialog is ${again#* * }, not ${first#* * }"
+    banner_above 2-compact-again
+    alt 24; sleep 1.5
     local d
     d=$(bus_path save-directory) || { fail "U1: the dialog's actions aren't on the bus"; return; }
     act "$d" save-as
