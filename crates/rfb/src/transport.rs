@@ -95,15 +95,22 @@ impl Wake {
     /// Wait until `socket` has something to read (its end is something) or a wake-up
     /// came: whether the socket has.
     pub fn wait(&self, socket: BorrowedFd<'_>) -> io::Result<bool> {
-        self.poll(Some(socket))
+        self.poll(Some(socket), None)
     }
 
     /// Wait for a wake-up alone: there is no socket yet.
     pub fn sleep(&self) -> io::Result<()> {
-        self.poll(None).map(|_| ())
+        self.poll(None, None).map(|_| ())
     }
 
-    fn poll(&self, socket: Option<BorrowedFd<'_>>) -> io::Result<bool> {
+    /// Wait for a wake-up alone, for `limit` at the most: the socket is left unread.
+    pub fn sleep_for(&self, limit: std::time::Duration) -> io::Result<()> {
+        self.poll(None, Some(limit)).map(|_| ())
+    }
+
+    fn poll(&self, socket: Option<BorrowedFd<'_>>, limit: Option<std::time::Duration>) -> io::Result<bool> {
+        // (Rounded up: a wait of less than a millisecond is one, not none.)
+        let limit = limit.map_or(-1, |l| l.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
         // The wake-up first: without a socket it is the only entry.
         let mut fds = [
             libc::pollfd { fd: self.rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -113,7 +120,7 @@ impl Wake {
         loop {
             // SAFETY: `fds` holds `entries` valid entries for the length of the call,
             // and their descriptors are open: they are borrowed for it.
-            if unsafe { libc::poll(fds.as_mut_ptr(), entries, -1) } >= 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), entries, limit) } >= 0 {
                 break;
             }
             let e = io::Error::last_os_error();
@@ -183,6 +190,14 @@ mod tests {
             });
             assert!(!wake.wait(ours.as_fd()).unwrap());
         });
+        // A wait with a limit ends at its limit, or at a wake-up before it.
+        let begun = std::time::Instant::now();
+        wake.sleep_for(std::time::Duration::from_millis(40)).unwrap();
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(40));
+        wake.wake();
+        let begun = std::time::Instant::now();
+        wake.sleep_for(std::time::Duration::from_secs(30)).unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
         // The end, by the other side or by `shut`.
         shut(theirs.as_fd());
         assert!(wake.wait(ours.as_fd()).unwrap());

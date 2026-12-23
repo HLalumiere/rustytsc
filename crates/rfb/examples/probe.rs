@@ -20,6 +20,9 @@
 //!                       extended one) with keysym K, after the first update
 //!   --offer TEXT        say our clipboard holds this text, and give it when asked
 //!   --fetch             ask for the server's clipboard whenever it says it holds something
+//!   --fence             send a fence after the first update, and say when its answer came
+//!   --continuous        after the first update, have the updates as they come, with no
+//!                       request for each
 //!   --record FILE       keep what the server sends, for `tests/streams` (not inside TLS
 //!                       or RSA-AES: their keys are new each time); the line "stream:"
 //!                       at the end is the file's line in `tests/streams/streams.txt`
@@ -72,6 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut encodings, mut frames, mut ppm) = (None, usize::MAX, None);
     let (mut quiet, mut click, mut key) = (2000, None, None);
     let (mut resize, mut scancode, mut offer, mut fetch, mut record) = (None, None, None, false, None::<String>);
+    let (mut fence, mut continuous, mut fenced, mut unasked) = (false, false, None, None::<usize>);
     let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -105,6 +109,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--offer" => offer = Some(value()?),
             "--fetch" => fetch = true,
+            "--fence" => fence = true,
+            "--continuous" => continuous = true,
             "--record" => record = Some(value()?),
             other => return Err(format!("unknown option {other}").into()),
         }
@@ -142,6 +148,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 canvas.apply(&f)?;
                 if f.frame_id.is_some() {
                     whole += 1;
+                    unasked = unasked.map(|n| n + 1);
                     if let Some((x, y)) = click.take() {
                         c.pointer(0, x, y)?;
                         c.pointer(1, x, y)?;
@@ -176,8 +183,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Err(e) => println!("offer: {e}"),
                         }
                     }
-                    c.request_update(true)?;
+                    if std::mem::take(&mut fence) {
+                        match c.fence(rfb::fence::BLOCK_BEFORE, b"probe") {
+                            Ok(()) => fenced = Some(std::time::Instant::now()),
+                            Err(e) => println!("fence: {e}"),
+                        }
+                    }
+                    if std::mem::take(&mut continuous) {
+                        match c.continuous_updates(true) {
+                            Ok(()) => {
+                                unasked = Some(0);
+                                println!("updates as they come: on");
+                            }
+                            Err(e) => println!("continuous updates: {e}"),
+                        }
+                    }
+                    // (A server that sends them as they come ignores a request for them.)
+                    if unasked.is_none() {
+                        c.request_update(true)?;
+                    }
                 }
+            }
+            Ok(Event::Fence { flags, payload }) => {
+                let time = fenced.take().map(|at| format!(" in {} ms", at.elapsed().as_millis())).unwrap_or_default();
+                println!("fence: answered{time} with flags {flags:#x} and {:?}", String::from_utf8_lossy(&payload));
             }
             Ok(Event::Bell) => println!("bell"),
             Ok(Event::CutText(text)) => println!("clipboard: {text:?}"),
@@ -232,7 +261,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let actions = actions.iter().filter(|a| a.0).map(|a| a.1).collect::<Vec<_>>().join(", ");
         format!("{:?} by {actions}; unasked, up to {} bytes of text", caps.formats.iter().collect::<Vec<_>>(), caps.sizes[0])
     });
-    println!("confirmed: desktop size {}, scancodes {}, clipboard {clipboard}", confirmed.desktop_size, confirmed.key_codes);
+    println!(
+        "confirmed: desktop size {}, scancodes {}, fences {}, continuous updates {}, clipboard {clipboard}",
+        confirmed.desktop_size, confirmed.key_codes, confirmed.fence, confirmed.continuous
+    );
+    if let Some(unasked) = unasked {
+        println!("unasked: {unasked} updates came with no request for them");
+    }
     let (width, height) = (canvas.width, canvas.height);
     println!("desktop at the end: {width}×{height}");
     let digest = openssl::sha::sha256(&canvas.bgra);

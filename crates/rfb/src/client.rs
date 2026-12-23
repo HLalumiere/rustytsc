@@ -30,6 +30,11 @@ pub mod encoding {
     pub const LED_STATE: i32 = -261;
     /// The desktop's size and its screens, and SetDesktopSize to change them.
     pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    /// Fences: messages that order the stream, and whose answers tell how long the way
+    /// there and back takes.
+    pub const FENCE: i32 = -312;
+    /// Updates as they come, with no request for each.
+    pub const CONTINUOUS_UPDATES: i32 = -313;
     /// The pointer's shape with alpha.
     pub const CURSOR_ALPHA: i32 = -314;
     /// The Extended Clipboard.
@@ -84,6 +89,42 @@ pub fn set_desktop_size(width: u16, height: u16, screens: &[crate::pseudo::Scree
     let (w, h) = (width.to_be_bytes(), height.to_be_bytes());
     let mut m = vec![251, 0, w[0], w[1], h[0], h[1], count, 0];
     screens.iter().for_each(|s| m.extend_from_slice(&s.bytes()));
+    m
+}
+
+/// A fence's flags ("ClientFence").
+pub mod fence {
+    /// What came before the fence is done before the fence is answered.
+    pub const BLOCK_BEFORE: u32 = 1;
+    /// Nothing that comes after the fence is begun before the fence is answered.
+    pub const BLOCK_AFTER: u32 = 2;
+    /// The message after the fence is done in one piece: nothing before the answer has
+    /// it, everything after the answer does.
+    pub const SYNC_NEXT: u32 = 4;
+    /// A fence that wants its answer; without it, the answer to one.
+    pub const REQUEST: u32 = 0x8000_0000;
+    /// The flags that have a meaning: an answer keeps those of its fence, and no other.
+    pub const KNOWN: u32 = BLOCK_BEFORE | BLOCK_AFTER | SYNC_NEXT;
+    /// The most bytes a fence carries.
+    pub const MAX_PAYLOAD: usize = 64;
+}
+
+/// ClientFence ("ClientFence"): the flags, and up to 64 bytes that come back with the
+/// answer as they went.
+pub fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= fence::MAX_PAYLOAD, "at most 64 bytes with a fence");
+    let mut m = vec![248, 0, 0, 0];
+    m.extend_from_slice(&flags.to_be_bytes());
+    m.push(payload.len() as u8);
+    m.extend_from_slice(payload);
+    m
+}
+
+/// EnableContinuousUpdates ("EnableContinuousUpdates"): updates of this part of the
+/// desktop as they come, or (`enable` false) for each request alone again.
+pub fn continuous_updates(enable: bool, x: u16, y: u16, width: u16, height: u16) -> [u8; 10] {
+    let mut m = update_request(enable, x, y, width, height);
+    m[0] = 150;
     m
 }
 
@@ -167,6 +208,13 @@ mod tests {
         assert_eq!(qemu_key(0x61, 0x1e, true), [255, 0, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]);
         assert_eq!(qemu_key(0xff53, 0xcd, false), [255, 0, 0, 0, 0, 0, 0xff, 0x53, 0, 0, 0, 0xcd]);
         assert_eq!(encoding::EXTENDED_CLIPBOARD.to_be_bytes(), [0xc0, 0xa1, 0xe5, 0xce]);
+        // A fence: the type, three bytes of padding, the flags, the length, the bytes.
+        assert_eq!(super::fence(fence::REQUEST | fence::BLOCK_BEFORE, b"ab"), [248, 0, 0, 0, 0x80, 0, 0, 1, 2, b'a', b'b']);
+        assert_eq!(super::fence(0, &[]), [248, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(super::fence(fence::KNOWN, &[7; 64]).len(), 9 + 64);
+        // Continuous updates on for 800×600 at 16,8, and off.
+        assert_eq!(continuous_updates(true, 16, 8, 800, 600), [150, 1, 0, 16, 0, 8, 3, 0x20, 2, 0x58]);
+        assert_eq!(continuous_updates(false, 0, 0, 1, 1), [150, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
     }
 
     #[test]

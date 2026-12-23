@@ -7,7 +7,8 @@
 #   scripts/rfb-servers.sh [-v] [CASE...]     -v prints each probe's lines
 #
 # Then the extensions: the pointer's shape, the desktop's size and screens, keys by
-# scancode and the keyboard's lights, the clipboard both ways. And the session as the
+# scancode and the keyboard's lights, the clipboard both ways, fences and updates that
+# come with no request for each. And the session as the
 # application will run it (the connection's thread behind remote::Backend): the same
 # picture, input, the clipboard, the size, and updates no faster than they are shown.
 #
@@ -452,7 +453,9 @@ if wanted backend; then
     kill "$changer" 2>/dev/null; wait "$changer" 2>/dev/null
     expect "hidden, no update comes" "^hidden for 1200 ms: 0 frames came" "$out"
     expect "shown again, they do" "^and in the 1200 ms after: [1-9][0-9]* frames" "$(grep -A1 '^hidden' <<<"$out")"
-    expect "with a frame not acknowledged, none follows it" "^nothing acknowledged for 1200 ms: [01] frames came" "$out"
+    # (Xvnc's updates come as it has them: three may wait to be shown, and a fourth
+    # comes when the oldest has waited a second.)
+    expect "with frames not acknowledged, a few come and no more" "^nothing acknowledged for 1200 ms: [0-4] frames came" "$out"
     expect "acknowledged, they do" "^and in the 1200 ms after: [1-9][0-9]* frames" "$(grep -A1 '^nothing acknowledged' <<<"$out")"
     # The size.
     xvnc -SecurityTypes None
@@ -495,6 +498,35 @@ its second line")"
     expect "a certificate nobody accepts ends it, in words" "^ended: the server's certificate wasn't accepted" "$out"
     out="$(session "$port" --password wrong --root "$dir/cert.pem")"
     expect "as does the wrong password" "^ended: the server didn't accept the sign-in" "$out"
+fi
+
+# --- Xvnc, fences and continuous updates -------------------------------------------
+if wanted pacing; then
+    case_ pacing
+    xvnc -SecurityTypes None
+    out="$(run "$port" --allow-none --fence)"
+    expect "the server says it has fences and continuous updates" "^confirmed: .*fences true, continuous updates true" "$out"
+    expect "our fence is answered, with its bytes and the flag we set" "^fence: answered in [0-9]+ ms with flags 0x1 and \"probe\"" "$out"
+    # A screen that changes all the time.
+    ( while :; do DISPLAY=":$display" xsetroot -solid "#$(printf '%06x' $((RANDOM * 500 % 16777216)))"; sleep 0.05; done ) &
+    changer=$!; pids+=("$changer")
+    out="$(run "$port" --allow-none --continuous --frames 12 --quiet 1500)"
+    expect "the updates are switched on" "^updates as they come: on" "$out"
+    expect "and come with no request for each" "^unasked: 11 updates came" "$out"
+    kill "$changer" 2>/dev/null; wait "$changer" 2>/dev/null
+    # (For a few seconds: the session ends once the screen is still.)
+    ( for _ in $(seq 90); do DISPLAY=":$display" xsetroot -solid "#$(printf '%06x' $((RANDOM * 500 % 16777216)))"; sleep 0.05; done ) &
+    changer=$!; pids+=("$changer")
+    out="$(session "$port" --allow-none --quiet 300 wait:1000 hold:1200)"
+    wait "$changer" 2>/dev/null
+    expect "the session has its updates as the server has them" "^paced: updates come as the server has them" "$out"
+    expect "and measures the trip there and back" "^there and back: [0-9]+ ms" "$out"
+    expect "shown, they come one after the other" "^and in the 1200 ms after: [1-9][0-9]* frames" "$out"
+    # Still again: what came unasked is the screen, as a request for all of it has it.
+    sleep 0.3
+    exact="$(hash_of "$(run "$port" --allow-none)")"
+    out="$(session "$port" --allow-none wait:600)"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the picture that came unasked is the screen's"; else bad "the picture that came unasked differs from the screen's" "$out"; fi
 fi
 
 # --- x11vnc, serving the same display ---------------------------------------------
@@ -548,6 +580,7 @@ if wanted x11vnc; then
         expect "the display's change of size arrives" "^screens: Server, Done, 1024×768" "$out"
         expect "and the picture follows it" "^desktop at the end: 1024×768" "$out"
         expect "no scancodes for a server that never said it takes them" "^confirmed: .*scancodes false" "$out"
+        expect "nor fences or updates unasked for one that has neither" "^confirmed: .*fences false, continuous updates false" "$out"
         kill "$x11" 2>/dev/null
     fi
 fi

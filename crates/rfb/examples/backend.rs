@@ -110,6 +110,9 @@ impl Handler for Printer {
     fn bell(&mut self) {
         println!("bell");
     }
+    fn paced(&mut self, continuous: bool) {
+        println!("paced: updates come {}", if continuous { "as the server has them" } else { "one for each request" });
+    }
     fn disconnected(&mut self, reason: EndReason) {
         match reason {
             EndReason::Local => println!("ended: by us"),
@@ -307,6 +310,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     Box::new(run.handle).join();
     println!("could at the end: resize {}, monitors {}, rich clipboard {}", caps.resize, caps.monitors, caps.rich_clipboard);
     println!("counted: {} bytes in, {} rectangles in {} bytes, last as {}, over {}", stats.bytes_in, stats.gfx_commands, stats.gfx_bytes, stats.codec, stats.transport);
+    if stats.rtt_ms > 0 {
+        println!("there and back: {} ms", stats.rtt_ms);
+    }
     let canvas = canvas.lock().unwrap();
     println!("desktop at the end: {}×{}", canvas.width, canvas.height);
     let digest = openssl::sha::sha256(&canvas.bgra);

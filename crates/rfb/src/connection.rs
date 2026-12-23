@@ -1,5 +1,5 @@
 //! A connection after the handshake: the server's messages in, as events; ours out.
-use crate::client::{self, encoding};
+use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
 use crate::decode::{self, Decoded};
 use crate::error::{protocol, Error, Result};
@@ -65,6 +65,10 @@ pub enum Event {
     ClipboardRequest(Formats),
     /// The server's clipboard, in the formats asked for.
     Clipboard(Clip),
+    /// A fence that asks for no answer: the answer to one of ours, with the bytes ours
+    /// went with, and of its flags those the server knows. (A fence of the server's
+    /// that wants an answer has had it, and is no event.)
+    Fence { flags: u32, payload: Vec<u8> },
     /// The server closed the connection, between two messages.
     Closed,
 }
@@ -259,7 +263,9 @@ impl<S: Read + Write> Connection<S> {
     /// changed the surface is new and empty, and the request is for all of it whatever
     /// `incremental` says.
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {
-        let incremental = incremental && !std::mem::take(&mut self.stale);
+        // (Asked for now, whichever way: the surface is stale no longer.)
+        let stale = std::mem::take(&mut self.stale);
+        let incremental = incremental && !stale;
         self.wire.send(&client::update_request(incremental, 0, 0, self.width, self.height))
     }
 
@@ -288,6 +294,39 @@ impl<S: Read + Write> Connection<S> {
             return Err(Error::Ours(format!("a key with scancode {scancode:#04x}")));
         }
         self.wire.send(&client::qemu_key(keysym, scancode | if extended { 0x80 } else { 0 }, down))
+    }
+
+    /// A fence of ours ("ClientFence"): the server answers it with an [`Event::Fence`]
+    /// that has the same bytes, once it has done what `flags` say
+    /// ([`fence::BLOCK_BEFORE`] and the others; that it is a request is added here).
+    /// Only for a server that has sent a fence itself ([`Confirmed::fence`]).
+    pub fn fence(&mut self, flags: u32, payload: &[u8]) -> Result<()> {
+        if !self.confirmed.fence {
+            return Err(Error::NotConfirmed("a fence"));
+        }
+        if payload.len() > fence::MAX_PAYLOAD {
+            return Err(Error::Ours(format!("a fence with {} bytes", payload.len())));
+        }
+        self.wire.send(&client::fence(flags & fence::KNOWN | fence::REQUEST, payload))
+    }
+
+    /// EnableContinuousUpdates for the whole desktop: its updates as they come, with no
+    /// request for each; or, with `enable` false, for each request alone again. While
+    /// they come unasked the server ignores incremental requests; one for all of the
+    /// picture is still answered. Only for a server that has said it does this
+    /// ([`Confirmed::continuous`]).
+    pub fn continuous_updates(&mut self, enable: bool) -> Result<()> {
+        if !self.confirmed.continuous {
+            return Err(Error::NotConfirmed("updates as they come"));
+        }
+        self.wire.send(&client::continuous_updates(enable, 0, 0, self.width, self.height))
+    }
+
+    /// The surface is new and empty (the desktop's size changed) and all of the picture
+    /// hasn't been asked for since: the next [`request_update`](Self::request_update)
+    /// asks for all of it.
+    pub fn stale(&self) -> bool {
+        self.stale
     }
 
     /// What the server's Extended Clipboard takes, or the error of a server without it.
@@ -455,6 +494,30 @@ impl<S: Read + Write> Connection<S> {
                         }
                         let latin1 = self.wire.text(len, len, "the clipboard's text")?;
                         return Ok(Some(Event::CutText(latin1.iter().map(|&b| b as char).collect())));
+                    }
+                    // "EndOfContinuousUpdates": the first says the server has continuous
+                    // updates; a later one, that they have ended as we asked. (What we
+                    // go by is what we asked for last: the texts differ on when this
+                    // message comes.)
+                    Some(150) => self.confirmed.continuous = true,
+                    // "ServerFence": one that asks for an answer gets it here, now, with
+                    // the bytes it came with and those of its flags that have a meaning.
+                    // Messages are read and done one at a time, in order, so everything
+                    // before it is done and nothing after it begun, as its flags may ask.
+                    Some(248) => {
+                        const WHAT: &str = "a fence";
+                        self.wire.array::<3>(WHAT)?;
+                        let flags = self.wire.u32(WHAT)?;
+                        let length = usize::from(self.wire.u8(WHAT)?);
+                        if length > fence::MAX_PAYLOAD {
+                            return protocol(format!("a fence with {length} bytes, where {} are the most", fence::MAX_PAYLOAD));
+                        }
+                        let payload = self.wire.text(length, length, WHAT)?;
+                        self.confirmed.fence = true;
+                        if flags & fence::REQUEST == 0 {
+                            return Ok(Some(Event::Fence { flags, payload }));
+                        }
+                        self.wire.send(&client::fence(flags & fence::KNOWN, &payload))?;
                     }
                     Some(t) => {
                         return protocol(format!("a message of type {t}, which is none of RFB's own and of no extension it confirmed"));
