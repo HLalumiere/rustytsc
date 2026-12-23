@@ -241,6 +241,12 @@ impl H264Decoder {
         Self::open_limited(backend, 0)
     }
 
+    /// A decoder on `backend` for the pictures of a `width`×`height` surface, as
+    /// [`new`](Self::new) limits them: for a test that needs one backend.
+    pub fn open_for(backend: Backend, width: u32, height: u32) -> Result<Self, String> {
+        Self::open_limited(backend, i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1))
+    }
+
     /// A decoder on `backend` for pictures of at most `max_pixels` (0: no limit).
     fn open_limited(backend: Backend, max_pixels: i64) -> Result<Self, String> {
         unsafe {
@@ -628,8 +634,9 @@ pub fn access_units(data: &[u8]) -> Vec<&[u8]> {
     units
 }
 
-/// True if Annex B access unit `unit` holds an IDR slice (NAL unit type 5).
-fn has_idr(unit: &[u8]) -> bool {
+/// True if Annex B access unit `unit` holds an IDR slice (NAL unit type 5): a picture
+/// that needs none before it.
+pub fn has_idr(unit: &[u8]) -> bool {
     unit.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5)
 }
 

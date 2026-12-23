@@ -542,7 +542,7 @@ const VNC_QUALITY: &[(i64, &str)] = &[
 ];
 const VNC_COMPRESSION: &[(i64, &str)] =
     &[(10, "The server's own"), (0, "0 (none)"), (1, "1 (the fastest)"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9 (the smallest)")];
-const VNC_ENCODING: &[(&str, &str)] = &[("", "Automatic"), ("tight", "Tight"), ("zrle", "ZRLE"), ("hextile", "Hextile"), ("raw", "Raw")];
+const VNC_ENCODING: &[(&str, &str)] = &[("", "Automatic"), ("tight", "Tight"), ("zrle", "ZRLE"), ("hextile", "Hextile"), ("raw", "Raw"), ("h264", "H.264")];
 const VNC_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it"), (2, "Require it, with a server that shows who it is")];
 const LOG_LEVEL: &[(&str, &str)] = &[("", "FreeRDP's default"), ("trace", "Trace"), ("debug", "Debug"), ("info", "Info"), ("warn", "Warnings"), ("error", "Errors"), ("fatal", "Fatal errors"), ("off", "Off")];
 

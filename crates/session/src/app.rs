@@ -349,7 +349,8 @@ pub struct App {
     /// A picture of the session has reached the screen (a graphics reset before that
     /// has nothing to hold).
     shown_once: bool,
-    /// `--debug=frames`: graphics frames still to describe after a reset or reconnect.
+    /// `--debug=frames`: graphics frames still to describe after the sign-in, a reset or a
+    /// reconnect.
     frames_to_log: u32,
     /// Pixels the new connection has drawn since it came back (see [`drawn_area`]).
     held_area: u64,
@@ -589,9 +590,10 @@ impl App {
                 self.start_perf_log();
                 self.shared.desktop().reset(w, h);
                 // RemoteApp shows the remote windows instead, as they come; their frames
-                // are logged all session (windows come and go, change size).
-                if self.rail.is_some() && crate::flags::debug("frames") {
-                    self.frames_to_log = u32::MAX;
+                // are logged all session (windows come and go, change size). A desktop's
+                // first ones are, as after every reset.
+                if crate::flags::debug("frames") {
+                    self.frames_to_log = if self.rail.is_some() { u32::MAX } else { self.frames_to_log.max(FRAMES_TO_LOG) };
                 }
                 // Windowed and coming back to the app (several monitors): the app's
                 // window shows it from the start, not one of ours.
@@ -2235,7 +2237,7 @@ fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
 /// the server doesn't redraw the whole desktop.
 const HOLD_MAX: Duration = Duration::from_secs(2);
 
-/// `--debug=frames`: how many frames to describe after a reset or reconnect.
+/// `--debug=frames`: how many frames to describe after the sign-in, a reset or a reconnect.
 const FRAMES_TO_LOG: u32 = 40;
 
 /// Is `data` (`parts` interleaved channels, or for YUV 3 planes one after the other) one
