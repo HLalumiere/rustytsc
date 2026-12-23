@@ -68,8 +68,9 @@ pub enum Step {
     /// A ServerFence with these flags and bytes. One that asks for an answer is held
     /// against the client's: the same bytes, and of the flags those that have a meaning.
     Fence { flags: u32, payload: Vec<u8> },
-    /// A message of QEMU's audio, once the client has asked for the sound (after a
-    /// [`Draw::Audio`], which says the server has it).
+    /// A message of QEMU's audio, once the client has asked for the sound: which it
+    /// may after the server has said that it has sound ([`Draw::Audio`], or
+    /// [`Server::sound`]). A client that never asks is waited for until it leaves.
     Sound(Sound),
     /// Nothing, until the client has switched continuous updates off.
     UntilOff,

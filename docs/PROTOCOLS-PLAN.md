@@ -1532,6 +1532,7 @@ what builds on what: the measured link first, the figures last):
    *Merged 2026-12-23 as 1.2.9: see Progress.*
 6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
    tone into the test sink; against QEMU by a live case.
+   *Built 2026-12-23 on the branch v6-audio: see Progress.*
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
@@ -1912,6 +1913,57 @@ what builds on what: the measured link first, the figures last):
     (`scripts/smoke.sh --jobs 4`: 20 of 20 in 598 s), `vnc-smoke.sh` with 234 checks;
     the catalogue's 174 cases in 110 groups (B12 and V30 new, with a kind of server
     for V30: `wayvnc`).
+- **Step 6, QEMU's audio** (built 2026-12-23 on the branch v6-audio; not merged):
+  - **The exchange** (`crates/rfb/src/audio.rs`). The pseudo-encoding (-259) is in
+    SetEncodings only where sound is wanted (`rfb::Options::audio`, a format: 48 kHz
+    stereo from the session). A server that has sound answers with a rectangle of it:
+    then the format goes out (samples of 16 bits, signed, which is what
+    `crates/audio` plays) and the asking, once. QEMU says so again after every
+    SetEncodings, and ours is sent again whenever the picture's quality follows the
+    link: a second asking would be "audio already running" in QEMU's log. What comes
+    is `Event::Audio` and `Handler::audio`: asked for, a stream's start, samples, its
+    end. `Capabilities::sound` is set once the server has said it has sound.
+  - **The samples' byte order isn't in the text.** QEMU's `ui/vnc.c` sends the low
+    byte first whatever the pixels' order, so that is how they are read. Not seen
+    from a QEMU: the other order would be heard as loud noise, which live case V31
+    says to listen for.
+  - **Limits of our own:** 1 MiB of samples a message, and a length that is whole
+    samples for all the channels. A message of another kind or operation, or any of
+    them from a server that never said it has sound, is a protocol error, as an
+    unknown message type is.
+  - **The session** (`crates/session/src/vnc.rs`) plays them through the output RDP's
+    sound goes to (`session::sound::Output` over `crates/audio`: the jitter buffer,
+    the drift correction, PipeWire or PulseAudio), with the statistics' same "Audio"
+    line, `--audio-latency` and `--audio-delay`. The output opens at a stream's start,
+    or at samples without one (QEMU says "begin" only when the guest starts to play:
+    a client that joins mid-stream gets samples alone), and plays out at its end, at
+    a reconnection (the new connection is asked anew) and at the session's end.
+  - **"Remote audio" is VNC's row too** (`audiomode`, with "Audio buffer" and "Sound
+    delay"): "Play on this computer", the default, asks for the sound; "Play on
+    remote computer" and "Do not play" don't, and the server never hears that we take
+    any. RFB has no word for "play it there": what a QEMU plays on its own machine is
+    its audio backend's business.
+  - **Not there:** the microphone (QEMU's display has none), the guest's volume (the
+    text has none), and sound in step with the picture beyond what arriving together
+    gives: RFB has no times on either.
+  - **The strict test server** has sound as QEMU does (`Server::sound`: its word
+    after each SetEncodings that names it; `Draw::Audio` and `Step::Sound` for a
+    script, and `Step::At`, a clock for blocks that must keep time), and holds a
+    client to the text: no audio message before the server's word, a format before
+    the asking, formats and channels the text has, no second asking. A fuzzer's
+    entry, `audio`.
+  - **Checked:** the crate's tests (asked for only where wanted and once, the samples
+    to the value, each thing a server may not send, each rule a client may not
+    break); `scripts/sound-smoke.sh`, case V31, with `crates/rfb/examples/soundserver.rs`
+    (the strict server playing 20 s of 20 ms blocks as QEMU's display does): the
+    session asks, the player and the overlay's line are RDP's, no underrun and the
+    stream's end is none, `--audio-latency` reaches the player, "Do not play" asks
+    for nothing, and the strict server finds nothing wrong in what three sessions
+    sent. With a sink of the run's own (CI) the tone is heard steady there; on this
+    machine the sound server is the desktop's, so the server plays silence and
+    nothing is recorded.
+  - **Not checked:** QEMU itself. None is on this machine; live case V31 (group
+    `vnc-qemu-sound`) is written and not run.
 
 ### V7. Later, each on its own
 

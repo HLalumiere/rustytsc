@@ -47,7 +47,7 @@
 #        (finding 12's follow-up, b5a58de). Then finding 30: the PulseAudio server
 #        restarted mid-session, the player is reopened and heard again. PipeWire only.
 #   V31  a VNC server's sound (QEMU's audio), against the strict RFB test server playing
-#        a tone as QEMU's display does (crates/rfb/examples/tone.rs, 127.0.0.1:33909,
+#        a tone as QEMU's display does (crates/rfb/examples/soundserver.rs, 127.0.0.1:33909,
 #        TONE_PORT): the server says it has sound and is asked for it, 48 kHz stereo; the
 #        player's line and the overlay's Audio line as RDP's; 20 s with no underrun, the
 #        stream's end included; --audio-latency reaches it; "Remote audio: Do not play"
@@ -889,7 +889,7 @@ case_R9() {
 }
 
 # --- V31: a VNC server's sound (QEMU's audio) ----------------------------------------------
-# The strict RFB test server with sound (crates/rfb/examples/tone.rs): 20 s of 20 ms
+# The strict RFB test server with sound (crates/rfb/examples/soundserver.rs): 20 s of 20 ms
 # blocks, as QEMU's display sends a virtual machine's sound.
 # start_vnc NAME FILE [ARGS...]: a session on it, signed in, its window up. Sets SPID, LOG.
 start_vnc() {
@@ -917,11 +917,11 @@ tone_said() {
 }
 case_V31() {
     local secs=20 m line fill target under
-    [ -x "$BIN/examples/tone" ] || { fail "V31: $BIN/examples/tone is missing: scripts/cargo.sh build -p rfb --examples --features testserver"; return; }
+    [ -x "$BIN/examples/soundserver" ] || { fail "V31: $BIN/examples/soundserver is missing: scripts/cargo.sh build -p rfb --examples --features testserver"; return; }
     printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$TONE_PORT" > "$W/tone.rustytsc"
     printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\naudiomode:i:2\n' "$TONE_PORT" > "$W/mute.rustytsc"
     # A tone only where it can only reach the run's own sink.
-    "$BIN/examples/tone" "$TONE_PORT" "$TONE_PASSWORD" "$secs" ${PRIVATE_PW:+--tone} > "$W/tone.log" 2>&1 &
+    "$BIN/examples/soundserver" "$TONE_PORT" "$TONE_PASSWORD" "$secs" ${PRIVATE_PW:+--tone} > "$W/tone.log" 2>&1 &
     TONE_PID=$!
     for m in $(seq 25); do grep -aq "^listening" "$W/tone.log" && break; sleep 0.2; done
     grep -aq "^listening" "$W/tone.log" || { fail "V31: the server with the tone didn't start: $(tail -1 "$W/tone.log")"; return; }

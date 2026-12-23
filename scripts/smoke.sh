@@ -97,6 +97,11 @@ check() {
         echo "check: scripts/$n is a smoke script, and it is neither in the list nor left out with a reason"
         bad=1
     done
+    # The examples of all the crates are built into one folder: two of one name, and a
+    # script starts whichever was built last (an example that plays a tone aloud, where
+    # a test server of that name was meant: 2026-12-23).
+    dup=$(for f in "$ROOT"/crates/*/examples/*.rs; do basename "$f" .rs; done | sort | uniq -d | tr '\n' ' ')
+    [ -z "$dup" ] || { echo "check: more than one crate has an example named: $dup"; bad=1; }
     for name in $(names); do
         script=$(field "$name" 4)
         [ "$(wc -w <<< "$script")" = 1 ] || { echo "check: $name is in the list twice"; bad=1; continue; }

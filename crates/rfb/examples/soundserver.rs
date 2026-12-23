@@ -5,8 +5,8 @@
 //! the first thing the texts don't allow.
 //!
 //! ```text
-//! cargo run -p rfb --features testserver --example tone -- PORT PASSWORD SECONDS [--tone]
-//!   tone 5951 secret 12 --tone
+//! cargo run -p rfb --features testserver --example soundserver -- PORT PASSWORD SECONDS [--tone]
+//!   soundserver 5951 secret 12 --tone
 //! ```
 //! As QEMU does, it says that it has sound to a client whose SetEncodings names the
 //! pseudo-encoding, each time it does, and plays once the client has named a format
@@ -18,6 +18,9 @@
 //! It listens on 127.0.0.1 alone and says "listening" once it does; for each
 //! connection, how it ended: "played" with every block sent and nothing wrong, what was
 //! wrong, or that the client left first, and then whether it had asked for the sound.
+//!
+//! (Not "tone": `crates/audio` has an example of that name, which plays one aloud, and
+//! the examples of a workspace are built into one folder.)
 use rfb::testserver::{Message, Server, Sound, Step};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -41,7 +44,7 @@ fn block(number: u64, rate: u32, channels: u8, tone: bool) -> Vec<i16> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "usage: tone PORT PASSWORD SECONDS [--tone] (tone 5951 secret 12 --tone)";
+    const USAGE: &str = "usage: soundserver PORT PASSWORD SECONDS [--tone] (soundserver 5951 secret 12 --tone)";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (port, password, seconds, tone) = match &args[..] {
         [port, password, seconds] => (port, password, seconds, false),
