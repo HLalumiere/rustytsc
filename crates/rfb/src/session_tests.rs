@@ -33,6 +33,7 @@ enum Seen {
     /// The server's mouse takes motion (`true`), or a place.
     PointerMode(bool),
     Bell,
+    Sound(crate::Audio),
     Paced(bool),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
@@ -121,6 +122,9 @@ impl Handler for Recorder {
     }
     fn bell(&mut self) {
         self.tx.send(Seen::Bell).unwrap();
+    }
+    fn audio(&mut self, audio: crate::Audio) {
+        self.tx.send(Seen::Sound(audio)).unwrap();
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
@@ -517,6 +521,35 @@ fn forward_goes_in_a_second_mask_and_a_relative_mouse_is_told_how_far() {
             pointer(0, 63, 1),
         ]
     );
+}
+
+#[test]
+fn a_servers_sound_reaches_the_handler_and_the_session_says_it_has_sound() {
+    use crate::audio::Format;
+    use crate::testserver::Sound;
+    use crate::Audio;
+    let script = vec![
+        Step::Update(vec![Draw::Audio]),
+        Step::Sound(Sound::Begin),
+        Step::Sound(Sound::Data(vec![100, -100, 200, -200])),
+        Step::Sound(Sound::End),
+        Step::Update(vec![]),
+    ];
+    let s = start_with(Server { script: script.clone(), ..Server::default() }, Options { audio: Some(Format::STEREO), ..options() }, None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // The server says it has sound: it is asked for, and the session can play sound.
+    assert_eq!(s.after(1), [Seen::Sound(Audio::Asked(Format::STEREO)), Seen::Caps(Capabilities { sound: true, ..Capabilities::NONE })]);
+    assert_eq!(s.after(2), [Seen::Sound(Audio::Begin), Seen::Sound(Audio::Data(vec![100, -100, 200, -200])), Seen::Sound(Audio::End)]);
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::AudioFormat { format: 3, channels: 2, rate: 48_000 }, Message::Audio { enable: true }]);
+    // A session that wants no sound doesn't say it can take any: the strict server
+    // then has nothing to say it has sound with.
+    let s = start(Server { script: vec![Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let (report, _) = s.end();
+    assert!(!report.encodings().expect("SetEncodings").contains(&-259));
 }
 
 #[test]

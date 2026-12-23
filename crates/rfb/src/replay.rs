@@ -250,8 +250,8 @@ pub mod fuzz {
 
     fn options(planes: bool) -> Options {
         // Everything we can be made to read: no sign-in refused, JPEG asked for, as
-        // pixels or as its planes, and H.264 through the stand-in for a decoder.
-        Options { allow_none: true, jpeg: Some(8), planes, video: Some(crate::video::fake::FAKE), ..Options::default() }
+        // pixels or as its planes, H.264 through the stand-in for a decoder, and sound.
+        Options { allow_none: true, jpeg: Some(8), planes, video: Some(crate::video::fake::FAKE), audio: Some(crate::audio::Format::STEREO), ..Options::default() }
     }
 
     fn run(data: &[u8]) {
@@ -354,6 +354,23 @@ pub mod fuzz {
         // The update's count of rectangles stands just before the first one's place.
         let at = stream.len().min(hello().len() + 2);
         stream[at..at + 2].copy_from_slice(&count.max(1).to_be_bytes());
+        run(&stream);
+    }
+
+    /// QEMU's audio, from a server that has said it has sound: after [`hello`] and
+    /// that word, `data` as the messages that follow (a fuzzer's own), then once more
+    /// as the samples of one data message, whole or cut short.
+    pub fn audio(data: &[u8]) {
+        let mut stream = hello();
+        stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+        stream.extend_from_slice(&SIDE.to_be_bytes());
+        stream.extend_from_slice(&SIDE.to_be_bytes());
+        stream.extend_from_slice(&crate::encoding::QEMU_AUDIO.to_be_bytes());
+        let (claimed, samples) = data.split_first().map_or((0, data), |(first, rest)| (usize::from(*first), rest));
+        stream.extend_from_slice(&[255, 1, 0, 2]);
+        stream.extend_from_slice(&(samples.len().min(claimed * 4) as u32).to_be_bytes());
+        stream.extend_from_slice(samples);
+        stream.extend_from_slice(data);
         run(&stream);
     }
 

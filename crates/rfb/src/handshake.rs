@@ -92,6 +92,10 @@ pub struct Options {
     /// Tight unless `encoding` says first, and its pictures drawn (as their planes
     /// where `planes` is on). `None`: it isn't asked for.
     pub video: Option<crate::video::Video>,
+    /// The server's sound is wanted, in this format (QEMU's audio: [`crate::audio`]):
+    /// asked for once the server says it has sound. `None`, or a format that isn't
+    /// one: not asked for, and a server's sound stays with the server.
+    pub audio: Option<crate::audio::Format>,
     /// The compression level to ask of Tight and ZRLE, 0 (none, the fastest) to 9.
     /// `None`: the server's own.
     pub compress: Option<u8>,
@@ -126,7 +130,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, audio: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

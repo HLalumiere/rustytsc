@@ -30,6 +30,7 @@
 //!     }
 //! }
 //! ```
+pub mod audio;
 mod client;
 pub mod clipboard;
 mod connection;
@@ -56,6 +57,7 @@ mod transport;
 pub mod video;
 mod wire;
 
+pub use audio::Audio;
 pub use client::{encoding, fence, latin1};
 pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};

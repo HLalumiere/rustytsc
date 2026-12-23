@@ -636,10 +636,10 @@ mod tests {
         let rows = |p: Protocol, advanced: bool| fields().into_iter().filter(|f| shown(f.setting, p, advanced)).map(|f| f.setting.key).collect::<Vec<_>>();
         assert!(rows(protocol, true).iter().all(|k| !k.starts_with("vnc ")) && rows(protocol, true).contains(&"gatewayhostname"));
         let theirs = rows(other, false);
-        for k in ["rustytsc protocol", "full address", "username", "vnc view only", "vnc quality", "vnc security", "vnc allow none", "screen mode id", "redirectclipboard", "keyboardhook"] {
+        for k in ["rustytsc protocol", "full address", "username", "vnc view only", "vnc quality", "vnc security", "vnc allow none", "screen mode id", "redirectclipboard", "keyboardhook", "audiomode"] {
             assert!(theirs.contains(&k), "{k}: {theirs:?}");
         }
-        for k in ["gatewayhostname", "audiomode", "drivestoredirect", "connection type", "authentication level", "vnc compression", "vnc encoding"] {
+        for k in ["gatewayhostname", "audiocapturemode", "audioqualitymode", "drivestoredirect", "connection type", "authentication level", "vnc compression", "vnc encoding"] {
             assert!(!theirs.contains(&k), "{k}");
         }
         assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));

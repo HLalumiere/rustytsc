@@ -2999,6 +2999,33 @@ expect = [
     { see = "The desktop is whole again at once, at the window's new size or scaled to it.", do = ["Resize the window; then Ctrl+Alt+Enter, twice."] },
 ]
 
+# QEMU's audio (the "QEMU Audio" pseudo-encoding): the guest's sound, played here as RDP's
+# is. Unattended: the crate's tests against the strict server (the asking, the samples,
+# what a server may not send), and scripts/sound-smoke.sh, with the strict server playing
+# a tone as QEMU's display does: asked for, played with no underrun, heard steady at CI's
+# sink, none with "Do not play". Here, QEMU itself, which no machine of ours has: the
+# order of its samples' bytes (the text doesn't say; QEMU's source sends the low byte
+# first, and we read them so: the other order is heard as loud noise), and the sound as
+# a person hears it. QEMU needs a sound card for the guest and an audio backend for its
+# display (-audiodev, and audiodev=ID in -vnc).
+[[case]]
+id = "V31"
+area = "vnc"
+title = "A QEMU guest's sound, played here"
+group = "vnc-qemu-sound"
+protocol = "vnc"
+requires = ["vnc-qemu"]
+rdp = { "vnc allow none" = "i:1" }
+args = ["/w:1280", "/h:800", "--trust-file", "--debug=vnc"]
+consent = true
+require_log = ["signed in to the remote computer", "vnc: the server has sound: asked for it, at 48000 Hz in stereo"]
+expect = [
+    { see = "The guest's sound plays here: the right pitch and speed, no crackle, no noise.", do = ["In the guest, play music, or a video with sound, for a minute."] },
+    { see = "\"Audio\" says 48.0 kHz stereo and a buffer; its underruns don't keep counting.", do = ["☰ › Statistics, while it plays."] },
+    { see = "Sound and picture stay together, as near as the guest's display allows.", do = ["Watch someone speak in the video."] },
+    { see = "It stops with the guest's and starts again, with no click or noise at either end.", do = ["Pause the guest's player, wait ten seconds, and play again."] },
+]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback

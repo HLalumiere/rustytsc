@@ -4,7 +4,7 @@
 //! such bytes instead of rolling dice, is `fuzz/`: see `scripts/rfb-fuzz.sh`.)
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
 use crate::replay::{fuzz, recorded, replay, Tee};
-use crate::testserver::{Draw, Picture, Server, Step};
+use crate::testserver::{Draw, Picture, Server, Sound, Step};
 use crate::{encoding, Connection, Event, Options, Screen};
 use std::path::PathBuf;
 
@@ -82,13 +82,16 @@ fn one_of_everything() -> Vec<u8> {
         clipboard: Some(takes),
         screens: Some(vec![screen]),
         script: vec![
-            Step::Update(vec![Draw::Raw { x: 1, y: 1, width: 9, height: 7, seed: 5 }, Draw::Copy { x: 30, y: 20, width: 9, height: 7, from: (1, 1) }, Draw::KeyCodes, Draw::Leds(0b101)]),
+            Step::Update(vec![Draw::Raw { x: 1, y: 1, width: 9, height: 7, seed: 5 }, Draw::Copy { x: 30, y: 20, width: 9, height: 7, from: (1, 1) }, Draw::KeyCodes, Draw::Leds(0b101), Draw::Audio]),
             Step::Update(vec![picture(encoding::RRE, Picture::Blocks(1), 0), picture(encoding::HEXTILE, Picture::Noise(2), 22), picture(encoding::HEXTILE, Picture::Blocks(3), 44)]),
             Step::Update(vec![picture(encoding::ZRLE, Picture::Blocks(4), 0), picture(encoding::ZRLE, Picture::Noise(5), 22), picture(encoding::ZRLE, Picture::Flat(6), 44), Draw::Last]),
             Step::Update(vec![picture(encoding::TIGHT, Picture::Blocks(7), 0), picture(encoding::TIGHT, Picture::Noise(8), 22), picture(encoding::TIGHT, Picture::Flat(9), 44)]),
             Step::Update(vec![picture(encoding::TIGHT_PNG, Picture::Noise(10), 0), picture(encoding::TIGHT_PNG, Picture::Blocks(11), 22)]),
             Step::Update(vec![video(0, 0, b"K\x64\x80\x80", 100), video(22, 0, b"K\x10\x80\x80D\x02\0\0", 18), video(0, 1, b"K\x40\x80\x80", 64), video(22, 2, b"", 18)]),
             Step::Bell,
+            Step::Sound(Sound::Begin),
+            Step::Sound(Sound::Data(vec![1, -1, 2, -2, 3, -3, 4, -4])),
+            Step::Sound(Sound::End),
             Step::CutText(b"text".to_vec()),
             Step::ColourMap(3),
             Step::Sent(clipboard::notify(3, takes.formats)),
@@ -102,7 +105,7 @@ fn one_of_everything() -> Vec<u8> {
         ..Server::default()
     };
     let (stream, served) = server.spawn();
-    let opts = Options { allow_none: true, video: Some(crate::video::fake::FAKE), ..Options::default() };
+    let opts = Options { allow_none: true, video: Some(crate::video::fake::FAKE), audio: Some(crate::audio::Format::STEREO), ..Options::default() };
     let mut c = Connection::open(Tee::new(stream, Vec::new()), &opts, &mut crate::tests::Nobody).unwrap();
     c.request_update(false).unwrap();
     loop {
@@ -209,5 +212,6 @@ fn bytes_gone_wrong_end_a_session_and_nothing_else() {
         let length = dice.below(160);
         let made_up: Vec<u8> = (0..length).map(|_| b"KKDDNSB\0\x01\x02\x03\x04\x08\x80\xff"[dice.below(15)]).collect();
         fuzz::h264(&made_up);
+        fuzz::audio(&made_up);
     }
 }

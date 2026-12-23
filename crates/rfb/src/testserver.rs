@@ -28,13 +28,13 @@ use crate::stream::Stream;
 use remote::{GfxFrame, GfxOp};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The encodings and pseudo-encodings written down (RFC 6143, 7.7 and 7.8, and the
 /// community specification's list) that a client of ours may ever ask for. Anything else
 /// in SetEncodings is a violation.
 pub const DOCUMENTED: &[i32] = &[
-    0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -257, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
+    0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -257, -258, -259, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
     // The JPEG quality levels.
     -23, -24, -25, -26, -27, -28, -29, -30, -31, -32,
     // The compression levels.
@@ -68,17 +68,50 @@ pub enum Step {
     /// A ServerFence with these flags and bytes. One that asks for an answer is held
     /// against the client's: the same bytes, and of the flags those that have a meaning.
     Fence { flags: u32, payload: Vec<u8> },
+    /// A message of QEMU's audio, once the client has asked for the sound: which it
+    /// may after the server has said that it has sound ([`Draw::Audio`], or
+    /// [`Server::sound`]). A client that never asks is waited for until it leaves.
+    Sound(Sound),
     /// Nothing, until the client has switched continuous updates off.
     UntilOff,
     /// Nothing, until the client has sent this many SetEncodings.
     UntilEncodings(usize),
     /// Nothing, for this long.
     Pause(Duration),
+    /// Nothing, until the script's clock says this time. The clock starts at the first
+    /// of these steps that is reached, at the time that step names: for what must keep
+    /// time over many steps (a sound's blocks), where pauses would add up to more.
+    At(Duration),
     /// A slow link from here on: every update goes out this many bytes at a time, with
     /// this pause before each piece but the first. `None`: at once again.
     Link(Option<(usize, Duration)>),
     /// Hang up.
     Close,
+}
+
+/// What a server with sound says ("QEMU Audio Server Message").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    Begin,
+    /// Samples, as QEMU sends them: the low byte first.
+    Data(Vec<i16>),
+    End,
+}
+
+impl Sound {
+    /// The message's bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        match self {
+            Sound::End => vec![255, 1, 0, 0],
+            Sound::Begin => vec![255, 1, 0, 1],
+            Sound::Data(samples) => {
+                let mut m = vec![255, 1, 0, 2];
+                m.extend_from_slice(&(samples.len() as u32 * 2).to_be_bytes());
+                samples.iter().for_each(|s| m.extend_from_slice(&s.to_le_bytes()));
+                m
+            }
+        }
+    }
 }
 
 /// One rectangle of an update.
@@ -108,6 +141,8 @@ pub enum Draw {
     Layout { cause: u16, status: u16, width: u16, height: u16, screens: Vec<Screen>, seed: u32 },
     /// The server takes QEMU's extended key event.
     KeyCodes,
+    /// The server has sound ("QEMU Audio").
+    Audio,
     /// The server takes a second mask of mouse buttons ("ExtendedMouseButtons").
     MoreButtons,
     /// The server's mouse takes how far the pointer moved (`relative`), or where it is
@@ -264,6 +299,10 @@ pub enum Message {
     SetDesktopSize { width: u16, height: u16, screens: Vec<Screen> },
     /// QEMU's extended key event.
     KeyCode { keysym: u32, keycode: u32, down: bool },
+    /// QEMU's audio: the samples' format, as the text numbers it.
+    AudioFormat { format: u8, channels: u8, rate: u32 },
+    /// QEMU's audio: the sound is wanted (`enable`), or no longer.
+    Audio { enable: bool },
     /// A message of the Extended Clipboard: its flags, and what follows them (data as
     /// it is once inflated).
     Clipboard { flags: u32, content: Vec<u8> },
@@ -347,6 +386,10 @@ pub struct Server {
     /// The desktop's first picture is a pattern of this.
     pub seed: u32,
     pub script: Vec<Step>,
+    /// Sound, as QEMU has it: after each SetEncodings that names the pseudo-encoding
+    /// (-259) the server says that it has sound, in an update of its own that nobody
+    /// asked for. (A script can say so too, where it wants: [`Draw::Audio`].)
+    pub sound: bool,
     pub fault: Option<Fault>,
     /// The desktop's screens, for a server with ExtendedDesktopSize: it reports them
     /// with every whole picture a client that asked for the extension gets, and takes
@@ -402,6 +445,7 @@ impl Default for Server {
             },
             seed: 1,
             script: Vec::new(),
+            sound: false,
             fault: None,
             screens: None,
             resize_status: 0,
@@ -1053,6 +1097,13 @@ struct Session {
     told_screens: bool,
     told_key_codes: bool,
     told_more_buttons: bool,
+    /// The client was told the server has sound; the format it named for the
+    /// samples; and whether it has the sound on.
+    told_audio: bool,
+    /// When the script's clock ([`Step::At`]) said zero.
+    clock: Option<Instant>,
+    sound_format: Option<(u8, u8, u32)>,
+    listening: bool,
     /// The mouse takes motion, as the client was told.
     relative: bool,
     /// An update went out.
@@ -1114,6 +1165,10 @@ impl Server {
             told_screens: false,
             told_key_codes: false,
             told_more_buttons: false,
+            told_audio: false,
+            clock: None,
+            sound_format: None,
+            listening: false,
             relative: false,
             updated: false,
             told_clipboard: None,
@@ -1182,6 +1237,7 @@ impl Server {
                             Draw::Size { .. } => Some(-223),
                             Draw::Layout { .. } => Some(-308),
                             Draw::KeyCodes => Some(-258),
+                            Draw::Audio => Some(-259),
                             Draw::MoreButtons => Some(-316),
                             Draw::PointerMode { .. } => Some(-257),
                             Draw::Leds(_) => Some(-261),
@@ -1225,6 +1281,11 @@ impl Server {
                             Draw::KeyCodes => {
                                 m.extend(rect(0, 0, 0, 0, -258));
                                 s.told_key_codes = true;
+                            }
+                            // (As QEMU sends it: with the desktop's size.)
+                            Draw::Audio => {
+                                m.extend(rect(0, 0, s.fb.width, s.fb.height, -259));
+                                s.told_audio = true;
                             }
                             Draw::MoreButtons => {
                                 m.extend(rect(0, 0, 0, 0, -316));
@@ -1306,6 +1367,13 @@ impl Server {
                     io.send(&m)?;
                 }
                 Step::Sent(bytes) => io.send(bytes)?,
+                Step::Sound(sound) => {
+                    assert!(s.told_audio || self.sound, "the script plays sound, and nothing has said that the server has it");
+                    while !s.listening {
+                        self.message(io, report, s)?;
+                    }
+                    io.send(&sound.bytes())?;
+                }
                 Step::UntilOff => {
                     while s.continuous {
                         self.message(io, report, s)?;
@@ -1317,6 +1385,11 @@ impl Server {
                     }
                 }
                 Step::Pause(time) => std::thread::sleep(*time),
+                Step::At(time) => {
+                    let now = Instant::now();
+                    let zero = *s.clock.get_or_insert_with(|| now.checked_sub(*time).unwrap_or(now));
+                    std::thread::sleep((zero + *time).saturating_duration_since(now));
+                }
                 Step::Link(link) => s.link = *link,
                 Step::Fence { flags, payload } => {
                     // (Once the client has named them: its SetEncodings is read first.)
@@ -1731,6 +1804,11 @@ impl Server {
                     io.send(&clipboard::caps(3, &caps))?;
                     s.told_clipboard = Some(caps);
                 }
+                // QEMU's audio: that the server has it, each time, as QEMU says it.
+                if self.sound && s.encodings.contains(&crate::encoding::QEMU_AUDIO) {
+                    io.send(&[&[0, 0, 0, 1][..], &rect(0, 0, s.fb.width, s.fb.height, crate::encoding::QEMU_AUDIO)].concat())?;
+                    s.told_audio = true;
+                }
                 // "Fence Pseudo-encoding": a fence, the first time the client names them.
                 if self.fence && s.encodings.contains(&crate::encoding::FENCE) && !s.told_fence {
                     io.send(&server_fence(FIRST_FENCE.0, FIRST_FENCE.1))?;
@@ -1935,16 +2013,54 @@ impl Server {
                 }
                 io.send(&m)?;
             }
-            // "QEMU Extended Key Event Message".
+            // A QEMU message: its kind, then the rest.
             255 => {
-                let b: [u8; 11] = io.array(false, "QEMU's key event")?;
+                let [kind] = io.array(false, "a QEMU message")?;
+                // "QEMU Audio Client Message".
+                if kind == 1 {
+                    let op: [u8; 2] = io.array(false, "QEMU's audio message")?;
+                    if !s.told_audio {
+                        return violation("sent a QEMU audio message to a server that hasn't said it has sound");
+                    }
+                    match be16(&op) {
+                        // "This should be set before audio capture is enabled on the server".
+                        0 if s.sound_format.is_none() => return violation("asked for the sound before naming its samples' format"),
+                        0 if s.listening => return violation("asked for the sound a second time, with the sound on"),
+                        0 | 1 => {
+                            s.listening = op[1] == 0;
+                            report.messages.push(Message::Audio { enable: s.listening });
+                        }
+                        2 => {
+                            let [format, channels, r0, r1, r2, r3]: [u8; 6] = io.array(false, "the format of QEMU's audio")?;
+                            let rate = u32::from_be_bytes([r0, r1, r2, r3]);
+                            if format > 5 {
+                                return violation(format!("named sample format {format}, where 0 to 5 are the ones there are"));
+                            }
+                            if !(1..=2).contains(&channels) {
+                                return violation(format!("named {channels} channels of sound, where 1 and 2 are the two there are"));
+                            }
+                            if rate == 0 {
+                                return violation("named a sound of 0 samples a second");
+                            }
+                            if s.listening {
+                                return violation("named the samples' format with the sound on, where no sample can be told from the old format's");
+                            }
+                            s.sound_format = Some((format, channels, rate));
+                            report.messages.push(Message::AudioFormat { format, channels, rate });
+                        }
+                        other => return violation(format!("sent a QEMU audio message with operation {other}, where 0, 1 and 2 are the three there are")),
+                    }
+                    return Ok(());
+                }
+                // "QEMU Extended Key Event Message".
+                let b: [u8; 10] = io.array(false, "QEMU's key event")?;
                 if !s.told_key_codes {
                     return violation("sent QEMU's extended key event to a server that hasn't said it takes it");
                 }
-                if b[0] != 0 {
-                    return violation(format!("sent a QEMU message of kind {}, where 0 is the key event", b[0]));
+                if kind != 0 {
+                    return violation(format!("sent a QEMU message of kind {kind}, where 0 is the key event and 1 the audio"));
                 }
-                let (down, keysym, keycode) = (be16(&b[1..]), u32::from_be_bytes([b[3], b[4], b[5], b[6]]), u32::from_be_bytes([b[7], b[8], b[9], b[10]]));
+                let (down, keysym, keycode) = (be16(&b), u32::from_be_bytes([b[2], b[3], b[4], b[5]]), u32::from_be_bytes([b[6], b[7], b[8], b[9]]));
                 if down > 1 {
                     return violation(format!("sent QEMU's key event with a down flag of {down}"));
                 }

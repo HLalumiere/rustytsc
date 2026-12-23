@@ -91,6 +91,9 @@ pub struct Start {
     address: Option<Address>,
     options: rfb::Options,
     sign_in: SignIn,
+    /// The most sound held back to ride out the network's jitter, in milliseconds
+    /// (`--audio-latency`), where the server's sound is wanted.
+    audio_ms: u32,
 }
 
 /// VNC's connection from `file` and the switches (`/v:` replaces the file's address).
@@ -117,6 +120,9 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         encoding: encoding(&named),
         // H.264 from a server that has it (Open H.264), decoded as RDP's is.
         video: Some(video::VIDEO),
+        // The remote computer's sound, from a server that sends it (QEMU's display),
+        // unless the file leaves it there or wants none: RDP's key, and its default.
+        audio: (named.get_int("audiomode").unwrap_or(0) == 0).then_some(rfb::audio::Format::STEREO),
         // A link that died without a word is noticed, always; the session is then
         // brought back unless the file says not to, as often as it says (RDP's keys,
         // and their defaults).
@@ -143,7 +149,7 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         user: opts.user.clone().or_else(|| named.get_str("username").map(str::trim).filter(|u| !u.is_empty()).map(str::to_string)),
         ..SignIn::default()
     };
-    Ok(Start { address, options, sign_in })
+    Ok(Start { address, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS) })
 }
 
 impl Module for Start {
@@ -174,7 +180,7 @@ impl Module for Start {
             eprintln!("vnc: view only: nothing typed, clicked or copied here is sent");
         }
         trace!(
-            "the sign-in {}; the picture {}{}{}; the pointer {}; the clipboard {}; a connection that breaks {}",
+            "the sign-in {}; the picture {}{}{}; the pointer {}; the clipboard {}; sound {}; a connection that breaks {}",
             match o.require {
                 rfb::Require::Any => "whatever the server offers",
                 rfb::Require::Encrypted => "encrypted only",
@@ -193,11 +199,13 @@ impl Module for Start {
                 (true, true) => "the server's, here",
                 (true, false) => "shared",
             },
+            if o.audio.is_some() { "played here, from a server that sends it" } else { "not asked for" },
             o.reconnect.map_or("ends the session".to_string(), |r| format!("is made again, in up to {} attempts", r.attempts))
         );
         // With a GPU, a JPEG picture comes as its planes, for the GPU to make pixels of.
         let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
-        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
+        let sound = options.audio.map(|_| Sound { output: crate::sound::Output::new(self.audio_ms, shared.audio.clone()), format: None, playing: false });
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound };
         let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
@@ -467,6 +475,62 @@ struct Glue {
     /// The server's pointer shapes, by the crate's ids.
     shapes: crate::cursor::Shapes,
     sign_in: SignIn,
+    /// Where the server's sound goes, if it is wanted.
+    sound: Option<Sound>,
+}
+
+/// The server's sound (QEMU's audio), played as RDP's is: through the jitter buffer,
+/// the drift correction and the output of `crates/audio`.
+struct Sound {
+    output: crate::sound::Output,
+    /// The format the server was asked for.
+    format: Option<rfb::audio::Format>,
+    /// A stream is being played: the output is open for it.
+    playing: bool,
+}
+
+impl Sound {
+    fn take(&mut self, audio: rfb::Audio) {
+        use remote::AudioOutput;
+        match audio {
+            rfb::Audio::Asked(format) => {
+                self.format = Some(format);
+                eprintln!("vnc: the server has sound: asked for it, at {} Hz in {}", format.rate, if format.channels == 2 { "stereo" } else { "mono" });
+            }
+            rfb::Audio::Begin => {
+                trace!("sound: a stream begins");
+                self.begin();
+            }
+            // (Samples with no start before them: of a stream that was playing
+            // already when we asked.)
+            rfb::Audio::Data(samples) => {
+                if !samples.is_empty() && (self.playing || self.begin()) {
+                    self.output.play(&samples);
+                }
+            }
+            rfb::Audio::End => {
+                trace!("sound: the stream has ended");
+                self.end();
+            }
+        }
+    }
+
+    /// Open the output for a stream, in the format asked for. (It keeps a player that
+    /// plays the same format already.)
+    fn begin(&mut self) -> bool {
+        use remote::AudioOutput;
+        let Some(format) = self.format else { return false };
+        self.playing = self.output.open(format.rate, format.channels.into());
+        self.playing
+    }
+
+    /// The stream has ended, or its connection has: what is queued plays out.
+    fn end(&mut self) {
+        use remote::AudioOutput;
+        if std::mem::take(&mut self.playing) {
+            self.output.close();
+        }
+    }
 }
 
 impl rfb::Ask for Glue {
@@ -584,6 +648,12 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    fn audio(&mut self, audio: rfb::Audio) {
+        if let Some(sound) = &mut self.sound {
+            sound.take(audio);
+        }
+    }
+
     /// Said where anyone reads the session's lines: the picture may be wrong for a
     /// moment, and this is why.
     fn undecoded(&mut self, why: &str) {
@@ -600,6 +670,10 @@ impl rfb::Handler for Glue {
     /// lines an RDP session has for the same.
     fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
         self.sign_in.anew();
+        // (The new connection's sound is asked for anew, once its server says it has any.)
+        if let Some(sound) = &mut self.sound {
+            sound.end();
+        }
         // One write for both lines: nothing comes between them.
         eprint!("vnc: {}\nreconnecting: attempt {attempt} of {most}\n", prompt::clean(why, false));
         crate::launcher::status(promptproto::Status::Reconnecting { attempt, max: most });
@@ -625,6 +699,9 @@ impl rfb::Handler for Glue {
 
     fn disconnected(&mut self, reason: EndReason) {
         trace!("ended: {}", prompt::clean(&format!("{reason:?}"), false));
+        if let Some(sound) = &mut self.sound {
+            sound.end();
+        }
         // Before the window hears of it: the process may end on that word.
         self.sign_in.ended();
         let _ = self.tx.send(Event::Ended(reason));
@@ -720,6 +797,11 @@ mod tests {
         let back = |text: &str| packed(text).reconnect.map(|r| r.attempts);
         assert_eq!((back("autoreconnection enabled:i:0\n"), packed("autoreconnection enabled:i:0\n").keepalive.is_some()), (None, true));
         assert_eq!((back("autoreconnect max retries:i:5\n"), back("autoreconnect max retries:i:0\n"), back("autoreconnect max retries:i:-2\n"), back("autoreconnect max retries:i:5000\n")), (Some(5), Some(20), Some(20), Some(1000)));
+        // The server's sound is asked for unless the file leaves it there or wants
+        // none, and held back as long as the switch says.
+        let sound = |text: &str| packed(text).audio;
+        assert_eq!((sound(""), sound("audiomode:i:0\n"), sound("audiomode:i:1\n"), sound("audiomode:i:2\n")), (Some(rfb::audio::Format::STEREO), Some(rfb::audio::Format::STEREO), None, None));
+        assert_eq!((made(&["/v:vnc://h"], "").audio_ms, made(&["/v:vnc://h", "--audio-latency=250"], "").audio_ms), (audio::DEFAULT_TARGET_MS, 250));
         // Looking only: the server draws its own pointer.
         let look = made(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\n");
         assert!(look.view_only() && look.options.view_only && !look.options.cursor && look.options.clipboard);

@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, audio: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -295,6 +295,166 @@ fn h264_is_asked_for_only_where_there_is_a_decoder() {
         }
     });
     assert!(matches!(&end, Error::Protocol(text) if text.contains("encoding 50, which we never asked for")), "{end}");
+}
+
+/// What a connection with sound wanted reads of `script`, to the stream's end or the
+/// first thing wrong: the sound's events, and how it ended.
+fn heard(script: Vec<Step>, opts: &Options) -> (Vec<crate::Audio>, Option<Error>, Report) {
+    let ((events, end), report) = against(Server { script, ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, opts, &mut Nobody).unwrap();
+        c.request_update(false).unwrap();
+        let mut events = Vec::new();
+        loop {
+            match c.read() {
+                Ok(Event::Audio(audio)) => events.push(audio),
+                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+                Ok(Event::Closed) => return (events, None),
+                Ok(_) => {}
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => return (events, None),
+                Err(e) => return (events, Some(e)),
+            }
+        }
+    });
+    (events, end, report)
+}
+
+#[test]
+fn sound_is_asked_for_once_where_it_is_wanted_and_comes_as_samples() {
+    use crate::audio::Format;
+    use crate::testserver::Sound;
+    use crate::Audio;
+    let stereo = Options { audio: Some(Format::STEREO), ..OPEN };
+    let asked = |opts: &Options| {
+        let (_, report) = against(Server::default(), |stream| drop(Connection::open(stream, opts, &mut Nobody).unwrap()));
+        report.encodings().expect("SetEncodings").contains(&-259)
+    };
+    // Only where it is wanted, in a format that is one.
+    assert!(asked(&stereo) && !asked(&OPEN));
+    assert!(!asked(&Options { audio: Some(Format { rate: 96_000, channels: 2 }), ..OPEN }));
+    assert!(!asked(&Options { audio: Some(Format { rate: 44_100, channels: 6 }), ..OPEN }));
+    // The server says it has sound, twice (as QEMU does, after every SetEncodings):
+    // the format and the asking go out once. Samples before a stream's start and
+    // after its end are samples too.
+    let script = vec![
+        Step::Update(vec![Draw::Audio]),
+        Step::Sound(Sound::Data(vec![7, -7, 8, -8])),
+        Step::Sound(Sound::Begin),
+        Step::Sound(Sound::Data(vec![1, -2, i16::MAX, i16::MIN, 0, 0])),
+        Step::Sound(Sound::Data(vec![])),
+        Step::Sound(Sound::End),
+        Step::Update(vec![Draw::Audio]),
+        Step::Sound(Sound::Data(vec![3, 4])),
+        Step::Close,
+    ];
+    // A server that says it by itself, as QEMU: to a client that takes sound, and to
+    // no other.
+    let qemu = |opts: &Options| {
+        let script = vec![Step::Update(vec![]), Step::Close];
+        let ((events, _), report) = against(Server { script, sound: true, ..Server::default() }, |stream| {
+            let mut c = Connection::open(stream, opts, &mut Nobody).unwrap();
+            c.request_update(false).unwrap();
+            let mut events = Vec::new();
+            loop {
+                match c.read() {
+                    Ok(Event::Audio(audio)) => events.push(audio),
+                    Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+                    Ok(Event::Closed) | Err(_) => return (events, ()),
+                    Ok(_) => {}
+                }
+            }
+        });
+        (events, report.strict().messages.iter().filter(|m| matches!(m, Message::Audio { enable: true })).count())
+    };
+    assert_eq!(qemu(&stereo), (vec![Audio::Asked(Format::STEREO)], 1));
+    assert_eq!(qemu(&OPEN), (vec![], 0));
+    let mono = Format { rate: 22_050, channels: 1 };
+    for (format, opts) in [(Format::STEREO, stereo.clone()), (mono, Options { audio: Some(mono), ..OPEN })] {
+        let (events, end, report) = heard(script.clone(), &opts);
+        assert!(end.is_none(), "{end:?}");
+        let report = report.strict();
+        assert_eq!(
+            events,
+            [
+                Audio::Asked(format),
+                Audio::Data(vec![7, -7, 8, -8]),
+                Audio::Begin,
+                Audio::Data(vec![1, -2, i16::MAX, i16::MIN, 0, 0]),
+                Audio::Data(vec![]),
+                Audio::End,
+                Audio::Data(vec![3, 4]),
+            ]
+        );
+        let ours: Vec<&Message> = report.messages.iter().filter(|m| matches!(m, Message::Audio { .. } | Message::AudioFormat { .. })).collect();
+        assert_eq!(ours, [&Message::AudioFormat { format: 3, channels: format.channels, rate: format.rate }, &Message::Audio { enable: true }]);
+    }
+}
+
+#[test]
+fn the_test_servers_clock_keeps_a_sounds_blocks_in_time() {
+    use crate::testserver::Sound;
+    use std::time::{Duration, Instant};
+    // Three blocks 40 ms apart, by the clock: the last comes 80 ms after the first,
+    // whatever the sending took (and never before).
+    let at = |ms| Step::At(Duration::from_millis(ms));
+    let block = || Step::Sound(Sound::Data(vec![0; 4]));
+    let script = vec![Step::Update(vec![Draw::Audio]), at(1000), block(), at(1040), block(), at(1080), block(), Step::Close];
+    let (times, _) = against(Server { script, ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &Options { audio: Some(crate::audio::Format::STEREO), ..OPEN }, &mut Nobody).unwrap();
+        c.request_update(false).unwrap();
+        let mut times = Vec::new();
+        loop {
+            match c.read() {
+                Ok(Event::Audio(crate::Audio::Data(_))) => times.push(Instant::now()),
+                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+                Ok(Event::Closed) | Err(_) => return times,
+                Ok(_) => {}
+            }
+        }
+    });
+    assert_eq!(times.len(), 3);
+    let whole = times[2] - times[0];
+    assert!(whole >= Duration::from_millis(70) && whole < Duration::from_millis(1000), "{whole:?}");
+}
+
+#[test]
+fn a_server_is_held_to_what_the_text_says_of_its_sound() {
+    use crate::audio::{Format, MAX_DATA};
+    use crate::testserver::Sound;
+    let (stereo, none) = (Options { audio: Some(Format::STEREO), ..OPEN }, OPEN);
+    // The server says it has sound, as QEMU does: a rectangle of the desktop's size.
+    let has_sound = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 64, 0, 48, 0xff, 0xff, 0xfe, 0xfd];
+    let after = |message: &[u8]| vec![Step::Sent([&has_sound[..], message].concat())];
+    let too_long = (MAX_DATA as u32 + 4).to_be_bytes();
+    let cases: Vec<(Vec<Step>, &Options, &str)> = vec![
+        // Sound from a server that never said it has any, or was never asked for it.
+        (vec![Step::Sent(vec![255, 1, 0, 1])], &stereo, "a message of type 255, which is none of RFB's own"),
+        (vec![Step::Sent(vec![255, 1, 0, 1])], &none, "a message of type 255, which is none of RFB's own"),
+        (after(&[]), &none, "a rectangle in encoding -259, which we never asked for"),
+        // And then only what the text has.
+        (after(&[255, 0, 0, 1]), &stereo, "a QEMU message of kind 0, where 1 (audio) is the one a server sends"),
+        (after(&[255, 1, 0, 3]), &stereo, "a QEMU audio message with operation 3"),
+        (after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 2, 3, 4, 5, 6]), &stereo, "6 bytes of sound, which aren't whole samples of 4 bytes for all the channels"),
+        (after(&[255, 1, 0, 2, 0, 0, 0, 1, 9]), &stereo, "1 bytes of sound, which aren't whole samples of 4 bytes"),
+        (after(&[&[255, 1, 0, 2][..], &too_long].concat()), &stereo, "1048580 bytes of sound in one message, where 1048576 are the most rustytsc takes"),
+        // The stream ends inside a message. (The server hangs up with everything of
+        // ours read: once it was asked for the sound, and for the update whose four
+        // bytes are the samples' next.)
+        (
+            vec![Step::Update(vec![Draw::Audio]), Step::Sound(Sound::Begin), Step::Sent(vec![255, 1, 0, 2, 0, 0, 0, 8, 1, 2]), Step::Update(vec![]), Step::Close],
+            &stereo,
+            "a message of QEMU's audio",
+        ),
+    ];
+    for (script, opts, said) in cases {
+        let (_, end, _) = heard(script, opts);
+        let end = end.map(|e| e.to_string()).unwrap_or_else(|| panic!("nothing was wrong, where this was due: {said}"));
+        assert!(end.contains(said), "{end}\n  not: {said}");
+    }
+    // Six bytes are whole samples of one channel.
+    let mono = Options { audio: Some(Format { rate: 8000, channels: 1 }), ..OPEN };
+    let (events, end, _) = heard(after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 0, 2, 0, 0xff, 0xff]), &mono);
+    assert!(end.is_none(), "{end:?}");
+    assert_eq!(events[1..], [crate::Audio::Data(vec![1, 2, -1])]);
 }
 
 #[test]
@@ -1606,6 +1766,10 @@ fn the_strict_server_stops_at_each_rule_broken() {
     let first = crate::client::fence(BLOCK_BEFORE, FIRST_FENCE.1);
     let with_keys = || Server { script: vec![Step::Update(vec![Draw::KeyCodes])], ..Server::default() };
     let keyed = |message: [u8; 12]| [&asks(-258)[..], &changes, &message].concat();
+    // Sound, as QEMU has it.
+    let with_sound = || Server { script: vec![Step::Update(vec![Draw::Audio])], ..Server::default() };
+    let sounded = |messages: &[&[u8]]| [&asks(-259)[..], &changes, &messages.concat()].concat();
+    let (sound_on, sound_as) = (crate::client::qemu_audio(true), crate::client::qemu_audio_format);
     // A second mask of mouse buttons.
     let with_buttons = || Server { script: vec![Step::Update(vec![Draw::MoreButtons])], ..Server::default() };
     let buttoned = |message: &[u8]| [&asks(-316)[..], &changes, message].concat();
@@ -1624,7 +1788,16 @@ fn the_strict_server_stops_at_each_rule_broken() {
         (with_screens(), ok, 1, resized(64, 48, &[screen, screen]), "asked for two screens numbered 1"),
         (with_screens(), ok, 1, resized(0, 48, &[]), "asked for a desktop of 0×48 pixels"),
         (with_keys(), ok, 1, keyed(crate::client::qemu_key(0x61, 0, true)), "sent QEMU's key event with scancode 0x0, which is none"),
-        (with_keys(), ok, 1, keyed([255, 1, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent a QEMU message of kind 1, where 0 is the key event"),
+        (with_keys(), ok, 1, keyed([255, 2, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent a QEMU message of kind 2, where 0 is the key event and 1 the audio"),
+        (with_keys(), ok, 1, keyed([255, 1, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent a QEMU audio message to a server that hasn't said it has sound"),
+        (Server::default(), ok, 1, sound_on.to_vec(), "sent a QEMU audio message to a server that hasn't said it has sound"),
+        (with_sound(), ok, 1, sounded(&[&sound_on]), "asked for the sound before naming its samples' format"),
+        (with_sound(), ok, 1, sounded(&[&sound_as(6, 2, 48_000)]), "named sample format 6, where 0 to 5 are the ones there are"),
+        (with_sound(), ok, 1, sounded(&[&sound_as(3, 3, 48_000)]), "named 3 channels of sound, where 1 and 2 are the two there are"),
+        (with_sound(), ok, 1, sounded(&[&sound_as(3, 2, 0)]), "named a sound of 0 samples a second"),
+        (with_sound(), ok, 1, sounded(&[&sound_as(3, 2, 48_000), &sound_on, &sound_on]), "asked for the sound a second time, with the sound on"),
+        (with_sound(), ok, 1, sounded(&[&sound_as(3, 2, 48_000), &sound_on, &sound_as(3, 1, 8000)]), "named the samples' format with the sound on"),
+        (with_sound(), ok, 1, sounded(&[&[255, 1, 0, 3]]), "sent a QEMU audio message with operation 3, where 0, 1 and 2 are the three there are"),
         (with_keys(), ok, 1, keyed([255, 0, 0, 2, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent QEMU's key event with a down flag of 2"),
         (with_clipboard(), ok, 1, clipped(clipboard::notify(6, Formats::of(&[Format::Html]))), "named clipboard formats (0x4) the server didn't say it takes (0x1)"),
         (with_clipboard(), ok, 1, clipped(clipboard::peek(6)), "sent the clipboard a peek, which the server didn't say it takes"),
@@ -1705,6 +1878,10 @@ fn the_strict_server_stops_at_each_rule_broken() {
     by_hand(Server::default(), ok, 1, &[3, 0, 0, 0, 0, 0, 0, 64, 0, 48, 5, 0, 0, 63, 0, 47]).strict();
     by_hand(with_screens(), ok, 1, &resized(90, 60, &[Screen { width: 90, height: 60, ..screen }])).strict();
     by_hand(with_keys(), ok, 1, &keyed(crate::client::qemu_key(0, 0xcd, false))).strict();
+    // The format, the sound on, off, another format, and on again.
+    let off = crate::client::qemu_audio(false);
+    let sound = by_hand(with_sound(), ok, 1, &sounded(&[&sound_as(3, 2, 44_100), &sound_on, &off, &sound_as(0, 1, 8000), &sound_on])).strict();
+    assert_eq!(sound.messages[2..], [Message::AudioFormat { format: 3, channels: 2, rate: 44_100 }, Message::Audio { enable: true }, Message::Audio { enable: false }, Message::AudioFormat { format: 0, channels: 1, rate: 8000 }, Message::Audio { enable: true }]);
     // The first fence answered, one of ours, updates on, all of the picture, and off.
     let off = crate::client::continuous_updates(false, 0, 0, 64, 48);
     let paced = by_hand(with_pacing(), ok, 1, &[&fenced(&first)[..], &crate::client::fence(REQUEST | 7, b"ours"), &continuous(&on), &all, &off, &changes].concat()).strict();

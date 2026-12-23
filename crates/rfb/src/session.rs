@@ -179,6 +179,11 @@ pub trait Handler: Ask + Send + 'static {
         let _ = relative;
     }
     fn bell(&mut self) {}
+    /// The server's sound ([`crate::audio`]), where [`Options::audio`] asked for it:
+    /// that it was asked for, a stream's start and end, and its samples.
+    fn audio(&mut self, audio: crate::Audio) {
+        let _ = audio;
+    }
     /// A rectangle of H.264 couldn't be decoded, and why: all of the picture is asked
     /// for again ([`crate::Event::Undecoded`]).
     fn undecoded(&mut self, why: &str) {
@@ -1024,7 +1029,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         let confirmed = self.c.confirmed();
         let sizes = confirmed.desktop_size && !self.prohibited && !self.view_only;
         let rich = confirmed.clipboard.is_some_and(|caps| [Format::Rtf, Format::Html, Format::Dib].iter().any(|f| caps.formats.has(*f)));
-        let caps = Capabilities { resize: sizes, monitors: sizes, rich_clipboard: rich, ..Capabilities::NONE };
+        let caps = Capabilities { resize: sizes, monitors: sizes, sound: confirmed.audio, rich_clipboard: rich, ..Capabilities::NONE };
         if caps != self.caps && !self.unsettled {
             self.caps = caps;
             *self.shared.caps.lock().unwrap() = caps;
@@ -1162,6 +1167,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 }
             }
             Event::Bell => handler.bell(),
+            Event::Audio(audio) => handler.audio(audio),
             Event::Undecoded(why) => handler.undecoded(&why),
             Event::CutText(text) => {
                 self.theirs = Theirs::Text(text);
