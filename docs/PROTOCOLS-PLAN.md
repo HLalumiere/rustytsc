@@ -1657,10 +1657,14 @@ what builds on what: the measured link first, the figures last):
     back from whoever took it. So only a broken or silent connection is made again
     (RDP reconnects after a network break too, not after a logoff); a write of ours
     that fails on a connection the server had closed counts as the server's close.
-  - **The sign-in** on the new connection is given what signed the session in
-    before, kept in memory for as long as it runs (as an RDP session keeps its own).
-    Nobody is asked in the middle; a server that turns it down now ends the session
-    with its reason. A certificate or key accepted before isn't asked about again.
+  - **The sign-in** on the new connection is a first one again: the session keeps
+    no password once the server has answered. The keyring's password signs it in
+    again with nobody asked; where none is saved there (not remembered, `/public`,
+    "always ask", no keyring) the user is asked again, and a password turned down
+    then is asked about as on a first connection, three times at the most. A
+    certificate or key accepted before isn't asked about again. (1.2.7 as merged
+    kept what had signed the session in, in memory, for as long as it ran: changed
+    on the user's word, see "After 1.2.7" below.)
   - **What is carried over:** whether the picture is on screen, the pointer shapes'
     numbers, what the connection can do (told again only if the first update says
     otherwise). What isn't: input and clipboard requests made of the old connection
@@ -1697,6 +1701,29 @@ what builds on what: the measured link first, the figures last):
     connection that TCP's keepalive alone gives up (it needs packets dropped, which
     needs root here: only that the options are set is tested), and servers other
     than TigerVNC.
+  - **After 1.2.7: no password in memory** (2026-12-23, on the branch
+    vnc-reconnect-keyring, not merged). The password's place is the keyring, so a
+    session that comes back reads it from there again, and asks where it isn't.
+    - The session's sign-in keeps nothing between two connections; what was typed
+      lives until the server has answered (and is saved then, if the user said so).
+      Asked for again, the log says why: the session keeps none.
+    - The crate asks its caller on every connection, and a sign-in turned down on
+      one that brings a session back is the caller's to answer (`Ask::again`), as on
+      the first: before, it ended the session.
+    - The test runner's pipe (`--credentials-fd`) gives one sign-in for each pair
+      the runner wrote, a byte at a time, and isn't waited on once it is empty; the
+      live runner writes two for `credentials = "twice"` (case V26, whose session
+      signs in again with nobody there).
+    - **Checked:** 890 unit tests and clippy (new: the session's sign-in asked
+      again after a break, with its tries counted anew; the pipe's pairs; the
+      crate's session asked again, given another password, and ended by a caller
+      with none). `scripts/vnc-smoke.sh` (193 checks, three new): the session that
+      comes back signs in from the keyring both times, and one started with
+      `/public` on a terminal asks for its password again and is back. Live cases
+      V26 and V27 (`scripts/live-smoke.sh`).
+    - **Not checked:** the question in the app's own window during a reconnect
+      (the terminal's is; the app's dialog is the one every sign-in uses), and a
+      keyring that is locked by then (it asks to be unlocked, as at the start).
 
 ### V7. Later, each on its own
 
