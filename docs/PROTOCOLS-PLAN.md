@@ -1519,7 +1519,7 @@ what builds on what: the measured link first, the figures last):
    answer, and the link is dead; then the session's reconnect, as RDP's, the same
    desktop coming back. Checked by a server that goes silent, and by Xvnc stopped and
    started under a session (`scripts/vnc-smoke.sh`).
-   *Built 2026-12-23 on the branch v6-reconnect: see Progress.*
+   *Merged 2026-12-23 as 1.2.7: see Progress.*
 4. **Input:** the forward button (extended mouse buttons), and the relative mouse with
    the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
    whole steps already (V2). Checked against the strict server; the relative mouse
@@ -1634,8 +1634,8 @@ what builds on what: the measured link first, the figures last):
     changes on a direct connection.
   - **Not checked:** a link that is slow by itself (the relay is steady and loses
     nothing; live case V24), and servers other than TigerVNC.
-- **Step 3, the keepalive and auto-reconnect** (2026-12-23, on the branch v6-reconnect,
-  not merged):
+- **Step 3, the keepalive and auto-reconnect** (2026-12-23, merged as 1.2.7; branch
+  v6-reconnect, deleted):
   - **A dead link** (`rfb::Keepalive`, on in every session): when nothing came for
     three seconds, a server that has fences is sent one; six more seconds of nothing
     and the connection is given up (`Error::Silent`). Nine seconds, as RDP's TCP
