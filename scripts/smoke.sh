@@ -58,7 +58,7 @@ input         screen   PIPEWIRE        input-smoke.sh            85
 outputs       screen   GPU             outputs-smoke.sh          90
 display       screen   GPU             display-smoke.sh          84
 gfx           screen   GPU,H264        gfx-smoke.sh              76
-vnc           vnc      XVNC,GI         vnc-smoke.sh              100
+vnc           vnc      XVNC,GI,FFMPEG  vnc-smoke.sh              112
 rfb-servers   vnc      XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     205
 '
 # Smoke scripts that aren't in the list, each with its reason.
