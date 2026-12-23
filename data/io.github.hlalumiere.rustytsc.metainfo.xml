@@ -50,6 +50,12 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.1" date="2026-12-22" type="stable">
+      <description>
+        <p>The connection dialog with its options takes its full size in one step. On some desktops it stayed at its narrowest, with the list of pages cut short. Alt+O hides the options again; Open… has Alt+E, as in mstsc.</p>
+        <p>Inside: VNC sessions are tested on every change against TigerVNC and x11vnc, and the tests for other VNC servers are written.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-22" type="stable">
       <description>
         <p>VNC connections in the connection dialog and the manager: choose VNC in the Protocol row, or type vnc://host in Computer. The pages show the settings VNC has. VNC connections are kept in the directory beside RDP ones, each with a label for its protocol, and saved as .rustytsc files.</p>

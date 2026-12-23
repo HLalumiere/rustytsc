@@ -602,7 +602,9 @@ impl Dialog {
                 let group = adw::PreferencesGroup::builder().title("Connection settings").build();
                 let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 bx.set_valign(gtk::Align::Center);
-                for (label, action) in [("_Save", "win.save"), ("Save _As…", "win.save-as"), ("_Open…", "win.open")] {
+                // Open's key is E, as in mstsc: O is the options button's, and two
+                // buttons with one key only pass the focus between them.
+                for (label, action) in [("_Save", "win.save"), ("Save _As…", "win.save-as"), ("Op_en…", "win.open")] {
                     let b = gtk::Button::with_mnemonic(label);
                     b.set_action_name(Some(action));
                     bx.append(&b);
@@ -671,7 +673,9 @@ impl Dialog {
         // Compact to start with: a fixed size (see fit).
         self.win.set_resizable(false);
         options.set_visible(false);
-        let revealer = gtk::Revealer::builder().child(&options).reveal_child(false).transition_type(gtk::RevealerTransitionType::SlideDown).build();
+        // The options come and go at once, with no slide: the window then takes its new
+        // size in one step (see the handlers below).
+        let revealer = gtk::Revealer::builder().child(&options).reveal_child(false).transition_type(gtk::RevealerTransitionType::None).build();
 
         // The buttons: Show Options, Connect.
         let show = gtk::ToggleButton::with_mnemonic("Show _Options");
@@ -683,9 +687,13 @@ impl Dialog {
                 if let Some(d) = me.upgrade() {
                     d.options_open.set(b.is_active());
                 }
-                // Hidden while closed (see below), so shown before sliding in. Closing
-                // doesn't slide: the options would roll up first and the window shrink
-                // only after, so they go and the window fits at once.
+                // Hidden while closed (see below), so shown before they are revealed.
+                // Neither way slides. Closing, the options would roll up first and the
+                // window shrink only after. Opening, the window grew twice, with the
+                // slide and then to its fitted size, and a compositor that answers each
+                // size with a configure of its own (sway) could answer the first after
+                // the second was asked for: GTK then kept the first, the least width,
+                // and the fitted size was lost. One step, one size, nothing to cross.
                 if b.is_active() {
                     if let Some(me) = me.upgrade() {
                         me.win.set_resizable(true);
@@ -693,16 +701,14 @@ impl Dialog {
                     if let Some(c) = revealer.child() {
                         c.set_visible(true);
                     }
-                    revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
-                } else {
-                    revealer.set_transition_type(gtk::RevealerTransitionType::None);
                 }
                 revealer.set_reveal_child(b.is_active());
                 b.set_label(if b.is_active() { "Hide _Options" } else { "Show _Options" });
             });
         }
         {
-            // Once the options have slid in or out, fit the window to what shows.
+            // Once the options are there or gone (at once: within the toggle's own
+            // handler), fit the window to what shows.
             let me = Rc::downgrade(self);
             // Closed, the options are hidden too: a revealer keeps its child's width
             // otherwise, and the compact dialog would be as wide as the pages need.

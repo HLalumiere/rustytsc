@@ -1451,7 +1451,7 @@ at the end, a patch (tests and docs: nothing new for the user to do):
 - **Live cases** need the servers and someone there: none is run in this phase unless a
   server is at hand; the runner's path is checked by the unattended case.
 
-**Progress** (2026-12-22, on the branch v5-vnc-tests): the four steps are built.
+**Progress** (2026-12-22; merged the same day as 1.2.1, a patch: nothing new for the user): the four steps are built.
 
 - **Step 1, the list and CI:** a sixth shard, `vnc`, with both scripts; the runner gets
   `tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base x11-utils
