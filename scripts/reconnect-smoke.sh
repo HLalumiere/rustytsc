@@ -23,7 +23,8 @@
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
-# in again).
+# in again). That second sign-in is with the credentials the keyring holds for the
+# session's length: one set while it runs, none after it.
 #
 # Usage: scripts/reconnect-smoke.sh [--keep]
 #   CASES=A24 (its only case). It runs itself inside tests/smoke/headless-env.sh. Build
@@ -363,6 +364,10 @@ done
 if [ -n "$C2" ]; then
     FROM=$(( FROM + $(srv | grep -anE "^rt-server: connection $C2: from " | head -1 | cut -d: -f1) - 1 ))
     pass "A24: the new connection $C2 is signed in and activated"
+    # FreeRDP's settings hold no password once a connection is up: it asked for the
+    # credentials again, and got those the keyring holds for the session's length.
+    expect "A24: signed in again with the credentials the keyring held for the session" has "with the credentials held for this session"
+    expect "A24: and nobody was asked for them" not has "asking for the credentials, to sign in again"
 else
     fail "A24: no new connection activated at the server ($(srv | grep -aE '^rt-server: connection [0-9]+: (from|ended)' | tail -2 | tr '\n' ';'))"
 fi
@@ -395,6 +400,7 @@ FROM=$(( ${FROM:-1} - 1 ))
 echo "--- connections at the server: $(srv | grep -acE '^rt-server: connection [0-9]+: from '), activated: $(activated | paste -sd ' ')"
 counted "A24: one reconnect: two connections activated at the server in all" 2 "$(activated | wc -l)"
 same_process "A24: still one session process"
+HELD=$(python3 "$ROOT/tests/smoke/held.py" 2> /dev/null)
 swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
 for _ in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
 if kill -0 "$SPID" 2> /dev/null; then
@@ -402,6 +408,14 @@ if kill -0 "$SPID" 2> /dev/null; then
 else
     wait "$SPID"; rc=$?
     counted "A24: ended after closing the window (exit 0)" 0 "$rc"
+fi
+if [ -n "$HELD" ]; then
+    counted "A24: while the session ran, the keyring held one set of credentials for it" 1 "$HELD"
+    counted "A24: and none once it had ended" 0 "$(python3 "$ROOT/tests/smoke/held.py" 2> /dev/null)"
+elif [ -n "${SMOKE_REQUIRE_GI:-}" ]; then
+    fail "A24: what the keyring holds: Python's binding for it (gir1.2-secret-1) is missing, where SMOKE_REQUIRE_GI requires it"
+else
+    skip "A24: what the keyring holds for a running session, and after it (gir1.2-secret-1 is missing)"
 fi
 has "panicked" && fail "A24: a panic ($(grep -a -m1 panicked "$LOG"))" || pass "A24: no panic"
 expect "A24: no 'Connection failed'" not has "Connection failed"

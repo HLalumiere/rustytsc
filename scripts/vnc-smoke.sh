@@ -811,15 +811,7 @@ fi
 # is gone from there when the session has ended.
 # held_now: how many passwords the keyring holds for running sessions (nothing: no
 # Python binding to ask it with).
-held_now() {
-    python3 -c '
-import gi
-gi.require_version("Secret", "1")
-from gi.repository import Secret
-T = Secret.SchemaAttributeType.STRING
-schema = Secret.Schema.new("io.github.rustytsc.Credentials", Secret.SchemaFlags.NONE, {"kind": T, "host": T, "user": T})
-print(len(Secret.password_search_sync(schema, {"kind": "session"}, Secret.SearchFlags.ALL, None)))' 2> /dev/null
-}
+held_now() { python3 "$ROOT/tests/smoke/held.py" 2> /dev/null; }
 file_with back
 if start_session back "$W/back.rustytsc"; then
     has "a connection that breaks is made again, in up to 20 attempts" && pass "the trace says a broken connection is made again" || fail "no word in the trace on a connection that breaks"

@@ -107,7 +107,9 @@ pub enum DisconnectReason {
 }
 
 pub trait Handler: Send + 'static {
-    /// Credentials are needed. Return `None` to cancel the connection.
+    /// Credentials are needed. Return `None` to cancel the connection. Asked on a
+    /// reconnect too ([`reconnecting`](Self::reconnecting) came before): once a
+    /// connection is up, FreeRDP's settings hold no password to sign in again with.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         let _ = req;
         None

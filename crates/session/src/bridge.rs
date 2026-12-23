@@ -240,8 +240,118 @@ pub struct KeyringState {
     pub tried: std::collections::HashSet<Target>,
     /// Typed credentials to save once the connection is up.
     pub to_save: Vec<(Target, keyring::Saved)>,
+    /// What each sign-in under way was given, if it wasn't the keyring's saved ones: to
+    /// be held in the keyring once the connection is up.
+    pub to_hold: Vec<(Target, keyring::Saved)>,
+    /// What signed the session in, held in the keyring until it ends ([`keyring::Held`]:
+    /// in the keyring's memory, never on disk). A reconnect signs in with it: neither
+    /// the session nor FreeRDP's settings keep a password once the connection is up.
+    pub held: Vec<(Target, keyring::Held)>,
+    /// The connection broke, and FreeRDP is making it again.
+    pub back: bool,
     /// The "not available" note was shown.
     pub said_unavailable: bool,
+}
+
+/// A sign-in's answer: the runner's credentials, else those held for this session (on a
+/// reconnect), else the keyring's saved ones (once per host and connection), else a
+/// prompt that offers to remember what was typed; given up after two rejected attempts.
+fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &AuthRequest) -> Option<Credentials> {
+    if !attempts.admit(req.reason == AuthReason::Gateway) {
+        eprintln!("Too many failed attempts.");
+        return None;
+    }
+    let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
+    let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| keyring.allowed);
+    // A reconnect: what the keyring holds for this session (a PIN too), unless it
+    // was turned down.
+    if let (true, false, Some(t)) = (keyring.back, req.has_password || req.retry, &target) {
+        if let Some(held) = keyring.held.iter().find(|(held, _)| held == t).and_then(|(_, held)| held.read()) {
+            eprintln!("keyring: signing in again to {} with the credentials held for this session", t.describe());
+            let (domain, username) = prompt::split_account(&held.user);
+            return Some(Credentials { username, domain, password: Some(held.password.clone()) });
+        }
+    }
+    if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
+        let (c, _) = prompt::credentials(&prompt_request(req), None)?;
+        keyring.given(target.as_ref(), &c);
+        return Some(c);
+    }
+    if let Some(c) = prompt::from_runner() {
+        keyring.given(target.as_ref(), &c);
+        return Some(c);
+    }
+    let mut can_save = false;
+    if !keyring.allowed && !keyring.said_unavailable {
+        keyring.said_unavailable = true;
+        eprintln!("keyring: not used (/public)");
+    }
+    if let Some(t) = &target {
+        // A request again for the same host means what was given was rejected.
+        keyring.to_save.retain(|(s, _)| s != t);
+        let first = keyring.tried.insert(t.clone());
+        let user = prompt::account(req.domain.as_deref(), req.username.as_deref());
+        match keyring::lookup(t, user.as_deref()) {
+            Found::Yes(saved) if first && !keyring.always_prompt => {
+                eprintln!("keyring: signing in to {} as {} with the saved credentials", t.describe(), prompt::clean(&saved.user, false));
+                let (domain, username) = prompt::split_account(&saved.user);
+                return Some(Credentials { username, domain, password: Some(saved.password.clone()) });
+            }
+            Found::Yes(_) | Found::No => can_save = true,
+            Found::Unavailable(why) if !keyring.said_unavailable => {
+                keyring.said_unavailable = true;
+                eprintln!("keyring: not available, so credentials can't be saved ({})", prompt::clean(&why, false));
+            }
+            Found::Unavailable(_) => {}
+        }
+    }
+    if keyring.back && !(req.has_password || req.retry) {
+        eprintln!("sign-in: asking for the credentials, to sign in again: the session keeps none, and none are held for it in the keyring");
+    }
+    let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
+    let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
+    keyring.given(target.as_ref(), &c);
+    if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
+        let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
+        // Saved once they are accepted (see `connected`).
+        keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
+    }
+    Some(c)
+}
+
+impl KeyringState {
+    /// The connection broke and FreeRDP makes it again: each attempt is a sign-in of
+    /// its own, with the saved credentials offered again.
+    fn again(&mut self) {
+        self.back = true;
+        self.tried.clear();
+    }
+
+    /// A sign-in was given `c` for `target`: held once the connection is up.
+    fn given(&mut self, target: Option<&Target>, c: &Credentials) {
+        let (Some(t), Some(password)) = (target, &c.password) else { return };
+        self.to_hold.retain(|(held, _)| held != t);
+        let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
+        self.to_hold.push((t.clone(), keyring::Saved { user, password: password.clone() }));
+    }
+
+    /// The connection is up: what it was signed in with is held in the keyring, in
+    /// place of what was held for the same computer or gateway before.
+    fn hold(&mut self) {
+        for (t, given) in std::mem::take(&mut self.to_hold) {
+            self.held.retain(|(held, _)| *held != t);
+            match keyring::hold(&t, &given.user, &given.password) {
+                Ok(held) => self.held.push((t, held)),
+                Err(why) => eprintln!("keyring: the credentials for {} can't be held for this session ({}): they are asked for again if the connection breaks", t.describe(), prompt::clean(&why, false)),
+            }
+        }
+    }
+
+    /// The session has ended: nothing of it stays in the keyring.
+    fn ended(&mut self) {
+        self.to_hold.clear();
+        self.held.clear();
+    }
 }
 
 impl Handler for Bridge {
@@ -272,53 +382,8 @@ impl Handler for Bridge {
         self.shared.queue_frame(&self.tx, frame);
     }
 
-    /// The runner's credentials, else the keyring's (once per host), else a prompt that
-    /// offers to remember what was typed; give up after two rejected attempts.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
-        if !self.attempts.admit(req.reason == AuthReason::Gateway) {
-            eprintln!("Too many failed attempts.");
-            return None;
-        }
-        if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
-            return prompt::credentials(&prompt_request(req), None).map(|(c, _)| c);
-        }
-        if let Some(c) = prompt::from_runner() {
-            return Some(c);
-        }
-        let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
-        let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| self.keyring.allowed);
-        let mut can_save = false;
-        if !self.keyring.allowed && !self.keyring.said_unavailable {
-            self.keyring.said_unavailable = true;
-            eprintln!("keyring: not used (/public)");
-        }
-        if let Some(t) = &target {
-            // A request again for the same host means what was given was rejected.
-            self.keyring.to_save.retain(|(s, _)| s != t);
-            let first = self.keyring.tried.insert(t.clone());
-            let user = prompt::account(req.domain.as_deref(), req.username.as_deref());
-            match keyring::lookup(t, user.as_deref()) {
-                Found::Yes(saved) if first && !self.keyring.always_prompt => {
-                    eprintln!("keyring: signing in to {} as {} with the saved credentials", t.describe(), prompt::clean(&saved.user, false));
-                    let (domain, username) = prompt::split_account(&saved.user);
-                    return Some(Credentials { username, domain, password: Some(saved.password.clone()) });
-                }
-                Found::Yes(_) | Found::No => can_save = true,
-                Found::Unavailable(why) if !self.keyring.said_unavailable => {
-                    self.keyring.said_unavailable = true;
-                    eprintln!("keyring: not available, so credentials can't be saved ({})", prompt::clean(&why, false));
-                }
-                Found::Unavailable(_) => {}
-            }
-        }
-        let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
-        let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
-        if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
-            let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
-            // Saved once they are accepted (see `connected`).
-            self.keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
-        }
-        Some(c)
+        credentials_for(&mut self.attempts, &mut self.keyring, req)
     }
 
     /// A `None` from `authenticate` was too many attempts, not the user cancelling.
@@ -374,6 +439,9 @@ impl Handler for Bridge {
     /// Tell the Wayland thread to create the window. (The credentials to remember wait
     /// for `logged_on`: without NLA they aren't checked yet.)
     fn connected(&mut self, width: u32, height: u32) {
+        // FreeRDP's settings forget the passwords now: the keyring holds them for the
+        // session's length, for a reconnect to sign in with.
+        self.keyring.hold();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
@@ -440,17 +508,26 @@ impl Handler for Bridge {
 
     /// Tell the Wayland thread, which shows it over the desktop.
     fn reconnecting(&mut self, attempt: u32, max: u32) {
+        // Each attempt is a sign-in of its own: asked as a first one is, with the saved
+        // credentials offered again and the requests counted from none.
+        self.keyring.again();
+        self.attempts = Attempts::default();
         crate::launcher::status(promptproto::Status::Reconnecting { attempt, max });
         let _ = self.tx.send(Event::Reconnecting(attempt, max));
     }
 
     fn reconnected(&mut self) {
+        self.keyring.back = false;
+        // (What was typed for this connection, if what was held didn't do.)
+        self.keyring.hold();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Reconnected);
     }
 
     /// Forward the reason, in the session's terms; the Wayland loop exits on it.
     fn disconnected(&mut self, reason: DisconnectReason) {
+        // Before the window hears of it: the process may end on that word.
+        self.keyring.ended();
         let _ = self.tx.send(Event::Ended(end_reason(reason)));
     }
 }
@@ -535,6 +612,67 @@ mod tests {
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
         assert!(prompt_request(&AuthRequest { retry: true, ..req(AuthReason::Nla) }).retry);
+    }
+
+    #[test]
+    fn a_reconnect_signs_in_with_what_the_keyring_holds_and_nothing_stays_after() {
+        use crate::launcher::tests::{detach, fake_launcher, LOCK};
+        use promptproto::{CredAnswer, Secret, ToLauncher, ToSession};
+        let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, retry, .. } => {
+                let password = Secret::new(if *retry { "typed again".into() } else { "typed".into() });
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\ada".into(), password, remember: false }) })
+            }
+            _ => None,
+        });
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false };
+        let (gw, pc) = ("gw.held.example", "pc.held.example");
+        let held = || (keyring::held_for(gw), keyring::held_for(pc));
+        let parts = |c: &Credentials| (c.domain.clone(), c.username.clone(), c.password.clone());
+        let typed = (Some("CORP".to_string()), Some("ada".to_string()), Some("typed".to_string()));
+        let (mut attempts, mut k) = (Attempts::default(), KeyringState { allowed: true, said_unavailable: true, ..KeyringState::default() });
+        // The gateway and the computer each ask: typed, and held only once the
+        // connection is up.
+        assert_eq!(parts(&credentials_for(&mut attempts, &mut k, &req(AuthReason::Gateway, gw)).unwrap()), typed);
+        assert_eq!(parts(&credentials_for(&mut attempts, &mut k, &req(AuthReason::Nla, pc)).unwrap()), typed);
+        assert_eq!(held(), (0, 0));
+        k.hold();
+        assert_eq!(held(), (1, 1));
+        assert!(k.to_hold.is_empty());
+        // The connection breaks, more often than one sign-in may ask: each reconnect
+        // signs in with what is held, and nobody is asked.
+        for _ in 0..4 {
+            k.again();
+            attempts = Attempts::default();
+            assert_eq!(parts(&credentials_for(&mut attempts, &mut k, &req(AuthReason::Gateway, gw)).unwrap()), typed);
+            assert_eq!(parts(&credentials_for(&mut attempts, &mut k, &req(AuthReason::Nla, pc)).unwrap()), typed);
+            k.back = false;
+            k.hold();
+            assert_eq!(held(), (1, 1));
+        }
+        // Turned down on the way back (FreeRDP asks with the password it was given):
+        // the user is asked, and what signs in then is held in its place.
+        k.again();
+        let again = credentials_for(&mut attempts, &mut k, &AuthRequest { has_password: true, ..req(AuthReason::Nla, pc) }).unwrap();
+        assert_eq!(again.password.as_deref(), Some("typed again"));
+        k.hold();
+        assert_eq!(held(), (1, 1));
+        k.again();
+        assert_eq!(credentials_for(&mut attempts, &mut k, &req(AuthReason::Nla, pc)).unwrap().password.as_deref(), Some("typed again"));
+        // The session ends: nothing of it stays in the keyring.
+        k.ended();
+        assert_eq!(held(), (0, 0));
+        // With /public nothing is held, and a reconnect asks again.
+        let mut public = KeyringState { said_unavailable: true, ..KeyringState::default() };
+        let mut attempts = Attempts::default();
+        credentials_for(&mut attempts, &mut public, &req(AuthReason::Nla, pc)).unwrap();
+        public.hold();
+        assert!(public.held.is_empty() && held() == (0, 0));
+        public.again();
+        credentials_for(&mut attempts, &mut public, &req(AuthReason::Nla, pc)).unwrap();
+        detach();
+        assert_eq!(launcher.join().unwrap().len(), 5);
     }
 
     #[test]
