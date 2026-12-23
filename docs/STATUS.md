@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.2.1; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.2.2; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -73,13 +73,14 @@ The fifth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): VNC's smoke tests in 
   - **The dialog with its options came out 860 wide** on both runs, as `fit` means it to (`window.rs`: at least 860), where it is 654 wide on every run here and on main's run before (its least width; the page list cut short). The launcher's R15 clicked 140 from the right edge, which is the entry at 654 and beside it at 860; it counts from the middle now, right at both. Looked into after V5: "The dialog's fitted size", below.
 - **Not checked:** V2 to V22 against the servers they are for: none is at hand. Their steps and log lines were written from the session's code and from what Xvnc shows, not from a run.
 
-## The protocol beside the computer (2026-12-22, on the branch protocol-beside-computer)
+## The protocol beside the computer (2026-12-22, merged as 1.2.2)
 Asked for by the user on seeing 1.2.1: the protocol is chosen in the compact dialog, not in the options.
 - **"Protocol" has a box of its own, left of "Computer"**: its name over a drop-down, as "Computer" is over what is typed, as high as the Computer row and on the same lines of text. Nothing is under it, so "User name" starts where "Computer" does. A click anywhere in the box opens the list.
 - **It left the options:** the General page has no "Protocol" row, and the search doesn't find one. A group's editor in the manager has no "Computer", so there the row stays on the General page.
 - **The dialog still starts in "Computer"**, set outright now: the list comes before it and would have had the focus.
 - **How it is built** (`window.rs`): the drop-down is one of the dialog's rows as far as filling and changing go (`Row::Combo` in `rows`), so `vnc://` typed in "Computer" and a file opened keep it in step with no code of its own. Its name has libadwaita's own class for an entry row's small title, and a size group makes its row as high as the Computer row.
 - **Checked:** the launcher's new case R22 (the list by a click in the box, "VNC" by the keyboard, a computer typed with no `vnc://`: the session gets VNC); R15 and V1 as before; the text's rows measured in a picture, the same for both boxes. Looked at by the user on WSLg ("looks good").
+- **Seen once, not again:** in the first whole run of the smoke suite (four scripts at a time, the app also open on the desktop), two clicks in the manager did nothing within the same half minute: the launcher's U24 ("Remove the password?" not answered) and a tabs check (Statistics on a tab). U24's app then ended with a segmentation fault as it closed, after the line "D3D12: Removing Device." in its log, the question still showing. Both scripts passed alone right after, and the whole suite passed on its second run. Not explained: if it shows again, U24's `app.log` and a core dump are where to look (a crash on closing with a question open would be ours or GTK's, whatever lost the clicks).
 - **Stale:** the dialog's pictures in `docs/images` (`dialog.png` and the four beside it) were taken before the "Protocol" box.
 
 ## The dialog's fitted size (2026-12-22, merged as 1.2.1)
