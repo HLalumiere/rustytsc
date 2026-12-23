@@ -44,7 +44,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
 
-## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7)
+## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7; step 4 built, not merged)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
 - **Step 1, pacing, merged 2026-12-22 as 1.2.3** (branch `v6-pacing`, deleted): a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
 - **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
@@ -59,6 +59,11 @@ The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed
 - **Checked:** 889 unit tests and clippy (the crate's tests eight times on end under full CPU load); `scripts/smoke.sh --jobs 4`, all 20 scripts, twice; the branch's CI run. `scripts/rfb-servers.sh` (146 checks) has a case `reconnect` (Xvnc stopped under a session, let go on, and ended), `scripts/vnc-smoke.sh` the same under the app's session (190 checks, eleven new).
 - **Live cases V25** (group `vnc-desktop`: a real network cut, by hand; not run), **V26 and V27** (automatic, on the runner's own Xvnc: back by itself, and ended with the reason when reconnecting is off; both pass in `scripts/live-smoke.sh`). `--test-drop=silent:N` makes the dead link for them.
 - **Not checked:** a real network going away, a server without fences that dies between two updates (TCP's keepalive alone notices that; only its options are tested), and servers other than TigerVNC.
+- **Step 4, input, built 2026-12-23 on the branch `v6-input`, not merged:** the mouse's "forward" button reaches a server that takes a second mask of buttons (TigerVNC from 1.15 on), and "back" goes with it there; and a server whose mouse takes motion and not a place (QEMU with a guest that has no tablet) is sent how far the pointer moved: roughly from our pointer over the window, exactly from a locked one (Ctrl+Alt+M). The log says when the remote computer's mouse is of that kind. The details are in PROTOCOLS-PLAN's Progress.
+- **Checked:** 892 unit tests and clippy; both extensions against the strict test server; `scripts/vnc-smoke.sh` presses the two side buttons in the app's session (193 checks, three new).
+- **Found:** TigerVNC 1.13.1, this machine's and Ubuntu 24.04's, takes seven mouse buttons: "back" has never reached it, from any client (a raw message with its bit gives no event there).
+- **Live cases V28** (group `vnc-desktop`: back and forward in a browser) and **V29** (group `vnc-qemu-relative-mouse`: a guest without a tablet, the pointer locked). Not run.
+- **Not checked:** a server with the second mask of buttons, and QEMU: neither is on this machine.
 
 ## The RFB crate: V2 (2026-12-22, merged as 1.0.8)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; merged together on the user's go (a patch: nothing changes for the user).

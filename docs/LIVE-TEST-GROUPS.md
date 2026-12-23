@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 107 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 108 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/107: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/108: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -539,7 +539,8 @@ The whole live test in run order: 107 groups, one connection each. Each group li
   6. **V7** The pointer takes the server's shapes
   7. **V23** Updates as the server has them, and the trip there and back measured
   8. **V24** The picture's quality follows the connection
-  9. **V25** The network drops, and the VNC session comes back by itself
+  9. **V28** The mouse's back and forward buttons
+  10. **V25** The network drops, and the VNC session comes back by itself
 
 ## 90. `vnc-wrong-password`: a wrong VNC password
 - On the VNC server you named, which must ask for a password.
@@ -625,7 +626,12 @@ The whole live test in run order: 107 groups, one connection each. Each group li
 - Automatic: the session ends with the reason, and nothing is tried again.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 107. `decoder-fallback`: the hardware decoder fails mid-stream
+## 107. `vnc-qemu-relative-mouse`: a QEMU guest with a relative mouse
+- Only when the VNC server is QEMU's (`qemu`), with a guest that has no tablet device. Setup: `vnc allow none:i:1` and `--trust-file`, `--debug=vnc`.
+- Needs you, in order:
+  1. **V29** A QEMU guest with a relative mouse: the pointer locked
+
+## 108. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails
