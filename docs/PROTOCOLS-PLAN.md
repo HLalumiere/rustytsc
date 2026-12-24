@@ -1534,7 +1534,7 @@ what builds on what: the measured link first, the figures last):
    tone into the test sink; against QEMU by a live case.
    *Merged 2026-12-23 as 1.2.10: see Progress.*
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
-   *Built 2026-12-23 on branch v6-heads, not merged yet: see Progress.*
+   *Merged 2026-12-23 as 1.2.11: see Progress.*
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
 
@@ -1975,7 +1975,7 @@ what builds on what: the measured link first, the figures last):
     111 groups (V31 new).
   - **Not checked:** QEMU itself. None is on this machine; live case V31 (group
     `vnc-qemu-sound`) is written and not run.
-- **Step 7, QEMU's heads as one session** (2026-12-23; branch v6-heads, not merged):
+- **Step 7, QEMU's heads as one session** (merged 2026-12-23 as 1.2.11; the branch v6-heads, deleted):
   - **The probe.** QEMU 8.2.2 (Ubuntu 24.04's packages, unpacked under `~/.cache` with
     no root), a machine with two heads (`virtio-vga,max_outputs=2`) and a VNC display
     for each (`-vnc …,display=video0,head=N`), and a guest that is one program
@@ -2046,6 +2046,9 @@ what builds on what: the measured link first, the figures last):
     the right server in both ways, each screen on one of two monitors);
     `scripts/qemu-heads.sh` against QEMU 8.2.2, 24 checks: the probe's findings, and
     the session in both ways down to the device the guest reads.
+  - **Checked, for the step:** 932 unit tests and clippy, the heads' tests twelve
+    times under full load; all twenty smoke scripts (`vnc-smoke.sh` with 257 checks);
+    the catalogue's 176 cases in 112 groups (V32 new); the branch's CI.
   - **Not checked:** a guest with a desktop. That X, a Wayland compositor or Windows
     spreads one tablet over two screens as expected, and keeps two tablets to their
     screens when told to, is for live case V32 (group `vnc-qemu-heads`), not run.
