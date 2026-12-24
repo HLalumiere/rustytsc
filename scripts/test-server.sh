@@ -68,6 +68,17 @@ if [ ! -x "$SAMPLE" ]; then
     # "n/a" when the checkout's .git is a file (a submodule as CI and clones make it).
     git -C "$SRC" rev-parse HEAD > "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || rm -f "$BUILD/rustytsc-freerdp-rev"
 fi
+# The revision the tree was built from: version.h's, else the one the build above wrote
+# down. Another one than this checkout's FreeRDP: what the server does then says nothing
+# about it (a fix missing, a log line of before), so nothing runs from it. (A checkout
+# that can't tell its revision is let through.)
+REV=$(sed -n 's/^#define FREERDP_GIT_REVISION "\(.*\)"$/\1/p' "$BUILD/include/freerdp/version.h" 2> /dev/null || true)
+[[ "$REV" =~ ^[0-9a-f]{7,40}$ ]] || REV=$(cat "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || true)
+HERE=
+[ -f "$SRC/CMakeLists.txt" ] && HERE=$(git -C "$SRC" rev-parse HEAD 2> /dev/null || true)
+if [[ "$REV" =~ ^[0-9a-f]{7,40}$ && "$HERE" =~ ^[0-9a-f]{40}$ && "$HERE" != "$REV"* ]]; then
+    fail "the test server was built from FreeRDP $REV, and this checkout has $HERE: rm -rf $BUILD to build it again"
+fi
 # The Sample opens its listener with no address, which binds every interface: anyone on
 # the network could reach a server that takes any account. What runs is a copy that binds
 # 127.0.0.1 only: the Sample's own sources, copied from those ninja built it from, with
@@ -112,10 +123,7 @@ if [ "${1:-}" = --build-rt-server ]; then
     # directly, so headers of another FreeRDP than the libraries' would compile and then
     # misbehave. The tree says which revision it was built from; the headers come from the
     # checkout it was configured from, else this worktree's, whichever is at that revision.
-    # Neither: no build. (Not covered: headers changed in a checkout at that revision.) The
-    # revision: version.h's, else the one the build above wrote down.
-    REV=$(sed -n 's/^#define FREERDP_GIT_REVISION "\(.*\)"$/\1/p' "$BUILD/include/freerdp/version.h" 2> /dev/null || true)
-    [[ "$REV" =~ ^[0-9a-f]{7,40}$ ]] || REV=$(cat "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || true)
+    # Neither: no build. (Not covered: headers changed in a checkout at that revision.)
     [[ "$REV" =~ ^[0-9a-f]{7,40}$ ]] \
         || fail "can't tell which FreeRDP $BUILD was built from ('$REV'): rm -rf $BUILD to build it again"
     FSRC=

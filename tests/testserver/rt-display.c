@@ -98,12 +98,11 @@ static BOOL display_option(const char* arg)
 	return TRUE;
 }
 
-static void show_cursor(rtDisplay* d, UINT16 slot)
+static BOOL show_cursor(rtDisplay* d, UINT16 slot)
 {
 	POINTER_CACHED_UPDATE cached = { .cacheIndex = slot };
 	rdpUpdate* update = d->c->_p.update;
-	if (!update->pointer->PointerCached(update->context, &cached))
-		rt_say("connection %u: cursor cached %u: sending failed", d->c->id, (unsigned)slot);
+	return update->pointer->PointerCached(update->context, &cached);
 }
 
 /* A pointer event from the client (the connection's thread): after "cursor idle", the
@@ -117,7 +116,8 @@ static BOOL on_mouse(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
 		d->idle = FALSE;
 		rt_say("connection %u: cursor: motion at %u,%u: back (cached %u)", c->id, (unsigned)x,
 		       (unsigned)y, (unsigned)d->last_slot);
-		show_cursor(d, d->last_slot);
+		if (!show_cursor(d, d->last_slot))
+			rt_say("connection %u: cursor cached %u: sending failed", c->id, (unsigned)d->last_slot);
 	}
 	return (d && d->mouse) ? d->mouse(input, flags, x, y) : TRUE;
 }
@@ -655,9 +655,10 @@ static BOOL display_command(rtPeerContext* c, const char* line)
 	if (sscanf(line, "cursor cached %u %1s", &slot, extra) == 1 && slot <= UINT16_MAX)
 	{
 		d->idle = FALSE;
-		d->last_slot = (UINT16)slot;
-		show_cursor(d, (UINT16)slot);
-		rt_say("connection %u: cursor cached %u sent", c->id, slot);
+		const BOOL ok = show_cursor(d, (UINT16)slot);
+		if (ok)
+			d->last_slot = (UINT16)slot;
+		rt_say("connection %u: cursor cached %u %s", c->id, slot, ok ? "sent" : "failed");
 		return TRUE;
 	}
 	if (strcmp(line, "cursor hide") == 0 || strcmp(line, "cursor idle") == 0 ||

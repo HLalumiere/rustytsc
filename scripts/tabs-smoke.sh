@@ -83,7 +83,7 @@ for n in Alpha Bravo Charlie; do
     printf 'full address:s:%s.invalid\r\nscreen mode id:i:1\r\n' "$(echo "$n" | tr A-Z a-z)" > "$W/rdp/$n.rdp"
 done
 export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config
-"$BIN/rustytsc" --import="$W/rdp/Alpha.rdp" --import="$W/rdp/Bravo.rdp" --import="$W/rdp/Charlie.rdp" < /dev/null > "$W/import.log" 2>&1
+timeout 20 "$BIN/rustytsc" --import="$W/rdp/Alpha.rdp" --import="$W/rdp/Bravo.rdp" --import="$W/rdp/Charlie.rdp" < /dev/null > "$W/import.log" 2>&1
 grep -q "3 connections added" "$W/import.log" || { echo "the import failed (see $W/import.log)"; stop; exit 2; }
 smoke_start_sway < /dev/null || { stop; exit 2; }
 GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" --manager > "$W/app.log" 2>&1 < /dev/null &
