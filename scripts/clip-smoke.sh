@@ -322,6 +322,18 @@ remote_copy() {
 }
 # paste TYPE FILE [SECS]: the local clipboard as TYPE into FILE, within SECS (20).
 paste() { timeout "${3:-20}" wl-paste -n -t "$1" > "$2" 2> "$2.err"; }
+# pastes TEXT: the local clipboard's text becomes TEXT, tried for 5 s. PASTED: what it was
+# last. Each try has its end: wl-paste waits for the selection's owner, which is the
+# session under test, and the watchdog can't break a command the script waits on.
+pastes() {
+    local end=$(( SECONDS + 5 ))
+    while :; do
+        PASTED=$(timeout 5 wl-paste -n 2> /dev/null)
+        [ "$PASTED" = "$1" ] && return 0
+        [ "$SECONDS" -lt "$end" ] || return 1
+        sleep 0.2
+    done
+}
 # get CONN FORMAT [SECS]: the server asks for the session's data; its line is $GOT.
 get() {
     local m
@@ -812,7 +824,7 @@ if want F3; then
         n=$(srv_count "$m" "^rt-server: connection $CONN: clip client formats")
         [ "$n" = 0 ] && pass "F3: local text doesn't reach the server" || fail "F3: the session sent $n format lists"
         if cmd "$CONN" "clip offer text" "clip: no channel" && ! wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" \
-            && [ "$(wl-paste -n 2> /dev/null)" = "F3 local" ]; then
+            && [ "$(timeout 5 wl-paste -n 2> /dev/null)" = "F3 local" ]; then
             pass "F3: the server has no clipboard to offer from; the local clipboard keeps its text"
         else
             fail "F3: the local clipboard after the server's try: $(wl-paste -l 2>&1 | tr '\n' ' ')"
@@ -934,11 +946,10 @@ app_text() {
     m=$(mark "$W/rt-server.log")
     if cmd "$conn" "clip text $where remote 🦀" "clip offered 1 formats" \
         && srv_wait "$m" "^rt-server: connection $conn: clip client took our formats$" 10; then
-        for _ in $(seq 25); do [ "$(wl-paste -n 2> /dev/null)" = "$where remote 🦀" ] && break; sleep 0.2; done
-        if [ "$(wl-paste -n 2> /dev/null)" = "$where remote 🦀" ]; then
+        if pastes "$where remote 🦀"; then
             pass "U17: in the $where, remote text pastes locally (wl-paste)"
         else
-            fail "U17: in the $where, remote text pasted as \"$(wl-paste -n 2>&1 | head -c 100)\""
+            fail "U17: in the $where, remote text pasted as \"$(head -c 100 <<< "$PASTED")\""
         fi
     else
         fail "U17: the $where's session didn't take the remote text"
@@ -954,7 +965,7 @@ if want U17; then
     MANAGER="rustytsc - Connection Manager"
     if [ ! -x "$BIN/rustytsc" ]; then
         skip_unless SMOKE_REQUIRE_APP "U17: $BIN/rustytsc isn't built (scripts/cargo.sh build -p rustytsc)"
-    elif ! in_u17 "$BIN/rustytsc" --import="$U/U17.rdp" --allow=clipboard < /dev/null > "$U/import.log" 2>&1 \
+    elif ! in_u17 timeout 20 "$BIN/rustytsc" --import="$U/U17.rdp" --allow=clipboard < /dev/null > "$U/import.log" 2>&1 \
         || ! grep -aq "1 connection added." "$U/import.log"; then
         fail "U17: the import: $(tr '\n' ';' < "$U/import.log")"
     else
@@ -1018,7 +1029,7 @@ if want U17; then
                         m=$(mark "$W/rt-server.log")
                         if cmd "$T_CONN" "clip text from the tab" "clip offered 1 formats" \
                             && srv_wait "$m" "^rt-server: connection $T_CONN: clip client took our formats$" 10; then
-                            for _ in $(seq 25); do [ "$(wl-paste -n 2> /dev/null)" = "from the tab" ] && break; sleep 0.2; done
+                            pastes "from the tab"
                             m=$(mark "$W/rt-server.log")
                             swaymsg workspace 2 > /dev/null
                             focus
