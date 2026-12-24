@@ -314,7 +314,10 @@ impl App {
             // The app's clipboard stands for ours (empty: it lets go of it).
             let mimes: Vec<String> = if self.clip.remote.is_empty() { Vec::new() } else { mimes.iter().map(|m| m.to_string()).collect() };
             // It holds ours now (it doesn't tell us of its own): nothing to offer back.
-            self.clip.app_offer = mimes.clone();
+            // Empty, it lets go of ours alone: another's copy stays, and stays known.
+            if !mimes.is_empty() || self.clip.app_offer.iter().any(|m| m == owner_mime()) {
+                self.clip.app_offer = mimes.clone();
+            }
             self.host_send(ToApp::ClipOffer { mimes });
             return;
         }
@@ -445,7 +448,8 @@ impl App {
                 return;
             }
         }
-        self.fail_waiting(kind);
+        // The server can't be asked: not for the other kinds waiting either.
+        self.fail_all_waiting();
     }
 
     /// The request in flight wasn't answered in time: the pastes waiting get nothing.
