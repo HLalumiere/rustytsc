@@ -337,7 +337,7 @@ fn older_than_sources(bin: &Path, dirs: &[&str]) -> Option<String> {
 }
 
 /// `--capabilities` from the session, plus the runner's own.
-fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, String)>, String> {
+fn capabilities(monitors: usize, gateway: bool, usb: Option<&str>) -> Result<Vec<(String, bool, String)>, String> {
     let out = Command::new(binary("debug")).arg("--capabilities").stderr(Stdio::null()).output().map_err(|e| format!("rustytsc-session --capabilities: {e} (build it first)"))?;
     let mut caps: Vec<(String, bool, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -384,12 +384,12 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     // A camera (Video4Linux), and a USB device that isn't a hub (only whether: no names).
     let camera = std::fs::read_dir("/dev").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video"))).unwrap_or(false);
     caps.push(("camera".into(), camera, if camera { "a /dev/video device".into() } else { "no /dev/video device (on WSL: usbipd attach --wsl)".into() }));
-    let usb = usb_device();
     caps.push((
         "usb-device".into(),
         usb.is_some(),
         match usb {
-            Some(id) => format!("L3 shares {id}"),
+            // Not which one: this text is published.
+            Some(_) => "a USB device for L3 to share".into(),
             None => "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)".into(),
         },
     ));
@@ -1142,6 +1142,26 @@ fn run(args: &[String]) -> Result<usize, String> {
     };
     // The VNC cases' server, apart from the RDP computer. None is fine: they are skipped.
     let vnc_server = if vnc { ask_vnc_server()? } else { None };
+    // The names to keep out of the published results, with the addresses they have now: by
+    // the run's end a name may have moved, or a VPN that resolves it be down.
+    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_local();
+    let secrets = match &vnc_server {
+        Some(s) => secrets.with_vnc(&s.host, &s.user),
+        None => secrets,
+    };
+    let with_addresses = |mut secrets: sanitize::Secrets| {
+        if !host.is_empty() {
+            secrets = secrets.with_addresses(&host);
+        }
+        if let Some(s) = &vnc_server {
+            secrets = secrets.with_vnc_addresses(&s.host);
+        }
+        if let Some(g) = gateway.as_deref() {
+            secrets = secrets.with_gateway_addresses(g);
+        }
+        secrets
+    };
+    let secrets = with_addresses(secrets);
     // The test server, for the cases marked so; if it can't start, they're skipped.
     let server = if local {
         match testserver::TestServer::start(&work) {
@@ -1195,10 +1215,14 @@ fn run(args: &[String]) -> Result<usize, String> {
     let monitors: Vec<u32> = if pick.trim().is_empty() { ids.clone() } else { pick.split(',').filter_map(|s| s.trim().parse().ok()).filter(|i| ids.contains(i)).collect() };
     let chosen_lines: Vec<String> = list.iter().filter(|l| l.split(':').next().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|i| monitors.contains(&i))).cloned().collect();
 
-    let mut caps = capabilities(monitors.len(), gateway.is_some())?;
+    let usb = usb_device();
+    let mut caps = capabilities(monitors.len(), gateway.is_some(), usb.as_deref())?;
     say("\nThis machine:");
     for (n, ok, why) in &caps {
         say(&format!("  {n:<17} {} ({why})", if *ok { "yes" } else { "no " }));
+    }
+    if let Some(id) = usb.as_ref().filter(|_| picked.iter().any(|c| c.args.iter().chain(c.rdp.values()).any(|v| v.contains("{usb_device}")))) {
+        say(&format!("  (The USB device L3 shares is {id}.)"));
     }
     // What the VNC server was said to be, for the cases that are one kind's.
     if vnc {
@@ -1214,7 +1238,7 @@ fn run(args: &[String]) -> Result<usize, String> {
     }
     // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
     let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
-    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb_device(), signer, server_certificate: None };
+    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb.clone(), signer, server_certificate: None };
     let local_target = Target {
         host: testserver::TestServer::host(),
         gateway: None,
@@ -1321,19 +1345,16 @@ fn run(args: &[String]) -> Result<usize, String> {
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
     // The committed copy, without host, gateway, account or this machine's names, and
     // never with the password.
-    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_password(&password).with_local();
-    let secrets = if host.is_empty() { secrets } else { secrets.with_addresses(&host) };
+    let secrets = with_addresses(secrets).with_password(&password);
     let secrets = match &vnc_server {
-        Some(s) => secrets.with_vnc(&s.host, &s.user).with_vnc_addresses(&s.host).with_password(&s.password),
+        Some(s) => secrets.with_password(&s.password),
         None => secrets,
     };
-    let secrets = match gateway.as_deref() {
-        Some(g) => secrets.with_gateway_addresses(g),
+    let secrets = match &usb {
+        Some(id) => secrets.with_usb_device(id),
         None => secrets,
     };
-    let unpublished = |e: String| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp);
-    let json = secrets.scrub(&full).map_err(unpublished)?;
-    let md = secrets.scrub(&markdown(&run)).map_err(unpublished)?;
+    let (json, md) = published(&run, &secrets).map_err(|e| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp))?;
     std::fs::create_dir_all(PUBLISHED).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.json", run.stamp)), json).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.md", run.stamp)), md).map_err(|e| e.to_string())?;
@@ -1347,6 +1368,54 @@ fn run(args: &[String]) -> Result<usize, String> {
         run.stamp
     ));
     Ok(count("fail"))
+}
+
+/// The run as it is committed, as JSON and Markdown, without what `secrets` holds.
+fn published(run: &Run, secrets: &sanitize::Secrets) -> Result<(String, String), String> {
+    let run = scrubbed(run, secrets)?;
+    let json = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+    let md = markdown(&run);
+    secrets.refuse_password(&json)?;
+    secrets.refuse_password(&md)?;
+    Ok((json, md))
+}
+
+/// `run` with every text that can name a computer or a person scrubbed: what the session,
+/// the machine or you wrote. What the catalogue or the runner wrote (ids, titles, the
+/// verdicts) stays, or an account named "test" would take that word out of each. Every
+/// field is named here, so a new one can't be left out without a thought.
+fn scrubbed(run: &Run, secrets: &sanitize::Secrets) -> Result<Run, String> {
+    let some = |text: &Option<String>| text.as_deref().map(|t| secrets.scrub(t)).transpose();
+    let Run { stamp, utc_offset, commit, capabilities, monitors, results } = run;
+    Ok(Run {
+        stamp: stamp.clone(),
+        utc_offset: utc_offset.clone(),
+        commit: commit.clone(),
+        capabilities: capabilities.iter().map(|(name, ok, why)| Ok((name.clone(), *ok, secrets.scrub(why)?))).collect::<Result<_, String>>()?,
+        monitors: monitors.iter().map(|m| secrets.scrub(m)).collect::<Result<_, _>>()?,
+        results: results
+            .iter()
+            .map(|r| {
+                let CaseResult { id, area, title, session, test_server, status, reason, note, checks, seconds, cpu_percent } = r;
+                Ok(CaseResult {
+                    id: id.clone(),
+                    area: area.clone(),
+                    title: title.clone(),
+                    session: session.clone(),
+                    test_server: *test_server,
+                    status: status.clone(),
+                    reason: some(reason)?,
+                    note: some(note)?,
+                    checks: checks
+                        .iter()
+                        .map(|Check { name, ok, detail }| Ok(Check { name: secrets.scrub(name)?, ok: *ok, detail: secrets.scrub(detail)? }))
+                        .collect::<Result<_, String>>()?,
+                    seconds: *seconds,
+                    cpu_percent: *cpu_percent,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    })
 }
 
 /// What `case` runs after that didn't pass (in this run, or the one resumed), as a
@@ -1926,6 +1995,48 @@ mod tests {
         // The shared session's cases have their own logs, as when they run.
         assert!(work.join("logs/A.log").exists() && work.join("logs/B.log").exists());
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The published results lose the names, never their shape: an account named as a key
+    /// or a verdict takes neither away.
+    #[test]
+    fn published_results_keep_their_shape() {
+        let run = super::Run {
+            stamp: "2026-12-24_101112".into(),
+            utc_offset: "-05:00".into(),
+            commit: "abc1234".into(),
+            capabilities: vec![("gpu".into(), true, "on pass.example".into())],
+            monitors: vec!["0: 1920x1080".into()],
+            results: vec![super::CaseResult {
+                id: "A1".into(),
+                area: "sign-in".into(),
+                title: "A test".into(),
+                session: None,
+                test_server: true,
+                status: "pass".into(),
+                reason: None,
+                note: Some("TEST at 203.0.113.9".into()),
+                checks: vec![super::Check { name: "no panic".into(), ok: false, detail: "pass.example refused test".into() }],
+                seconds: 1,
+                cpu_percent: None,
+            }],
+        };
+        let secrets = super::sanitize::Secrets::new("pass.example", None, "NOTE\\test").with_password("hunter2!");
+        let (json, md) = super::published(&run, &secrets).unwrap();
+        let back: super::Run = serde_json::from_str(&json).unwrap();
+        let r = &back.results[0];
+        assert!(r.test_server && r.status == "pass" && r.title == "A test");
+        assert_eq!(r.note.as_deref(), Some("<user> at <address>"));
+        assert_eq!(r.checks[0].detail, "<host> refused <user>");
+        assert_eq!(back.capabilities[0].2, "on <host>");
+        assert!(!md.contains("pass.example") && !md.contains("203.0.113.9"), "{md}");
+        // The password, in whatever field.
+        let mut typed = run.clone();
+        typed.results[0].reason = Some("typed hunter2! here".into());
+        assert!(super::published(&typed, &secrets).unwrap_err().contains("password"));
+        let mut typed = run.clone();
+        typed.results[0].title = "hunter2!".into();
+        assert!(super::published(&typed, &secrets).unwrap_err().contains("password"));
     }
 
     /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless

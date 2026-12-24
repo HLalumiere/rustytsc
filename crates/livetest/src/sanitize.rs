@@ -1,10 +1,10 @@
-//! Results that get committed must not name the host or the account: every field is
-//! scrubbed of the host (with and without the port, its DNS name and IP addresses), the
-//! gateway (the same), the domain and the username, in plain and JSON-escaped form, and
-//! of this machine's own names (the home folder, the login name and the host name), which
-//! log lines and skip reasons carry. Anything left afterwards makes the write fail
-//! instead of committing it. The password is never replaced: results that hold it are
-//! not written at all.
+//! Results that get committed must not name the host or the account: every field that can
+//! is scrubbed of the host (with and without the port, its DNS name and IP addresses), the
+//! gateway (the same), the domain and the username, in plain and JSON-escaped form, of
+//! any other computer's IP address, and of this machine's own names (the home folder, the
+//! login name and the host name), which log lines and skip reasons carry. Anything left
+//! afterwards makes the write fail instead of committing it. The password is never
+//! replaced: results that hold it are not written at all.
 
 use std::net::IpAddr;
 
@@ -65,7 +65,10 @@ impl Secrets {
         s
     }
 
-    /// Add the IP addresses `host` resolves to (the runner does; tests don't, to stay offline).
+    /// Add the IP addresses `host` resolves to (the runner does; tests don't, to stay
+    /// offline). The runner asks at the start of a run and again at its end, and both
+    /// answers count: a name can move, or stop resolving, while the cases run. An address
+    /// neither lookup gave still goes, as any computer's does (`<address>`).
     pub fn with_addresses(mut self, host: &str) -> Self {
         self.add_ips(resolve(host), "<host>");
         self
@@ -74,6 +77,13 @@ impl Secrets {
     /// Add the IP addresses the gateway resolves to: a connect error names them.
     pub fn with_gateway_addresses(mut self, gateway: &str) -> Self {
         self.add_ips(resolve(gateway), "<gateway>");
+        self
+    }
+
+    /// The USB device shared with the remote computer, as `vid:pid`: it says what is
+    /// plugged in here.
+    pub fn with_usb_device(mut self, id: &str) -> Self {
+        self.add(id, "<usb-device>");
         self
     }
 
@@ -146,7 +156,7 @@ impl Secrets {
     /// characters would scrub parts of ordinary words, so they go only as whole words.
     fn add(&mut self, v: &str, placeholder: &'static str) {
         let v = v.trim();
-        if v.is_empty() {
+        if !names_something(v) {
             return;
         }
         if v.chars().count() < 3 {
@@ -163,7 +173,7 @@ impl Secrets {
     /// Add a secret removed only where it stands as a whole word.
     fn add_word(&mut self, v: &str, placeholder: &'static str) {
         let v = v.trim();
-        if !v.is_empty() && !self.words.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
+        if names_something(v) && !self.words.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
             self.words.push((v.to_string(), placeholder));
         }
     }
@@ -185,14 +195,21 @@ impl Secrets {
         })
     }
 
-    /// `text` with every secret replaced (case-insensitively), or an error naming what
+    /// An error if `text` holds the password: for a finished document, whose parts were
+    /// scrubbed one by one.
+    pub fn refuse_password(&self, text: &str) -> Result<(), String> {
+        if self.holds_forbidden(text) {
+            return Err("the password is in the results (in a note, or a log line); not writing them".into());
+        }
+        Ok(())
+    }
+
+    /// `text` with every secret replaced (whatever its case), or an error naming what
     /// couldn't be removed.
     pub fn scrub(&self, text: &str) -> Result<String, String> {
         // Before anything is replaced: a password holding the user name would no longer
         // be found once the name is.
-        if self.holds_forbidden(text) {
-            return Err("the password is in the results (in a note, or a log line); not writing them".into());
-        }
+        self.refuse_password(text)?;
         // Longest first, so `DOMAIN\user` goes before `user`, and the home folder before
         // the login name in it.
         let mut pairs: Vec<&(String, &str)> = self.pairs.iter().collect();
@@ -203,28 +220,18 @@ impl Secrets {
         // end: a value is never looked for inside a placeholder put in for another (a
         // user named "user" in `<local-user>`). Certificate subjects and issuers first:
         // they name the host even when it was typed as an IP.
-        let lower = text.to_ascii_lowercase();
+        let folded = Folded::new(text);
         let mut spans = cn_spans(text);
         for (secret, placeholder) in &pairs {
-            mark(&mut spans, &lower, text, secret, false, placeholder);
+            mark(&mut spans, folded.matches(secret, false), placeholder);
         }
         for (word, placeholder) in &words {
-            mark(&mut spans, &lower, text, word, true, placeholder);
+            mark(&mut spans, folded.matches(word, true), placeholder);
         }
-        // Whatever is left is looked for in the text that stays as it was.
-        let what = |placeholder: &str| if placeholder == "~" { "home folder".to_string() } else { format!("{placeholder} value") };
-        let left = |v: &str, whole: bool| matches(&lower, text, v, whole).any(|(at, end)| !overlaps(&spans, at, end));
-        for (secret, placeholder) in &pairs {
-            if left(secret, false) {
-                return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
-            }
-        }
-        for (word, placeholder) in &words {
-            if left(word, true) {
-                return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
-            }
-        }
+        // Last, so an address known for the host's keeps the host's placeholder.
+        mark(&mut spans, address_spans(text).into_iter(), "<address>");
         spans.sort_by_key(|s| s.0);
+        self.check_kept(text, &spans)?;
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
         for (at, end, with) in &spans {
@@ -235,55 +242,176 @@ impl Secrets {
         out.push_str(&text[i..]);
         Ok(out)
     }
+
+    /// Look for every secret in what `spans` (in order) leaves of `text`: an error names
+    /// the first one still there. It reads the parts that are kept, one by one, and
+    /// doesn't ask how the spans were found, so a mistake there fails the write.
+    fn check_kept(&self, text: &str, spans: &[Span]) -> Result<(), String> {
+        let mut from = 0;
+        let ends = spans.iter().map(|s| (s.0, s.1)).chain([(text.len(), text.len())]);
+        for (at, end) in ends {
+            let kept = text.get(from..at).ok_or("the results' parts to remove overlap; not writing them")?;
+            let rest = fold(kept);
+            // A word cut by a removed part isn't a word of its own: the characters that
+            // were beside this part still count.
+            let (before, after) = (text[..from].chars().next_back(), text[at..].chars().next());
+            let left = self.pairs.iter().find(|(v, _)| rest.contains(&fold(v))).or_else(|| {
+                self.words.iter().find(|(v, _)| {
+                    let v = fold(v);
+                    rest.match_indices(&v).any(|(i, _)| {
+                        let prev = rest[..i].chars().next_back().or(before);
+                        let next = rest[i + v.len()..].chars().next().or(after);
+                        !prev.is_some_and(char::is_alphanumeric) && !next.is_some_and(char::is_alphanumeric)
+                    })
+                })
+            });
+            if let Some((_, placeholder)) = left {
+                let what = if *placeholder == "~" { "home folder".to_string() } else { format!("{placeholder} value") };
+                return Err(format!("a {what} is still in the results; not writing them"));
+            }
+            from = end;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `v` can be a name: "." (the domain of an account typed as `.\user`, this
+/// computer's own) and the like would take every such mark out of the text.
+fn names_something(v: &str) -> bool {
+    v.chars().any(char::is_alphanumeric)
 }
 
 /// A part of the text to replace: start, end (bytes) and what goes in its place.
 type Span = (usize, usize, &'static str);
 
-fn overlaps(spans: &[Span], at: usize, end: usize) -> bool {
-    spans.iter().any(|&(a, e, _)| at < e && a < end)
+/// `c` with its case taken out, in any script. Upper case first: a few letters have two
+/// lower-case forms and one upper-case one (σ and ς, both Σ).
+fn fold_char(c: char) -> impl Iterator<Item = char> {
+    c.to_uppercase().flat_map(char::to_lowercase)
 }
 
-/// Every place `needle` is in `text` (case-insensitively, ASCII; `lower` is `text` in
-/// lower case), overlapping ones too; with `whole`, only where it stands alone: not next
-/// to a letter or digit on either side.
-fn matches<'a>(lower: &'a str, text: &'a str, needle: &str, whole: bool) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let needle = needle.to_ascii_lowercase();
-    let step = needle.chars().next().map_or(1, char::len_utf8);
-    let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let mut from = 0;
-    std::iter::from_fn(move || {
-        if needle.is_empty() {
-            return None;
+fn fold(text: &str) -> String {
+    text.chars().flat_map(fold_char).collect()
+}
+
+/// A text with its case taken out, and where each part of it came from: a letter's
+/// other case can be longer or shorter than it.
+struct Folded<'a> {
+    text: &'a str,
+    folded: String,
+    /// For each byte of `folded`, the character of `text` it came from (start, end).
+    from: Vec<(usize, usize)>,
+}
+
+impl<'a> Folded<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut folded = String::with_capacity(text.len());
+        let mut from = Vec::with_capacity(text.len());
+        for (at, c) in text.char_indices() {
+            folded.extend(fold_char(c));
+            from.resize(folded.len(), (at, at + c.len_utf8()));
         }
-        while let Some(pos) = lower.get(from..)?.find(&needle) {
-            let at = from + pos;
-            let end = at + needle.len();
-            from = at + step;
-            if !whole || (!alnum(text[..at].chars().next_back()) && !alnum(text[end..].chars().next())) {
-                return Some((at, end));
+        Folded { text, folded, from }
+    }
+
+    /// Every place `needle` is in the text (whatever its case), overlapping ones too;
+    /// with `whole`, only where it stands alone: not next to a letter or digit on either
+    /// side.
+    fn matches(&self, needle: &str, whole: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let needle = fold(needle);
+        let step = needle.chars().next().map_or(1, char::len_utf8);
+        let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            if needle.is_empty() {
+                return None;
             }
-        }
-        None
-    })
-}
-
-/// Mark each place `needle` is that no other mark covers yet, to be replaced by `with`.
-fn mark(spans: &mut Vec<Span>, lower: &str, text: &str, needle: &str, whole: bool, with: &'static str) {
-    for (at, end) in matches(lower, text, needle, whole) {
-        if !overlaps(spans, at, end) {
-            spans.push((at, end, with));
-        }
+            while let Some(pos) = self.folded.get(next..)?.find(&needle) {
+                let found = next + pos;
+                next = found + step;
+                let (at, end) = (self.from[found].0, self.from[found + needle.len() - 1].1);
+                if !whole || (!alnum(self.text[..at].chars().next_back()) && !alnum(self.text[end..].chars().next())) {
+                    return Some((at, end));
+                }
+            }
+            None
+        })
     }
 }
 
-/// The places `word` stands alone in `text` (case-insensitively, ASCII), none
-/// overlapping another.
+/// Mark each place in `found`, to be replaced by `with`. One inside another mark is
+/// covered already; one that reaches over the edge of others makes one mark of them all
+/// (with the first one's replacement), so no part of either value stays.
+fn mark(spans: &mut Vec<Span>, found: impl Iterator<Item = (usize, usize)>, with: &'static str) {
+    for (at, end) in found {
+        if spans.iter().any(|&(a, e, _)| a <= at && end <= e) {
+            continue;
+        }
+        let mut joined = (at, end, None);
+        spans.retain(|&(a, e, w)| {
+            let apart = e <= at || end <= a;
+            if !apart {
+                joined = (joined.0.min(a), joined.1.max(e), joined.2.or(Some(w)));
+            }
+            apart
+        });
+        spans.push((joined.0, joined.1, joined.2.unwrap_or(with)));
+    }
+}
+
+/// The places `word` stands alone in `text` (whatever its case), none overlapping another.
 fn word_matches(text: &str, word: &str) -> Vec<(usize, usize)> {
-    let lower = text.to_ascii_lowercase();
     let mut found: Vec<Span> = Vec::new();
-    mark(&mut found, &lower, text, word, true, "");
+    mark(&mut found, Folded::new(text).matches(word, true), "");
     found.into_iter().map(|(at, end, _)| (at, end)).collect()
+}
+
+/// Every IP address in `text` that names a computer: not this machine to itself
+/// (127.0.0.1, `::1`) nor "any address" (0.0.0.0, `::`). A log line has the one a session
+/// reached, which need not be one the host's name resolves to here.
+fn address_spans(text: &str) -> Vec<(usize, usize)> {
+    let names = |ip: IpAddr| !ip.to_canonical().is_loopback() && !ip.is_unspecified();
+    let mut found = Vec::new();
+    // Runs of the characters an address is written with, then the address in each: an
+    // IPv6 one, or IPv4 ones (which may have a port after them).
+    let runs = |text: &str, base: usize, of: fn(char) -> bool| -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for part in text.split(|c| !of(c)) {
+            let start = part.trim_start_matches('.');
+            let from = at + part.len() - start.len();
+            // The end of a sentence, or of a "name: " label.
+            let run = start.trim_end_matches('.');
+            if !run.is_empty() {
+                out.push((base + from, base + from + run.len()));
+            }
+            // Past the part and the character that ended it.
+            at += part.len();
+            at += text[at..].chars().next().map_or(0, char::len_utf8);
+        }
+        out
+    };
+    for (at, end) in runs(text, 0, |c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+        let run = &text[at..end];
+        let v6 = [run, run.strip_suffix(':').unwrap_or(run)].into_iter().find_map(|r| r.parse::<std::net::Ipv6Addr>().ok().map(|ip| (ip, r.len())));
+        if let Some((ip, len)) = v6 {
+            // Not a path in code, as `crate::fd`.
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let path = word(text[..at].chars().next_back()) || word(text[end..].chars().next());
+            if !path {
+                if names(IpAddr::V6(ip)) {
+                    found.push((at, at + len));
+                }
+                continue;
+            }
+        }
+        for (at, end) in runs(run, at, |c| c.is_ascii_digit() || c == '.') {
+            if text[at..end].parse::<std::net::Ipv4Addr>().is_ok_and(|ip| names(IpAddr::V4(ip))) {
+                found.push((at, end));
+            }
+        }
+    }
+    found
 }
 
 /// The first label of a dotted name (DEV-HOST of DEV-HOST.corp.example); none for an IP
@@ -511,8 +639,8 @@ mod tests {
     fn overlapping_words_with_punctuation_dont_panic() {
         let mut s = Secrets::new("192.0.2.44", None, "CORP\\alice");
         s.add_local(&[], &[Some("x-x".into())], Some("pc-pc"));
-        assert_eq!(s.scrub("pc-pc-pc and x-x-x").unwrap(), "<local-host>-pc and <local-user>-x");
-        assert_eq!(word_matches("a-a-a", "a-a"), [(0, 3)]);
+        assert_eq!(s.scrub("pc-pc-pc and x-x-x").unwrap(), "<local-host> and <local-user>");
+        assert_eq!(word_matches("a-a-a", "a-a"), [(0, 5)]);
         let s = Secrets::new("192.0.2.44", None, "CORP\\alice").with_password("!!");
         assert!(s.scrub("typed !!! there").is_err());
         assert!(s.scrub("typed !? there").is_ok());
@@ -529,5 +657,76 @@ mod tests {
         let mut s = Secrets::new("192.0.2.44", Some("rdgw.corp.example"), "CORP\\alice");
         s.add_ips(["198.51.100.7".parse().unwrap(), "2001:db8::9".parse().unwrap()], "<gateway>");
         assert_eq!(s.scrub("198.51.100.7 or 2001:db8::9").unwrap(), "<gateway> or <gateway>");
+    }
+
+    /// Two values where one's end is the other's start: nothing of either stays.
+    #[test]
+    fn overlapping_secrets_leave_no_part() {
+        let s = Secrets::new("db1.corp.example", Some("corp.example.net"), "OTHER\\alice");
+        assert_eq!(s.scrub("at db1.corp.example.net now").unwrap(), "at <host> now");
+        // Over the end of a certificate's name too.
+        let s = Secrets::new("a,b.example", None, "OTHER\\alice");
+        assert_eq!(s.scrub("CN = a,b.example\nnext").unwrap(), "CN = <name>\nnext");
+    }
+
+    /// The last check reads what is kept, so it fails when a value was missed.
+    #[test]
+    fn a_secret_left_in_the_text_is_refused() {
+        let s = Secrets::new("pc.corp.example", None, "EC\\alice");
+        let text = "alice at PC.corp.example, domain ec";
+        let (user, host, domain) = ((0, 5, "<user>"), (9, 24, "<host>"), (33, 35, "<domain>"));
+        assert_eq!(s.check_kept(text, &[user, host, domain]), Ok(()));
+        for (missed, spans) in [("<user>", [host, domain]), ("<host>", [user, domain]), ("<domain>", [user, host])] {
+            let e = s.check_kept(text, &spans).unwrap_err();
+            assert!(e.contains(missed) && !e.contains("alice") && !e.contains("corp"), "{missed}: {e}");
+        }
+        // A part of one left (the first span ends early), and spans that overlap.
+        assert!(s.check_kept(text, &[(0, 5, ""), (9, 12, ""), (33, 35, "")]).is_ok(), "pc alone is no value");
+        assert!(s.check_kept(text, &[(0, 2, ""), host, domain]).is_ok(), "nor is a part of the name");
+        assert!(s.check_kept(text, &[(0, 12, ""), host, domain]).is_err());
+        // "ec" at the edge of what is kept is no word of its own if it was in one.
+        assert!(s.check_kept("alicec", &[(0, 4, "")]).is_ok());
+    }
+
+    /// An account of this computer, typed as `.\user`: its domain is a dot, no name.
+    #[test]
+    fn a_dot_for_the_domain_takes_no_dots_away() {
+        let s = Secrets::new("192.0.2.44", None, ".\\alice");
+        assert_eq!(s.scrub("(exit 1). Next ... ./x of .\\alice, alice").unwrap(), "(exit 1). Next ... ./x of <account>, <user>");
+    }
+
+    /// Names in any script, in any case; the letters around them stay as they were.
+    #[test]
+    fn names_are_found_in_any_case() {
+        let s = Secrets::new("bücher.example", None, "CORP\\Élodie");
+        assert_eq!(s.scrub("ÉLODIE, élodie at BÜCHER.example; Été").unwrap(), "<user>, <user> at <host>; Été");
+        // A letter whose other case has another length (İ), before and in the name.
+        let s = Secrets::new("192.0.2.44", None, "CORP\\İpek");
+        assert_eq!(s.scrub("İİ İPEK ß İpek").unwrap(), "İİ <user> ß <user>");
+        let s = Secrets::new("192.0.2.44", None, "CORP\\νίκος");
+        assert_eq!(s.scrub("ΝΊΚΟΣ").unwrap(), "<user>");
+    }
+
+    /// An address no lookup gave (the name moved, or no longer resolves) goes all the same.
+    #[test]
+    fn unknown_addresses_are_removed() {
+        let s = Secrets::new("pc.corp.example", None, "CORP\\alice");
+        assert_eq!(
+            s.scrub("reached 203.0.113.9:3389, [2001:db8::7]:3389 and ::ffff:203.0.113.9: refused by 203.0.113.9.").unwrap(),
+            "reached <address>:3389, [<address>]:3389 and <address>: refused by <address>."
+        );
+        // This machine to itself, any address, and what only looks like one.
+        for kept in ["127.0.0.1:33890", "[::1]:5975", "0.0.0.0", "::", "FreeRDP 3.33.1", "at 12:30:45.678", "sha256:aa:bb:cc", "winpr::fd", "crate::dead::core", "1.2.3.4.5", "é 1. a: b."] {
+            assert_eq!(s.scrub(kept).unwrap(), kept);
+        }
+        // One known for the host's keeps its placeholder.
+        let s = s.with_addresses("203.0.113.9");
+        assert_eq!(s.scrub("203.0.113.9 and 203.0.113.10").unwrap(), "<host> and <address>");
+    }
+
+    #[test]
+    fn the_shared_usb_device_is_removed() {
+        let s = Secrets::new("", None, "").with_usb_device("1a2b:3C4d");
+        assert_eq!(s.scrub("/usb:id:1a2b:3c4d").unwrap(), "/usb:id:<usb-device>");
     }
 }
