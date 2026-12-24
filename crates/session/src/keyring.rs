@@ -129,6 +129,12 @@ pub fn lookup(target: &Target, user: Option<&str>) -> Found {
 
 /// Save `user` and `password` for `target`, replacing what was saved for it before.
 pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
+    // (The tests' stand-in takes a password where it has one.)
+    #[cfg(test)]
+    if let Some(saved) = SAVED.lock().unwrap().iter_mut().find(|(t, ..)| t == target) {
+        (saved.1, saved.2) = (user.into(), password.into());
+        return Ok(());
+    }
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
     let account = CString::new(user).map_err(|_| "the user name holds a NUL".to_string())?;
@@ -404,7 +410,9 @@ static SAVED: std::sync::Mutex<Vec<(Target, String, String)>> = std::sync::Mutex
 /// Have [`lookup`] find this, in the tests.
 #[cfg(test)]
 pub fn save_in_tests(target: &Target, user: &str, password: &str) {
-    SAVED.lock().unwrap().push((target.clone(), user.into(), password.into()));
+    let mut saved = SAVED.lock().unwrap();
+    saved.retain(|(t, ..)| t != target);
+    saved.push((target.clone(), user.into(), password.into()));
 }
 
 /// The passwords held for `host` now, in the tests' stand-in for the keyring.
@@ -713,6 +721,9 @@ mod tests {
 
     #[test]
     fn the_end_waits_for_what_is_being_saved_but_not_for_ever() {
+        // (The saves of the tests of the sign-ins, which have the launcher to themselves,
+        // are waited for there.)
+        let _g = crate::launcher::tests::alone();
         use std::time::Duration;
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let (said, saved) = std::sync::mpsc::channel();

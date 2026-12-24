@@ -318,9 +318,10 @@ struct Lead {
 ///
 /// A password nobody typed for this connection (saved, held, the first screen's) goes to
 /// a server that isn't checked, or over a connection that isn't encrypted, only where the
-/// user goes on with that for this server: they typed one there, seeing what it lacks,
-/// or said yes when asked. A server known by its certificate or key, or that this session
-/// reached with more, is asked about as soon as it shows less.
+/// user goes on with that for this server: they said yes when asked, or typed one there
+/// in this session, seeing what it lacks. (Having it remembered says nothing for the next
+/// session, which asks before it sends it.) A server known by its certificate or key, or
+/// that this session reached with more, is asked about as soon as it shows less.
 #[derive(Default)]
 struct SignIn {
     host: String,
@@ -344,8 +345,12 @@ struct SignIn {
     /// password they typed on such a connection, or a yes to the question. (Shared with
     /// the computer's further screens.)
     going_on: Arc<Mutex<Vec<(u16, Open)>>>,
-    /// This session was signed in before: the connection is a new one for it.
-    was_in: bool,
+    /// The user typed the password for the connection under way (or the runner gave it),
+    /// having been told what it lacks.
+    typed: bool,
+    /// What this session's last connection that signed in lacked; the outer `None` before
+    /// there was one.
+    was_in: Option<Option<Open>>,
     /// Why the connection was given up, where the crate has no word for it.
     why: Option<String>,
     /// How often the server turned the sign-in down.
@@ -356,9 +361,8 @@ struct SignIn {
     tried_saved: bool,
     /// The note that there is no keyring was shown.
     said_unavailable: bool,
-    /// What was typed and is to be remembered, once the server takes it, with what the
-    /// connection it was typed for lacks.
-    to_save: Option<(Target, keyring::Saved, Option<Open>)>,
+    /// What was typed and is to be remembered, once the server takes it.
+    to_save: Option<(Target, keyring::Saved)>,
     /// The certificates and keys accepted so far, by their SHA-256 in hex.
     accepted: Vec<String>,
     /// The session is being brought back: its new connection signs in as a first one.
@@ -407,12 +411,14 @@ impl SignIn {
     /// A new connection is made: nothing is known of it yet.
     fn reached(&mut self) {
         self.open = None;
+        self.typed = false;
         self.why = None;
     }
 
     /// The connection lacks `open`: whether to go on. A session one asked for isn't
     /// refused for it, unless `--cert-fingerprint` names who the server must be; the
-    /// user is asked where more was seen of this server before.
+    /// user is asked where more was seen of this server before: its certificate or key is
+    /// remembered, or this session's last connection to it lacked less.
     fn unprotected(&mut self, open: Open) -> bool {
         self.open = Some(open);
         // (A server that shows its key is judged by that, next: `judge`.)
@@ -421,7 +427,8 @@ impl SignIn {
             return self.refuse(format!("{} shows neither a certificate nor a key, and --cert-fingerprint names the one to accept", prompt::clean(&self.place(), false)));
         }
         let known = !shows && [What::Certificate, What::Key].into_iter().any(|what| self.pin(what).and_then(|p| pins::lookup(&p)).is_some());
-        if self.goes_on(open, known) || !(known || self.was_in) {
+        let had_more = self.was_in.is_some_and(|was| !was.is_some_and(|was| was.covers(open)));
+        if self.goes_on(open, known) || !(known || had_more) {
             return true;
         }
         self.ask_to_go_on(open, true, false)
@@ -439,11 +446,10 @@ impl SignIn {
     /// a further screen, what was said of the computer's first one holds too, unless
     /// only its `own` counts.
     fn goes_on(&self, open: Open, own: bool) -> bool {
-        if self.going_on.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(port, o)| o.covers(open) && (*port == self.port || !own)) {
-            return true;
-        }
         let first = self.lead.as_ref().filter(|_| !own).map(|l| l.port);
-        !self.public && std::iter::once(self.port).chain(first).any(|port| pins::accepted(Protocol::Vnc.name(), &self.host, port).is_some_and(|o| o.covers(open)))
+        let mut ports = std::iter::once(self.port).chain(first);
+        let said = self.going_on.lock().unwrap_or_else(PoisonError::into_inner);
+        ports.any(|port| said.iter().any(|(p, o)| *p == port && o.covers(open)) || (!self.public && pins::accepted(Protocol::Vnc.name(), &self.host, port).is_some_and(|o| o.covers(open))))
     }
 
     /// The user goes on without `open`, for the rest of the session.
@@ -515,6 +521,7 @@ impl SignIn {
         let hold = |c: &Credentials| c.password.as_ref().filter(|_| target.is_some()).map(|p| keyring::Saved { user: c.username.clone().unwrap_or_default(), password: p.clone() });
         if let Some(c) = prompt::from_runner() {
             self.given = true;
+            self.typed = true;
             self.to_hold = hold(&c);
             return Some(c);
         }
@@ -588,12 +595,13 @@ impl SignIn {
             self.always(open);
             self.went_on(open);
         }
+        self.typed = true;
         // A VNC server's names have no domains: what was typed goes as it was typed.
         let username = prompt::account(typed.domain.as_deref(), typed.username.as_deref()).filter(|_| name);
         let given = Credentials { username, domain: None, password: typed.password.clone() };
         self.to_hold = hold(&given);
         if let (true, Some(t), Some(password)) = (remember, target, &typed.password) {
-            self.to_save = Some((t, keyring::Saved { user: given.username.clone().unwrap_or_default(), password: password.clone() }, self.open));
+            self.to_save = Some((t, keyring::Saved { user: given.username.clone().unwrap_or_default(), password: password.clone() }));
         }
         Some(given)
     }
@@ -636,8 +644,10 @@ impl SignIn {
     /// the keyring may ask to be unlocked).
     fn signed_in(&mut self) {
         self.back = false;
-        self.was_in = true;
-        if let Some(open) = self.open {
+        self.was_in = Some(self.open);
+        // (A server that asked for nothing, or got a password nobody typed, was agreed to
+        // where it was asked about, and only there.)
+        if let (true, Some(open)) = (std::mem::take(&mut self.typed), self.open) {
             self.went_on(open);
         }
         if let Some(given) = self.to_hold.take() {
@@ -653,18 +663,9 @@ impl SignIn {
                 }
             }
         }
-        if let Some((t, s, open)) = self.to_save.take() {
-            // To be sent from now on without being typed: over connections that lack what
-            // this one does, too, as the question said.
-            let open = open.filter(|open| !pins::accepted(Protocol::Vnc.name(), &self.host, self.port).is_some_and(|o| o.covers(*open)));
-            let (host, port) = (self.host.clone(), self.port);
+        if let Some((t, s)) = self.to_save.take() {
             keyring::saving(format!("the password for {}", t.describe()), move || match keyring::save(&t, &s.user, &s.password) {
-                Ok(()) => {
-                    if let Some(Err(e)) = open.map(|open| pins::accept(Protocol::Vnc.name(), &host, port, open)) {
-                        eprintln!("vnc: what its connections lack couldn't be remembered ({}): it is asked about again", prompt::clean(&e, false));
-                    }
-                    eprintln!("keyring: saved the password for {}", t.describe());
-                }
+                Ok(()) => eprintln!("keyring: saved the password for {}", t.describe()),
                 Err(e) => eprintln!("keyring: couldn't save the password for {}: {}", t.describe(), prompt::clean(&e, false)),
             });
         }
@@ -1410,22 +1411,62 @@ mod tests {
     }
 
     #[test]
-    fn a_password_typed_and_remembered_isnt_asked_about_again() {
+    fn a_password_typed_and_remembered_accepts_nothing_for_the_next_session() {
         let _g = alone();
-        let host = "typed-a.example";
-        let launcher = asked_about_protection(CertDecision::Reject, true);
+        for known in [false, true] {
+            let host = if known { "known-a.example" } else { "typed-a.example" };
+            if known {
+                pins::save(pins::Place::new("vnc", host, 5901, What::Certificate).unwrap(), &["0a"; 32].join(":")).unwrap();
+            }
+            let before = |before: bool| format!("Plain before={before} password={} always=true", !before);
+            // (One saved before, and `/prompt`: asked for, with the offer to remember it.)
+            let target = Target::at(Kind::Vnc, host, 5901).unwrap();
+            keyring::save_in_tests(&target, "", "older");
+            let launcher = asked_about_protection(CertDecision::Once, true);
+            let mut s = SignIn { always_prompt: true, ..kept(host) };
+            assert!(s.unprotected(Open::Plain));
+            assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
+            s.signed_in();
+            // Brought back over the same kind of connection: what is held goes, unasked.
+            s.anew();
+            s.reached();
+            assert!(s.unprotected(Open::Plain));
+            assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
+            assert!(keyring::finish(std::time::Duration::from_secs(20)).is_empty());
+            let (offered, once) = ("password Plain always?".to_string(), "password Plain accepted".to_string());
+            assert_eq!(asked(launcher), if known { vec![before(true), once] } else { vec![offered] });
+            // The next session finds the password, and nothing that lets it go unasked.
+            assert!(matches!(keyring::lookup(&target, None), Found::Yes(saved) if *saved.password == *"typed"));
+            assert_eq!(pins::accepted("vnc", host, 5901), None);
+            let launcher = asked_about_protection(CertDecision::Reject, true);
+            let mut s = kept(host);
+            assert!(!s.unprotected(Open::Plain) || s.credentials(false).is_none());
+            assert_eq!(asked(launcher), [before(known)]);
+        }
+    }
+
+    #[test]
+    fn a_server_that_asked_for_nothing_wasnt_agreed_to() {
+        let _g = alone();
+        let host = "open-a.example";
+        for port in [5901, 5902] {
+            keyring::save_in_tests(&Target::at(Kind::Vnc, host, port).unwrap(), "", "saved");
+        }
+        let launcher = asked_about_protection(CertDecision::Reject, false);
         let mut s = kept(host);
+        s.reached();
         assert!(s.unprotected(Open::Plain));
-        // (What a password typed with "Remember" does once the server takes it. The tests'
-        // keyring can't be saved to, so that part is only what it is to be kept with.)
-        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
         s.signed_in();
-        // Brought back over the same kind of connection: what is held goes, unasked.
+        // Back, as weak as before: nothing to ask, until a password nobody typed is to go.
         s.anew();
         s.reached();
         assert!(s.unprotected(Open::Plain));
-        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
-        assert_eq!(asked(launcher), ["password Plain always?"]);
+        assert!(s.credentials(false).is_none());
+        // Nor is another port of the computer agreed to by what was said of this one.
+        s.went_on(Open::Plain);
+        let mut other = SignIn { port: 5902, going_on: s.going_on.clone(), ..kept(host) };
+        assert!(other.unprotected(Open::Plain) && other.credentials(false).is_none());
+        assert_eq!(asked(launcher), vec!["Plain before=false password=true always=true"; 2]);
     }
 
     #[test]

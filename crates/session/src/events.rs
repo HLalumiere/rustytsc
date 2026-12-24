@@ -131,6 +131,23 @@ pub struct DrawTimes {
 }
 
 impl Shared {
+    /// A session's shared state with nothing in it yet.
+    #[cfg(test)]
+    pub fn for_tests() -> Arc<Self> {
+        Arc::new(Shared {
+            desktop: Mutex::new(Default::default()),
+            paint_queued: AtomicBool::new(false),
+            frames: Default::default(),
+            gfx_queued: Default::default(),
+            gfx_bytes: Default::default(),
+            gfx_cover: Default::default(),
+            closing: AtomicBool::new(false),
+            audio: Default::default(),
+            times: Default::default(),
+            gpu_pipeline: AtomicBool::new(false),
+        })
+    }
+
     /// Lock the desktop. A panic while it was held (caught at the FFI boundary) leaves
     /// at worst a partly copied frame, so a poisoned lock is used anyway rather than
     /// turning that panic into a crash of the Wayland thread.

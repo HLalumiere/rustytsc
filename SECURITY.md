@@ -34,11 +34,18 @@ affects rustytsc.
 - **Saved passwords:**
   - they go in the desktop keyring;
   - a running session keeps none: the one it signed in with is held in the keyring's
-    memory until the session ends, for it to sign in again if its connection breaks;
+    memory until the session ends, for it to sign in again if its connection breaks.
+    The one exception: a password you asked to have remembered waits in the session's
+    memory until the remote computer confirms that it was right, for two minutes at most
+    once connected, and is dropped if it doesn't;
   - one goes to a VNC server over a connection that isn't encrypted, or whose server
-    doesn't show who it is, only once you have accepted that for this server;
-  - if a server redirects a session to another computer, saved ones aren't looked up for it:
-    when it needs a sign-in, you are asked, and the question names both computers;
+    doesn't show who it is, only once you have accepted that for this server. Having a
+    password remembered doesn't accept it;
+  - if a server redirects a running session to another computer, that computer gets
+    nothing unasked: saved ones aren't looked up for it, and when it needs a sign-in, you
+    are asked, and the question names both computers. A redirection while the connection
+    is still being set up is followed with what the first computer was given, without
+    asking (server farms work that way);
   - the connections directory is encrypted (AES-256-GCM);
   - one saved in the directory is used for a connection that isn't encrypted, or with a
     server that doesn't show who it is, only after you are told so and agree (once for

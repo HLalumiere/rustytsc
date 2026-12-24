@@ -68,7 +68,8 @@
 #   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);
 #     typed on a terminal (tests/smoke/pty-run.py), a wrong one is asked for again on a
 #     new connection, and the right one is remembered in the keyring where the user says
-#     so, for the next session to sign in with nobody asked;
+#     so. The next session sends it over a connection that isn't encrypted only once the
+#     user accepts that, and with "always" the ones after it sign in with nobody asked;
 #   - a certificate that doesn't verify (VeNCrypt's X509Vnc) and a key nothing vouches
 #     for (RA2): refused with nobody to ask; shown and asked about on a terminal;
 #     remembered where the user says so, and then not asked about; refused when it isn't
@@ -277,6 +278,15 @@ on_terminal() {
     LOG=$W/$name.log
     python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "$secs" "${answers[@]}" -- "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc "$@" &
     SPID=$!
+}
+# accept_unprotected NAME: a session on a terminal is asked before it sends the saved
+# password to a server that isn't encrypted, and told "always".
+accept_unprotected() {
+    on_terminal "$1" 60 --answer "Connect anyway?" "a" --
+    signed_in "$1" || return 0
+    has "tty: If you go on, your password is sent without asking for it." && pass "$1: asked before the saved password goes unencrypted" || fail "$1: the question doesn't say that the password is sent"
+    grep -qx "vnc	$PLACE	unprotected	plain" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && pass "$1: and \"always\" is kept" || fail "$1: \"always\" isn't kept"
+    end_session 0
 }
 # refused NAME WHAT ARGS...: a session with nobody to ask (no terminal) doesn't connect:
 # exit 1, and WHAT (grep -E) in its log.
@@ -497,11 +507,17 @@ if signed_in typed; then
     [ "$(grep -ac "vnc: reached" "$LOG")" = 2 ] && pass "each try was a connection of its own" || fail "$(grep -ac "vnc: reached" "$LOG") connections, not 2"
     grep -a "Username" "$LOG" | grep -q . && fail "a user name was asked for" || pass "no user name was asked for"
     smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 && pass "the password is saved for the server and its port" || { fail "the password wasn't saved"; grep -a "keyring" "$LOG"; }
-    grep -qx "vnc	$PLACE	unprotected	plain" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && pass "and with it, that the user goes on there with nothing encrypted" || fail "nothing says that the password may go unencrypted"
+    grep -q "	unprotected	" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && fail "remembering it accepted the unencrypted connection for good" || pass "and that accepts nothing for the next session"
     end_session 0
     grep -aqF -e "wrong123" -e "$PASSWORD" "$LOG" && grep -av "typed \"" "$LOG" | grep -aqF -e "wrong123" -e "$PASSWORD" && fail "a password is in the log beyond what was typed" || pass "no password in the log beyond the typing"
 fi
-# The next session: nobody to ask, and nobody asked.
+# The next session: with nobody to ask, the saved password isn't sent unencrypted. Once
+# that is accepted, nobody is asked.
+LOG=$W/saved-nobody.log
+setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc < /dev/null > "$LOG" 2>&1
+rc=$?
+[ "$rc" = 1 ] && has "Connection failed: the connection to $PLACE isn't protected, and wasn't accepted" && ! has "with the saved password" && pass "with nobody to ask, the saved password isn't sent unencrypted (exit 1)" || { fail "saved-nobody: exit $rc, or the password was sent"; tail -4 "$LOG"; }
+accept_unprotected saved-asked
 if NO_PIPE=1 start_session saved "$W/win.rustytsc"; then
     has "keyring: signing in to the VNC server $PLACE with the saved password" && pass "the next session signs in with the saved password" || fail "signed in, but not by the keyring's word"
     end_session 0
@@ -1080,6 +1096,7 @@ if signed_in kept; then
     smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 || { fail "the password wasn't saved again"; grep -a "keyring" "$LOG"; }
     end_session 0
 fi
+accept_unprotected back-asked
 if NO_PIPE=1 start_session saved-back "$W/win.rustytsc"; then
     sleep 1
     kill -STOP "$XVNC_PID"
