@@ -696,7 +696,7 @@ impl Manager {
         } else {
             let hits = s.dir.nodes().filter(|n| n.kind == Kind::Connection && matches(&s.dir, n.id, &query)).map(|n| n.id).collect::<Vec<_>>();
             let mut hits = hits;
-            hits.sort_by_key(|id| s.dir.path(*id).to_lowercase());
+            hits.sort_by_cached_key(|id| s.dir.path(*id).to_lowercase());
             gtk::TreeListModel::new(ids_store(hits), false, false, |_| None)
         };
         let empty = s.dir.children(s.dir.root).is_empty();
