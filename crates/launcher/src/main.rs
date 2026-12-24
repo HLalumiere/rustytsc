@@ -181,7 +181,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
             let abs: PathBuf = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
             if rdpfile::foreign::kind(&abs).is_some() {
                 match foreign_copy(&abs) {
-                    Ok((t, settings)) => (Launch { file: Some(t.clone()), trusted: false, switches: pass.to_vec() }, Some(settings), Some(t)),
+                    Ok((t, settings)) => (Launch { file: Some(t.path().to_path_buf()), trusted: false, switches: pass.to_vec() }, Some(settings), Some(t)),
                     Err(e) => return launcher.show_error(&format!("{} can't be used: {e}.", abs.display()), None, None),
                 }
             } else {
@@ -189,8 +189,8 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
                 // session as a private copy of them, not as a path it would read again.
                 let read = store::read_trusted(&abs, store::RDP_MAX).ok();
                 let settings = read.as_ref().and_then(|(b, _)| rdpfile::RdpFile::parse_bytes(b).ok());
-                match read.filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes)) {
-                    Some(t) => (Launch { file: Some(t.clone()), trusted: true, switches: pass.to_vec() }, settings, Some(t)),
+                match read.filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes).ok()) {
+                    Some(t) => (Launch { file: Some(t.path().to_path_buf()), trusted: true, switches: pass.to_vec() }, settings, Some(t)),
                     // Not trusted (or no copy could be written): the session reads the file
                     // and asks first.
                     None => (Launch { file: Some(abs), trusted: false, switches: pass.to_vec() }, settings, None),
@@ -198,8 +198,8 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
             }
         }
         None => {
-            let temp = store::default_rdp().and_then(|p| store::read_trusted(&p, store::RDP_MAX).ok()).filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes));
-            let launch = Launch { file: temp.clone(), trusted: temp.is_some(), switches: pass.to_vec() };
+            let temp = store::default_rdp().and_then(|p| store::read_trusted(&p, store::RDP_MAX).ok()).filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes).ok());
+            let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trusted: temp.is_some(), switches: pass.to_vec() };
             (launch, None, temp)
         }
     };
@@ -221,8 +221,9 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
 pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String]) {
     let mut settings = rdpfile::RdpFile::new();
     model::set_computer(&mut settings, link);
-    let Some(copy) = private_copy(&settings.to_bytes()) else {
-        return launcher.show_error(&format!("{link} can't be opened: there is no private folder to keep it in."), None, None);
+    let copy = match private_copy(&settings.to_bytes()) {
+        Ok(c) => c,
+        Err(e) => return launcher.show_error(&format!("{link} can't be opened: {e}."), None, None),
     };
     let (host, recent) = named(Some(settings), None);
     if let Some(recent) = recent {
@@ -231,7 +232,7 @@ pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[Str
         r.push(&recent, &user);
         let _ = r.save();
     }
-    launcher.start_opened(Launch { file: Some(copy.clone()), trusted: false, switches: pass.to_vec() }, &host, Some(copy));
+    launcher.start_opened(Launch { file: Some(copy.path().to_path_buf()), trusted: false, switches: pass.to_vec() }, &host, Some(copy));
 }
 
 /// What a connection started from the command line is called, from its file's
@@ -248,18 +249,16 @@ fn named(settings: Option<rdpfile::RdpFile>, server: Option<&str>) -> (String, O
 
 /// Another program's connection file at `path` as a private file of ours for a session
 /// (which asks before using it, as for any file rustytsc didn't save), and its settings.
-fn foreign_copy(path: &Path) -> Result<(PathBuf, rdpfile::RdpFile), String> {
+fn foreign_copy(path: &Path) -> Result<(store::SessionFile, rdpfile::RdpFile), String> {
     let bytes = store::read_capped(path, store::RDP_MAX).map_err(|e| e.to_string())?;
     let read = rdpfile::foreign::read(path, &bytes)?;
-    let copy = private_copy(&read.file.to_bytes()).ok_or("there is no private folder to keep its settings in")?;
+    let copy = private_copy(&read.file.to_bytes())?;
     Ok((copy, read.file))
 }
 
 /// A private connection file for a session holding `bytes`.
-fn private_copy(bytes: &[u8]) -> Option<PathBuf> {
-    let t = store::temp_rdp("connect")?;
-    store::write_private(&t, bytes).ok()?;
-    Some(t)
+fn private_copy(bytes: &[u8]) -> Result<store::SessionFile, String> {
+    store::SessionFile::new("connect", bytes).map_err(|e| format!("its settings couldn't be written ({e})"))
 }
 
 #[cfg(test)]

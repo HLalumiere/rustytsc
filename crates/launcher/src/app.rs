@@ -26,8 +26,8 @@ struct Running {
     /// Our end of its socket, for answers.
     writer: UnixStream,
     log: Option<PathBuf>,
-    /// A connection file written for it, removed when it ends.
-    temp: Option<PathBuf>,
+    /// A connection file written for it, removed as this goes.
+    _temp: Option<store::SessionFile>,
     /// The dialog it was started from, which shows again if it fails.
     dialog: Option<Weak<Dialog>>,
     connected: bool,
@@ -128,6 +128,7 @@ impl Launcher {
             tray: Default::default(),
             me: me.clone(),
         });
+        store::sweep_session_files();
         // The auto-lock looks every 15 s.
         let me = Rc::downgrade(&l);
         glib::timeout_add_seconds_local(15, move || match me.upgrade() {
@@ -369,10 +370,10 @@ impl Launcher {
     }
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
-    /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
+    /// is a file that goes when it ends. Errors are shown (over the dialog when it shows).
     /// It shows in a window of ours (or its own windows, for full screen, several
     /// monitors and RemoteApp).
-    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
+    pub fn start(&self, launch: Launch, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
         let size = windowed_size(&launch);
         let id = self.start_session(launch, host, temp, dialog, true)?;
         self.host_view(id, host, None, Place::Window(size));
@@ -381,7 +382,7 @@ impl Launcher {
 
     /// As [`start`](Self::start), for a connection opened from a file or `/v:`: in a
     /// window or a tab of the manager, as the preferences say.
-    pub fn start_opened(&self, mut launch: Launch, host: &str, temp: Option<PathBuf>) -> Option<u32> {
+    pub fn start_opened(&self, mut launch: Launch, host: &str, temp: Option<store::SessionFile>) -> Option<u32> {
         let size = windowed_size(&launch);
         let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch);
         if tab {
@@ -526,7 +527,7 @@ impl Launcher {
 
     /// As [`start`](Self::start); `hosted`: shown in a tab, its host socket kept for the
     /// tab to take ([`take_host`](Self::take_host)).
-    pub fn start_session(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>, hosted: bool) -> Option<u32> {
+    pub fn start_session(&self, launch: Launch, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>, hosted: bool) -> Option<u32> {
         let dialog = dialog.map(Rc::downgrade);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -539,9 +540,6 @@ impl Launcher {
         let started = match spawn::start(&self.binary, &launch, log.as_deref(), hosted) {
             Ok(s) => s,
             Err(e) => {
-                if let Some(t) = &temp {
-                    let _ = std::fs::remove_file(t);
-                }
                 self.show_error(&format!("Couldn't start {}: {e}", self.binary.display()), None, dialog.as_ref());
                 return None;
             }
@@ -550,14 +548,10 @@ impl Launcher {
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
             // The session is already running, but without its socket nothing could answer
-            // it or learn that it ended. Stop it and reap it here, and remove its settings
-            // file as the spawn error above does.
+            // it or learn that it ended. Stop it and reap it here.
             let mut child = started.child;
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(t) = &temp {
-                let _ = std::fs::remove_file(t);
-            }
             self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
             return None;
         };
@@ -567,7 +561,7 @@ impl Launcher {
                 host: host.to_string(),
                 writer: started.socket,
                 log,
-                temp,
+                _temp: temp,
                 dialog,
                 connected: false,
                 cancelled: false,
@@ -1240,15 +1234,14 @@ impl Launcher {
                 return None;
             }
         };
-        let Some(temp) = store::temp_rdp("entry") else {
-            self.show_error("There is no private folder to write the connection's settings to.", None, None);
-            return None;
+        let temp = match store::SessionFile::new("entry", &file.to_bytes()) {
+            Ok(t) => t,
+            Err(e) => {
+                self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
+                return None;
+            }
         };
-        if let Err(e) = store::write_private(&temp, &file.to_bytes()) {
-            self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
-            return None;
-        }
-        let launch = Launch { file: Some(temp.clone()), trusted: true, switches: pass.to_vec() };
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: true, switches: pass.to_vec() };
         let id = self.start_session(launch, &host, Some(temp), None, hosted)?;
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
             r.provided = provided;
@@ -1394,9 +1387,6 @@ impl Launcher {
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
             d.force_close();
-        }
-        if let Some(t) = &r.temp {
-            let _ = std::fs::remove_file(t);
         }
         let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         eprintln!("session {id}: exited ({})", code.map_or_else(|| format!("signal {}", libc::WTERMSIG(status)), |c| format!("status {c}")));

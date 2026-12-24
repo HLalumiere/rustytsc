@@ -1664,15 +1664,11 @@ Only when {}", why.join(" and "));
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
         }
-        let Some(temp) = store::temp_rdp("connect") else {
-            self.toast("No folder to write the connection file to.");
-            return;
+        let temp = match store::SessionFile::new("connect", &bytes) {
+            Ok(t) => t,
+            Err(e) => return self.toast(&format!("Couldn't write the connection file: {e}")),
         };
-        if let Err(e) = store::write_private(&temp, &bytes) {
-            self.toast(&format!("Couldn't write the connection file: {e}"));
-            return;
-        }
-        let launch = Launch { file: Some(temp.clone()), trusted: trust.trusted(), switches: self.switches.clone() };
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: trust.trusted(), switches: self.switches.clone() };
         if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
