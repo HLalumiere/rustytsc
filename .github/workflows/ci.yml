@@ -239,6 +239,21 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+  # Once a week: whether FreeRDP, which the packages bundle and which reads what a server
+  # sends, has a newer release than ours. Then this fails, and GitHub writes to the owner.
+  # The Flatpak's other libraries only give a warning.
+  newer-releases:
+    name: Newer releases of what we bundle
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with their tags
+        run: bash scripts/newer-releases.sh
+
   # Once a week: the oldest Rust that Cargo.toml says is enough (rust-version) still is.
   # What a standard library call needs is clippy's to say, at each merge.
   oldest-rust:

@@ -1,5 +1,9 @@
 # The workflows' actions are pinned to commits (.github/workflows/ci.yml): Dependabot
-# proposes the commit of each newer release, once a week.
+# proposes the commit of each newer release, once a week, and newer crates once a month,
+# all in one pull request (an advisory about one shows in CI's weekly cargo audit). No CI
+# runs for a pull request: start it on its branch by hand before merging.
+# FreeRDP and the Flatpak's libraries aren't here: Dependabot follows a submodule's branch,
+# not its releases. CI's weekly scripts/newer-releases.sh watches those.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -15,3 +19,11 @@ updates:
       # require a toolchain input the jobs don't give, so an update proposed from them
       # would break the jobs. Updated by hand.
       - dependency-name: dtolnay/rust-toolchain
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
