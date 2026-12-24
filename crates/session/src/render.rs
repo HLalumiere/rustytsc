@@ -227,6 +227,8 @@ pub struct Gpu {
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
     /// composited from GFX surfaces, not uploaded from the CPU desktop).
     compositor: Option<compositor::Compositor>,
+    /// The server drew outside that pipeline, and it was said (once).
+    classic_said: bool,
     /// Make video's halved colours full size with the brightness as a guide
     /// ([`Gpu::set_guided`]).
     guided: bool,
@@ -449,6 +451,7 @@ impl Gpu {
             max_texture,
             mips_stale: true,
             compositor: None,
+            classic_said: false,
             guided: false,
             blend,
             blend_src,
@@ -532,7 +535,12 @@ impl Gpu {
     /// Does nothing once the graphics pipeline draws the desktop.
     pub fn upload(&mut self, desk: &Desktop, damage: &[Rect]) -> Result<(), String> {
         if self.compositor.is_some() {
-            return Ok(()); // the desktop comes from the graphics pipeline
+            // The desktop comes from the graphics pipeline. A server that goes back to
+            // drawing without it isn't shown: say so, for it looks frozen.
+            if desk.has_pixels() && !damage.is_empty() && !std::mem::replace(&mut self.classic_said, true) {
+                eprintln!("the server draws outside the graphics pipeline it began; that isn't shown");
+            }
+            return Ok(());
         }
         let (w, h) = (desk.width, desk.height);
         if !desk.has_pixels() {
