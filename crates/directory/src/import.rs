@@ -78,6 +78,13 @@ fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
 /// again while decoded) on the launcher's main thread.
 pub const MAX_RDP_FILE: u64 = 1 << 20;
 
+/// The most groups a file's connection may be put in, one inside the other (as many as
+/// [`import_folder`] goes down), and the longest name, in bytes, one of them may have. A
+/// file of [`MAX_RDP_FILE`] could otherwise name half a million, each looked for in the
+/// whole directory and then kept there.
+const MAX_GROUPS: usize = 32;
+const MAX_GROUP_NAME: usize = 255;
+
 /// Import one connection file as a connection in `parent`: an `.rdp` or `.rustytsc`
 /// file, named after the file, or another program's ([`rdpfile::foreign`]: a VNC
 /// viewer's `.vnc`, a Remmina profile), named as it names itself and put in the groups
@@ -86,6 +93,9 @@ pub const MAX_RDP_FILE: u64 = 1 << 20;
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
     let bytes = crate::read_capped(path, MAX_RDP_FILE, "a connection file")?;
     let read = rdpfile::foreign::read(path, &bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    if read.groups.len() > MAX_GROUPS || read.groups.iter().any(|g| g.len() > MAX_GROUP_NAME) {
+        return Err(Error::Invalid(format!("{}: its groups are nested too deep or have too long a name", path.display())));
+    }
     let kept = filter(path, &read.file);
     let mut group = parent;
     for name in &read.groups {
@@ -158,7 +168,7 @@ fn walk(dir: &mut Directory, group: NodeId, entries: Vec<std::path::PathBuf>, fi
         // Symbolic links are skipped: they could loop or leave the folder.
         let Ok(meta) = fs::symlink_metadata(&p) else { continue };
         if meta.is_dir() {
-            let inner = if depth + 1 > 32 { Ok(None) } else { list(&p).map(Some) };
+            let inner = if depth + 1 > MAX_GROUPS { Ok(None) } else { list(&p).map(Some) };
             let inner = match inner {
                 Ok(inner) => inner,
                 Err(e) => {
@@ -1097,6 +1107,27 @@ mod tests {
         let e = import_rdp(&mut d, root, &top.join("shell.remmina"), &foreign).unwrap_err();
         assert!(matches!(e, Error::Invalid(_)));
         d.validate().unwrap();
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// A profile can't fill the directory with groups: too many, or one with too long a
+    /// name, and the file is skipped, with nothing of it added.
+    #[test]
+    fn a_file_with_too_many_groups_is_skipped() {
+        let t = temp_dir("import-groups");
+        let top = t.join("remmina");
+        fs::create_dir_all(&top).unwrap();
+        let profile = |group: &str| format!("[remmina]\nname=x\ngroup={group}\nprotocol=RDP\nserver=h\n");
+        fs::write(top.join("deep.remmina"), profile(&"a/".repeat(MAX_GROUPS + 1))).unwrap();
+        fs::write(top.join("long.remmina"), profile(&"a".repeat(MAX_GROUP_NAME + 1))).unwrap();
+        fs::write(top.join("ok.remmina"), profile(&"b/".repeat(MAX_GROUPS))).unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        let (g, count, skipped) = import_folder(&mut d, root, &top, &trusted).unwrap();
+        assert_eq!((count, skipped.len()), (1, 2), "{skipped:?}");
+        assert!(skipped.iter().all(|s| s.contains("nested too deep")), "{skipped:?}");
+        // The folder's group, those of the one that fits, and its connection.
+        assert_eq!(d.under(g).len(), 1 + MAX_GROUPS + 1);
         let _ = fs::remove_dir_all(&t);
     }
 
