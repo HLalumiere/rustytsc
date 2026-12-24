@@ -412,6 +412,13 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
+    // H.264's halved colours, made full size with the brightness as a guide: by the
+    // GPU, or by our own drawing without one.
+    let guided = applied.as_ref().and_then(|f| f.get_int(GUIDED_KEY)).is_some_and(|v| v != 0);
+    if let Some(g) = app.gpu.as_mut() {
+        g.set_guided(guided);
+    }
+    shared.desktop().guided = guided;
     // The layout fixes each monitor's size; resizing to one window would undo it.
     // A window the compositor doesn't size stays within 85% of the (primary) screen,
     // so leaving fullscreen leaves its title bar reachable.
@@ -663,6 +670,10 @@ fn unreadable_address(f: &RdpFile) -> Option<String> {
         None => address.to_string(),
     })
 }
+
+/// The connection file's switch for colours guided by the brightness
+/// ([`render::Gpu::set_guided`]).
+const GUIDED_KEY: &str = "rustytsc guided colour";
 
 /// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
 /// takes the place of both of the file's addresses.
