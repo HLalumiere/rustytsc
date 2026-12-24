@@ -17,7 +17,7 @@ rdpfile = { path = "../rdpfile" }
 promptproto = { path = "../promptproto" }
 hostproto = { path = "../hostproto" }
 # The tab viewport draws with GLES (GtkGLArea); functions come from EGL, as GTK uses it.
-glow = "0.14"
+glow = "0.18"
 khronos-egl = { version = "6", features = ["dynamic"] }
 zeroize.workspace = true
 libc = "0.2"

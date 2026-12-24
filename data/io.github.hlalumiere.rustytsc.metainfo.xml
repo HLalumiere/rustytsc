@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.5.1" date="2026-12-24" type="stable">
+      <description>
+        <p>Newer versions of the libraries for encryption, drawing and error messages. Nothing works differently. It replaces 1.5.0, released earlier the same day.</p>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-12-24" type="stable">
       <description>
         <p>The fixes of a complete review of the code: over 230 of them, in security, the clipboard, tabs, RemoteApp, VNC, sound and the connections directory.</p>

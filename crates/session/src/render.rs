@@ -570,7 +570,7 @@ impl Gpu {
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    Some(&desk.pixels),
+                    glow::PixelUnpackData::Slice(Some(&desk.pixels)),
                 );
                 // A texture the GPU couldn't make shows black: fall back (shm) instead.
                 if let Some(e) = gl_error(gl) {
@@ -593,7 +593,7 @@ impl Gpu {
                         r.height,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(&desk.pixels[at(r.x, r.y)..]),
+                        glow::PixelUnpackData::Slice(Some(&desk.pixels[at(r.x, r.y)..])),
                     );
                 }
             }
@@ -702,7 +702,7 @@ impl Gpu {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                Some(&img.pixels[..]),
+                glow::PixelUnpackData::Slice(Some(&img.pixels[..])),
             );
             self.label = Some((text.to_string(), tex, (img.width, img.height)));
         }
@@ -947,7 +947,7 @@ impl Gpu {
                 texture_fits(out.0, out.1, self.max_texture, "the tab's picture")?;
                 gl.bind_texture(glow::TEXTURE_2D, Some(h.texture));
                 clear_errors(gl);
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
                 if let Some(e) = gl_error(gl) {
                     return Err(format!("the tab's picture, {}x{}: {e}", out.0, out.1));
                 }

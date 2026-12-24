@@ -41,7 +41,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-egl = "0.32"
 khronos-egl = { version = "6", features = ["dynamic"] }
-glow = "0.14"
+glow = "0.18"
 libc = "0.2"
 libloading = "0.8"
 # Connection bar and statistics overlay drawing (same libraries GTK4 uses).

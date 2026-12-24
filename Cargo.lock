@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "audio"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "libloading",
 ]
@@ -192,7 +192,7 @@ dependencies = [
  "polling",
  "rustix 0.38.44",
  "slab",
- "thiserror",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "directory"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "argon2",
  "libc",
@@ -333,7 +333,7 @@ dependencies = [
  "rdpfile",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.24",
  "zeroize",
 ]
 
@@ -441,7 +441,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "freerdp"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "freerdp-sys",
  "layout",
@@ -449,13 +449,13 @@ dependencies = [
  "media",
  "rdpfile",
  "remote",
- "thiserror",
+ "thiserror 2.0.24",
  "zeroize",
 ]
 
 [[package]]
 name = "freerdp-sys"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "bindgen",
  "cmake",
@@ -697,9 +697,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "glow"
-version = "0.14.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d51fa363f025f5c111e03f13eda21162faeacb6911fe8caa0c0349f9cf0c4483"
+checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
 dependencies = [
  "js-sys",
  "slotmap",
@@ -844,11 +844,11 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hostproto"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "libc",
  "remote",
- "thiserror",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -890,9 +890,9 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -928,9 +928,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -956,7 +956,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "livetest"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "directory",
  "libc",
@@ -977,7 +977,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "media"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1054,9 +1054,9 @@ dependencies = [
 
 [[package]]
 name = "openssl"
-version = "0.10.82"
+version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -1068,20 +1068,20 @@ dependencies = [
 
 [[package]]
 name = "openssl-macros"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "panelproto"
-version = "1.5.0"
+version = "1.5.1"
 
 [[package]]
 name = "pango"
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "promptproto"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "zeroize",
 ]
@@ -1269,10 +1269,10 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rdpfile"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "openssl",
- "thiserror",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1306,7 +1306,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "layout",
  "zeroize",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "rfb"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "flate2",
  "layout",
@@ -1322,7 +1322,7 @@ dependencies = [
  "openssl",
  "png",
  "remote",
- "thiserror",
+ "thiserror 2.0.24",
  "zeroize",
  "zune-jpeg",
 ]
@@ -1376,7 +1376,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustytsc"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-channel",
  "directory",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "rustytsc-session"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "audio",
  "cairo-rs",
@@ -1551,7 +1551,7 @@ dependencies = [
  "memmap2 0.9.12",
  "pkg-config",
  "rustix 0.38.44",
- "thiserror",
+ "thiserror 1.0.69",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -1622,7 +1622,16 @@ version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+dependencies = [
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -1634,6 +1643,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
