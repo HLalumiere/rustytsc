@@ -746,6 +746,14 @@ impl App {
         }
     }
 
+    /// The main window's size or scale changed without a configure: its frame and geometry
+    /// follow with its next commit. (Before its first configure, that places them.)
+    fn place_configured(&mut self) {
+        if self.win.as_ref().is_some_and(|w| w.configured) {
+            self.frame_place();
+        }
+    }
+
     /// Copy what changed into a free shm buffer and commit it. Paced by frame callbacks:
     /// while one is outstanding this only records damage, and the callback draws again.
     /// If every buffer is still held by the compositor, a short timer retries.
@@ -1635,6 +1643,7 @@ impl CompositorHandler for App {
                 forget_floating_size(win);
             }
             self.apply_size();
+            self.place_configured();
             // A window the compositor sizes (maximized, full screen) keeps its logical
             // size: its device pixels change, so the desktop follows, as with a
             // fractional scale.
@@ -2142,6 +2151,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
                 forget_floating_size(win);
             }
             app.apply_size();
+            app.place_configured();
             app.follow_window_size();
             if let Some(win) = &app.win {
                 if win.configured {
