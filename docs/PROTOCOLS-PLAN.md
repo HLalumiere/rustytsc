@@ -1537,7 +1537,7 @@ what builds on what: the measured link first, the figures last):
    *Merged 2026-12-23 as 1.2.11: see Progress.*
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
-   *Built 2026-12-23 on branch v6-compare, not merged yet: see Progress.*
+   *Merged 2026-12-23 as 1.2.12: see Progress. V6 is done.*
 
 **Progress**
 - **Step 1, pacing** (2026-12-22, merged as 1.2.3; branch v6-pacing, deleted):
@@ -2053,7 +2053,7 @@ what builds on what: the measured link first, the figures last):
   - **Not checked:** a guest with a desktop. That X, a Wayland compositor or Windows
     spreads one tablet over two screens as expected, and keeps two tablets to their
     screens when told to, is for live case V32 (group `vnc-qemu-heads`), not run.
-- **Step 8, the comparison** (2026-12-23; branch v6-compare, not merged):
+- **Step 8, the comparison** (merged 2026-12-23 as 1.2.12; the branch v6-compare, deleted):
   - **`scripts/compare-vnc.sh`** runs one Xvnc desktop (1280×720, this machine)
     through rustytsc, TigerVNC's vncviewer, remote-viewer (gtk-vnc) and Remmina
     (libvncclient), each with the settings it starts with, each on a headless sway,
@@ -2124,6 +2124,9 @@ what builds on what: the measured link first, the figures last):
     the figures compare the viewers with one another on this machine and are no
     absolute numbers. `scripts/compare-vnc.sh` is not one of CI's: it takes 14
     minutes and needs the other viewers.
+  - **Checked, for the step:** the measuring against itself (the row with no viewer,
+    two full runs alike); 932 unit tests and clippy (no Rust changed); the branch's
+    CI, and CodeQL with no open alert.
 
 ### V7. Later, each on its own
 
