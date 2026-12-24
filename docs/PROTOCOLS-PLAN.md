@@ -1647,8 +1647,10 @@ what builds on what: the measured link first, the figures last):
     and the connection is given up (`Error::Silent`). Nine seconds, as RDP's TCP
     timeout. Any byte is a sign of life, so a busy link is never asked. A read or a
     write that stops in the middle of a message has the same nine seconds (the
-    socket's own timeouts, set once the session runs: a server may wait for its local
-    user during the sign-in), and so has the rest of an update from a server without
+    socket's own timeouts, set once the session runs; the handshake has longer ones,
+    `rfb::Patience`: thirty seconds for the server's first word, then three minutes for
+    each thing it says, since a server may wait for its local user during the
+    sign-in), and so has the rest of an update from a server without
     fences. Between updates such a server can only be watched by TCP's own keepalive
     (probes after three seconds of nothing, the connection dropped after nine
     without an answer), which every connection we make has.

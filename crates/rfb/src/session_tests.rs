@@ -1,7 +1,7 @@
 //! The connection's thread behind [`remote::Backend`], against the strict server: what
 //! the session is told, in order, and what the server saw of what the session asked.
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::session::{Handler, Keepalive, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
+use crate::session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
@@ -1031,6 +1031,52 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
     drop(handle);
     assert_eq!(next(), Seen::Ended(EndReason::Local));
     server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_stands_still_in_the_handshake_is_given_up() {
+    use std::io::{Read, Write};
+    let patience = Patience { greeting: Duration::from_millis(200), sign_in: Duration::from_millis(300) };
+    let ended = |says: &'static [u8], security: Vec<&'static [u8]>| {
+        let (ours, mut theirs) = Server::pair();
+        let (tx, seen) = mpsc::channel();
+        let opts = Options { patience, host: "there".into(), ..options() };
+        let handle = Session::start(ours, opts, Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
+        theirs.write_all(says).unwrap();
+        for more in security {
+            // (Our version, then our choice.)
+            theirs.read_exact(&mut [0; 12]).unwrap();
+            theirs.write_all(more).unwrap();
+        }
+        let said = seen.recv_timeout(Duration::from_secs(5)).expect("the session waits for ever");
+        Box::new(handle).join();
+        let Seen::Ended(EndReason::Error(said)) = said else { panic!("{said:?}") };
+        said
+    };
+    // Nothing at all: a port where something else waits for us to speak.
+    assert_eq!(ended(b"", vec![]), "the server took the connection and then sent nothing for 1 seconds");
+    // Its version and no more, and half a list of security types; and VeNCrypt up to
+    // the TLS handshake, which nobody answers.
+    let still = "the server stopped answering during the sign-in: nothing came from it for 1 seconds";
+    assert_eq!(ended(b"RFB 003.008\n", vec![]), still);
+    assert_eq!(ended(b"RFB 003.008\n", vec![&[3, 1]]), still);
+    let vencrypt: &[u8] = &[1, 19, 0, 2, 0, 1, 0, 0, 1, 4, 1];
+    assert_eq!(ended(b"RFB 003.008\n", vec![vencrypt]), still);
+}
+
+#[test]
+fn the_sign_ins_limit_is_not_the_sessions() {
+    // A session that looks for no dead link waits for as long as it takes, though its
+    // sign-in had a limit: here a picture that comes a piece at a time, the pauses
+    // longer than that limit.
+    let script = vec![Step::Update(vec![]), Step::Link(Some((4096, Duration::from_millis(400)))), picture(5)];
+    let opts = Options { patience: Patience { sign_in: Duration::from_millis(200), ..Patience::USUAL }, ..options() };
+    let s = start_with(Server { script, ..Server::default() }, opts, None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert_eq!(s.after(2), []);
+    s.end();
 }
 
 #[test]

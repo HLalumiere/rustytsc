@@ -39,6 +39,10 @@
 //! patience, and TCP's own keepalive watches the connections we make ourselves, for
 //! the servers without fences.
 //!
+//! **The handshake** has limits of its own ([`Patience`]): a port where something else
+//! listens and waits for us to speak, or a server that stands still in the middle of
+//! the sign-in, ends the attempt. The time the user takes to answer isn't counted.
+//!
 //! **Brought back** ([`Reconnect`]): a session whose link broke or went silent makes a
 //! new connection and signs in again, a few times over, and goes on with the server's
 //! desktop as it is then ([`Handler::reconnecting`], [`Handler::reconnected`]). Nothing
@@ -106,6 +110,30 @@ impl Keepalive {
     /// From the last byte to the connection's end.
     pub fn dead(&self) -> Duration {
         self.quiet + self.answer
+    }
+}
+
+/// How long a session waits for the server during the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patience {
+    /// For its first word (RFB's server speaks first), on the session's first
+    /// connection; one that brings it back has [`Reconnect::greeting`]. A server may
+    /// look up our name before it speaks, which takes a while where no name server
+    /// answers.
+    pub greeting: Duration,
+    /// For each thing it says after that, until the session runs. Long: some servers
+    /// ask a person there whether to let the viewer in, and say nothing meanwhile
+    /// (x11vnc gives that person two minutes).
+    pub sign_in: Duration,
+}
+
+impl Patience {
+    pub const USUAL: Self = Self { greeting: Duration::from_secs(30), sign_in: Duration::from_secs(180) };
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self::USUAL
     }
 }
 
@@ -530,11 +558,15 @@ where
     let (mut back, mut attempts) = (false, 0u32);
     let ended = loop {
         let opened = reach(&shared, &mut handler).and_then(|transport| {
-            // A server reached again says its first word in time, or isn't waited for.
-            if let Some(p) = policy.filter(|_| back) {
-                greeted(&shared, p.greeting)?;
-            }
-            Connection::open(transport, &opts, &mut handler)
+            // The server says its first word in time, or isn't waited for.
+            greeted(&shared, policy.filter(|_| back).map_or(opts.patience.greeting, |p| p.greeting))?;
+            // And the rest, a read or a write at a time. (On a stream that isn't a
+            // socket this fails, and there is no limit.)
+            let _ = crate::transport::patience(shared.socket().as_fd(), opts.patience.sign_in);
+            Connection::open(transport, &opts, &mut handler).map_err(|e| match e {
+                Error::Io(e) if e.kind() == io::ErrorKind::WouldBlock => Error::Stalled(opts.patience.sign_in),
+                e => e,
+            })
         });
         let ended = match opened {
             // RFB has no second sign-in on a connection (the server has closed it): a
@@ -962,8 +994,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         self.shared.stats.lock().unwrap().transport = transport;
         let socket = self.shared.socket();
         // No message that stops in its middle is waited for longer than a silent server.
-        if let Some(k) = self.keepalive {
-            crate::transport::patience(socket.as_fd(), k.dead()).map_err(Error::Io)?;
+        // (And for as long as it takes where nobody looks: the sign-in's limit is over.)
+        match self.keepalive {
+            Some(k) => crate::transport::patience(socket.as_fd(), k.dead()).map_err(Error::Io)?,
+            None => drop(crate::transport::patience(socket.as_fd(), Duration::ZERO)),
         }
         if back {
             self.unsettled = true;

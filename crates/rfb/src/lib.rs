@@ -65,7 +65,7 @@ pub use error::{Error, Result};
 pub use handshake::{Options, Require, Version};
 pub use security::ra2::ServerKey;
 pub use security::Ask;
-pub use session::{Handler, Keepalive, Reconnect, Session, SessionHandle};
+pub use session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle};
 pub use transport::Transport;
 pub use stream::Certificate;
 pub use pixel::PixelFormat;

@@ -82,7 +82,16 @@ fn tls<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| Error::Tls(e.to_string()))
 }
 
-/// Why a TLS handshake failed, in OpenSSL's words.
+/// Why a TLS handshake failed: a server that says nothing more is no fault of TLS (its
+/// socket ran out of patience).
+fn failed<S>(e: HandshakeError<S>) -> Error {
+    match e {
+        HandshakeError::WouldBlock(_) => Error::Io(io::ErrorKind::WouldBlock.into()),
+        e => Error::Tls(said(e)),
+    }
+}
+
+/// The same in OpenSSL's words.
 fn said<S>(e: HandshakeError<S>) -> String {
     match e {
         HandshakeError::SetupFailure(e) => e.to_string(),
@@ -164,7 +173,7 @@ impl<S: Read + Write> Stream<S> {
         // where OpenSSL alone would only end the handshake.
         builder.set_verify(SslVerifyMode::NONE);
         let config = tls(tls(builder.build().configure())?.into_ssl(host))?;
-        let stream = config.connect(plain).map_err(|e| Error::Tls(said(e)))?;
+        let stream = config.connect(plain).map_err(failed)?;
         let verified = stream.ssl().verify_result();
         let found = match stream.ssl().peer_certificate() {
             Some(_) if verified == X509VerifyResult::OK => None,
@@ -209,7 +218,7 @@ impl<S: Read + Write> Stream<S> {
         tls(builder.set_cipher_list(ANONYMOUS))?;
         builder.set_verify(SslVerifyMode::NONE);
         let ssl = tls(openssl::ssl::Ssl::new(&builder.build()))?;
-        let stream = ssl.connect(plain).map_err(|e| Error::Tls(said(e)))?;
+        let stream = ssl.connect(plain).map_err(failed)?;
         // OpenSSL's own floor for the key exchange went with its rule against these
         // suites (security level 0): ours is checked here, before anything is sent.
         if let Ok(key) = stream.ssl().peer_tmp_key() {

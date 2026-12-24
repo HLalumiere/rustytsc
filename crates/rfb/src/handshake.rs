@@ -112,6 +112,9 @@ pub struct Options {
     /// ([`crate::repair`], [`crate::repair::QUIET`]): a picture that stands still is the
     /// server's to the bit. For a session ([`crate::Session`]). `None`: what came stays.
     pub repair: Option<std::time::Duration>,
+    /// How long a session waits for a server during the handshake
+    /// ([`crate::session::Patience`]).
+    pub patience: crate::session::Patience,
     /// How a session notices a link that died without a word ([`crate::session::Keepalive`]).
     /// `None`: it doesn't look, and waits for as long as the server says nothing.
     pub keepalive: Option<crate::session::Keepalive>,
@@ -138,7 +141,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, guided: false, video: None, audio: None, compress: None, follow: None, repair: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, guided: false, video: None, audio: None, compress: None, follow: None, repair: None, patience: crate::session::Patience::USUAL, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 
