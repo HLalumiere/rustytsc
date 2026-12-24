@@ -77,7 +77,7 @@ struct AppRead {
     data: Vec<u8>,
     convert: clipformat::Convert,
     files: Option<Box<dyn remote::FileCopy>>,
-    /// Gives up after [`READ_TIMEOUT`].
+    /// Gives up after [`Clip::read_timeout`].
     timer: Option<RegistrationToken>,
 }
 
@@ -116,6 +116,9 @@ pub struct Clip {
     local: Option<(Local, Vec<(Kind, &'static str)>)>,
     /// What the app's clipboard offers, as it last said.
     app_offer: Vec<String>,
+    /// The local selection is another session's remote copy, which that session fetches
+    /// from its server when it is read ([`REMOTE_READ_TIMEOUT`]).
+    local_remote: bool,
     /// A read of the app's clipboard in flight.
     app_read: Option<AppRead>,
     /// We last offered the server something (so a cleared selection is worth reporting).
@@ -137,6 +140,11 @@ impl Clip {
     /// Empty state; `manager` is None when the compositor has no wl_data_device_manager.
     pub fn new(manager: Option<DataDeviceManagerState>) -> Self {
         Self { manager, ..Default::default() }
+    }
+
+    /// How long the local selection's owner gets to hand it over.
+    fn read_timeout(&self) -> Duration {
+        if self.local_remote { REMOTE_READ_TIMEOUT } else { READ_TIMEOUT }
     }
 
     /// A data request for `kind` went to the server.
@@ -287,6 +295,7 @@ impl App {
         let any = !kinds.is_empty();
         debug(|| format!("local selection {mimes:?}; offering {kinds:?}"));
         self.clip.local = offer.filter(|_| any).map(|o| (o, kinds));
+        self.clip.local_remote = mimes.iter().any(|m| hostproto::is_owner_mime(m));
         if !any && !self.clip.offered {
             return;
         }
@@ -594,7 +603,7 @@ impl App {
     /// The server pastes our local selection in our format `format`: read the kind it
     /// stands for on a helper thread, which converts it and posts it back as
     /// [`ClipEvent::LocalData`]. Only one read runs at a time and it gives up after
-    /// [`READ_TIMEOUT`], so a server spamming requests or a local app that never writes
+    /// [`Clip::read_timeout`], so a server spamming requests or a local app that never writes
     /// can't pile up threads. A request during a read waits for it (replies must keep the
     /// requests' order). Fails at once for formats we didn't offer.
     fn on_data_request(&mut self, format: u32) {
@@ -610,11 +619,12 @@ impl App {
             let (Local::App, kinds) = self.clip.local.as_ref()? else { return None };
             Some((kinds.iter().find(|(k, _)| *k == kind)?.1, convert))
         });
+        let limit = self.clip.read_timeout();
         if let Some((mime, convert)) = from_app {
             self.clip.reading = true;
             let timer = self
                 .loop_handle
-                .insert_source(Timer::from_duration(READ_TIMEOUT), |_, _, app: &mut App| {
+                .insert_source(Timer::from_duration(limit), |_, _, app: &mut App| {
                     if let Some(r) = app.clip.app_read.as_mut() {
                         r.timer = None;
                     }
@@ -641,7 +651,7 @@ impl App {
         self.clip.reading = true;
         let channel = self.clip.channel;
         std::thread::spawn(move || {
-            let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(convert);
+            let mut data = pipe::read_all(&mut pipe, MAX_DATA, limit).ok().and_then(convert);
             // A file list: the server's packed descriptors (FreeRDP then serves the contents).
             if let Some(f) = &files {
                 data = data.and_then(|uris| f.files_for_server(&uris));
@@ -673,6 +683,9 @@ fn for_mime<'a>(mime: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
 
 /// How long the source app gets to hand over the local selection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same where that is another session, which may have to ask its server first: as
+/// long as it gives its server.
+const REMOTE_READ_TIMEOUT: Duration = FETCH_TIMEOUT;
 /// How long pastes wait for the server to answer a data request (large images take a
 /// while); its data is still cached if it comes later.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
