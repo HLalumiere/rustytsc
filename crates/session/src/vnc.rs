@@ -6,7 +6,7 @@
 //! the user said to remember) and tells the Wayland thread what happened in the
 //! session's own terms ([`crate::events`]), as RDP's bridge does for FreeRDP.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use promptproto::AuthKind;
@@ -22,6 +22,7 @@ use crate::module::Module;
 use crate::pins::{self, What};
 use crate::prompt;
 
+mod heads;
 mod video;
 
 /// How long one of the server's addresses may take to answer.
@@ -59,7 +60,41 @@ pub fn notes(opts: &cli::Options, file: &RdpFile) -> Vec<String> {
             "Ignored: \"vnc allow none\" (a server that asks for no sign-in) is for a file of your own to say (--trust-file).".to_string()
         });
     }
+    if file.get_str("vnc heads").is_some_and(|h| !h.trim().is_empty()) {
+        let first = Protocol::Vnc.target(file).map_or(Protocol::Vnc.default_port(), |a| a.port);
+        notes.push(match further_screens(file, first) {
+            _ if opts.file.is_some() && !opts.trust_file => "Ignored: \"vnc heads\" (the computer's other screens) is for a file of your own to say (--trust-file).".to_string(),
+            Ok(ports) => {
+                let all: Vec<String> = std::iter::once(first).chain(ports).map(|p| p.to_string()).collect();
+                let pointer = if on("vnc heads tablets", false) { "through the screen it is over (a tablet for each screen)" } else { "through the first, as a place in the whole desktop (one tablet for all)" };
+                format!("Screens: {} of one computer as one desktop, left to right: ports {}. The pointer is sent {pointer}.", all.len(), all.join(", "))
+            }
+            Err(why) => format!("Error: {why}"),
+        });
+    }
     notes
+}
+
+/// `vnc heads`: the ports of the computer's other screens, in their order from the
+/// left, after the first (`first`, the address's own): numbers with commas or spaces
+/// between them. Each screen has a port of its own, and there are no more than
+/// [`heads::MOST`].
+fn further_screens(file: &RdpFile, first: u16) -> Result<Vec<u16>, String> {
+    let mut ports = Vec::new();
+    let words = file.get_str("vnc heads").unwrap_or_default();
+    for word in words.split(|c: char| matches!(c, ',' | ';') || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let Some(port) = word.parse::<u16>().ok().filter(|p| *p != 0) else {
+            return Err(format!("\"vnc heads\" names the ports of the computer's other screens, and \"{}\" is no port", prompt::clean(word, false)));
+        };
+        if port == first || ports.contains(&port) {
+            return Err(format!("\"vnc heads\" has port {port} twice with the first screen's: each screen has a port of its own"));
+        }
+        ports.push(port);
+    }
+    if ports.len() >= heads::MOST {
+        return Err(format!("\"vnc heads\" names {} screens with the first: {} is the most", ports.len() + 1, heads::MOST));
+    }
+    Ok(ports)
 }
 
 /// `vnc security`: what the sign-in must give (0 whatever the server has, 1 an
@@ -94,6 +129,11 @@ pub struct Start {
     /// The most sound held back to ride out the network's jitter, in milliseconds
     /// (`--audio-latency`), where the server's sound is wanted.
     audio_ms: u32,
+    /// The ports of the computer's other screens, each a connection of its own, shown
+    /// with the first as one desktop ([`heads`]). None: one connection, as it is.
+    screens: Vec<u16>,
+    /// The machine has a pointer device for each screen (`vnc heads tablets`: [`heads`]).
+    own_tablets: bool,
 }
 
 /// VNC's connection from `file` and the switches (`/v:` replaces the file's address).
@@ -149,7 +189,9 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         user: opts.user.clone().or_else(|| named.get_str("username").map(str::trim).filter(|u| !u.is_empty()).map(str::to_string)),
         ..SignIn::default()
     };
-    Ok(Start { address, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS) })
+    // (As for no sign-in: a file from elsewhere doesn't say where else to connect.)
+    let screens = if own { further_screens(&named, sign_in.port)? } else { Vec::new() };
+    Ok(Start { address, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), screens, own_tablets: on("vnc heads tablets", false) })
 }
 
 impl Module for Start {
@@ -205,10 +247,55 @@ impl Module for Start {
         // With a GPU, a JPEG picture comes as its planes, for the GPU to make pixels of.
         let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
         let sound = options.audio.map(|_| Sound { output: crate::sound::Output::new(self.audio_ms, shared.audio.clone()), format: None, playing: false });
-        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound };
-        let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
-        Ok(Box::new(session))
+        if self.screens.is_empty() {
+            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None };
+            let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
+            return Ok(Box::new(session));
+        }
+        // A connection for each screen, signed in one after the other, as one desktop.
+        let ports: Vec<String> = std::iter::once(address.port).chain(self.screens.iter().copied()).map(|p| p.to_string()).collect();
+        eprintln!(
+            "vnc: {} screens of one computer, each a connection of its own: ports {}; the pointer is sent {}",
+            ports.len(),
+            ports.join(", "),
+            if self.own_tablets { "through the screen it is over (a tablet for each screen)" } else { "through the first, as a place in the whole desktop (one tablet for all)" }
+        );
+        let joint = heads::Joint::new(shared.clone(), tx.clone(), ports.len(), self.own_tablets);
+        let all = heads::Heads::new(joint.clone());
+        let lead = Lead { held: self.sign_in.held.clone(), port: address.port };
+        for (i, port) in self.screens.iter().copied().enumerate() {
+            // The session's sound and clipboard are the first screen's connection's.
+            let options = rfb::Options { audio: None, clipboard: false, ..options.clone() };
+            let first = &self.sign_in;
+            let sign_in = SignIn {
+                host: first.host.clone(),
+                port,
+                public: first.public,
+                always_prompt: first.always_prompt,
+                pinned: first.pinned,
+                only: first.only.clone(),
+                user: first.user.clone(),
+                lead: Some(lead.clone()),
+                ..SignIn::default()
+            };
+            let glue = Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i + 1)) };
+            let host = address.host.clone();
+            joint.then(Box::new(move || rfb::Session::connect(&host, port, CONNECT_TIMEOUT, options, glue)));
+        }
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: Some(joint.head(0)) };
+        joint.first(Box::new(move || rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue))).map_err(|e| format!("session: {e}"))?;
+        Ok(Box::new(all))
     }
+}
+
+/// The first screen's sign-in, for a further screen of the same computer
+/// ([`heads`]): what signed the first in is tried before anyone is asked again.
+#[derive(Clone)]
+struct Lead {
+    /// What the keyring holds for the first screen's connection.
+    held: Arc<Mutex<Option<keyring::Held>>>,
+    /// The first screen's port, which a saved password is under.
+    port: u16,
 }
 
 /// The sign-in's questions, answered: by the runner's pipe, the keyring, the servers
@@ -256,7 +343,12 @@ struct SignIn {
     /// be held in the keyring once the server takes it.
     to_hold: Option<keyring::Saved>,
     /// The password that signed the session in, held in the keyring until it ends.
-    held: Option<keyring::Held>,
+    /// (Shared with the computer's further screens, which read it from there: [`Lead`].)
+    held: Arc<Mutex<Option<keyring::Held>>>,
+    /// This is a further screen of a computer: its first screen's sign-in.
+    lead: Option<Lead>,
+    /// The first screen's password was offered once.
+    tried_lead: bool,
 }
 
 impl SignIn {
@@ -301,7 +393,7 @@ impl SignIn {
         if self.public && !std::mem::replace(&mut self.said_unavailable, true) {
             eprintln!("keyring: not used (/public)");
         }
-        if let (true, 0, Some(t), Some(saved)) = (self.back, self.refused, &target, self.held.as_ref().and_then(keyring::Held::read)) {
+        if let (true, 0, Some(t), Some(saved)) = (self.back, self.refused, &target, self.held().as_ref().and_then(keyring::Held::read)) {
             eprintln!("keyring: signing in again to {} with the password held for this session", t.describe());
             let username = Some(saved.user.clone()).filter(|u| name && !u.is_empty());
             return Some(Credentials { username, domain: None, password: Some(saved.password.clone()) });
@@ -327,6 +419,23 @@ impl SignIn {
                 Found::Unavailable(_) => {}
             }
         }
+        // A further screen of the same computer: what signed its first screen in is
+        // tried once before anyone is asked (what the keyring holds for it, else what
+        // is saved for it), and held for this connection if the server takes it.
+        if let (Some(lead), Some(t), false, 0) = (self.lead.clone(), &target, self.tried_lead, self.refused) {
+            self.tried_lead = true;
+            let held = lead.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(keyring::Held::read);
+            let saved = || match Target::at(Kind::Vnc, &self.host, lead.port).map(|first| keyring::lookup(&first, user.as_deref())) {
+                Some(Found::Yes(saved)) if !self.always_prompt => Some(saved),
+                _ => None,
+            };
+            if let Some(found) = held.or_else(saved) {
+                eprintln!("keyring: signing in to {} with the password of the computer's first screen", t.describe());
+                let given = Credentials { username: Some(found.user.clone()).filter(|u| name && !u.is_empty()), domain: None, password: Some(found.password.clone()) };
+                self.to_hold = hold(&given);
+                return Some(given);
+            }
+        }
         if self.back && self.refused == 0 {
             eprintln!("vnc: asking for the password, to sign in again: the session keeps none, and none is held for it in the keyring");
         }
@@ -349,14 +458,20 @@ impl SignIn {
     fn anew(&mut self) {
         self.back = true;
         self.tried_saved = false;
+        self.tried_lead = false;
         self.refused = 0;
         self.to_save = None;
+    }
+
+    /// What the keyring holds for this session, if anything.
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<keyring::Held>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The session has ended: what the keyring held for it is removed.
     fn ended(&mut self) {
         self.to_hold = None;
-        if self.held.take().is_some() {
+        if self.held().take().is_some() {
             trace!("the password held in the keyring for this session is removed");
         }
     }
@@ -366,7 +481,8 @@ impl SignIn {
         self.refused += 1;
         self.to_save = None;
         // (What was held is no longer the server's password either.)
-        (self.to_hold, self.held) = (None, None);
+        self.to_hold = None;
+        *self.held() = None;
         !self.given && self.refused < Self::MAX_TRIES
     }
 
@@ -380,10 +496,10 @@ impl SignIn {
             match held {
                 Ok(held) => {
                     trace!("the password is held in the keyring until the session ends");
-                    self.held = Some(held);
+                    *self.held() = Some(held);
                 }
                 Err(why) => {
-                    self.held = None;
+                    *self.held() = None;
                     eprintln!("keyring: the password can't be held for this session ({}): it is asked for again if the connection breaks", prompt::clean(&why, false));
                 }
             }
@@ -477,6 +593,16 @@ struct Glue {
     sign_in: SignIn,
     /// Where the server's sound goes, if it is wanted.
     sound: Option<Sound>,
+    /// This connection is one screen of a computer that has several: the picture and
+    /// what happens to the connection go to the desktop they are joined in ([`heads`]).
+    head: Option<heads::Head>,
+}
+
+impl Glue {
+    /// Which of the computer's screens a line is about, where it has several.
+    fn screen(&self) -> String {
+        self.head.as_ref().map_or(String::new(), |h| format!("screen {}: ", h.number()))
+    }
 }
 
 /// The server's sound (QEMU's audio), played as RDP's is: through the jitter buffer,
@@ -535,7 +661,8 @@ impl Sound {
 
 impl rfb::Ask for Glue {
     fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
-        trace!("the server asks for {} (security type {security})", if name { "a name and a password" } else { "a password" });
+        trace!("{}the server asks for {} (security type {security})", self.screen(), if name { "a name and a password" } else { "a password" });
+        let _one = self.head.as_ref().map(heads::Head::asking);
         let given = self.sign_in.credentials(name);
         if given.is_none() {
             trace!("no password was given");
@@ -546,11 +673,13 @@ impl rfb::Ask for Glue {
     fn certificate(&mut self, certificate: &rfb::Certificate) -> bool {
         let clean = |s: &str| prompt::clean(s, false);
         trace!("the server's certificate doesn't verify ({}): sha256 {}", clean(&certificate.problem), clean(&certificate.fingerprint));
+        let _one = self.head.as_ref().map(heads::Head::asking);
         self.sign_in.certificate(certificate)
     }
 
     fn server_key(&mut self, key: &rfb::ServerKey) -> bool {
         trace!("the server shows an RSA key of {} bits: sha256 {}", key.bits, prompt::clean(&key.sha256, false));
+        let _one = self.head.as_ref().map(heads::Head::asking);
         self.sign_in.server_key(key)
     }
 
@@ -577,7 +706,7 @@ impl rfb::Ask for Glue {
 
     fn again(&mut self, why: &str) -> bool {
         let again = self.sign_in.again();
-        eprintln!("vnc: the server didn't accept the sign-in ({}){}", prompt::clean(why, false), if again { "; asking again" } else { "" });
+        eprintln!("vnc: {}the server didn't accept the sign-in ({}){}", self.screen(), prompt::clean(why, false), if again { "; asking again" } else { "" });
         again
     }
 }
@@ -589,28 +718,41 @@ impl rfb::Handler for Glue {
 
     /// Tell the Wayland thread to create the window.
     fn connected(&mut self, width: u32, height: u32, name: &str) {
-        trace!("signed in: a desktop of {width}x{height}, named \"{}\"", prompt::clean(name, false));
+        trace!("{}signed in: a desktop of {width}x{height}, named \"{}\"", self.screen(), prompt::clean(name, false));
         self.sign_in.signed_in();
+        if let Some(head) = &self.head {
+            return head.connected(width, height);
+        }
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
 
     fn capabilities(&mut self, caps: Capabilities) {
-        trace!("the connection can: {}", can(caps));
-        let _ = self.tx.send(Event::Capabilities(caps));
+        trace!("{}the connection can: {}", self.screen(), can(caps));
+        match &self.head {
+            Some(head) => head.capabilities(caps),
+            None => drop(self.tx.send(Event::Capabilities(caps))),
+        }
     }
 
     fn frame(&mut self, frame: GfxFrame) {
-        self.shared.queue_frame(&self.tx, frame);
+        match &self.head {
+            Some(head) => head.frame(frame),
+            None => self.shared.queue_frame(&self.tx, frame),
+        }
     }
 
     fn desktop_resized(&mut self, width: u32, height: u32) {
         // The frame that follows carries the new size to the Wayland thread.
-        trace!("the desktop is now {width}x{height}");
+        trace!("{}the desktop is now {width}x{height}", self.screen());
     }
 
     fn screens(&mut self, layout: &rfb::Layout) {
-        trace!("{}", screens_in_words(layout));
+        trace!("{}{}", self.screen(), screens_in_words(layout));
+        // One screen of several: the desktop's screens are those, not this one's own.
+        if self.head.is_some() {
+            return;
+        }
         let answer = match (layout.cause, layout.outcome) {
             (rfb::Cause::Us, rfb::Outcome::Done) => Some(true),
             // Passed on: the layout that follows, if one does, is the answer.
@@ -630,7 +772,10 @@ impl rfb::Handler for Glue {
 
     fn pointer(&mut self, update: PointerUpdate<'_>) {
         if let Some(shape) = self.shapes.update(update) {
-            let _ = self.tx.send(Event::Cursor(shape));
+            match &self.head {
+                Some(head) => head.cursor(shape),
+                None => drop(self.tx.send(Event::Cursor(shape))),
+            }
         }
     }
 
@@ -675,15 +820,22 @@ impl rfb::Handler for Glue {
             sound.end();
         }
         // One write for both lines: nothing comes between them.
-        eprint!("vnc: {}\nreconnecting: attempt {attempt} of {most}\n", prompt::clean(why, false));
+        eprint!("vnc: {}{}\nreconnecting: attempt {attempt} of {most}\n", self.screen(), prompt::clean(why, false));
+        if let Some(head) = &self.head {
+            return head.reconnecting(attempt, most);
+        }
         crate::launcher::status(promptproto::Status::Reconnecting { attempt, max: most });
         let _ = self.tx.send(Event::Reconnecting(attempt, most));
     }
 
     /// The frame that follows makes the desktop's surface anew, at the size it has now.
     fn reconnected(&mut self, width: u32, height: u32, name: &str) {
-        trace!("signed in again: a desktop of {width}x{height}, named \"{}\"", prompt::clean(name, false));
+        trace!("{}signed in again: a desktop of {width}x{height}, named \"{}\"", self.screen(), prompt::clean(name, false));
         self.sign_in.signed_in();
+        // (With several screens, the session is back once every one of them is.)
+        if let Some(head) = &self.head {
+            return head.reconnected();
+        }
         eprintln!("reconnected");
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Reconnected);
@@ -698,13 +850,17 @@ impl rfb::Handler for Glue {
     }
 
     fn disconnected(&mut self, reason: EndReason) {
-        trace!("ended: {}", prompt::clean(&format!("{reason:?}"), false));
+        trace!("{}ended: {}", self.screen(), prompt::clean(&format!("{reason:?}"), false));
         if let Some(sound) = &mut self.sound {
             sound.end();
         }
         // Before the window hears of it: the process may end on that word.
         self.sign_in.ended();
-        let _ = self.tx.send(Event::Ended(reason));
+        match &self.head {
+            // (And every other screen's connection with this one.)
+            Some(head) => head.ended(reason),
+            None => drop(self.tx.send(Event::Ended(reason))),
+        }
     }
 }
 
@@ -961,6 +1117,87 @@ mod tests {
     }
 
     #[test]
+    fn a_further_screen_signs_in_with_what_signed_the_first_one_in() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, retry, .. } => {
+                let password = Secret::new(if *retry { "second".into() } else { "first".into() });
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false }) })
+            }
+            _ => None,
+        });
+        let held = |port: u16| keyring::held_for(&format!("heads-a.example:{port}"));
+        let mut first = kept("heads-a.example");
+        assert_eq!(first.credentials(false).unwrap().password.as_deref(), Some("first"));
+        first.signed_in();
+        assert_eq!(held(5901), 1);
+        let lead = Lead { held: first.held.clone(), port: 5901 };
+        let further = |port| SignIn { port, lead: Some(lead.clone()), ..kept("heads-a.example") };
+        // The second screen: nobody is asked. What the server took is held for this
+        // connection too, so that it comes back by itself.
+        let mut second = further(5902);
+        assert_eq!(second.credentials(false).unwrap().password.as_deref(), Some("first"));
+        assert_eq!(held(5902), 0);
+        second.signed_in();
+        assert_eq!((held(5901), held(5902)), (1, 1));
+        second.anew();
+        assert_eq!(second.credentials(false).unwrap().password.as_deref(), Some("first"));
+        second.signed_in();
+        // A screen with a password of its own: the first's is tried once, then the
+        // user is asked, and the first screen's stays held.
+        let mut third = further(5903);
+        assert_eq!(third.credentials(false).unwrap().password.as_deref(), Some("first"));
+        assert!(third.again());
+        assert_eq!(third.credentials(false).unwrap().password.as_deref(), Some("second"));
+        third.signed_in();
+        assert_eq!((held(5901), held(5902), held(5903)), (1, 1, 1));
+        // Each connection's end takes its own away.
+        first.ended();
+        assert_eq!((held(5901), held(5902), held(5903)), (0, 1, 1));
+        // With nothing held for the first screen any more, a further one asks.
+        let mut fourth = further(5904);
+        assert_eq!(fourth.credentials(false).unwrap().password.as_deref(), Some("first"));
+        drop((second, third, fourth));
+        assert_eq!((held(5902), held(5903), held(5904)), (0, 0, 0));
+        detach();
+        let asked = launcher.join().unwrap();
+        let hosts: Vec<(String, bool)> = asked.iter().filter_map(|m| if let ToLauncher::Credentials { host, retry, .. } = m { Some((host.clone(), *retry)) } else { None }).collect();
+        assert_eq!(hosts, [("heads-a.example:5901".to_string(), false), ("heads-a.example:5903".to_string(), true), ("heads-a.example:5904".to_string(), false)]);
+    }
+
+    #[test]
+    fn the_file_names_the_computers_other_screens() {
+        let own = |text: &str| {
+            let o = cli::parse(["f.rdp", "--trust-file"].iter().map(|a| a.to_string())).unwrap();
+            prepare(&o, Some(&RdpFile::parse_str(&format!("full address:s:vnc://h:5970\n{text}")))).map(|s| (s.screens, s.own_tablets))
+        };
+        // One connection, unless the file names more ports.
+        assert_eq!(own(""), Ok((vec![], false)));
+        assert_eq!(own("vnc heads:s:\n"), Ok((vec![], false)));
+        assert_eq!(own("vnc heads:s:5971\n"), Ok((vec![5971], false)));
+        assert_eq!(own("vnc heads:s: 5971, 5972;5973  5974\nvnc heads tablets:i:1\n"), Ok((vec![5971, 5972, 5973, 5974], true)));
+        // What isn't a list of ports, each screen's own, is said and not guessed at.
+        for bad in ["h2:5971", "0", "70000", "-1", "5970", "5971,5971", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"] {
+            assert!(own(&format!("vnc heads:s:{bad}\n")).is_err_and(|e| e.contains("\"vnc heads\"")), "{bad}");
+        }
+        assert_eq!(own("vnc heads:s:1 2 3 4 5 6 7 8 9 10 11 12 13 14 15\n").map(|s| s.0.len()), Ok(15));
+        // A file from elsewhere doesn't say where else to connect.
+        let theirs = made(&["f.rdp"], "full address:s:vnc://h:5970\nvnc heads:s:5971\n");
+        assert!(theirs.screens.is_empty());
+        // --check says what the session would do.
+        let said = |args: &[&str], text: &str| {
+            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            notes(&o, &RdpFile::parse_str(&format!("full address:s:vnc://h:5970\n{text}")))
+        };
+        let trusted = ["f.rdp", "--trust-file"];
+        assert_eq!(said(&trusted, ""), Vec::<String>::new());
+        assert_eq!(said(&trusted, "vnc heads:s:5971\n"), ["Screens: 2 of one computer as one desktop, left to right: ports 5970, 5971. The pointer is sent through the first, as a place in the whole desktop (one tablet for all)."]);
+        assert_eq!(said(&trusted, "vnc heads:s:5971 5972\nvnc heads tablets:i:1\n"), ["Screens: 3 of one computer as one desktop, left to right: ports 5970, 5971, 5972. The pointer is sent through the screen it is over (a tablet for each screen)."]);
+        assert_eq!(said(&trusted, "vnc heads:s:x\n"), ["Error: \"vnc heads\" names the ports of the computer's other screens, and \"x\" is no port"]);
+        assert_eq!(said(&["f.rdp"], "vnc heads:s:5971\n"), ["Ignored: \"vnc heads\" (the computer's other screens) is for a file of your own to say (--trust-file)."]);
+    }
+
+    #[test]
     fn with_nothing_kept_on_this_machine_a_session_brought_back_asks_again() {
         let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let launcher = fake_launcher(|m| match m {
@@ -975,7 +1212,7 @@ mod tests {
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
         assert!(s.to_hold.is_none());
         s.signed_in();
-        assert!(s.held.is_none());
+        assert!(s.held().is_none());
         // The connection broke: the new one's sign-in is a first one, asked of the
         // user as that was (not as a try after a refusal), and turned down as often.
         s.anew();
@@ -988,7 +1225,7 @@ mod tests {
         s.anew();
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
         s.signed_in();
-        assert!(!s.back && s.to_save.is_none() && s.held.is_none());
+        assert!(!s.back && s.to_save.is_none() && s.held().is_none());
         detach();
         let asked = launcher.join().unwrap();
         let retries: Vec<bool> = asked.iter().map(|m| matches!(m, ToLauncher::Credentials { retry: true, .. })).collect();
