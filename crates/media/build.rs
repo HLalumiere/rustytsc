@@ -19,7 +19,11 @@ fn main() {
         .allowlist_function("av_(packet_alloc|packet_free|frame_alloc|frame_free|frame_unref|strerror|buffer_ref|buffer_unref|hwdevice_ctx_create|hwframe_transfer_data|log_set_level)")
         .allowlist_type("AVFrame|AVPacket|AVCodecContext|AVCodec|AVBufferRef|AVHWDeviceType")
         .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG2_FAST|AV_LOG_FATAL")
-        .rustified_enum("AVCodecID|AVPixelFormat|AVHWDeviceType")
+        // Not Rust enums: a newer library of the same soname may hand over a value these
+        // headers don't have.
+        .newtype_enum("AVCodecID|AVPixelFormat|AVHWDeviceType")
+        // The bindings are made again when the libraries' headers change.
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .layout_tests(false)
         .generate()
         .expect("bindgen failed on libavcodec headers");

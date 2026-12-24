@@ -97,6 +97,8 @@ pub struct Shared {
     pub gfx_queued: std::sync::atomic::AtomicUsize,
     /// Pixel bytes in those frames.
     pub gfx_bytes: std::sync::atomic::AtomicUsize,
+    /// Pixels those frames draw, and the one being run.
+    pub gfx_cover: AtomicU64,
     /// The Wayland thread no longer runs frames (it is shutting down): queuing one must
     /// not wait for room, or the channel thread (and so the session's teardown) would
     /// wait forever.
@@ -141,7 +143,9 @@ impl Shared {
     /// Frames are acknowledged once shown, which paces a well-behaved server; one that
     /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
     /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the module's
-    /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
+    /// thread waits. So it does while frames that draw a great deal wait or run
+    /// ([`remote::MAX_BATCH_COVER`]), and the window's own events get their turn between
+    /// them. Once the Wayland thread is closing, frames are dropped instead.
     pub fn queue_frame(&self, tx: &Sender<Event>, frame: remote::GfxFrame) {
         use std::sync::atomic::Ordering;
         let s = self;
@@ -150,20 +154,28 @@ impl Shared {
             if s.closing.load(Ordering::Acquire) {
                 return;
             }
-            let queued = s.gfx_queued.load(Ordering::Acquire);
-            if queued < MAX_QUEUED_FRAMES && (queued == 0 || s.gfx_bytes.load(Ordering::Acquire) < MAX_QUEUED_BYTES) {
+            if room(s.gfx_queued.load(Ordering::Acquire), s.gfx_bytes.load(Ordering::Acquire), s.gfx_cover.load(Ordering::Acquire)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let bytes = frame.bytes();
+        let (bytes, cover) = (frame.bytes(), frame.cover());
         s.gfx_queued.fetch_add(1, Ordering::AcqRel);
         s.gfx_bytes.fetch_add(bytes, Ordering::AcqRel);
+        s.gfx_cover.fetch_add(cover, Ordering::AcqRel);
         if tx.send(Event::Gfx(frame)).is_err() {
             s.gfx_queued.fetch_sub(1, Ordering::AcqRel);
             s.gfx_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            s.gfx_cover.fetch_sub(cover, Ordering::AcqRel);
         }
     }
+}
+
+/// Whether another frame may be queued beside `queued` ones, which hold `bytes` and, with
+/// the one being run, draw `cover` pixels. One always may once nothing waits or runs,
+/// however much it holds or draws.
+fn room(queued: usize, bytes: usize, cover: u64) -> bool {
+    queued < MAX_QUEUED_FRAMES && (queued == 0 || bytes < MAX_QUEUED_BYTES) && cover < remote::MAX_BATCH_COVER
 }
 
 /// Graphics frames that may wait for the Wayland thread before the channel thread waits
@@ -173,3 +185,16 @@ pub const MAX_QUEUED_FRAMES: usize = 32;
 /// Pixel bytes that may wait in queued frames before the channel thread waits too (a
 /// frame may be big: see [`remote::MAX_BATCH_BYTES`]).
 pub const MAX_QUEUED_BYTES: usize = 256 << 20;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_waits_for_room_but_never_for_ever() {
+        assert!(room(0, 0, 0) && room(MAX_QUEUED_FRAMES - 1, MAX_QUEUED_BYTES - 1, remote::MAX_BATCH_COVER - 1));
+        assert!(!room(MAX_QUEUED_FRAMES, 0, 0) && !room(1, MAX_QUEUED_BYTES, 0));
+        // Frames of a few bytes that draw a great deal: also while the last one runs.
+        assert!(!room(1, 100, remote::MAX_BATCH_COVER) && !room(0, 0, remote::MAX_BATCH_COVER));
+    }
+}

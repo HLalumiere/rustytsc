@@ -93,7 +93,8 @@ const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't 
 
 /// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `privacy`:
 /// the session won't be encrypted, or will be with a server nobody checked, which is
-/// said above the fields.
+/// said above the fields. `redirected`: they are for a computer a server redirected to,
+/// which is said too.
 #[allow(clippy::too_many_arguments)]
 pub fn credentials(
     id: u32,
@@ -103,9 +104,11 @@ pub fn credentials(
     retry: bool,
     remember: bool,
     privacy: promptproto::Privacy,
+    redirected: Option<&promptproto::Redirected>,
     reply: impl Fn(ToSession) + 'static,
 ) -> adw::AlertDialog {
     let (title, body) = credentials_text(kind, host, retry);
+    let body = redirected.map_or_else(|| body.clone(), |r| format!("{body}\n\n{}", r.text()));
     let d = adw::AlertDialog::new(Some(title), Some(&body));
     d.set_body_use_markup(false);
     d.add_responses(&[("cancel", "_Cancel"), ("ok", "_OK")]);

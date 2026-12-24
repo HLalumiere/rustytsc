@@ -446,7 +446,7 @@ impl SignIn {
             eprintln!("vnc: asking for the password, to sign in again: the session keeps none, and none is held for it in the keyring");
         }
         let kind = if name { AuthKind::Server } else { AuthKind::Password };
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy, redirected: None };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
         // A VNC server's names have no domains: what was typed goes as it was typed.
@@ -1050,7 +1050,7 @@ mod tests {
         assert!(s.to_save.is_none() && named.to_save.is_none());
         detach();
         let asked: Vec<_> = launcher.join().unwrap();
-        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain };
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None };
         let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
             (ToLauncher::Credentials { kind, host, user, retry, remember, privacy, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, privacy: p, .. }) => {
                 assert_eq!((*kind, host, user, *retry, *remember, *privacy), (k, &h, &u, r, m, p))

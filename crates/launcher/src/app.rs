@@ -1361,10 +1361,11 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected } => {
                 // The directory's account, the first time each is asked for; asked again
-                // (refused), the dialog shows.
-                let given = self.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy));
+                // (refused), the dialog shows. It is for the computer the user chose, not
+                // for one a server redirected to.
+                let given = self.sessions.borrow_mut().get_mut(&id).filter(|_| redirected.is_none()).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy));
                 match given {
                     Given::Now(user, password) => return self.give_account(id, q, user, password),
                     Given::Asked => {
@@ -1380,13 +1381,13 @@ impl Launcher {
                             let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, Privacy::Private));
                             match taken {
                                 Given::Now(user, password) => l.give_account(id, q, user, password),
-                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy }),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None }),
                             }
                         })
                     }
                     Given::None => {
                         eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, reply)
+                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, redirected.as_ref(), reply)
                     }
                 }
             }

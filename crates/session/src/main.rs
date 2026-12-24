@@ -269,7 +269,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         Err(e) => eprintln!("warning: signals end the session at once: {e}"),
     }
-    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default(), gpu_pipeline: AtomicBool::new(false) });
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), gfx_cover: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default(), gpu_pipeline: AtomicBool::new(false) });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {

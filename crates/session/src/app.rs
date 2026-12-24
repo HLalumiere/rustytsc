@@ -646,7 +646,12 @@ impl App {
                     self.host_send_marks();
                 }
             }
-            Event::Gfx(frame) => self.gfx_frame(&frame, qh),
+            Event::Gfx(frame) => {
+                self.gfx_frame(&frame, qh);
+                // Only now: while a frame that draws a great deal runs, no other is
+                // queued behind it, so this returns to the window's own events after it.
+                self.shared.gfx_cover.fetch_sub(frame.cover(), Ordering::AcqRel);
+            }
             Event::Paint => self.present(qh),
             Event::Clip(c) => self.clip_event(c),
             Event::Cursor(shape) => {

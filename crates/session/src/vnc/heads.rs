@@ -838,6 +838,7 @@ mod tests {
             frames: Default::default(),
             gfx_queued: Default::default(),
             gfx_bytes: Default::default(),
+            gfx_cover: Default::default(),
             closing: AtomicBool::new(false),
             audio: Default::default(),
             times: Default::default(),
@@ -856,6 +857,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
+        // (A session tells the launcher how it goes: not another test's.)
+        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
             let copy = |x, y| Step::Update(vec![Draw::Copy { x, y, width: 20, height: 10, from: (3, 2) }]);
@@ -891,6 +894,7 @@ mod tests {
                         assert!(connected.is_some(), "a frame before the session was connected");
                         shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
                         shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
+                        shared.gfx_cover.fetch_sub(frame.cover(), Ordering::AcqRel);
                         canvas.apply(&frame).unwrap();
                         frames += 1;
                         if let Some(id) = frame.frame_id {

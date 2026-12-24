@@ -74,6 +74,18 @@ pub struct AuthRequest {
     /// The server rejected the previous sign-in and the connection is being tried again
     /// (the password was cleared for it), as mstsc does after a wrong password.
     pub retry: bool,
+    /// The credentials sign in to a host the user didn't choose: a server redirected the
+    /// connection there. No saved ones may be given without asking.
+    pub redirected: Option<Redirection>,
+}
+
+/// A server redirection to another host (as a farm's broker does).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirection {
+    /// The remote computer the user chose.
+    pub from: String,
+    /// The one the server named instead: untrusted text.
+    pub to: String,
 }
 
 /// A position for location redirection: degrees (WGS 84) and metres above sea level.
@@ -253,6 +265,10 @@ pub trait Handler: Send + 'static {
     /// Auto-reconnect succeeded: the session is back on a new connection, same desktop.
     fn reconnected(&mut self) {}
 
+    /// The server sent the running session on to another computer, and the connection to
+    /// it is up. (A redirection before [`connected`](Self::connected) isn't told.)
+    fn redirected(&mut self) {}
+
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = reason;
@@ -297,6 +313,6 @@ mod tests {
             redirect: false,
         };
         assert_eq!(h.verify_certificate(&info), CertificateDecision::Reject);
-        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, host: None, username: None, domain: None, has_password: false, retry: false }).is_none());
+        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, host: None, username: None, domain: None, has_password: false, retry: false, redirected: None }).is_none());
     }
 }
