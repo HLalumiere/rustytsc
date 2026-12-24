@@ -233,29 +233,32 @@ static const char* op_name(rtOpKind k)
 	return k == OP_WRITE ? "write" : k == OP_READ ? "read" : "list";
 }
 
-/* The operation's last line; the next one may start. */
+/* The operation's last line, said once the next one may start: whoever waits for the line
+ * sends the next at once. (Made first: the next one takes `op` over.) */
 static void op_end(rtDevices* d)
 {
 	const char* what = op_name(d->op.kind);
+	char last[1000] = { 0 };
 	if (d->op.failed[0])
-		rt_say("connection %u: drive %s %s %s: failed (%s)", d->id, what, d->op.name, d->op.path,
-		       d->op.failed);
+		(void)snprintf(last, sizeof(last), "drive %s %s %s: failed (%s)", what, d->op.name,
+		               d->op.path, d->op.failed);
 	else if (d->op.kind == OP_WRITE)
-		rt_say("connection %u: drive write %s %s: %" PRIu32 " bytes written", d->id, d->op.name,
-		       d->op.path, d->op.done);
+		(void)snprintf(last, sizeof(last), "drive write %s %s: %" PRIu32 " bytes written",
+		               d->op.name, d->op.path, d->op.done);
 	else if (d->op.kind == OP_READ)
 	{
 		char text[SHOW_MAX + 8] = { 0 };
 		shown(text, sizeof(text), d->op.data, d->op.done);
-		rt_say("connection %u: drive read %s %s: %" PRIu32 " bytes \"%s\"", d->id, d->op.name,
-		       d->op.path, d->op.done, text);
+		(void)snprintf(last, sizeof(last), "drive read %s %s: %" PRIu32 " bytes \"%s\"", d->op.name,
+		               d->op.path, d->op.done, text);
 	}
 	else
-		rt_say("connection %u: drive list %s %s: %" PRIu32 " entries", d->id, d->op.name, d->op.path,
-		       d->op.done);
+		(void)snprintf(last, sizeof(last), "drive list %s %s: %" PRIu32 " entries", d->op.name,
+		               d->op.path, d->op.done);
 	EnterCriticalSection(&d->lock);
 	d->busy = FALSE;
 	LeaveCriticalSection(&d->lock);
+	rt_say("connection %u: %s", d->id, last);
 }
 
 static void op_failed(rtDevices* d, const char* step, UINT32 status)
