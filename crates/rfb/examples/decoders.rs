@@ -66,6 +66,9 @@ fn time(name: &str, data: &[u8], opts: &Options) {
 fn main() {
     for r in recorded() {
         time(&r.name, &r.data, &r.opts);
+        if r.opts.jpeg.is_some() {
+            time(&format!("{} as planes", r.name), &r.data, &Options { planes: true, ..r.opts.clone() });
+        }
     }
     let opts = Options { allow_none: true, ..Options::default() };
     let encodings = [("tight", encoding::TIGHT), ("zrle", encoding::ZRLE), ("hextile", encoding::HEXTILE)];
