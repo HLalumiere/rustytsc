@@ -325,6 +325,10 @@ pub(crate) struct Local {
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
+    /// Popups: since when it is black and held back (see POPUP_BLACK_MAX), and whether it
+    /// had its own picture since it opened (it isn't looked at for black any more).
+    black_since: Option<std::time::Instant>,
+    painted: bool,
     /// The buffers of the icons given to its Wayland window (`icons::ToplevelIcons`).
     icon_buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
     /// Maximized as the compositor last said, and at what size (remote pixels), if it
@@ -581,6 +585,10 @@ const RESIZE_START_MAX: Duration = Duration::from_millis(500);
 fn never_started(started: bool, asked_at: std::time::Instant, now: std::time::Instant) -> bool {
     !started && now.saturating_duration_since(asked_at) >= RESIZE_START_MAX
 }
+
+/// How long a popup that came black is held back for its picture: one still black then
+/// is black.
+const POPUP_BLACK_MAX: Duration = Duration::from_millis(150);
 
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
@@ -1464,6 +1472,8 @@ impl App {
                     });
                     let configured = matches!(role, Role::Popup { .. });
                     let placed = configured;
+                    // Before the timer, which must find the time over.
+                    let opened_at = std::time::Instant::now();
                     if configured {
                         // Drawn by then even if the server draws nothing new into it.
                         let timer = Timer::from_duration(POPUP_FIRST_WAIT);
@@ -1473,7 +1483,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1586,7 +1596,7 @@ impl App {
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-        let Self { rail, gpu, user, host, compositor, .. } = self;
+        let Self { rail, gpu, user, host, compositor, loop_handle, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
         let extent = rail.extent(desk);
@@ -1640,12 +1650,29 @@ impl App {
                 continue;
             }
             // Each time a menu opens, Windows paints it black for a frame before its
-            // picture: those frames are skipped (the last picture stays).
-            if matches!(l.role, Role::Popup { .. }) && g.window_black(u64::from(*id), r.size) {
-                if crate::flags::debug("rail") {
-                    rail_log!("popup {id} still black, held");
+            // picture: those frames are skipped (the last picture stays), for a while.
+            if matches!(l.role, Role::Popup { .. }) && !l.painted {
+                if g.window_black(u64::from(*id), r.size) {
+                    let since = l.black_since.unwrap_or_else(|| {
+                        let timer = Timer::from_duration(POPUP_BLACK_MAX);
+                        let now = std::time::Instant::now();
+                        let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+                            app.rail_present(&app.qh.clone());
+                            TimeoutAction::Drop
+                        });
+                        now
+                    });
+                    l.black_since = Some(since);
+                    if since.elapsed() < POPUP_BLACK_MAX {
+                        if crate::flags::debug("rail") {
+                            rail_log!("popup {id} still black, held");
+                        }
+                        continue;
+                    }
+                    l.painted = true;
+                } else {
+                    l.painted = g.painted_since(u64::from(*id), l.opened_in);
                 }
-                continue;
             }
 
             if crate::flags::debug("rail") {
