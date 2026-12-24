@@ -432,18 +432,35 @@ impl App {
     /// or quit without ending its sessions): the session moves to a window of its own
     /// and keeps running (PLAN.md "The app" §1).
     fn host_gone(&mut self) -> bool {
-        let Some(h) = self.hosted.take() else { return false };
+        let shown = self.hosted.as_ref().is_some_and(|h| !h.detached && !h.bye);
+        if shown {
+            // The app's keys and buttons end here, as when it is moved to a window.
+            self.host_keys_left();
+            self.release_buttons();
+        }
+        self.hosted = None;
         if let Some(g) = self.gpu.as_mut() {
             g.drop_host();
         }
-        if h.detached || h.bye {
+        if !shown {
             return false;
         }
         eprintln!("host: the app went away; the session moves to a window of its own");
+        // The statistics come along, and sizes and scaling are the settings' again.
+        let stats = self.overlay.is_some();
+        if stats {
+            self.toggle_overlay();
+        }
+        self.test_panel_detached();
+        self.settle_resizing();
+        self.relayout();
         // Not connected yet: the window comes when it connects, as without a tab.
         if self.shared.desktop().width > 0 {
             let qh = self.qh();
             self.create_window(&qh);
+        }
+        if stats {
+            self.toggle_overlay();
         }
         false
     }
@@ -460,6 +477,7 @@ impl App {
         h.size = None;
         h.bufs.clear();
         h.unsent.clear();
+        h.undrawn_since = None;
         h.cursor = None;
         if let Err(e) = h.chan.send(&ToApp::Attached) {
             eprintln!("host: {e}");
@@ -521,6 +539,8 @@ impl App {
         h.returns = fullscreen;
         h.bufs.clear();
         h.unsent.clear();
+        // The app draws none of the pictures sent any more.
+        h.undrawn_since = None;
         // Full screen comes back to the tab when it ends: the tab's drawing stays for it.
         // Otherwise the reads in flight go with it, and so do their Readings (their
         // buffers went above): the two lists start again empty together.
@@ -722,6 +742,8 @@ impl App {
         h.size = Some(size);
         h.bufs = bufs;
         h.unsent.clear();
+        // What the app says of the old pool's pictures no longer counts.
+        h.undrawn_since = None;
         let full = Rect { x: 0, y: 0, width: size.0 as i32, height: size.1 as i32 };
         for b in &mut h.bufs {
             b.stale.push(full);
