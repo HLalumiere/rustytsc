@@ -198,7 +198,7 @@ unsafe extern "C" fn get_format(ctx: *mut sys::AVCodecContext, fmts: *const P) -
     let mut last = P::AV_PIX_FMT_NONE;
     let mut p = fmts;
     while !p.is_null() && *p != P::AV_PIX_FMT_NONE {
-        if *p as i32 == want {
+        if (*p).0 == want {
             return *p;
         }
         last = *p;
@@ -285,7 +285,7 @@ impl H264Decoder {
             if let Some((_, fmt)) = backend.device() {
                 d.device = shared_device(backend)?;
                 (*ctx).hw_device_ctx = sys::av_buffer_ref(d.device);
-                (*ctx).opaque = fmt as i32 as usize as *mut std::ffi::c_void;
+                (*ctx).opaque = fmt.0 as usize as *mut std::ffi::c_void;
                 (*ctx).get_format = Some(get_format);
             }
             let rc = sys::avcodec_open2(d.ctx, codec, std::ptr::null_mut());
@@ -404,7 +404,7 @@ impl H264Decoder {
                 return Err(format!("avcodec_receive_frame: {}", error(rc)));
             }
             if let Some((_, fmt)) = self.backend.device() {
-                if (*self.frame).format == fmt as i32 {
+                if (*self.frame).format == fmt.0 {
                     sys::av_frame_unref(self.sw);
                     let rc = sys::av_hwframe_transfer_data(self.sw, self.frame, 0);
                     if rc < 0 {
@@ -439,8 +439,8 @@ impl H264Decoder {
             sys::AVColorSpace_AVCOL_SPC_BT470BG | sys::AVColorSpace_AVCOL_SPC_SMPTE170M => Some(false),
             _ => None,
         };
-        let full_range = said.color_range == sys::AVColorRange_AVCOL_RANGE_JPEG || said.format == P::AV_PIX_FMT_YUVJ420P as i32;
-        if fmt == P::AV_PIX_FMT_YUV420P as i32 || fmt == P::AV_PIX_FMT_YUVJ420P as i32 {
+        let full_range = said.color_range == sys::AVColorRange_AVCOL_RANGE_JPEG || said.format == P::AV_PIX_FMT_YUVJ420P.0;
+        if fmt == P::AV_PIX_FMT_YUV420P.0 || fmt == P::AV_PIX_FMT_YUVJ420P.0 {
             if f.linesize[1] < cw as i32 || f.linesize[2] < cw as i32 {
                 return Err("bad picture layout".into());
             }
@@ -453,7 +453,7 @@ impl H264Decoder {
                 full_range,
             });
         }
-        if fmt != P::AV_PIX_FMT_NV12 as i32 || f.linesize[1] < (2 * cw) as i32 {
+        if fmt != P::AV_PIX_FMT_NV12.0 || f.linesize[1] < (2 * cw) as i32 {
             return Err(format!("unexpected pixel format {fmt}"));
         }
         // NV12: split the interleaved chroma. The planes get half the luma stride (as
