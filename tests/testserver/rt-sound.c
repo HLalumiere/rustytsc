@@ -58,6 +58,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <winpr/interlocked.h>
 #include <winpr/synch.h>
 #include <winpr/thread.h>
 #include <winpr/sysinfo.h>

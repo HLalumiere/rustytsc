@@ -59,6 +59,7 @@
           <li>If a server sends the connection on to another computer that asks you to sign in, the question names both computers.</li>
           <li>Pictures can be pasted to VNC servers that have the Extended Clipboard.</li>
           <li>A session in a tab behind another one is offered what you copy here once you show it.</li>
+          <li>FreeRDP 3.35.0, with the security fixes it published in December 2026.</li>
           <li>VNC's ZRLE pictures are decoded two to six times faster.</li>
         </ul>
       </description>
