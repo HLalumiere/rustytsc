@@ -39,7 +39,8 @@ everything around them is rustytsc as it runs.</sub>
     can't;
   - the picture as fast as the server has it where it can send unasked (TigerVNC), and
     never faster than the window shows it;
-  - exact pictures while they arrive in time, lighter ones on a slow connection;
+  - exact pictures while they arrive in time, lighter ones on a slow connection, and
+    a picture that stands still made exact again, whatever it came as;
   - a connection that dies is noticed within seconds, and the session comes back by
     itself, as an RDP one does;
   - a virtual machine's sound from a QEMU or Proxmox display (written to QEMU's

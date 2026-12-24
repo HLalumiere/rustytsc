@@ -183,6 +183,7 @@ protocols' own options used to the full. None of it at the cost of the specifica
 | Graphics | Pixel-exact at 200 % and fractional scales; the server's desktop sized in device pixels; when a fixed-size desktop must be scaled, a sharp GPU filter rather than plain bilinear | ExtendedDesktopSize; scaling is our side only |
 | Pacing | Updates requested at the screen's frame rate and as frames are shown, pipelined over Fence and ContinuousUpdates on slow links; none while the window is hidden or the tab not drawn (as Suppress Output does for RDP), so the server stops encoding for nobody | FramebufferUpdateRequest, Fence, ContinuousUpdates |
 | Quality | Quality and compression chosen by how the updates arrive, changed during the session ("Automatic", the default); a quality chosen in the file stays as chosen | the quality and compression level pseudo-encodings, sent again with SetEncodings |
+| Quality | A picture that stands still made exact: what came as JPEG is asked for again without JPEG, a part at a time, once nothing has moved for half a second | SetEncodings without a quality level, then a FramebufferUpdateRequest that isn't incremental, for the part |
 | Cursor | Drawn by the compositor as the real cursor, with alpha: no lag behind the mouse | Cursor and the VMware alpha cursor pseudo-encodings |
 | Input | Layout-independent keys; lock keys kept in step; relative mouse with the pointer locked on QEMU; back and forward buttons; smooth scrolling summed into whole steps so it neither drops nor doubles | QEMU extended key event and LED state, QEMU pointer motion change, extended mouse buttons (each where offered) |
 | Clipboard | HTML, RTF and images both ways, fetched only when pasted (large copies cost nothing until used), shared with the other tabs | Extended Clipboard's notify, request and provide |
@@ -2143,6 +2144,109 @@ what builds on what: the measured link first, the figures last):
   - **Checked, for the step:** the measuring against itself (the row with no viewer,
     two full runs alike); 932 unit tests and clippy (no Rust changed); the branch's
     CI, and CodeQL with no open alert.
+
+### After V6: a still picture made exact (branch `vnc-repair`, 2026-12-23, not merged)
+
+Asked for after the comparison: what could we do against JPEG's marks that the others
+don't, and is it worth it. Three things were weighed, and each was measured before
+anything was said of it.
+
+- **The repair (built).** The connection keeps a map, in squares of 16 pixels, of
+  what last came as Tight's JPEG (`crates/rfb/src/repair.rs`). A square is exact
+  again once exact rectangles of one update cover all of it; CopyRect carries its
+  source's state along; a new size clears the map. Once no update with JPEG has
+  come for half a second, nothing waits on the socket, the levels are settled and
+  the picture is shown, the session sends SetEncodings without a quality level and
+  asks for one piece again, not incrementally: whole rows of squares from the first
+  that holds JPEG, as much as the link carries in a fifth of a second (512×512
+  pixels while its speed isn't known), so that a key never waits behind it. When
+  the piece's squares are clean it asks for the next at once, or puts the levels
+  back. An answer with JPEG in it, or none within three seconds, is a failed try:
+  the wait doubles, to a minute at most. Anything that moves meanwhile comes as
+  the server sends it; the ladder of "Automatic" doesn't judge those updates.
+  "Make a still picture exact" (`vnc repair:i:0`, Experience, advanced) turns it
+  off: default on, and without meaning where "Picture quality" is "Exact".
+  H.264 isn't JPEG and isn't asked for again.
+- **What the servers do by themselves** (found by the live trial, and not what the
+  first text said): TigerVNC's Xvnc sends a quiet picture once more, but as JPEG
+  of its best quality, not exact: 40 % of the pixels stay off, by 4 of 255 at
+  most. x11vnc sends nothing again. So the repair runs against both.
+- **The picture's error, measured** (`scripts/compare-vnc.sh --still`): a film that
+  stops on its last frame (a fractal with a panel of text; 12 s), the server's
+  picture read off its X display, each viewer's off the output 0.25, 1, 3 and 6 s
+  after the last frame showed (`tests/compare/watch.c still`, `differ.c`), from
+  Xvnc and from x11vnc on the same display, each also through 10 Mbit/s. Six
+  seconds after the film stopped (pixels that aren't the server's / the mean
+  distance of a colour / the greatest, of 255):
+
+  | | Xvnc | Xvnc, 10 Mbit/s | x11vnc | x11vnc, 10 Mbit/s |
+  |---|---|---|---|---|
+  | rustytsc | exact | exact (by 3 s) | exact | exact (by 6 s) |
+  | rustytsc, JPEG 8 | exact (by 1 s) | exact (by 3 s) | exact (by 3 s) | exact (by 6 s) |
+  | the same, repair off | 39.5 % / 0.20 / 4 | 42.2 % / 0.21 / 4 | 68.0 % / 1.19 / 34 | 67.7 % / 1.17 / 40 |
+  | TigerVNC's viewer | 41.3 % / 0.21 / 4 | 45.3 % / 0.23 / 4 | 70.4 % / 1.18 / 35 | 73.6 % / 2.22 / 61 |
+  | remote-viewer | exact | exact | exact | exact |
+  | Remmina | exact | exact | exact | exact |
+
+  The repair took 0.83 to 0.94 MB for this picture (hard to pack: a fractal), one
+  hundredth of the film's 98 MB on the fast link, a twentieth of its 17 MB on the
+  slow one. The two GTK viewers are exact because they take no JPEG at all, which
+  is also why they show one or two frames a second through 10 Mbit/s: the repair
+  is the still picture of the one kind with the moving picture of the other.
+  With "Automatic" on a fast link no JPEG comes and nothing is asked for again.
+- **Is it worth it:** yes against a server like x11vnc (errors of 35 to 61 of 255
+  on seven pixels of ten, for as long as the picture stands, gone within seconds);
+  against TigerVNC's server it buys the last 4 of 255, which nobody sees, for
+  0.9 MB a picture. That is the price of knowing the picture is the server's, and
+  the switch is there for a metered link.
+- **Making colour again with the brightness as a guide (measured, not built):**
+  JPEG at its lower qualities and H.264 4:2:0 carry colour at half the size each
+  way; we make it full size with a linear filter, as everyone does.
+  `scripts/compare-chroma.sh` (`tests/compare/chroma.c`) does that and a filter
+  that weighs each colour sample by how near its brightness is to the pixel's, on
+  the processor, on a picture's planes alone and through JPEG and x264:
+
+  | Planes through | Text in colour: linear | guided | Fractal: linear | guided | Smooth colours: linear | guided |
+  |---|---|---|---|---|---|---|
+  | nothing | 21.5 dB, 15.2 % far off | 24.4 dB, 7.3 % | 23.5 dB | 23.9 dB | 52.7 dB | 52.7 dB |
+  | H.264, crf 22 | 21.3 dB, 16.4 % | 23.6 dB, 9.5 % | 23.3 dB | 23.5 dB | 48.1 dB | 48.1 dB |
+  | H.264, crf 30 | 20.5 dB, 20.2 % | 21.9 dB, 16.8 % | 22.5 dB | 22.6 dB | 44.3 dB | 44.3 dB |
+  | JPEG, low quality | 19.3 dB, 26.5 % | 19.9 dB, 24.8 % | 21.4 dB | 21.4 dB | 40.5 dB | 40.3 dB |
+
+  ("Far off": a pixel with a colour more than 24 of 255 from the picture's.) So
+  2 to 3 dB and half the far-off pixels on coloured text at good qualities, a
+  little on busy pictures, nothing lost on smooth ones, and less the harder the
+  codec squeezed. Black on white gains nothing: brightness carries it. Where it
+  would count: H.264 4:2:0, which is RDP's AVC420 (a server without AVC444) and
+  wayvnc; coloured text there stays smeared for as long as it stands, since
+  nothing repairs it. For VNC's JPEG it counts for little: TigerVNC halves the
+  colour only at its lower qualities, and a still picture is now repaired. A
+  shader for the H.264 path is worth trying, behind a setting and measured on a
+  real AVC420 session first; the figures here are a synthetic picture's, and PSNR
+  is not the eye. Not started.
+- **Not worth it, by what the codecs do** (not measured): removing banding or
+  noise (the picture is a desktop's, exact where it stands still), a deblocking
+  filter for JPEG (only the low qualities block, and those are now repaired once
+  still), learned upscaling.
+- **Found in the measuring, and put right:** TigerVNC's viewer, on an X screen
+  of the desktop's own size, makes its window smaller and shows a part with scroll
+  bars; its first figures here were the cut picture's. Its X screen is now larger,
+  and the film that stops carries a second mark in its far corner: a viewer that
+  doesn't show it isn't judged. The runs of `--still` measure no time, so
+  `--jobs 3` runs the viewers side by side (3.5 minutes where one after the other
+  took 12), each job with a server, a desktop and ports of its own; the figures of
+  the two ways agree.
+  The viewer's rows of step 8 were measured with that cut window; measured again
+  with the whole one they hold: the film at 29.7 % of a core and 9.9 ms a frame
+  (30.2 % and 10.1 then), text at 28.5 % (27.4 %), 7.5 frames a second through
+  10 Mbit/s (7.5), a key in 308 ms (277).
+- **Checked:** the map and the pieces by unit tests; the exchange against the
+  strict test server, with and without fences (what is asked for, the levels sent
+  and put back, the picture then the server's); `scripts/rfb-servers.sh` against
+  Xvnc and x11vnc (the picture to the bit); the comparison above.
+- **Not checked:** a server that answers the exact request with JPEG all the same
+  (none here does: the wait and its doubling are unit-tested, the path through the
+  session is not); live case V33 (group `vnc-still-exact`), not run.
 
 ### V7. Later, each on its own
 
