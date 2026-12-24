@@ -21,6 +21,12 @@ struct Link {
 static LINK: Mutex<Option<std::sync::Arc<Link>>> = Mutex::new(None);
 
 fn link() -> Option<std::sync::Arc<Link>> {
+    // One link for all the tests, side by side in one process: a test that gets here
+    // (from any of its threads) without the lock talks to another test's launcher.
+    #[cfg(test)]
+    if tests::LOCK.try_lock().is_ok() {
+        panic!("a test uses the launcher's link without its lock (launcher::tests::alone)");
+    }
     LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
@@ -96,8 +102,14 @@ pub(crate) mod tests {
     use super::*;
     use promptproto::CertDecision;
 
-    /// Serialize tests that use the process-wide link.
+    /// Held by every test that uses the process-wide link, or only gets to it: a session
+    /// that connects says so to the launcher ([`link`] checks).
     pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Have the link to oneself, to the end of the test (declared before what uses it).
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A fake launcher on a thread: answers each request with `answer(request)`, and
     /// returns every line it got when the session side drops its link.
@@ -128,7 +140,7 @@ pub(crate) mod tests {
 
     #[test]
     fn questions_get_their_answers_and_status_goes_through() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let t = fake_launcher(|m| match m {
             // An answer to some other question first: skipped.
             ToLauncher::Certificate { id, .. } => Some(ToSession::Certificate { id: *id, decision: CertDecision::Once }),
@@ -159,7 +171,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_launcher_that_goes_away_cancels() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let (ours, theirs) = UnixStream::pair().unwrap();
         attach(ours);
         drop(theirs);

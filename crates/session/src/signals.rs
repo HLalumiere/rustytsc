@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn a_signal_reaches_the_loop_and_arms_the_deadline() {
         // (Questions of the other tests would be cancelled too.)
-        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = crate::launcher::tests::alone();
         assert!(!cancelled());
         let fd = install().expect("install");
         unsafe { libc::raise(libc::SIGINT) };

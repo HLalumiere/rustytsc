@@ -856,6 +856,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
+        // (Connected, it tells the launcher, which may be another test's.)
+        let _g = crate::launcher::tests::alone();
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
             let copy = |x, y| Step::Update(vec![Draw::Copy { x, y, width: 20, height: 10, from: (3, 2) }]);

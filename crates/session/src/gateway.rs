@@ -81,7 +81,7 @@ fn shown_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{show, shown_text, Seen};
-    use crate::launcher::tests::{detach, fake_launcher, LOCK};
+    use crate::launcher::tests::{alone, detach, fake_launcher};
     use freerdp::GatewayMessage;
     use promptproto::{ToLauncher, ToSession};
 
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn gateway_consent_takes_the_launchers_answer() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let consent = GatewayMessage { is_consent: true, text: "Terms\r\nAgree?".into(), display_mandatory: true, consent_mandatory: true };
         let notice = GatewayMessage { is_consent: false, text: "Maintenance at 6".into(), display_mandatory: true, consent_mandatory: false };
         for accepted in [true, false] {
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn gateway_consent_fails_closed_when_the_launcher_goes_away() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         crate::launcher::attach(ours);
         drop(theirs);

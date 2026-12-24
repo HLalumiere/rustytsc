@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_long_value_hides_nothing_and_isnt_remembered() {
-        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = crate::launcher::tests::alone();
         let launcher = crate::launcher::tests::fake_launcher(|m| match m {
             promptproto::ToLauncher::Consent { id, .. } => Some(promptproto::ToSession::Consent { id: *id, allowed: Some(vec![]), remember: true }),
             _ => None,

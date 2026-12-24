@@ -1066,7 +1066,7 @@ fn screens_in_words(layout: &rfb::Layout) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
-    use crate::launcher::tests::{detach, fake_launcher, LOCK};
+    use crate::launcher::tests::{alone, detach, fake_launcher};
     use promptproto::{CertDecision, CredAnswer, Secret, ToLauncher, ToSession};
 
     fn made(args: &[&str], text: &str) -> Start {
@@ -1168,7 +1168,7 @@ mod tests {
 
     #[test]
     fn a_password_is_asked_for_alone_and_again_after_a_refusal() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn a_session_brought_back_signs_in_with_what_the_keyring_holds_for_it() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
@@ -1277,7 +1277,7 @@ mod tests {
 
     #[test]
     fn a_further_screen_signs_in_with_what_signed_the_first_one_in() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
@@ -1348,7 +1348,7 @@ mod tests {
 
     #[test]
     fn a_saved_password_goes_unasked_only_where_the_user_goes_on_without_protection() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let host = "saved-a.example";
         keyring::save_in_tests(&Target::at(Kind::Vnc, host, 5901).unwrap(), "", "saved");
         let password = |s: &mut SignIn| s.credentials(false).map(|c| c.password.clone().unwrap());
@@ -1391,7 +1391,7 @@ mod tests {
 
     #[test]
     fn a_password_typed_and_remembered_isnt_asked_about_again() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let host = "typed-a.example";
         let launcher = asked_about_protection(CertDecision::Reject, true);
         let mut s = kept(host);
@@ -1410,7 +1410,7 @@ mod tests {
 
     #[test]
     fn a_session_brought_back_with_less_protection_asks_first() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let launcher = asked_about_protection(CertDecision::Reject, false);
         let mut s = kept("back-a.example");
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
@@ -1432,7 +1432,7 @@ mod tests {
 
     #[test]
     fn a_server_known_by_its_certificate_or_key_is_asked_about_when_it_shows_another_kind_or_none() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let (a, b) = (["0a"; 32].join(":"), ["1b"; 32].join(":"));
         let place = |host: &str, what| pins::Place::new("vnc", host, 5901, what).unwrap();
         let key = |sha256: &str| rfb::ServerKey { host: "h".into(), bits: 2048, sha1: "aa:bb".into(), sha256: sha256.into() };
@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn with_nothing_kept_on_this_machine_a_session_brought_back_asks_again() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_certificate_or_key_is_asked_about_once_and_never_when_fingerprints_are_named() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let (a, b) = (["0a"; 32].join(":"), ["1b"; 32].join(":"));
         let certificate = |fingerprint: &str| rfb::Certificate {
             host: "h.example".into(),

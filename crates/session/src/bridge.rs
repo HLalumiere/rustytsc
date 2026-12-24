@@ -628,9 +628,9 @@ mod tests {
 
     #[test]
     fn a_reconnect_signs_in_with_what_the_keyring_holds_and_nothing_stays_after() {
-        use crate::launcher::tests::{detach, fake_launcher, LOCK};
+        use crate::launcher::tests::{alone, detach, fake_launcher};
         use promptproto::{CredAnswer, Secret, ToLauncher, ToSession};
-        let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = alone();
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, kind, .. } => {
                 let pin = matches!(kind, promptproto::AuthKind::SmartcardPin | promptproto::AuthKind::FidoPin);
