@@ -1,7 +1,7 @@
 //! Bringing connections in and out: `.rdp` files and folders of them, other `.rtd`
 //! directories, and a connection written back as an `.rdp` file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use rdpfile::trust::Redirection;
 use rdpfile::RdpFile;
 
 use crate::resolve;
-use crate::tree::{ChildLists, Credentials, Directory, Kind, NodeId, Value};
+use crate::tree::{sibling_order, ChildLists, Credentials, Directory, Kind, NodeId, Value};
 use crate::Error;
 
 /// What to keep of an `.rdp` file before storing it. A file the user didn't write goes
@@ -67,10 +67,15 @@ pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, O
 
 /// A name for `stem` that no child of `parent` has yet ("pc", "pc (2)", ...).
 fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
+    let taken: HashSet<String> = dir.children(parent).iter().map(|c| c.name.to_ascii_lowercase()).collect();
+    free_from(stem, 1, |n| taken.contains(&n.to_ascii_lowercase())).0
+}
+
+/// The first of "pc", "pc (2)", ... from the `first`th on that isn't `taken`, and which it is.
+fn free_from(stem: &str, first: usize, taken: impl Fn(&str) -> bool) -> (String, usize) {
     let stem = stem.replace('/', "∕");
     let stem = if stem.trim().is_empty() { "Connection".to_string() } else { stem };
-    let taken = |n: &str| dir.children(parent).iter().any(|c| c.name.eq_ignore_ascii_case(n));
-    (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(n)).expect("some name is free")
+    (first..).map(|i| (if i == 1 { stem.clone() } else { format!("{stem} ({i})") }, i)).find(|(n, _)| !taken(n)).expect("some name is free")
 }
 
 /// The largest `.rdp` file imported. Real ones are a few KiB; a folder someone else
@@ -208,8 +213,8 @@ pub fn graft(dir: &mut Directory, parent: NodeId, other: &Directory, name: &str)
     }
     keep_protocol(dir, group, resolve::protocol(other, other.root));
     let kids = other.child_lists();
-    for c in kids.get(&other.root).into_iter().flatten() {
-        dir.copy_from(other, &kids, c.id, group)?;
+    for (i, c) in (0..).zip(kids.get(&other.root).into_iter().flatten()) {
+        dir.copy_from(other, &kids, c.id, group, Some(i))?;
     }
     Ok(group)
 }
@@ -343,20 +348,21 @@ fn group_changes(mine: &crate::tree::Node, theirs: &crate::tree::Node) -> Vec<(S
 /// The groups of `other` that join a same-named group when merged into `parent` but
 /// whose own settings differ (identical ones join without a word).
 pub fn group_differences(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<GroupDiff> {
-    fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<GroupDiff>) {
-        for c in other.children(from) {
-            if let Some(e) = same_name(dir, at, &c.name).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
+    fn walk(dir: &Directory, here: &ChildLists<'_>, at: NodeId, kids: &ChildLists<'_>, from: NodeId, out: &mut Vec<GroupDiff>) {
+        let names = by_name(here, at);
+        for c in kids.get(&from).into_iter().flatten() {
+            if let Some(e) = names.get(&c.name.to_ascii_lowercase()).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
                 let changes = group_changes(e, c);
                 if !changes.is_empty() {
                     out.push(GroupDiff { path: dir.path(e.id), changes });
                 }
-                walk(dir, e.id, other, c.id, out);
+                walk(dir, here, e.id, kids, c.id, out);
             }
         }
     }
     let other = folded(other);
     let mut out = Vec::new();
-    walk(dir, parent, &other, other.root, &mut out);
+    walk(dir, &dir.child_lists(), parent, &other.child_lists(), other.root, &mut out);
     out
 }
 
@@ -396,31 +402,38 @@ fn folded(other: &Directory) -> Directory {
     o
 }
 
-fn same_name<'a>(dir: &'a Directory, parent: NodeId, name: &str) -> Option<&'a crate::tree::Node> {
-    dir.children(parent).into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
+/// The children of `parent` by name (names differing only in case are one), the first of
+/// each.
+fn by_name<'a>(here: &ChildLists<'a>, parent: NodeId) -> HashMap<String, &'a crate::tree::Node> {
+    let mut out = HashMap::new();
+    for n in here.get(&parent).into_iter().flatten() {
+        out.entry(n.name.to_ascii_lowercase()).or_insert(*n);
+    }
+    out
 }
 
 /// The connections of `other` (paths inside it) whose name a connection already has
 /// where merging it into `parent` puts them. Groups of the same name merge, so only
 /// their contents can clash; a group and a connection of the same name both stay.
 pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<String> {
-    fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<String>) {
-        for c in other.children(from) {
-            match same_name(dir, at, &c.name) {
-                Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => walk(dir, e.id, other, c.id, out),
+    fn walk(here: &ChildLists<'_>, at: NodeId, other: &Directory, kids: &ChildLists<'_>, from: NodeId, out: &mut Vec<String>) {
+        let names = by_name(here, at);
+        for c in kids.get(&from).into_iter().flatten() {
+            match names.get(&c.name.to_ascii_lowercase()) {
+                Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => walk(here, e.id, other, kids, c.id, out),
                 Some(e) if e.kind == c.kind => out.push(other.path(c.id)),
                 _ => {}
             }
         }
     }
     let mut out = Vec::new();
-    walk(dir, parent, other, other.root, &mut out);
+    walk(&dir.child_lists(), parent, other, &other.child_lists(), other.root, &mut out);
     out
 }
 
-/// Copy `c` of `other` and what it holds into the group `at`.
-fn place(dir: &mut Directory, other: &Directory, kids: &ChildLists<'_>, c: &crate::tree::Node, at: NodeId) -> Result<NodeId, Error> {
-    let id = dir.copy_from(other, kids, c.id, at)?;
+/// Copy `c` of `other` and what it holds into the group `at`, at the position `order`.
+fn place(dir: &mut Directory, other: &Directory, kids: &ChildLists<'_>, c: &crate::tree::Node, at: NodeId, order: u32) -> Result<NodeId, Error> {
+    let id = dir.copy_from(other, kids, c.id, at, Some(order))?;
     if c.kind == Kind::Group {
         keep_protocol(dir, id, resolve::protocol(other, c.id));
     }
@@ -434,65 +447,139 @@ fn place(dir: &mut Directory, other: &Directory, kids: &ChildLists<'_>, c: &crat
 /// (the directory's own defaults stay). A directory someone else exported goes through
 /// [`restrict`] first.
 pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
-    #[allow(clippy::too_many_arguments)]
-    fn walk(dir: &mut Directory, at: NodeId, other: &Directory, kids: &ChildLists<'_>, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
-        let count = |id: NodeId| connections_under(kids, other, id);
-        // What was here before this merge: only that is replaced or joined. A file can
-        // hold two entries whose names differ only in case ("db", "DB"): the second one
-        // gets a free name instead of replacing the first one's copy.
-        let before: HashSet<NodeId> = dir.children(at).iter().map(|n| n.id).collect();
-        for &c in kids.get(&from).into_iter().flatten() {
-            let named: Vec<&crate::tree::Node> = dir.children(at).into_iter().filter(|n| n.name.eq_ignore_ascii_case(&c.name)).collect();
-            let existing = named.iter().find(|n| before.contains(&n.id)).or(named.first()).map(|e| (e.id, e.kind, before.contains(&e.id)));
+    if dir.get(parent).is_none_or(|p| p.kind != Kind::Group) {
+        return Err(Error::Invalid("import into a group".into()));
+    }
+    let other = folded(other);
+    let here = dir.child_lists().into_iter().map(|(id, c)| (id, c.into_iter().map(|n| n.id).collect())).collect();
+    let mut m = Merge { kids: other.child_lists(), other: &other, on, groups, here, gone: HashSet::new(), done: Merged::default() };
+    let merged = m.join(dir, parent, other.root);
+    // Also when it failed midway: what was to go has its copy already.
+    dir.remove_all(&m.gone);
+    merged?;
+    dir.validate()?;
+    Ok(m.done)
+}
+
+/// A merge under way. Both directories' children are gathered once, and what is replaced is
+/// removed at the end: each would otherwise go through the whole directory for every entry.
+struct Merge<'a> {
+    other: &'a Directory,
+    kids: ChildLists<'a>,
+    on: OnConflict,
+    groups: GroupSettings,
+    /// The children of each group merged into, the copies made so far included.
+    here: HashMap<NodeId, Vec<NodeId>>,
+    /// The connections replaced.
+    gone: HashSet<NodeId>,
+    done: Merged,
+}
+
+impl Merge<'_> {
+    /// Merge what `from` holds in the file into the group `at`.
+    fn join(&mut self, dir: &mut Directory, at: NodeId, from: NodeId) -> Result<(), Error> {
+        let mut level = Level::new(dir, self.here.get(&at).into_iter().flatten().filter(|id| !self.gone.contains(id)));
+        for c in self.kids.get(&from).cloned().into_iter().flatten() {
+            let existing = level.names.get(&c.name.to_ascii_lowercase()).map(|n| n.before.front().copied());
             match existing {
-                Some((e, Kind::Group, true)) if c.kind == Kind::Group => {
-                    if groups == GroupSettings::Theirs {
+                Some(Some((e, Kind::Group))) if c.kind == Kind::Group => {
+                    if self.groups == GroupSettings::Theirs {
                         let g = dir.get_mut(e).expect("found");
                         g.settings = c.settings.clone();
                         g.server = c.server.clone();
                         g.gateway = c.gateway.clone();
                         g.notes = c.notes.clone();
-                        keep_protocol(dir, e, resolve::protocol(other, c.id));
+                        keep_protocol(dir, e, resolve::protocol(self.other, c.id));
                     }
-                    walk(dir, e, other, kids, c.id, on, groups, m)?;
+                    self.join(dir, e, c.id)?;
                 }
-                Some((e, kind, was_here)) => {
-                    m.connections += count(c.id);
+                Some(before) => {
+                    self.done.connections += connections_under(&self.kids, self.other, c.id);
                     // Only a connection replaces a connection: a group would go with
                     // everything in it.
-                    let on = if kind == c.kind && was_here { on } else { OnConflict::KeepBoth };
-                    match on {
-                        OnConflict::Replace => {
-                            dir.remove(e)?;
-                            place(dir, other, kids, c, at)?;
-                            m.replaced += 1;
+                    match before.filter(|(_, kind)| *kind == c.kind && self.on == OnConflict::Replace) {
+                        Some((e, _)) => {
+                            self.gone.insert(e);
+                            level.names.get_mut(&c.name.to_ascii_lowercase()).expect("found").before.pop_front();
+                            self.copy(dir, &mut level, c, at, None)?;
+                            self.done.replaced += 1;
                         }
-                        OnConflict::KeepBoth => {
-                            let name = free_name(dir, at, &c.name);
-                            let id = place(dir, other, kids, c, at)?;
-                            dir.rename(id, &name)?;
-                            m.renamed += 1;
+                        None => {
+                            let name = level.free_name(&c.name);
+                            self.copy(dir, &mut level, c, at, Some(&name))?;
+                            self.done.renamed += 1;
                         }
                     }
                 }
                 None => {
-                    m.connections += count(c.id);
-                    place(dir, other, kids, c, at)?;
+                    self.done.connections += connections_under(&self.kids, self.other, c.id);
+                    self.copy(dir, &mut level, c, at, None)?;
                 }
             }
         }
         Ok(())
     }
-    if dir.get(parent).is_none_or(|p| p.kind != Kind::Group) {
-        return Err(Error::Invalid("import into a group".into()));
+
+    /// Copy `c` and what it holds to the end of the group `at`, whose children `level` knows.
+    fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>) -> Result<(), Error> {
+        let order = match level.last {
+            None => 0,
+            Some(m) if m < u32::MAX => m + 1,
+            // (Only in a crafted file: the children are numbered anew.)
+            Some(_) => dir.next_order(at, None),
+        };
+        level.last = Some(order);
+        let had = dir.nodes().count();
+        let id = place(dir, self.other, &self.kids, c, at, order)?;
+        if let Some(name) = name {
+            dir.rename(id, name)?;
+        }
+        for n in dir.nodes().skip(had) {
+            self.here.entry(n.parent.expect("copied into a group")).or_default().push(n.id);
+        }
+        level.names.entry(dir.get(id).expect("just added").name.to_ascii_lowercase()).or_default();
+        Ok(())
     }
-    let other = folded(other);
-    // Gathered once: each copy and count below walks only its own subtree.
-    let kids = other.child_lists();
-    let mut m = Merged::default();
-    walk(dir, parent, &other, &kids, other.root, on, groups, &mut m)?;
-    dir.validate()?;
-    Ok(m)
+}
+
+/// What the children of a group merged into are called.
+#[derive(Default)]
+struct Level {
+    /// By name (names differing only in case are one).
+    names: HashMap<String, Named>,
+    /// The last child's position.
+    last: Option<u32>,
+    /// Per name that was taken, the number to go on from: "pc (2)" to that aren't free.
+    tried: HashMap<String, usize>,
+}
+
+/// The children with one name.
+#[derive(Default)]
+struct Named {
+    /// Those here before this merge, in order: only they are replaced or joined. A file can
+    /// hold two entries whose names differ only in case ("db", "DB"): the second one gets a
+    /// free name instead of replacing the first one's copy.
+    before: VecDeque<(NodeId, Kind)>,
+}
+
+impl Level {
+    fn new<'a>(dir: &Directory, children: impl Iterator<Item = &'a NodeId>) -> Level {
+        let mut children: Vec<&crate::tree::Node> = children.map(|id| dir.get(*id).expect("a child")).collect();
+        children.sort_by(sibling_order);
+        let mut level = Level { last: children.iter().map(|n| n.order).max(), ..Level::default() };
+        for n in children {
+            level.names.entry(n.name.to_ascii_lowercase()).or_default().before.push_back((n.id, n.kind));
+        }
+        level
+    }
+
+    /// As [`free_name`]. (A name once taken stays so: a replaced entry's goes to its copy.)
+    fn free_name(&mut self, stem: &str) -> String {
+        let from = self.tried.entry(stem.to_ascii_lowercase()).or_insert(1);
+        let (name, i) = free_from(stem, *from, |n| self.names.contains_key(&n.to_ascii_lowercase()));
+        *from = i;
+        name
+    }
 }
 
 /// The connections in `id`'s subtree (itself included) in `other`, a checked directory
@@ -741,6 +828,193 @@ mod tests {
             assert_eq!(connections_under(&kids, &d, n.id), by_chains, "{}", d.path(n.id));
         }
         assert_eq!(connections_under(&kids, &d, d.root), 200);
+    }
+
+    /// The merge, and what is asked before it, as they were: the whole directory gone
+    /// through for every entry.
+    mod by_scans {
+        use super::*;
+
+        fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
+            let stem = stem.replace('/', "∕");
+            let taken = |n: &str| dir.children(parent).iter().any(|c| c.name.eq_ignore_ascii_case(n));
+            (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(n)).unwrap()
+        }
+
+        fn same_name<'a>(dir: &'a Directory, parent: NodeId, name: &str) -> Option<&'a crate::tree::Node> {
+            dir.children(parent).into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        }
+
+        pub fn conflicts(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<String>) {
+            for c in other.children(from) {
+                match same_name(dir, at, &c.name) {
+                    Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => conflicts(dir, e.id, other, c.id, out),
+                    Some(e) if e.kind == c.kind => out.push(other.path(c.id)),
+                    _ => {}
+                }
+            }
+        }
+
+        /// (`other` is [`folded`] already here and below.)
+        pub fn group_differences(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<GroupDiff>) {
+            for c in other.children(from) {
+                if let Some(e) = same_name(dir, at, &c.name).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
+                    let changes = group_changes(e, c);
+                    if !changes.is_empty() {
+                        out.push(GroupDiff { path: dir.path(e.id), changes });
+                    }
+                    group_differences(dir, e.id, other, c.id, out);
+                }
+            }
+        }
+
+        pub fn merge(dir: &mut Directory, at: NodeId, other: &Directory, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) {
+            let kids = other.child_lists();
+            let place = |dir: &mut Directory, c: &crate::tree::Node| {
+                let id = dir.copy_from(other, &kids, c.id, at, None).unwrap();
+                if c.kind == Kind::Group {
+                    keep_protocol(dir, id, resolve::protocol(other, c.id));
+                }
+                id
+            };
+            let before: HashSet<NodeId> = dir.children(at).iter().map(|n| n.id).collect();
+            for c in other.children(from) {
+                let named: Vec<&crate::tree::Node> = dir.children(at).into_iter().filter(|n| n.name.eq_ignore_ascii_case(&c.name)).collect();
+                let existing = named.iter().find(|n| before.contains(&n.id)).or(named.first()).map(|e| (e.id, e.kind, before.contains(&e.id)));
+                match existing {
+                    Some((e, Kind::Group, true)) if c.kind == Kind::Group => {
+                        if groups == GroupSettings::Theirs {
+                            let g = dir.get_mut(e).unwrap();
+                            g.settings = c.settings.clone();
+                            g.server = c.server.clone();
+                            g.gateway = c.gateway.clone();
+                            g.notes = c.notes.clone();
+                            keep_protocol(dir, e, resolve::protocol(other, c.id));
+                        }
+                        merge(dir, e, other, c.id, on, groups, m);
+                    }
+                    Some((e, kind, was_here)) => {
+                        m.connections += connections_under(&kids, other, c.id);
+                        if kind == c.kind && was_here && on == OnConflict::Replace {
+                            dir.remove(e).unwrap();
+                            place(dir, c);
+                            m.replaced += 1;
+                        } else {
+                            let name = free_name(dir, at, &c.name);
+                            let id = place(dir, c);
+                            dir.rename(id, &name).unwrap();
+                            m.renamed += 1;
+                        }
+                    }
+                    None => {
+                        m.connections += connections_under(&kids, other, c.id);
+                        place(dir, c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_comes_out_as_when_each_entry_was_looked_for() {
+        let mut seed = 0x5eed_0049_0049_0049u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // Few names, some the same but for case and some that a free name would be, and
+        // positions that repeat or are at the end of what they can be.
+        let names = ["db", "DB", "Db (2)", "db (3)", "web", "WEB", "web (2)", "x"];
+        let mut tree = |n: u64| {
+            let mut d = Directory::new();
+            let mut groups = vec![d.root];
+            for i in 0..n {
+                let parent = groups[below(groups.len() as u64) as usize];
+                let kind = if below(5) < 2 { Kind::Group } else { Kind::Connection };
+                let id = d.add(parent, kind, names[below(8) as usize]).unwrap();
+                if kind == Kind::Group {
+                    groups.push(id);
+                }
+                let order = [u32::MAX, u32::MAX - 1, 3, i as u32][below(4) as usize];
+                let n = d.get_mut(id).unwrap();
+                n.notes = format!("{}", below(3));
+                if below(3) == 0 {
+                    n.order = order;
+                }
+                if below(4) == 0 {
+                    n.settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Vnc.name().into()));
+                }
+                if below(4) == 0 {
+                    n.server = Some(account(&format!("u{i}"), "p"));
+                }
+            }
+            d
+        };
+        // Every entry in the order shown, with all it says.
+        fn outline(d: &Directory, at: NodeId, depth: usize, out: &mut Vec<String>) {
+            for n in d.children(at) {
+                out.push(format!("{depth} {:?} {} {:?} {:?} {}", n.kind, n.name, n.settings, n.server, n.notes));
+                outline(d, n.id, depth + 1, out);
+            }
+        }
+        let outline = |d: &Directory| {
+            let mut out = Vec::new();
+            outline(d, d.root, 0, &mut out);
+            out
+        };
+        let mut seen = (0, 0, 0, 0);
+        for round in 0..1500 {
+            let (mine, theirs) = (tree(round % 23), tree(round % 31));
+            theirs.validate().unwrap();
+            let parent = mine.nodes().filter(|n| n.kind == Kind::Group).last().unwrap().id;
+            for at in [mine.root, parent] {
+                let from = folded(&theirs);
+                let (mut c, mut g) = (Vec::new(), Vec::new());
+                by_scans::conflicts(&mine, at, &theirs, theirs.root, &mut c);
+                by_scans::group_differences(&mine, at, &from, from.root, &mut g);
+                assert_eq!(conflicts(&mine, at, &theirs), c, "round {round}");
+                assert_eq!(group_differences(&mine, at, &theirs), g, "round {round}");
+                (seen.0, seen.1) = (seen.0 + c.len(), seen.1 + g.len());
+                for on in [OnConflict::Replace, OnConflict::KeepBoth] {
+                    for groups in [GroupSettings::Mine, GroupSettings::Theirs] {
+                        let (mut old, mut new, mut m) = (mine.clone(), mine.clone(), Merged::default());
+                        by_scans::merge(&mut old, at, &from, from.root, on, groups, &mut m);
+                        assert_eq!(merge(&mut new, at, &theirs, on, groups).unwrap(), m, "round {round}");
+                        assert_eq!(outline(&new), outline(&old), "round {round} {on:?} {groups:?}");
+                        (seen.2, seen.3) = (seen.2 + m.replaced, seen.3 + m.renamed);
+                    }
+                }
+            }
+        }
+        assert!(seen.0 > 1000 && seen.1 > 500 && seen.2 > 1000 && seen.3 > 1000, "{seen:?}");
+    }
+
+    /// A directory of 20,000 entries, all with the same name or each with its own, merged
+    /// over itself.
+    #[test]
+    fn a_huge_directory_merges_at_once() {
+        for name in [|_: usize| "db".to_string(), |i| format!("db{i}")] {
+            let mut theirs = Directory::new();
+            let node = |i: usize| {
+                let mut n = theirs.get(theirs.root).unwrap().clone();
+                (n.id, n.parent, n.kind, n.name, n.order) = (NodeId::new(), Some(theirs.root), Kind::Connection, name(i), i as u32);
+                n
+            };
+            let nodes: Vec<_> = (0..20_000).map(node).collect();
+            for n in nodes {
+                theirs.push(n);
+            }
+            for on in [OnConflict::Replace, OnConflict::KeepBoth] {
+                let mut d = theirs.clone();
+                let root = d.root;
+                assert_eq!(conflicts(&d, root, &theirs).len(), 20_000);
+                let m = merge(&mut d, root, &theirs, on, GroupSettings::Mine).unwrap();
+                assert_eq!((m.connections, m.replaced + m.renamed), (20_000, 20_000));
+                assert_eq!(d.children(root).len(), if on == OnConflict::Replace { 20_000 } else { 40_000 });
+            }
+        }
     }
 
     #[test]
