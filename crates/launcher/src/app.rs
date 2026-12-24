@@ -1311,6 +1311,10 @@ impl Launcher {
                 eprintln!("session {id}: asks about a remote computer's key");
                 prompts::key(q, &host, port, bits, &sha1, &sha256, &previous, changed, allow_always, reply)
             }
+            ToLauncher::Unprotected { id: q, host, port, privacy, before, password, allow_always } => {
+                eprintln!("session {id}: asks about a connection that isn't protected");
+                prompts::unprotected(q, &host, port, privacy, before, password, allow_always, reply)
+            }
             ToLauncher::Certificate { id: q, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => {
                 eprintln!("session {id}: asks about a certificate");
                 prompts::certificate(q, &host, port, gateway, &subject, &issuer, &fingerprint, &previous, changed, mismatch, allow_always, reply)

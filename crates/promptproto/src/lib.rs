@@ -28,7 +28,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The session's first line: the protocol version it speaks.
 pub fn hello() -> Zeroizing<String> {
@@ -119,7 +119,7 @@ impl AuthKind {
     }
 }
 
-/// What the user decided about a certificate.
+/// What the user decided about a certificate, a key, or a connection without either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertDecision {
     Reject,
@@ -219,6 +219,12 @@ pub enum ToLauncher {
     /// is. `previous` is the remembered key's SHA-256 when `changed`. `allow_always`:
     /// offer to remember it.
     Key { id: u32, host: String, port: u16, bits: u32, sha1: String, sha256: String, previous: String, changed: bool, allow_always: bool },
+    /// A remote computer whose connection isn't protected (`privacy` says what it lacks),
+    /// before it goes on, answered as a certificate is. `before`: earlier connections
+    /// were, or its certificate or key is remembered, so this may be someone else.
+    /// `password`: one the user didn't type now is sent if it goes on. `allow_always`:
+    /// offer to remember the answer.
+    Unprotected { id: u32, host: String, port: u16, privacy: Privacy, before: bool, password: bool, allow_always: bool },
     /// An `.rdp` file that isn't trusted: the sentence above the summary, the summary,
     /// the host it connects to, the redirections it asks for and those already allowed
     /// (`--allow`), by [`rdpfile`'s names](https://docs.rs/rdpfile). `remember`: offer
@@ -409,6 +415,9 @@ impl ToLauncher {
             Self::Key { id, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 line_within(&["key", &id.to_string(), host, &port.to_string(), &bits.to_string(), sha1, sha256, previous, b(*changed), b(*allow_always)])
             }
+            Self::Unprotected { id, host, port, privacy, before, password, allow_always } => {
+                line_within(&["unprotected", &id.to_string(), host, &port.to_string(), privacy.name(), b(*before), b(*password), b(*allow_always)])
+            }
             Self::Certificate { id, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => line_within(&[
                 "certificate",
                 &id.to_string(),
@@ -460,6 +469,15 @@ impl ToLauncher {
                 sha1: f.take(5),
                 sha256: f.take(6),
                 previous: f.take(7),
+            },
+            ("unprotected", 8) => Self::Unprotected {
+                id: f.num(1)?,
+                port: f.num(3)?,
+                privacy: Privacy::from_name(&f.0[4])?,
+                before: f.flag(5)?,
+                password: f.flag(6)?,
+                allow_always: f.flag(7)?,
+                host: f.take(2),
             },
             ("certificate", 12) => Self::Certificate {
                 id: f.num(1)?,
@@ -665,6 +683,8 @@ mod tests {
             ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain },
             ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked },
             ToLauncher::Key { id: 7, host: "h".into(), port: 5901, bits: 2048, sha1: "aa:bb".into(), sha256: "cc:dd".into(), previous: "ee:ff".into(), changed: true, allow_always: false },
+            ToLauncher::Unprotected { id: 9, host: "h".into(), port: 5901, privacy: Privacy::Plain, before: true, password: false, allow_always: true },
+            ToLauncher::Unprotected { id: 10, host: "h".into(), port: 5901, privacy: Privacy::Unchecked, before: false, password: true, allow_always: false },
             ToLauncher::Certificate {
                 id: 3,
                 host: "h".into(),
@@ -727,7 +747,7 @@ mod tests {
         for l in ["", "credentials", "credentials\tx\t0", "certificate\t1\tmaybe", "consent\t1\t2\t\t0", "gateway\t1\tyes", "hello\n"] {
             assert_eq!(ToSession::decode(l), None, "{l:?}");
         }
-        for l in ["", "credentials\t1\tnobody\th\tu\t0\t0", "ended\t1", "certificate\t1"] {
+        for l in ["", "credentials\t1\tnobody\th\tu\t0\t0", "ended\t1", "certificate\t1", "unprotected\t1\th\t5901\topen\t0\t0\t0"] {
             assert_eq!(ToLauncher::decode(l), None, "{l:?}");
         }
     }
@@ -761,7 +781,7 @@ mod tests {
         assert_eq!(from_session(&hello()), Ok(None));
         let m = ToLauncher::Status(Status::Connected);
         assert_eq!(from_session(&m.encode()), Ok(Some(m)));
-        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 2".into()));
+        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 3".into()));
         assert!(from_session("certificate\t1\n").is_err());
     }
 

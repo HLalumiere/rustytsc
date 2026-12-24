@@ -99,6 +99,10 @@ pub enum Found {
 /// Look up the saved credentials for `target`. With `user`, only that account's
 /// (compared as typed, ignoring case); else whichever account was saved for the host.
 pub fn lookup(target: &Target, user: Option<&str>) -> Found {
+    #[cfg(test)]
+    if let Some((_, user, password)) = SAVED.lock().unwrap().iter().find(|(t, ..)| t == target) {
+        return Found::Yes(Saved { user: user.clone(), password: password.clone() });
+    }
     let lib = match lib() {
         Ok(l) => l,
         Err(e) => return Found::Unavailable(e.clone()),
@@ -262,6 +266,16 @@ mod held {
     pub fn count(host: &str) -> usize {
         held().iter().filter(|(n, ..)| n.to_string_lossy().contains(&format!(":{host}#"))).count()
     }
+}
+
+/// The tests' stand-in for what is saved in the keyring.
+#[cfg(test)]
+static SAVED: std::sync::Mutex<Vec<(Target, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Have [`lookup`] find this, in the tests.
+#[cfg(test)]
+pub fn save_in_tests(target: &Target, user: &str, password: &str) {
+    SAVED.lock().unwrap().push((target.clone(), user.into(), password.into()));
 }
 
 /// The passwords held for `host` now, in the tests' stand-in for the keyring.

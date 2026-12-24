@@ -260,11 +260,7 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     if let (false, Some(h)) = (pin, &req.host) {
         tell(&format!("Signing in to the {what} {}", clean(h, false)));
     }
-    match req.privacy {
-        promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),
-        promptproto::Privacy::Unchecked => tell(NOT_CHECKED),
-        promptproto::Privacy::Private => {}
-    }
+    tell_privacy(req.privacy);
     if req.retry {
         tell(if req.kind == AuthKind::Password { "The password was not accepted. Try again." } else { "The credentials were not accepted. Try again." });
     }
@@ -386,6 +382,48 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
     connect_anyway(allow_store)
 }
 
+/// A remote computer whose connection isn't protected, before it goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unprotected {
+    pub host: String,
+    pub port: u16,
+    /// What the connection lacks.
+    pub privacy: promptproto::Privacy,
+    /// Connections to it were protected before, or its certificate or key is remembered.
+    pub before: bool,
+    /// A password the user didn't type now is sent if the connection goes on.
+    pub password: bool,
+}
+
+/// Ask whether to go on with a connection that isn't protected. "Always" is offered only
+/// when `allow_store`. Anything but a clear yes rejects.
+pub fn unprotected(q: &Unprotected, allow_store: bool) -> CertificateDecision {
+    let host = clean(&q.host, false);
+    let Unprotected { port, privacy, before, password, .. } = *q;
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Unprotected { id, host, port, privacy, before, password, allow_always: allow_store });
+        return decided(answer, allow_store);
+    }
+    tell(&format!("\nThe connection to the remote computer {host}:{port} isn't protected."));
+    tell_privacy(privacy);
+    if before {
+        tell("WARNING: connections to this computer were better protected before. Someone may be pretending to be this computer.");
+    }
+    if password {
+        tell("If you go on, your password is sent without asking for it.");
+    }
+    connect_anyway(allow_store)
+}
+
+/// Say on the terminal what a connection lacks.
+fn tell_privacy(privacy: promptproto::Privacy) {
+    match privacy {
+        promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),
+        promptproto::Privacy::Unchecked => tell(NOT_CHECKED),
+        promptproto::Privacy::Private => {}
+    }
+}
+
 /// The launcher's answer about a remote computer's identity. Anything but a clear yes
 /// rejects, and "always" counts only where it was offered.
 fn decided(answer: Option<promptproto::ToSession>, allow_store: bool) -> CertificateDecision {
@@ -416,7 +454,8 @@ pub struct KeyInfo {
     /// Its fingerprints, as `aa:bb:…`.
     pub sha1: String,
     pub sha256: String,
-    /// The SHA-256 of the key remembered for this place, when this one isn't it.
+    /// The SHA-256 of the key (or certificate, which it then says) remembered for this
+    /// place, when this one isn't it.
     pub previous: Option<String>,
 }
 

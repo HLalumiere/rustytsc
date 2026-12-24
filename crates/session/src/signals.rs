@@ -70,6 +70,14 @@ pub fn cancel_fd() -> Option<RawFd> {
     Some(CANCEL_READ.load(Ordering::SeqCst)).filter(|fd| *fd >= 0)
 }
 
+/// Whether a signal asked the session to end.
+pub fn cancelled() -> bool {
+    let Some(fd) = cancel_fd() else { return false };
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // Safety: one valid pollfd entry.
+    unsafe { libc::poll(&mut p, 1, 0) == 1 }
+}
+
 extern "C" fn on_signal(sig: libc::c_int) {
     if RECEIVED.fetch_add(1, Ordering::SeqCst) > 0 {
         // Asked twice: don't wait for the disconnect.
@@ -167,6 +175,9 @@ mod tests {
 
     #[test]
     fn a_signal_reaches_the_loop_and_arms_the_deadline() {
+        // (Questions of the other tests would be cancelled too.)
+        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!cancelled());
         let fd = install().expect("install");
         unsafe { libc::raise(libc::SIGINT) };
         // The handler ran in this thread, before raise returned.
@@ -177,11 +188,13 @@ mod tests {
         let mut p = libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "a prompt would be cancelled");
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "and the next one too");
+        assert!(cancelled());
         // The alarm it armed, cancelled before it ends the test run (alarm returns the
         // seconds that were left).
         let left = unsafe { libc::alarm(0) };
         assert!(left > 0 && left <= GRACE_S, "deadline armed: {left}");
         assert_eq!(RECEIVED.swap(0, Ordering::SeqCst), 1);
         assert_eq!(name(libc::SIGTERM), "SIGTERM");
+        CANCEL_READ.store(-1, Ordering::SeqCst);
     }
 }

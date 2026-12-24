@@ -223,6 +223,35 @@ pub fn key(
     identity(id, "Unverified key", &body, &details, changed, allow_always, reply)
 }
 
+/// What the dialog says of a connection that isn't protected.
+fn unprotected_text(host: &str, port: u16, privacy: promptproto::Privacy, before: bool, password: bool) -> String {
+    let lacks = if privacy == promptproto::Privacy::Unchecked { NOT_CHECKED } else { NOT_ENCRYPTED };
+    let mut body = format!("The connection to the remote computer {host}:{port} isn't protected. Do you want to connect anyway?\n\n{lacks}");
+    if before {
+        body.push_str("\n\nWARNING: connections to this computer were better protected before. Someone may be pretending to be this computer.");
+    }
+    if password {
+        body.push_str("\n\nIf you go on, your password is sent without asking for it.");
+    }
+    body
+}
+
+/// The dialog for a connection that isn't protected, before it goes on: answered as the
+/// certificate dialog is.
+#[allow(clippy::too_many_arguments)]
+pub fn unprotected(
+    id: u32,
+    host: &str,
+    port: u16,
+    privacy: promptproto::Privacy,
+    before: bool,
+    password: bool,
+    allow_always: bool,
+    reply: impl Fn(ToSession) + 'static,
+) -> adw::AlertDialog {
+    identity(id, "Connection not protected", &unprotected_text(host, port, privacy, before, password), "", before, allow_always, reply)
+}
+
 /// A question about a remote computer's identity: No (the default) or Yes, the details
 /// to compare, and "Don't ask me again" when it may be remembered.
 fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allow_always: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
@@ -236,7 +265,9 @@ fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allo
     let l = label(details);
     l.add_css_class("monospace");
     l.add_css_class("caption");
-    bx.append(&l);
+    if !details.is_empty() {
+        bx.append(&l);
+    }
     let keep = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
     if allow_always {
         bx.append(&keep);
@@ -504,5 +535,15 @@ mod tests {
         let (body, details) = key_text("h", 5901, 2048, "aa:bb", "cc:dd", "ee:ff", true);
         assert!(body.ends_with("WARNING: its key changed since the last connection. Someone may be pretending to be this computer."));
         assert!(details.ends_with("\nPrevious SHA-256: ee:ff"));
+    }
+
+    #[test]
+    fn the_unprotected_dialog_says_what_is_missing_and_what_is_sent() {
+        use promptproto::Privacy;
+        let body = unprotected_text("h", 5901, Privacy::Plain, false, true);
+        assert!(body.starts_with("The connection to the remote computer h:5901 isn't protected.") && body.contains(NOT_ENCRYPTED) && !body.contains("WARNING"));
+        assert!(body.ends_with("your password is sent without asking for it."));
+        let body = unprotected_text("h", 5901, Privacy::Unchecked, true, false);
+        assert!(body.contains(NOT_CHECKED) && body.ends_with("Someone may be pretending to be this computer."));
     }
 }
