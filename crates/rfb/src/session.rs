@@ -49,7 +49,8 @@
 use crate::clipboard::{Clip, Format, Formats};
 use crate::connection::{Connection, Event};
 use crate::error::{Error, Result};
-use crate::follow::{self, Follow};
+use crate::follow::{self, Follow, Levels};
+use crate::repair;
 use crate::handshake::Options;
 use crate::pseudo::{Cause, Layout, Leds, Outcome, Screen};
 use crate::security::Ask;
@@ -198,6 +199,11 @@ pub trait Handler: Ask + Send + 'static {
     /// from now on, and why.
     fn quality(&mut self, step: &follow::Step) {
         let _ = step;
+    }
+    /// A part of the picture that came as JPEG is asked for again, exact, or its answer
+    /// came, or didn't ([`repair`]).
+    fn repair(&mut self, told: repair::Told) {
+        let _ = told;
     }
     /// The link broke (`why`, as the session's end would have said it) and a new
     /// connection is about to be tried: the `attempt`th of `most`. Nothing of the old
@@ -665,6 +671,15 @@ enum Settling {
     Updates(u32),
 }
 
+/// A piece of the picture asked for again, exact ([`repair`]), and not answered yet.
+#[derive(Clone, Copy)]
+struct Mending {
+    piece: repair::Place,
+    asked: Instant,
+    /// The levels to ask for again when the repair ends, where it changed them.
+    restore: Option<Levels>,
+}
+
 /// Our clipboard's answer to the server, being gathered format by format.
 enum Giving {
     /// For the Extended Clipboard: the formats still to ask the session for (each with
@@ -734,6 +749,16 @@ struct Driver<'a, S> {
     /// still come: the fence whose answer says that is over, or (without fences) the
     /// updates still to pass. Nothing is judged meanwhile.
     settling: Settling,
+    // The repair.
+    /// [`Options::repair`]: how long no JPEG must have come before one begins.
+    repair: Option<Duration>,
+    /// When the last update with JPEG in it came.
+    jpeg_at: Option<Instant>,
+    mending: Option<Mending>,
+    /// The tries in a row that failed.
+    mend_failures: u32,
+    /// What an exact pixel weighs on this desktop, in bytes, going by the answers.
+    exact_weight: f64,
     // The link's life.
     keepalive: Option<Keepalive>,
     /// When the server was last heard: something of it was there to read.
@@ -877,6 +902,11 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             fresh: None,
             again: false,
             settling: Settling::Done,
+            repair: opts.repair,
+            jpeg_at: None,
+            mending: None,
+            mend_failures: 0,
+            exact_weight: repair::WEIGHT,
             keepalive: opts.keepalive,
             heard: Instant::now(),
             probed: None,
@@ -982,8 +1012,14 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 // A socket with nothing in it: what it has next, and all after it, comes
                 // from then on (the link's speed is told by that).
                 self.empty |= self.shared.wake.nothing(socket.as_fd()).map_err(Error::Io)?;
+                // Nothing of the server's is waiting: a still picture's repair, if due.
+                self.mend(handler)?;
+                let patience = match (self.patience(), self.mend_due()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let begun = Instant::now();
-                let readable = self.shared.wake.wait_for(socket.as_fd(), self.patience()).map_err(Error::Io)?;
+                let readable = self.shared.wake.wait_for(socket.as_fd(), patience).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
                 if in_update {
                     self.arriving.1 += begun.elapsed();
@@ -1091,21 +1127,116 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         }
         if let Some(step) = self.link.decide(Instant::now()) {
             self.c.levels(step.levels)?;
-            // A fence behind it: its answer comes once the server has taken the levels,
-            // after everything it made before. Without fences, one update may be on its
-            // way where each is asked for, and is let pass.
-            self.settling = if self.c.confirmed().fence {
-                self.fences = self.fences.wrapping_add(1);
-                self.c.fence(fence::BLOCK_BEFORE, &[&b"q"[..], &self.fences.to_be_bytes()].concat())?;
-                Settling::Fence(self.fences)
-            } else {
-                Settling::Updates(1)
-            };
+            self.settle()?;
+            // (A repair that was going on has its levels no longer: its piece comes as
+            // these say, and is asked for again later if that is JPEG.)
+            self.mending = None;
             if step.refresh {
                 self.c.all_again();
                 self.again = true;
             }
             handler.quality(&step);
+        }
+        Ok(())
+    }
+
+    /// The levels have just changed. A fence behind them: its answer comes once the
+    /// server has taken the levels, after everything it made before. Without fences,
+    /// one update may be on its way where each is asked for, and is let pass.
+    fn settle(&mut self) -> Result<()> {
+        self.settling = if self.c.confirmed().fence {
+            self.fences = self.fences.wrapping_add(1);
+            self.c.fence(fence::BLOCK_BEFORE, &[&b"q"[..], &self.fences.to_be_bytes()].concat())?;
+            Settling::Fence(self.fences)
+        } else {
+            Settling::Updates(1)
+        };
+        Ok(())
+    }
+
+    /// How long until the repair's next step is due ([`repair`]): a piece to ask for,
+    /// once no JPEG has come for long enough, or a piece's answer to give up. `None`:
+    /// there is nothing to repair, or now isn't the time (nobody looks, levels or the
+    /// whole picture are on their way, an update is being read).
+    fn mend_due(&self) -> Option<Duration> {
+        let quiet = self.repair?;
+        if let Some(m) = &self.mending {
+            return Some(repair::ANSWER.saturating_sub(m.asked.elapsed()));
+        }
+        let idle = self.shown && !self.c.in_update() && matches!(self.settling, Settling::Done) && !self.again && !self.c.stale();
+        let at = self.jpeg_at.filter(|_| idle && self.c.lossy().any())?;
+        Some(repair::wait(quiet, self.mend_failures).saturating_sub(at.elapsed()))
+    }
+
+    /// The repair's next step, if it is due: the first piece that holds JPEG is asked
+    /// for again with no JPEG quality named, so that it comes exact.
+    fn mend<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
+        if !self.mend_due().is_some_and(|left| left.is_zero()) {
+            return Ok(());
+        }
+        // A piece is out, and its answer is overdue.
+        if self.mending.is_some() {
+            return self.mended(handler, true);
+        }
+        let Some(piece) = self.c.lossy().piece(repair::budget(self.link.kbps(), self.exact_weight)) else { return Ok(()) };
+        let levels = self.c.asked_levels();
+        let restore = levels.jpeg.is_some().then_some(levels);
+        if restore.is_some() {
+            self.c.levels(Levels { jpeg: None, ..levels })?;
+        }
+        self.c.request_part(piece)?;
+        self.mending = Some(Mending { piece, asked: Instant::now(), restore });
+        handler.repair(repair::Told::Asked(piece, self.c.lossy().squares_left()));
+        Ok(())
+    }
+
+    /// A whole update came while a piece is out: its answer, or not yet. `bytes`: what
+    /// the update weighed.
+    fn mend_answer<H: Handler>(&mut self, handler: &mut H, bytes: u64) -> Result<()> {
+        let Some(Mending { piece, restore, .. }) = self.mending else { return Ok(()) };
+        // JPEG all the same: made before the server heard of the levels (the picture
+        // moves again), or by a server that sends it whatever is asked.
+        if self.c.last_had_jpeg() {
+            return self.mended(handler, true);
+        }
+        // Exact, but the piece isn't: an update that was on its way.
+        if !self.c.lossy().clean(piece) {
+            return Ok(());
+        }
+        let (area, asked) = (self.c.last_area(), u64::from(piece.2) * u64::from(piece.3));
+        self.exact_weight = repair::weight(bytes, area).unwrap_or(self.exact_weight);
+        self.mend_failures = 0;
+        let left = self.c.lossy().squares_left();
+        handler.repair(repair::Told::Came(bytes, left));
+        // More to do, and the answer was the piece alone: the next, at once. Had
+        // something else come with it, the picture moves: the wait begins anew.
+        let next = if area <= asked { self.c.lossy().piece(repair::budget(self.link.kbps(), self.exact_weight)) } else { None };
+        match next {
+            Some(piece) => {
+                self.c.request_part(piece)?;
+                self.mending = Some(Mending { piece, asked: Instant::now(), restore });
+                handler.repair(repair::Told::Asked(piece, left));
+                Ok(())
+            }
+            None => {
+                self.jpeg_at = Some(Instant::now());
+                self.mended(handler, false)
+            }
+        }
+    }
+
+    /// The repair ends, for now: the levels are asked for as they were. `failed`: the
+    /// piece's answer wasn't exact, or never came.
+    fn mended<H: Handler>(&mut self, handler: &mut H, failed: bool) -> Result<()> {
+        let Some(m) = self.mending.take() else { return Ok(()) };
+        if let Some(levels) = m.restore {
+            self.c.levels(levels)?;
+            self.settle()?;
+        }
+        if failed {
+            self.mend_failures += 1;
+            self.jpeg_at = Some(Instant::now());
+            handler.repair(repair::Told::Failed(self.mend_failures));
         }
         Ok(())
     }
@@ -1139,6 +1270,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 }
                 // Every update, asked for or not, is followed by one request (where
                 // updates are asked for).
+                let mut answer = None;
                 if let Some(id) = frame.frame_id {
                     self.unsettled = false;
                     self.unshown.push_back(id);
@@ -1151,14 +1283,25 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     if asked_whole {
                         self.link.whole(bytes);
                     }
+                    // (Nor does what comes while a piece is asked for exact: it is exact
+                    // whatever the levels were.)
+                    let mending = self.mending.is_some();
+                    if self.c.last_had_jpeg() {
+                        self.jpeg_at = Some(Instant::now());
+                    }
+                    answer = Some(bytes);
                     match self.settling {
                         // (The picture we asked for whole says nothing of the others.)
-                        Settling::Done if !asked_whole => self.link.update(bytes, self.c.last_area(), took, waited),
+                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), took, waited),
                         Settling::Updates(left) => self.settling = if left > 1 { Settling::Updates(left - 1) } else { Settling::Done },
                         _ => {}
                     }
                 }
                 handler.frame(frame);
+                // A piece that was asked for again, exact: this may be it.
+                if let Some(bytes) = answer {
+                    self.mend_answer(handler, bytes)?;
+                }
             }
             // The answer to our fence: the trip there and back, smoothed as TCP's is
             // (RFC 6298: an eighth of each new one).

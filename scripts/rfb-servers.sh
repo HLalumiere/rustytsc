@@ -229,6 +229,21 @@ lossy() {
         bad "$what: the JPEG picture differs from the exact one by $mean on average (worst $worst)" "$out"
     fi
 }
+# repaired WHAT PORT ARGS...: a session that asked for JPEG, a moment after the picture
+# came: what came as JPEG was asked for again, and the screen is the exact one to the
+# bit (after lossy, which leaves the exact picture in exact.ppm).
+repaired() {
+    local what="$1" p="$2"; shift 2
+    local out; out="$(session "$p" "$@" --jpeg 4 --repair 300 --ppm "$dir/repaired.ppm" wait:3000)"
+    expect "$what: the still picture's JPEG is asked for again, exact" "^repair: asked for .* again, exact" "$out"
+    expect "$what: and comes exact, all of it" "^repair: came exact in [0-9]+ bytes: nothing on screen is as JPEG left it" "$out"
+    local same; same="$(differ "$dir/exact.ppm" "$dir/repaired.ppm" 2>&1)"
+    if [ "$same" = "0.000 0" ]; then
+        ok "$what: the picture is then the exact one, to the bit"
+    else
+        bad "$what: after the repair the picture differs from the exact one (mean and worst difference: $same)" "$out"
+    fi
+}
 if wanted jpeg; then
     case_ jpeg
     if [ ! -f "$dir/picture.png" ] || ! have ffplay; then
@@ -236,6 +251,7 @@ if wanted jpeg; then
     else
         xvnc -SecurityTypes None
         lossy Xvnc "$port" --allow-none
+        repaired Xvnc "$port" --allow-none
         stop_xvnc
         expect "Xvnc says it sent JPEG" "Tight \(JPEG\)" "$(cat "$dir/xvnc.log")"
         if have x11vnc; then
@@ -244,6 +260,7 @@ if wanted jpeg; then
             x11=$!; pids+=("$x11")
             for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
             lossy x11vnc "$port2" --password secret12
+            repaired x11vnc "$port2" --password secret12
             kill "$x11" 2>/dev/null
         fi
     fi

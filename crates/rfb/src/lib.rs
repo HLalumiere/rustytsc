@@ -37,6 +37,7 @@ mod connection;
 mod decode;
 mod error;
 pub mod follow;
+pub mod repair;
 mod handshake;
 mod pixel;
 mod pseudo;

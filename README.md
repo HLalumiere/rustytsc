@@ -39,7 +39,8 @@ everything around them is rustytsc as it runs.</sub>
     can't;
   - the picture as fast as the server has it where it can send unasked (TigerVNC), and
     never faster than the window shows it;
-  - exact pictures while they arrive in time, lighter ones on a slow connection;
+  - exact pictures while they arrive in time, lighter ones on a slow connection, and
+    a picture that stands still made exact again, whatever it came as;
   - a connection that dies is noticed within seconds, and the session comes back by
     itself, as an RDP one does;
   - a virtual machine's sound from a QEMU or Proxmox display (written to QEMU's
@@ -125,12 +126,14 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.2.14**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.3.0**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory;
 - connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+
+New in 1.3.0: a VNC picture that stands still is made exact. What came as JPEG is asked for again once nothing moves, and shown as the remote computer has it; "Make a still picture exact" turns it off.
 
 New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the list left of "Computer" or type `vnc://host` in it; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
 

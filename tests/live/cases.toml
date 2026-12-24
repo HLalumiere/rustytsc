@@ -3055,6 +3055,28 @@ expect = [
     { see = "What you type is in the window you clicked, on either screen.", do = ["Click a text field on each screen in turn and type a word."] },
 ]
 
+# A still picture made exact ("Make a still picture exact", on by default). Unattended:
+# the crate's tests against the strict server (what came as JPEG asked for again a part
+# at a time, the levels put back), scripts/rfb-servers.sh (Xvnc and x11vnc: the picture
+# then the screen's to the bit) and scripts/compare-vnc.sh --still (the picture on the
+# screen beside the server's, for us and three other viewers). Here, the same seen on a
+# real desktop over a real network, with a low JPEG quality fixed so that its marks show.
+[[case]]
+id = "V33"
+area = "vnc"
+title = "A picture that stands still becomes exact"
+group = "vnc-still-exact"
+protocol = "vnc"
+rdp = { "vnc quality" = "i:2" }
+args = ["/w:1280", "/h:800", "--trust-file", "--debug=vnc"]
+consent = true
+require_log = ["signed in to the remote computer", "a still picture: asked for", "nothing on screen is as JPEG left it"]
+expect = [
+    { see = "While it moves the picture has JPEG's marks: blocks, and smears around letters.", do = ["On the server, open a page with photos and text, and scroll it for a few seconds."] },
+    { see = "Within a second or two the picture clears, from the top down, and is as sharp as on the server.", do = ["Stop scrolling, and watch."] },
+    { see = "The same again: marks while it moves, exact once it stands.", do = ["Scroll once more, then stop."] },
+]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback

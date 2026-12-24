@@ -104,6 +104,10 @@ pub struct Options {
     /// they take longer. For a session ([`crate::Session`]), and only where `jpeg` is
     /// `None`: a quality that was fixed stays.
     pub follow: Option<std::time::Duration>,
+    /// What came as JPEG is asked for again, exact, once no JPEG has come for this long
+    /// ([`crate::repair`], [`crate::repair::QUIET`]): a picture that stands still is the
+    /// server's to the bit. For a session ([`crate::Session`]). `None`: what came stays.
+    pub repair: Option<std::time::Duration>,
     /// How a session notices a link that died without a word ([`crate::session::Keepalive`]).
     /// `None`: it doesn't look, and waits for as long as the server says nothing.
     pub keepalive: Option<crate::session::Keepalive>,
@@ -130,7 +134,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, audio: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, audio: None, compress: None, follow: None, repair: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

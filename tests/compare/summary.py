@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """scripts/compare-vnc.sh's figures, read and laid out.
 
-  summary.py server LOG                  what Xvnc's log says it sent on a connection:
-                                         "updates=N bytes=N"
+  summary.py server LOG                  what Xvnc's log (or x11vnc's) says it sent on a
+                                         connection: "updates=N bytes=N"
+  summary.py repair LOG                  what a rustytsc session's trace says it asked
+                                         for again: "repair_parts=N repair_bytes=N"
   summary.py table RESULTS CONDITIONS    the runs' lines (key=value) as Markdown tables
 """
 import re
@@ -14,7 +16,7 @@ UNITS = {"B": 1, "kB": 1000, "MB": 1000**2, "GB": 1000**3, "KiB": 1024, "MiB": 1
 def server(log):
     """The last connection's updates and bytes, from the lines Xvnc writes when it closes."""
     updates = sent = 0
-    total = False
+    total = ours = False
     for line in open(log, errors="replace"):
         m = re.search(r"EncodeManager: Framebuffer updates: (\d+)", line)
         if m:
@@ -26,7 +28,30 @@ def server(log):
         if total and m and m.group(2) in UNITS:
             sent = int(float(m.group(1)) * UNITS[m.group(2)])
         total = False
+        # x11vnc (libvncserver), when a client is gone: what it sent, then what it got.
+        if "Statistics" in line:
+            ours = "Transmit" in line
+        m = re.search(r"\sFramebufferUpdate\s*:\s*(\d+)", line)
+        if m and ours:
+            updates = int(m.group(1))
+        m = re.search(r"\sTOTALS\s*:\s*\d+\s*\|\s*(\d+)/", line)
+        if m and ours:
+            sent = int(m.group(1))
     return updates, sent
+
+
+def repair(log):
+    """The parts a session asked for again that came exact, and their bytes."""
+    parts = sent = 0
+    try:
+        for line in open(log, errors="replace"):
+            m = re.search(r"a still picture: came exact in (\d+) bytes", line)
+            if m:
+                parts += 1
+                sent += int(m.group(1))
+    except OSError:
+        pass
+    return parts, sent
 
 
 def runs(path):
@@ -39,6 +64,7 @@ def runs(path):
 
 
 NAMES = {"screen": "No viewer (the film on the screen itself)", "rustytsc": "rustytsc", "rustytsc-jpeg": "rustytsc, asked for JPEG 8",
+         "rustytsc-jpeg-asis": "rustytsc, asked for JPEG 8, \"Make a still picture exact\" off",
          "tigervnc": "TigerVNC's vncviewer",
          "remote-viewer": "remote-viewer (gtk-vnc)", "remmina": "Remmina (libvncclient)"}
 WORK = {
@@ -46,6 +72,12 @@ WORK = {
     "text": "Text scrolling by (exact, 30 frames a second)",
     "slow": "The film through a link of %s Mbit/s",
     "quiet": "A quiet desktop, a key a second",
+}
+STILL = {
+    "still": "A film that stops, from Xvnc: how far the picture is from the server's",
+    "still-slow": "The same through a link of %s Mbit/s",
+    "still-x11vnc": "A film that stops, from x11vnc",
+    "still-x11vnc-slow": "The same through a link of %s Mbit/s",
 }
 
 
@@ -70,6 +102,46 @@ def keys(r):
     text = "%s / %s ms" % (cell(num(r, "key_median_ms")), cell(num(r, "key_p90_ms")))
     lost = num(r, "lost")
     return text + (" (%d of %d lost)" % (lost, num(r, "sent")) if lost else "")
+
+
+def error(r, at):
+    off, mean, worst = num(r, "at%s_off" % at), num(r, "at%s_mean" % at), num(r, "at%s_worst" % at)
+    if off is None:
+        return "n/a"
+    if not worst:
+        return "exact"
+    return "%s %% / %.2f / %d" % (("%.1f" % off) if off >= 0.05 else "%.2f" % off, mean, worst)
+
+
+def still_tables(all_runs, slow):
+    lines = []
+    for work, title in STILL.items():
+        mine = [r for r in all_runs if r.get("work") == work]
+        if not mine:
+            continue
+        if "%s" in title:
+            title = title % slow
+        times = sorted({int(k[2:-4]) for r in mine for k in r if k.startswith("at") and k.endswith("_off")})
+        lines += ["### " + title, "",
+                  "| Viewer | " + " | ".join("%g s after the last frame" % (t / 1000) for t in times) + " | Sent by the server | Of that, asked for again |",
+                  "|---|" + "---|" * (len(times) + 2)]
+        for r in mine:
+            name = NAMES.get(r.get("viewer"), r.get("viewer"))
+            if "failed" in r:
+                why = {"scaled": "the picture isn't shown at its own size (%g times)" % (num(r, "scale") or 0),
+                       "cut-off": "its window doesn't show the whole desktop",
+                       "no-picture": "no picture came"}.get(r["failed"], r["failed"].replace("-", " "))
+                lines.append("| %s | not measured: %s |%s" % (name, why, " |" * (len(times) + 1)))
+                continue
+            sent, again = num(r, "bytes"), num(r, "repair_bytes")
+            lines.append("| %s | %s | %s | %s |" % (
+                name, " | ".join(error(r, t) for t in times), cell(sent / 1e6 if sent else None, "%.1f MB"),
+                "" if again is None else "nothing" if not again else "%.0f kB" % (again / 1000)))
+        lines.append("")
+    if lines:
+        lines += ["In each cell: the share of the pixels that aren't the server's / the mean distance of a colour / the greatest, of 255. "
+                  "\"exact\": every pixel is the server's.", ""]
+    return lines
 
 
 def table(results, conditions):
@@ -118,9 +190,10 @@ def table(results, conditions):
                 name, cell(fps, "%.1f"), cell(num(r, "skipped")), cell(num(r, "longest_gap_ms"), "%.0f ms"), viewer_cpu,
                 cell(each, "%.1f ms"), compositor, cell(mbit, "%.1f Mbit/s"), keys(r)))
         lines.append("")
+    lines += still_tables(all_runs, "%g" % (int(slow.group(1)) / 1000) if slow else "?")
     seconds = re.search(r"seconds=(\d+)", cond.get("date", ""))
-    lines += ["Measured %s, %s s a run. %s. rustytsc %s; %s; %s." % (
-        cond.get("date", "?").split()[0], seconds.group(1) if seconds else "?",
+    lines += ["Measured %s%s. %s. rustytsc %s; %s; %s." % (
+        cond.get("date", "?").split()[0], ", %s s a run" % seconds.group(1) if seconds and any(r.get("work") in WORK for r in all_runs) else "",
         cond.get("machine", "?"), cond.get("rustytsc", "?"), cond.get("server", "?"), cond.get("others", "?"))]
     return "\n".join(lines)
 
@@ -128,6 +201,8 @@ def table(results, conditions):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "server":
         print("updates=%d bytes=%d" % server(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "repair":
+        print("repair_parts=%d repair_bytes=%d" % repair(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "table":
         print(table(sys.argv[2], sys.argv[3]))
     else:
