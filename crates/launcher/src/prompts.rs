@@ -134,9 +134,26 @@ pub fn credentials(
         bx.append(&keep);
     }
     d.set_extra_child(Some(&bx));
-    // Enter answers OK; focus starts in the password field when a user is known.
+    // Enter answers OK; focus starts in the password field when a user is known. With no
+    // password there is nothing to answer (the session takes it for a cancel): OK waits
+    // for one, and Enter in the user name goes on to it.
     pass_row.set_activates_default(true);
     user_row.set_activates_default(true);
+    d.set_response_enabled("ok", false);
+    {
+        let d = d.downgrade();
+        pass_row.connect_changed(move |p| {
+            if let Some(d) = d.upgrade() {
+                d.set_response_enabled("ok", with_text(p, |t| !t.is_empty()));
+            }
+        });
+        let p = pass_row.downgrade();
+        user_row.connect_entry_activated(move |_| {
+            if let Some(p) = p.upgrade().filter(|p| with_text(p, str::is_empty)) {
+                p.grab_focus();
+            }
+        });
+    }
     if !kind.has_user() || !user.is_empty() {
         d.set_focus(Some(&pass_row));
     } else {
