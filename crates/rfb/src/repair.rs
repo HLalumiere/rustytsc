@@ -1,10 +1,11 @@
 //! A still picture made exact again.
 //!
 //! A server sends JPEG where we asked for a quality (in Tight), and what it sent stays
-//! on screen as it came until that part of the desktop changes. Some servers repair it
-//! themselves once the picture is quiet (TigerVNC's does, with exact rectangles); most
-//! don't, and on those a photo or a film that stopped keeps its JPEG marks for as long
-//! as it stands.
+//! on screen as it came until that part of the desktop changes. Most servers leave it
+//! at that (x11vnc and the others built on LibVNCServer): a photo or a film that
+//! stopped keeps its JPEG marks for as long as it stands. TigerVNC's sends the part
+//! again once the picture is quiet, as JPEG of its best quality: near the exact
+//! picture (colours off by 4 of 255 at the most, measured on Xvnc 1.13), and not it.
 //!
 //! So we keep count of **what last came as JPEG** ([`Lossy`], by squares of [`TILE`]
 //! pixels), and once no JPEG has come for [`QUIET`] the session asks for those parts

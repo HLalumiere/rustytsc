@@ -9,6 +9,9 @@
 //!   --fetch           ask for the server's clipboard, as text, whenever it holds some
 //!   --follow MS       the picture's quality follows the link, judged MS at a time
 //!   --jpeg Q          ask Tight for JPEG of quality Q, 0 to 9, and keep to it
+//!   --repair MS       what came as JPEG is asked for again, exact, once none has come
+//!                     for MS
+//!   --ppm FILE        write the picture as it is at the end
 //!   --keepalive Q,A   a server quiet for Q ms is asked for a sign of life, and given up
 //!                     A ms later
 //!   --reconnect N     a session whose connection broke is brought back, in up to N
@@ -128,6 +131,9 @@ impl Handler for Printer {
     fn quality(&mut self, step: &rfb::follow::Step) {
         println!("quality: {step}");
     }
+    fn repair(&mut self, told: rfb::repair::Told) {
+        println!("repair: {told}");
+    }
     fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
         println!("reconnecting: attempt {attempt} of {most}, since {why}");
     }
@@ -221,6 +227,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let address = args.next().ok_or("usage: backend HOST:PORT [options] [ACTION...]")?;
     let mut opts = Options::default();
     let (mut user, mut password, mut trust, mut quiet, mut fetch, mut actions) = (None, std::env::var("RFB_PASSWORD").ok(), false, 1500u64, false, Vec::new());
+    let mut ppm = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -234,6 +241,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             "--fetch" => fetch = true,
             "--follow" => opts.follow = Some(Duration::from_millis(value()?.parse()?)),
             "--jpeg" => opts.jpeg = Some(value()?.parse()?),
+            "--repair" => opts.repair = Some(Duration::from_millis(value()?.parse()?)),
+            "--ppm" => ppm = Some(value()?),
             "--keepalive" => {
                 let times = value()?;
                 let (quiet, answer) = times.split_once(',').ok_or("--keepalive takes QUIET,ANSWER in milliseconds")?;
@@ -349,5 +358,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     println!("desktop at the end: {}×{}", canvas.width, canvas.height);
     let digest = openssl::sha::sha256(&canvas.bgra);
     println!("picture: {} updates, SHA-256 {}", run.frames, digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    if let Some(path) = ppm {
+        let rgb: Vec<u8> = canvas.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        std::fs::write(&path, [format!("P6\n{} {}\n255\n", canvas.width, canvas.height).as_bytes(), &rgb].concat())?;
+    }
     Ok(alive)
 }
