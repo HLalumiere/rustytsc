@@ -2370,7 +2370,8 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
   measured); hardware decoding (the decoded planes take the same path, but every
   run here decoded in software); a GPU that isn't this one, an integrated one above
   all; a picture that arrives in pieces (the seams between rectangles are as
-  before, not better).
+  before, not better); the eighteen other smoke scripts and the branch's CI, not
+  run.
 
 ### V7. Later, each on its own
 
