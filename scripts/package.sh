@@ -108,8 +108,9 @@ if [ "$deb" = 1 ]; then
     # dpkg-shlibdeps would name those packages for our private libraries.
     deps="$(cd "$work" && dpkg-shlibdeps -O --ignore-missing-info -l"$stage/usr/lib/rustytsc" \
         -xlibfreerdp3-3 -xlibfreerdp-client3-3 -xlibwinpr3-3 \
-        "$stage/usr/bin/rustytsc" "$stage/usr/bin/rustytsc-session" "$stage"/usr/lib/rustytsc/*.so.3 2>/dev/null \
-        | sed -n 's/^shlibs:Depends=//p')"
+        "$stage/usr/bin/rustytsc" "$stage/usr/bin/rustytsc-session" "$stage"/usr/lib/rustytsc/*.so.3 2>"$work/errors" \
+        | sed -n 's/^shlibs:Depends=//p')" || { cat "$work/errors" >&2; exit 1; }
+    [ -n "$deps" ] || { cat "$work/errors" >&2; echo "dpkg-shlibdeps named no library" >&2; exit 1; }
     if grep -q -E 'freerdp|winpr' <<<"$deps"; then
         echo "the .deb would depend on a distro FreeRDP: $deps" >&2
         exit 1
