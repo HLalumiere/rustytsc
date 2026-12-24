@@ -158,7 +158,7 @@ usage: rustytsc-session [file.rdp] [/v:host[:port]] [switches]
 
 mstsc's switches:
   /v:host[:port]       the remote computer (overrides the file's address)
-  /g:gateway           connect through this RD Gateway
+  /g:gateway[:port]    connect through this RD Gateway
   /f                   start fullscreen
   /w:width /h:height   window and desktop size, both together, 200 to 8192
   /multimon            one remote monitor per local one (fullscreen)
@@ -420,7 +420,13 @@ fn mstsc(o: &mut Options, arg: &str, name: &str, value: Option<&str>) -> Result<
     };
     match name {
         "v" => o.server = Some(need()?),
-        "g" => o.gateway = Some(need()?),
+        "g" => {
+            let gateway = need()?;
+            if rdpfile::Address::parse(&gateway, crate::bridge::GATEWAY_PORT).is_none() {
+                return Err(format!("{arg}: not a gateway's name, with or without a port"));
+            }
+            o.gateway = Some(gateway);
+        }
         "w" => o.width = Some(size()?),
         "h" => o.height = Some(size()?),
         "admin" => flag(&mut o.admin)?,

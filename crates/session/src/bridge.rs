@@ -106,6 +106,9 @@ impl crate::module::Module for Start {
     }
 }
 
+/// The port of an RD Gateway whose address names none (HTTPS).
+pub(crate) const GATEWAY_PORT: u16 = 443;
+
 /// FreeRDP settings from the file (see `applied_file` in main.rs) and the switches, which win over
 /// the file. One window for now: multi-monitor settings are turned off.
 pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
@@ -119,7 +122,9 @@ pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &
         s.set_server(&a.host, a.port)?;
     }
     if let Some(g) = &opts.gateway {
-        s.set_string(S::FreeRDP_GatewayHostname, Some(g))?;
+        let a = rdpfile::Address::parse(g, GATEWAY_PORT).ok_or(freerdp::Error::Setting("/g: address"))?;
+        s.set_string(S::FreeRDP_GatewayHostname, Some(&a.host))?;
+        s.set_u32(U::FreeRDP_GatewayPort, a.port.into())?;
         s.set_bool(B::FreeRDP_GatewayEnabled, true)?;
     }
     if opts.admin {
@@ -769,6 +774,20 @@ mod tests {
         // A warning, or the session going on (its data is the session id), is no failure.
         assert!(!logon_failed(&err(0xFFFF_FFFF, 3)));
         assert!(!logon_failed(&err(0xFFFF_FFFE, 0)));
+    }
+
+    #[test]
+    fn the_gateways_port_is_its_own_setting() {
+        let built = |args: &[&str], file: Option<&RdpFile>| build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &RdpConfig::default(), 1600, 900).unwrap();
+        let gateway = |s: &Settings| (s.get_string(S::FreeRDP_GatewayHostname).unwrap_or_default(), s.get_u32(U::FreeRDP_GatewayPort), s.get_bool(B::FreeRDP_GatewayEnabled));
+        assert_eq!(gateway(&built(&["/v:h", "/g:gw.example"], None)), ("gw.example".into(), 443, true));
+        assert_eq!(gateway(&built(&["/v:h", "/g:gw.example:8443"], None)), ("gw.example".into(), 8443, true));
+        assert_eq!(gateway(&built(&["/v:h", "/g:[fd00::5]:8443"], None)), ("fd00::5".into(), 8443, true));
+        // As the file's is read; the switch replaces all of it.
+        let f = RdpFile::parse_str("full address:s:h\ngatewayhostname:s:file.example:8443\ngatewayusagemethod:i:1\n");
+        assert_eq!(gateway(&built(&["/v:h"], Some(&f))), ("file.example".into(), 8443, true));
+        assert_eq!(gateway(&built(&["/v:h", "/g:gw.example"], Some(&f))), ("gw.example".into(), 443, true));
+        assert!(cli::parse(["/v:h", "/g:gw.example:x"].map(String::from)).is_err());
     }
 
     // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
