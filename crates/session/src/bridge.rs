@@ -294,7 +294,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     // it uses the key: no part of the sign-in, so not counted with its requests (the
     // third, counted, ended the session as too many failed attempts) and kept nowhere.
     if req.reason == AuthReason::FidoPin {
-        return prompt::credentials(&prompt_request(req), None).map(|(c, _)| c);
+        return prompt::credentials(&prompt_request(req), None).map(|a| a.credentials);
     }
     if !attempts.admit(req.reason == AuthReason::Gateway) {
         eprintln!("Too many failed attempts.");
@@ -313,13 +313,13 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         }
     }
     if req.reason == AuthReason::SmartcardPin {
-        let (c, _) = prompt::credentials(&prompt_request(req), None)?;
+        let c = prompt::credentials(&prompt_request(req), None)?.credentials;
         keyring.given(asked, &c);
         return Some(c);
     }
     if req.redirected.is_some() {
         // Not remembered either: it wouldn't be given next time.
-        let (c, _) = prompt::credentials(&prompt_request(req), None)?;
+        let c = prompt::credentials(&prompt_request(req), None)?.credentials;
         keyring.given(asked, &c);
         return Some(c);
     }
@@ -355,7 +355,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         eprintln!("sign-in: asking for the credentials, to sign in again: the session keeps none, and none are held for it in the keyring");
     }
     let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
-    let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
+    let prompt::Answer { credentials: c, remember, .. } = prompt::credentials(&prompt_request(req), offer.as_deref())?;
     keyring.given(asked, &c);
     if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
@@ -638,7 +638,7 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         _ => promptproto::AuthKind::Server,
     };
     let redirected = req.redirected.as_ref().map(|r| promptproto::Redirected { from: prompt::clean(&r.from, false), to: prompt::clean(&r.to, false) });
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected }
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected, accepted: false, allow_always: false }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -682,7 +682,7 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
@@ -698,7 +698,7 @@ mod tests {
             ToLauncher::Credentials { id, retry, kind, .. } => {
                 let pin = matches!(kind, promptproto::AuthKind::SmartcardPin | promptproto::AuthKind::FidoPin);
                 let password = Secret::new(if pin { "1234".into() } else if *retry { "typed again".into() } else { "typed".into() });
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\ada".into(), password, remember: false }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\ada".into(), password, remember: false, always: false }) })
             }
             _ => None,
         });
@@ -781,7 +781,7 @@ mod tests {
         let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, host, .. } => {
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password: Secret::new(format!("typed for {host}")), remember: true }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password: Secret::new(format!("typed for {host}")), remember: true, always: false }) })
             }
             _ => None,
         });

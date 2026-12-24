@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use promptproto::{AuthKind, CredAnswer, LineReader, Privacy, Secret, Status, ToLauncher, ToSession};
+use promptproto::{AuthKind, CertDecision, CredAnswer, LineReader, Privacy, Secret, Status, ToLauncher, ToSession};
 use zeroize::Zeroizing;
 
 use crate::args::Action;
@@ -1312,10 +1312,11 @@ impl Launcher {
         }
     }
 
-    /// Answer session `id`'s question `q` with the directory's account.
-    fn give_account(&self, id: u32, q: u32, user: String, password: Zeroizing<String>) {
+    /// Answer session `id`'s question `q` with the directory's account. `always`: the user
+    /// isn't to be asked again about what the connection to this server lacks.
+    fn give_account(&self, id: u32, q: u32, user: String, password: Zeroizing<String>, always: bool) {
         eprintln!("session {id}: signs in with the directory's account");
-        self.answer(id, &ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
+        self.answer(id, &ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false, always }) });
     }
 
     fn on_message(&self, id: u32, m: ToLauncher) {
@@ -1361,27 +1362,27 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows. It is for the computer the user chose, not
                 // for one a server redirected to.
-                let given = self.sessions.borrow_mut().get_mut(&id).filter(|_| redirected.is_none()).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy));
+                let given = self.sessions.borrow_mut().get_mut(&id).filter(|_| redirected.is_none()).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy, accepted));
                 match given {
-                    Given::Now(user, password) => return self.give_account(id, q, user, password),
+                    Given::Now(user, password) => return self.give_account(id, q, user, password, false),
                     Given::Asked => {
                         eprintln!("session {id}: asks before the directory's account is used ({})", if privacy == Privacy::Plain { "not encrypted" } else { "the server isn't checked" });
                         let me = self.me.clone();
-                        prompts::saved_account(kind, &host.clone(), privacy, move |yes| {
+                        prompts::saved_account(kind, &host.clone(), privacy, allow_always, move |decision| {
                             let Some(l) = me.upgrade() else { return };
-                            if !yes {
+                            if decision == CertDecision::Reject {
                                 return l.answer(id, &ToSession::Credentials { id: q, answer: None });
                             }
                             // Taken now, not kept in the dialog: the directory may have
                             // been locked meanwhile, and then the user is asked for it.
-                            let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, Privacy::Private));
+                            let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, privacy, true));
                             match taken {
-                                Given::Now(user, password) => l.give_account(id, q, user, password),
-                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None }),
+                                Given::Now(user, password) => l.give_account(id, q, user, password, decision == CertDecision::Always),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None, accepted, allow_always }),
                             }
                         })
                     }
@@ -1714,10 +1715,11 @@ enum Given {
 
 /// The directory's account for a question of `kind`, out of `provided`: given the first
 /// time one it answers is asked for, once the user agreed where `privacy` says that the
-/// connection isn't safe. Asked again (it was refused), it is gone, and the user is asked.
-fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool, privacy: Privacy) -> Given {
+/// connection isn't safe: just now, or for this server before (`accepted`, which is the
+/// session's to say). Asked again (it was refused), it is gone, and the user is asked.
+fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool, privacy: Privacy, accepted: bool) -> Given {
     let Some(i) = provided.iter().position(|(k, ..)| k.answers(kind)) else { return Given::None };
-    if !retry && privacy != Privacy::Private {
+    if !retry && !accepted && privacy != Privacy::Private {
         return Given::Asked;
     }
     let (_, user, password) = provided.remove(i);
@@ -1738,7 +1740,7 @@ mod tests {
     fn the_directorys_account_answers_once() {
         let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string())), (AuthKind::Gateway, "gw".to_string(), Zeroizing::new("g".to_string()))];
         let user = |a: Given| if let Given::Now(u, p) = a { Some((u, p.to_string())) } else { None };
-        let directory_account = |p: &mut Vec<_>, kind, retry| directory_account(p, kind, retry, Privacy::Private);
+        let directory_account = |p: &mut Vec<_>, kind, retry| directory_account(p, kind, retry, Privacy::Private, false);
         // Each account for its own question, once; a second time, the user is asked.
         let mut p = saved();
         assert_eq!(user(directory_account(&mut p, AuthKind::Gateway, false)), Some(("gw".into(), "g".into())));
@@ -1797,14 +1799,14 @@ mod tests {
         for privacy in [Privacy::Plain, Privacy::Unchecked] {
             for kind in [AuthKind::Server, AuthKind::Password] {
                 let mut p = saved();
-                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::Asked);
+                assert_eq!(directory_account(&mut p, kind, false, privacy, false), Given::Asked);
                 // Still there for the answer, which takes it.
-                assert_eq!(directory_account(&mut p, kind, false, Privacy::Private), Given::Now("admin".into(), Zeroizing::new("s".into())));
-                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::None);
+                assert_eq!(directory_account(&mut p, kind, false, privacy, true), Given::Now("admin".into(), Zeroizing::new("s".into())));
+                assert_eq!(directory_account(&mut p, kind, false, privacy, false), Given::None);
             }
             // Refused before, or none saved: the user is asked for one, as ever.
-            assert_eq!(directory_account(&mut saved(), AuthKind::Password, true, privacy), Given::None);
-            assert_eq!(directory_account(&mut Vec::new(), AuthKind::Password, false, privacy), Given::None);
+            assert_eq!(directory_account(&mut saved(), AuthKind::Password, true, privacy, true), Given::None);
+            assert_eq!(directory_account(&mut Vec::new(), AuthKind::Password, false, privacy, true), Given::None);
         }
     }
     use std::path::Path;

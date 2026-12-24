@@ -346,8 +346,6 @@ struct SignIn {
     going_on: Arc<Mutex<Vec<(u16, Open)>>>,
     /// This session was signed in before: the connection is a new one for it.
     was_in: bool,
-    /// The user was asked about this connection, and goes on with what it lacks.
-    agreed: bool,
     /// Why the connection was given up, where the crate has no word for it.
     why: Option<String>,
     /// How often the server turned the sign-in down.
@@ -409,7 +407,6 @@ impl SignIn {
     /// A new connection is made: nothing is known of it yet.
     fn reached(&mut self) {
         self.open = None;
-        self.agreed = false;
         self.why = None;
     }
 
@@ -475,14 +472,20 @@ impl SignIn {
             return self.refuse(format!("the connection to {} isn't protected, and wasn't accepted", prompt::clean(&self.place(), false)));
         }
         if decision == CertificateDecision::AcceptPermanently {
+            self.always(open);
+        }
+        self.went_on(open);
+        true
+    }
+
+    /// Keep that the user goes on without `open`, for the sessions to come.
+    fn always(&self, open: Open) {
+        if self.pin(What::Unprotected).is_some() {
             match pins::accept(Protocol::Vnc.name(), &self.host, self.port, open) {
                 Ok(()) => eprintln!("vnc: {}'s connections are accepted as they are from now on (kept in {})", prompt::clean(&self.place(), false), prompt::clean(&pins::shown_path(), false)),
                 Err(e) => eprintln!("vnc: the answer couldn't be remembered ({})", prompt::clean(&e, false)),
             }
         }
-        self.agreed = true;
-        self.went_on(open);
-        true
     }
 
     /// Give the connection up, and say why. Always `false`.
@@ -574,12 +577,17 @@ impl SignIn {
             eprintln!("vnc: asking for the password, to sign in again: the session keeps none, and none is held for it in the keyring");
         }
         let kind = if name { AuthKind::Server } else { AuthKind::Password };
-        // (What was agreed to a moment ago isn't said again: the app would ask once more
-        // before it gives a password from its directory.)
-        let privacy = if self.agreed { Privacy::Private } else { self.privacy() };
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy, redirected: None };
+        // The app may have a password in its directory, which nobody types either: whether
+        // it asks before it gives that is ours to say, as for one from the keyring.
+        let accepted = self.open.is_some_and(|open| self.goes_on(open, false));
+        let allow_always = self.open.is_some() && !accepted && self.pin(What::Unprotected).is_some();
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy(), redirected: None, accepted, allow_always };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
-        let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
+        let prompt::Answer { credentials: typed, remember, always } = prompt::credentials(&request, offer.as_deref())?;
+        if let (true, Some(open)) = (always, self.open) {
+            self.always(open);
+            self.went_on(open);
+        }
         // A VNC server's names have no domains: what was typed goes as it was typed.
         let username = prompt::account(typed.domain.as_deref(), typed.username.as_deref()).filter(|_| name);
         let given = Credentials { username, domain: None, password: typed.password.clone() };
@@ -1179,7 +1187,7 @@ mod tests {
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\typed".into(), password, remember: true }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\typed".into(), password, remember: true, always: false }) })
             }
             _ => None,
         });
@@ -1204,7 +1212,7 @@ mod tests {
         assert!(s.to_save.is_none() && named.to_save.is_none());
         detach();
         let asked: Vec<_> = launcher.join().unwrap();
-        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None };
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None, accepted: false, allow_always: false };
         let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
             (ToLauncher::Credentials { kind, host, user, retry, remember, privacy, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, privacy: p, .. }) => {
                 assert_eq!((*kind, host, user, *retry, *remember, *privacy), (k, &h, &u, r, m, p))
@@ -1233,7 +1241,7 @@ mod tests {
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password, remember: false }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password, remember: false, always: false }) })
             }
             _ => None,
         });
@@ -1288,7 +1296,7 @@ mod tests {
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false, always: false }) })
             }
             _ => None,
         });
@@ -1335,7 +1343,7 @@ mod tests {
     /// isn't protected with `decision`.
     fn asked_about_protection(decision: CertDecision, remember: bool) -> std::thread::JoinHandle<Vec<ToLauncher>> {
         fake_launcher(move |m| match m {
-            ToLauncher::Credentials { id, .. } => Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password: Secret::new("typed".into()), remember }) }),
+            ToLauncher::Credentials { id, .. } => Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password: Secret::new("typed".into()), remember, always: false }) }),
             ToLauncher::Unprotected { id, .. } | ToLauncher::Certificate { id, .. } | ToLauncher::Key { id, .. } => Some(ToSession::Certificate { id: *id, decision }),
             _ => None,
         })
@@ -1346,7 +1354,7 @@ mod tests {
     fn asked(launcher: std::thread::JoinHandle<Vec<ToLauncher>>) -> Vec<String> {
         detach();
         let short = |m: &ToLauncher| match m {
-            ToLauncher::Credentials { privacy, .. } => format!("password {privacy:?}"),
+            ToLauncher::Credentials { privacy, accepted, allow_always, .. } => format!("password {privacy:?}{}{}", if *accepted { " accepted" } else { "" }, if *allow_always { " always?" } else { "" }),
             ToLauncher::Unprotected { privacy, before, password, allow_always, .. } => format!("{privacy:?} before={before} password={password} always={allow_always}"),
             other => format!("{other:?}"),
         };
@@ -1412,7 +1420,7 @@ mod tests {
         s.reached();
         assert!(s.unprotected(Open::Plain));
         assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("typed"));
-        assert_eq!(asked(launcher), ["password Plain"]);
+        assert_eq!(asked(launcher), ["password Plain always?"]);
     }
 
     #[test]
@@ -1444,14 +1452,56 @@ mod tests {
         pins::save(place, &["0a"; 32].join(":")).unwrap();
         let launcher = asked_about_protection(CertDecision::Once, true);
         let mut s = kept("agreed-a.example");
-        // The question said it all: the password's says nothing more of it.
+        // The question said it all: the password's says it too, and that it is accepted,
+        // so the app doesn't ask again before it gives one from its directory.
         s.reached();
         assert!(s.unprotected(Open::Plain) && s.credentials(false).is_some());
         // Turned down: a new connection, whose question says it as ever.
         assert!(s.again());
         s.reached();
         assert!(s.unprotected(Open::Plain) && s.credentials(false).is_some());
-        assert_eq!(asked(launcher), ["Plain before=true password=false always=true", "password Private", "password Plain"]);
+        assert_eq!(asked(launcher), ["Plain before=true password=false always=true", "password Plain accepted", "password Plain accepted"]);
+    }
+
+    #[test]
+    fn what_is_accepted_in_the_apps_question_is_kept_as_in_ours() {
+        let _g = alone();
+        // The app's directory has a password: it asks where it isn't told that the user
+        // goes on already, and passes on "don't ask me again".
+        let directory = || {
+            fake_launcher(|m| match m {
+                ToLauncher::Credentials { id, .. } => Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password: Secret::new("saved".into()), remember: false, always: true }) }),
+                _ => None,
+            })
+        };
+        let launcher = directory();
+        let ask = |port, open: Option<Open>| {
+            let mut s = SignIn { port, ..kept("app-a.example") };
+            s.reached();
+            assert!(open.is_none_or(|open| s.unprotected(open)));
+            assert!(s.credentials(false).is_some());
+        };
+        // Kept for what was shown: not for less, nor for another server of the computer.
+        ask(5901, Some(Open::Unchecked));
+        assert_eq!(pins::accepted("vnc", "app-a.example", 5901), Some(Open::Unchecked));
+        ask(5901, Some(Open::Unchecked));
+        ask(5901, Some(Open::Plain));
+        assert_eq!(pins::accepted("vnc", "app-a.example", 5901), Some(Open::Plain));
+        ask(5901, Some(Open::Unchecked));
+        ask(5902, Some(Open::Plain));
+        assert_eq!(pins::accepted("rdp", "app-a.example", 5901), None);
+        // A connection that lacks nothing has nothing to accept, whatever comes back.
+        ask(5903, None);
+        assert_eq!(pins::accepted("vnc", "app-a.example", 5903), None);
+        // With /public nothing is offered, and nothing kept.
+        let mut s = SignIn { public: true, port: 5904, ..kept("app-a.example") };
+        s.reached();
+        assert!(s.unprotected(Open::Plain) && s.credentials(false).is_some());
+        assert_eq!(pins::accepted("vnc", "app-a.example", 5904), None);
+        assert_eq!(
+            asked(launcher),
+            ["password Unchecked always?", "password Unchecked accepted", "password Plain always?", "password Unchecked accepted", "password Plain always?", "password Private", "password Plain"]
+        );
     }
 
     #[test]
@@ -1526,7 +1576,7 @@ mod tests {
         let launcher = fake_launcher(|m| match m {
             ToLauncher::Credentials { id, retry, .. } => {
                 let password = Secret::new(if *retry { "second".into() } else { "first".into() });
-                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false }) })
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false, always: false }) })
             }
             _ => None,
         });

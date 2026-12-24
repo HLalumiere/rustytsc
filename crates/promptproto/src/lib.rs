@@ -214,7 +214,10 @@ pub enum ToLauncher {
     /// "Remember me"). `privacy`: the session won't be encrypted, or will be with a
     /// server nobody checked, which the question says. `redirected`: they sign in to a
     /// remote computer the user didn't choose, so no saved account may answer.
-    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool, privacy: Privacy, redirected: Option<Redirected> },
+    /// `accepted`: the user goes on with what `privacy` says is missing for this server,
+    /// so a saved account may answer unasked. `allow_always`: they don't yet, and a yes
+    /// to it can be remembered ([`CredAnswer::always`]).
+    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool, privacy: Privacy, redirected: Option<Redirected>, accepted: bool, allow_always: bool },
     /// A certificate that can't be verified. `fingerprint` is empty when FreeRDP gave a
     /// PEM; `previous` is the stored one's when `changed`. `allow_always`: offer to
     /// remember it (not with `/public`).
@@ -283,6 +286,9 @@ pub struct CredAnswer {
     pub password: Secret,
     /// Save them in the keyring once they are accepted.
     pub remember: bool,
+    /// Go on with what the question's `privacy` said is missing, and don't ask about it
+    /// again for this server (counts only where `allow_always` offered it).
+    pub always: bool,
 }
 
 /// One line: fields escaped and joined, newline included. Built in one buffer sized up
@@ -426,9 +432,9 @@ impl ToLauncher {
     /// One line, newline included.
     pub fn encode(&self) -> Zeroizing<String> {
         match self {
-            Self::Credentials { id, kind, host, user, retry, remember, privacy, redirected } => {
+            Self::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always } => {
                 let (from, to) = redirected.as_ref().map_or(("", ""), |r| (&r.from, &r.to));
-                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember), privacy.name(), b(redirected.is_some()), from, to])
+                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember), privacy.name(), b(redirected.is_some()), from, to, b(*accepted), b(*allow_always)])
             }
             Self::Key { id, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 line_within(&["key", &id.to_string(), host, &port.to_string(), &bits.to_string(), sha1, sha256, previous, b(*changed), b(*allow_always)])
@@ -468,13 +474,15 @@ impl ToLauncher {
     pub fn decode(l: &str) -> Option<Self> {
         let mut f = Fields::parse(l);
         Some(match (f.tag(), f.len()) {
-            ("credentials", 11) => Self::Credentials {
+            ("credentials", 13) => Self::Credentials {
                 id: f.num(1)?,
                 kind: AuthKind::from_name(&f.0[2])?,
                 retry: f.flag(5)?,
                 remember: f.flag(6)?,
                 privacy: Privacy::from_name(&f.0[7])?,
                 redirected: f.flag(8)?.then(|| Redirected { from: f.take(9), to: f.take(10) }),
+                accepted: f.flag(11)?,
+                allow_always: f.flag(12)?,
                 host: f.take(3),
                 user: f.take(4),
             },
@@ -537,7 +545,7 @@ impl ToSession {
         match self {
             Self::Credentials { id, answer: None } => line(&["credentials", &id.to_string(), "0"]),
             Self::Credentials { id, answer: Some(a) } => {
-                line(&["credentials", &id.to_string(), "1", &a.user, a.password.as_str(), b(a.remember)])
+                line(&["credentials", &id.to_string(), "1", &a.user, a.password.as_str(), b(a.remember), b(a.always)])
             }
             Self::Certificate { id, decision } => line(&["certificate", &id.to_string(), decision.name()]),
             Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
@@ -551,9 +559,9 @@ impl ToSession {
         let mut f = Fields::parse(l);
         Some(match (f.tag(), f.len()) {
             ("credentials", 3) if !f.flag(2)? => Self::Credentials { id: f.num(1)?, answer: None },
-            ("credentials", 6) if f.flag(2)? => Self::Credentials {
+            ("credentials", 7) if f.flag(2)? => Self::Credentials {
                 id: f.num(1)?,
-                answer: Some(CredAnswer { remember: f.flag(5)?, user: f.take(3), password: Secret::new(f.take(4)) }),
+                answer: Some(CredAnswer { remember: f.flag(5)?, always: f.flag(6)?, user: f.take(3), password: Secret::new(f.take(4)) }),
             },
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
@@ -697,10 +705,10 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         let all = [
-            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false, privacy: Privacy::Private, redirected: Some(Redirected { from: "farm".into(), to: "host\t7".into() }) },
-            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true, privacy: Privacy::Private, redirected: None },
-            ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain, redirected: None },
-            ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked, redirected: None },
+            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false, privacy: Privacy::Private, redirected: Some(Redirected { from: "farm".into(), to: "host\t7".into() }), accepted: false, allow_always: false },
+            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true, privacy: Privacy::Private, redirected: None, accepted: false, allow_always: false },
+            ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain, redirected: None, accepted: true, allow_always: false },
+            ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked, redirected: None, accepted: false, allow_always: true },
             ToLauncher::Key { id: 7, host: "h".into(), port: 5901, bits: 2048, sha1: "aa:bb".into(), sha256: "cc:dd".into(), previous: "ee:ff".into(), changed: true, allow_always: false },
             ToLauncher::Unprotected { id: 9, host: "h".into(), port: 5901, privacy: Privacy::Plain, before: true, password: false, allow_always: true },
             ToLauncher::Unprotected { id: 10, host: "h".into(), port: 5901, privacy: Privacy::Unchecked, before: false, password: true, allow_always: false },
@@ -751,7 +759,8 @@ mod tests {
     fn answers_round_trip() {
         let all = [
             ToSession::Credentials { id: 1, answer: None },
-            ToSession::Credentials { id: 2, answer: Some(CredAnswer { user: "CORP\\alice".into(), password: Secret::new("p\tw\\x\n".into()), remember: true }) },
+            ToSession::Credentials { id: 2, answer: Some(CredAnswer { user: "CORP\\alice".into(), password: Secret::new("p\tw\\x\n".into()), remember: true, always: false }) },
+            ToSession::Credentials { id: 9, answer: Some(CredAnswer { user: String::new(), password: Secret::new("p".into()), remember: false, always: true }) },
             ToSession::Certificate { id: 3, decision: CertDecision::Always },
             ToSession::Consent { id: 4, allowed: None, remember: false },
             ToSession::Consent { id: 5, allowed: Some(vec![]), remember: true },
@@ -784,8 +793,8 @@ mod tests {
         // A session of the version before (no word on a redirection) isn't read as one of
         // ours, nor is a word we don't know.
         assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\n"), None);
-        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tsecret\t0\t\t\n"), None);
-        assert!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\t0\t\t\n").is_some());
+        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tsecret\t0\t\t\t0\t0\n"), None);
+        assert!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\t0\t\t\t0\t0\n").is_some());
     }
 
     #[test]
@@ -811,7 +820,7 @@ mod tests {
 
     #[test]
     fn debug_hides_the_password() {
-        let a = CredAnswer { user: "u".into(), password: Secret::new("hunter2".into()), remember: false };
+        let a = CredAnswer { user: "u".into(), password: Secret::new("hunter2".into()), remember: false, always: false };
         assert!(!format!("{a:?}").contains("hunter2"));
     }
 

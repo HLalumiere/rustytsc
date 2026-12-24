@@ -167,6 +167,7 @@ pub fn credentials(
             user: if kind.has_user() { user_row.text().trim().to_string() } else { String::new() },
             password: Secret(secret_text(&pass_row)),
             remember: remember && keep.is_active(),
+            always: false,
         });
         pass_row.set_text("");
         reply(ToSession::Credentials { id, answer });
@@ -187,17 +188,36 @@ fn saved_account_text(kind: AuthKind, host: &str, privacy: promptproto::Privacy)
 
 /// The question before the directory's account is used where others on the network could
 /// read the session, or take the server's place: what that means, and Cancel (the
-/// default) or Sign In. `answer` gets whether to sign in.
-pub fn saved_account(kind: AuthKind, host: &str, privacy: promptproto::Privacy, answer: impl Fn(bool) + 'static) -> adw::AlertDialog {
+/// default) or Sign In, with "Don't ask me again" when the answer may be remembered, as
+/// in the session's own question ([`unprotected`]).
+pub fn saved_account(kind: AuthKind, host: &str, privacy: promptproto::Privacy, allow_always: bool, answer: impl Fn(CertDecision) + 'static) -> adw::AlertDialog {
     let (body, text) = saved_account_text(kind, host, privacy);
     let d = adw::AlertDialog::new(Some("Sign in with the saved password?"), Some(&body));
     d.set_body_use_markup(false);
     d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Sign In")]);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
-    d.set_extra_child(Some(&warning(text)));
-    d.connect_response(None, move |_, resp| answer(resp == "ok"));
+    let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    bx.append(&warning(text));
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
+    if allow_always {
+        bx.append(&keep);
+    }
+    d.set_extra_child(Some(&bx));
+    d.connect_response(None, move |_, resp| answer(decision(resp == "ok", allow_always && keep.is_active())));
     d
+}
+
+/// What the questions about a remote computer offer where the answer may be remembered.
+const DONT_ASK_AGAIN: &str = "Don't ask me again for connections to this computer";
+
+/// The answer to such a question: "don't ask again" counts only with a yes.
+fn decision(yes: bool, keep: bool) -> CertDecision {
+    match (yes, keep) {
+        (false, _) => CertDecision::Reject,
+        (true, true) => CertDecision::Always,
+        (true, false) => CertDecision::Once,
+    }
 }
 
 /// The certificate dialog, as mstsc's: what is wrong, the certificate, and "Don't ask me
@@ -316,17 +336,13 @@ fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allo
     if !details.is_empty() {
         bx.append(&l);
     }
-    let keep = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
     if allow_always {
         bx.append(&keep);
     }
     d.set_extra_child(Some(&bx));
     d.connect_response(None, move |_, resp| {
-        let decision = match resp {
-            "yes" if allow_always && keep.is_active() => CertDecision::Always,
-            "yes" => CertDecision::Once,
-            _ => CertDecision::Reject,
-        };
+        let decision = decision(resp == "yes", allow_always && keep.is_active());
         reply(ToSession::Certificate { id, decision });
     });
     d
@@ -372,7 +388,7 @@ pub fn consent(
         }
         bx.append(&group);
     }
-    let keep = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
     if remember {
         bx.append(&keep);
     }
@@ -580,6 +596,11 @@ mod tests {
         use promptproto::Privacy;
         assert_eq!(saved_account_text(AuthKind::Password, "h:5901", Privacy::Plain), ("The password saved in your connections directory will be used to connect to h:5901.".into(), NOT_ENCRYPTED));
         assert_eq!(saved_account_text(AuthKind::Server, "", Privacy::Unchecked), ("The password saved in your connections directory will be used to connect to the remote computer.".into(), NOT_CHECKED));
+    }
+
+    #[test]
+    fn a_no_is_never_remembered() {
+        assert_eq!([decision(false, true), decision(false, false), decision(true, false), decision(true, true)], [CertDecision::Reject, CertDecision::Reject, CertDecision::Once, CertDecision::Always]);
     }
 
     #[test]

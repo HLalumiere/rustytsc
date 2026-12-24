@@ -175,6 +175,20 @@ pub struct Request {
     pub privacy: promptproto::Privacy,
     /// They sign in to a remote computer a server redirected to, which the question says.
     pub redirected: Option<promptproto::Redirected>,
+    /// The user goes on with what `privacy` says is missing: the app may answer with a
+    /// password from its directory without asking about that.
+    pub accepted: bool,
+    /// They don't yet, and the app's question about it may offer not to ask again.
+    pub allow_always: bool,
+}
+
+/// What a question for credentials was answered with.
+pub struct Answer {
+    pub credentials: Credentials,
+    /// Save them in the keyring, once they are accepted.
+    pub remember: bool,
+    /// Don't ask again about what the connection lacks, for this server.
+    pub always: bool,
 }
 
 /// What the terminal says of a session that won't be encrypted (the app's dialog has
@@ -199,25 +213,25 @@ pub(crate) fn tell(text: &str) {
 /// started us, else on the terminal. `DOMAIN\user` splits into domain and user;
 /// `user@realm` is passed whole. `None` if the user gives no password. With
 /// `remember_for` (what a keyring entry would be for: "the remote computer host"), also
-/// asks whether to remember them, which the flag answers.
-pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<(Credentials, bool)> {
+/// asks whether to remember them.
+pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<Answer> {
     if crate::launcher::present() {
         return from_launcher(req, remember_for.is_some());
     }
-    let c = terminal_credentials(req)?;
+    let credentials = terminal_credentials(req)?;
     let what = if req.kind == promptproto::AuthKind::Password { "this password" } else { "these credentials" };
     let remember = remember_for.is_some_and(|t| yes(&format!("Remember {what} for {t} in the keyring? [y/N]: ")));
-    Some((c, remember))
+    Some(Answer { credentials, remember, always: false })
 }
 
 /// Ask the launcher (see [`credentials`]). The host and account it shows are cleaned:
 /// they come from the file or the server.
-fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
+fn from_launcher(req: &Request, remember: bool) -> Option<Answer> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
-    let (retry, privacy, redirected) = (req.retry, req.privacy, req.redirected.clone());
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected });
+    let (retry, privacy, redirected, accepted, allow_always) = (req.retry, req.privacy, req.redirected.clone(), req.accepted, req.allow_always);
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -231,7 +245,7 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     } else {
         split_account(&a.user)
     };
-    Some((Credentials { username, domain, password: Some(password) }, a.remember && remember))
+    Some(Answer { credentials: Credentials { username, domain, password: Some(password) }, remember: a.remember && remember, always: a.always && allow_always })
 }
 
 /// Ask on the terminal (see [`credentials`]).
