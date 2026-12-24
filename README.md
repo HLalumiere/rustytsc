@@ -46,6 +46,9 @@ everything around them is rustytsc as it runs.</sub>
     source and our own test server; not yet tried against a QEMU);
   - a QEMU machine's several screens, each on a port of its own, as one desktop with
     one pointer (checked against QEMU; not yet with a guest's desktop on two screens);
+  - measured beside TigerVNC's viewer, remote-viewer and Remmina: less processor
+    time for a film and for scrolling text, and on a slow link a picture that keeps
+    moving ([the figures](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance));
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why
