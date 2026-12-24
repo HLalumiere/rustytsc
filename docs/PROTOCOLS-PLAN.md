@@ -214,7 +214,7 @@ picker, span) serve every protocol; what each server allows decides how close we
 | VNC, a server that resizes and takes a layout (TigerVNC's `Xvnc`) | ExtendedDesktopSize's SetDesktopSize with one screen per monitor | As RDP: the remote desktop gets our monitors' layout, sizes in device pixels, one full-screen surface per monitor, monitors followed when added or removed | TigerVNC's viewer: all or selected monitors. Remmina: none for VNC |
 | VNC, a fixed desktop that reports its screens (ExtendedDesktopSize without resize) | The server's own screens list, read only | **Each remote screen full screen on a local monitor**, picked in the monitor picker (remote screen 1 on my left monitor, 2 on my right), scaled where sizes differ; the pointer crosses from one to the next as the remote screens touch | Mostly the whole picture on one monitor, or stretched over all; RealVNC shows one remote screen at a time |
 | VNC, a fixed desktop that says nothing of its screens | DesktopSize only | The whole picture, on one monitor or spanned over the chosen ones, scaled as smart sizing does | The same |
-| VNC, QEMU with several heads | One VNC server per head (`head=`), each a connection of its own | **Check first** how QEMU places each head's absolute pointer in the guest. If it holds, one session with one connection per head: one full-screen surface per head on the monitor picked for it, one pointer crossing between them, the keyboard on the head the pointer is over | Separate viewer windows, one per head |
+| VNC, QEMU with several heads | One VNC server per head (`head=`), each a connection of its own | One session with one connection per head (`vnc heads`): one desktop of the heads side by side, each head full screen on a monitor of ours with several, one pointer crossing between them. QEMU places no head anywhere (V6's step 7 has the probe): the pointer goes through the first head as a place in the whole desktop, or, on a machine with a tablet bound to each head, through the head it is over | Separate viewer windows, one per head |
 | SPICE, a guest with the agent | Several displays (heads of one device, or one device each), and the agent's monitor layout | As RDP: the guest gets our monitors' layout, one full-screen surface per monitor (no separate windows to arrange), monitors followed; in client mouse mode each pointer event names its display, so the pointer crosses cleanly | remote-viewer: a window per display, made full screen, with a monitor mapping setting |
 | SPICE, no agent | Fixed-size displays | Each guest display on a picked local monitor, scaled where sizes differ | The same, in separate windows |
 
@@ -862,7 +862,7 @@ same day as 1.0.8 (a patch: nothing changes for the user).
   sent through ExtendedDesktopSize where the server takes it; each remote screen on a
   picked local monitor where it only reports them; otherwise the picture scaled as smart
   sizing does (a fixed-size server is the usual VNC case). QEMU's heads as one session
-  come in V6, after the pointer check.
+  came in V6, after the pointer check (its step 7).
 - Prompts: a new `AuthKind::Password` (no user name) for VNC authentication; the keyring's
   target becomes protocol, host and port.
 - View only, and shared or exclusive (the ClientInit flag), as settings.
@@ -1534,6 +1534,7 @@ what builds on what: the measured link first, the figures last):
    tone into the test sink; against QEMU by a live case.
    *Merged 2026-12-23 as 1.2.10: see Progress.*
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
+   *Merged 2026-12-23 as 1.2.11: see Progress.*
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
 
@@ -1974,6 +1975,83 @@ what builds on what: the measured link first, the figures last):
     111 groups (V31 new).
   - **Not checked:** QEMU itself. None is on this machine; live case V31 (group
     `vnc-qemu-sound`) is written and not run.
+- **Step 7, QEMU's heads as one session** (merged 2026-12-23 as 1.2.11; the branch v6-heads, deleted):
+  - **The probe.** QEMU 8.2.2 (Ubuntu 24.04's packages, unpacked under `~/.cache` with
+    no root), a machine with two heads (`virtio-vga,max_outputs=2`) and a VNC display
+    for each (`-vnc …,display=video0,head=N`), and a guest that is one program
+    (`tests/qemu/init.c`, the init of an initramfs under Ubuntu's kernel) writing every
+    input device's events on the serial line; QEMU's own trace (`input_event_*`) says
+    which head's console each event was for. `scripts/qemu-heads.sh` is the probe made
+    repeatable (`--fetch` gets QEMU and the kernel). It found, as QEMU's source reads
+    (`ui/vnc.c`, `ui/input.c`):
+    - each display hands its pointer, buttons and keys to the console of its own head,
+      and to no other (`con 0`, `con 1`);
+    - the pointer's place is a part of **that head's own picture**, scaled to 0 to
+      0x7fff: the middle of a 720×400 head and the middle of a 640×480 one are the same
+      0x3fff. Nothing places a head in a larger desktop;
+    - an input device bound to a head (`-device usb-tablet,display=video0,head=1`) gets
+      that head's events and no other's; a device bound to none gets every head's. So
+      with the one tablet a machine usually has, the guest reads the same device for
+      both heads and can't tell them apart; with no tablet, the PS/2 mouse's absolute
+      extension takes both the same way;
+    - keys reach the machine's one keyboard from either head.
+  - **What follows from it.** Where a head's pointer lands is the guest's doing, not
+    QEMU's. A system spreads a tablet that is bound to no screen over all its screens,
+    so a viewer that sends each head's own coordinates (every viewer with a window per
+    head) is right only while the guest has one screen. One session can be right in
+    two ways, and has both:
+    - **one tablet for all** (the default, the machine as it usually is): everything
+      goes through the first head's connection, the pointer as the same part of that
+      head's picture as it is of the whole desktop. The cost is in the protocol's
+      whole pixels: with two heads of one width the pointer moves in steps of two;
+    - **a tablet for each head** (`vnc heads tablets`, for a machine set up with
+      `display=`/`head=` on each tablet and a guest that keeps each to its screen): the
+      pointer goes through the head it is over, in that head's pixels, exact. A button
+      let go over another head than it was pressed on is released where it was pressed.
+  - **One session** (`crates/session/src/vnc/heads.rs`): a connection for each port,
+    signed in one after the other so one question is asked at a time; the session is
+    connected once all are. The desktop is the heads side by side in the order of
+    their ports, tops level, on one surface: each connection's drawing steps are moved
+    to its head's place, black under a lower head. A head that changes its size (a
+    guest's mode change) makes the desktop anew, and the others are asked for all of
+    their picture again (`SessionHandle::redraw`, new in the crate). Frames are
+    acknowledged to the connection they came from. The pointer's shape is that of the
+    head the pointer is over. Keys go with the pointer in the second way, a release to
+    the head that has the press. The clipboard and the sound are the first head's
+    connection's. A connection that breaks is made again by itself, as any; the session
+    says "reconnecting" until every one is back, and ends when one ends.
+  - **The desktop's screens are the heads** (`Event::Screens`), so with "Use all my
+    monitors" each head is full screen on a monitor of ours, by the code a fixed VNC
+    desktop with several screens already uses; the desktop takes no size from us.
+  - **The sign-in:** a further head tries what signed the first one in before anyone
+    is asked: read from the keyring, where the first connection's password is held
+    for the session (or saved), never from the session's memory; what its server
+    takes is held for that connection too, so each comes back by itself. A head with
+    another password asks for it, naming its port.
+  - **Settings:** `vnc heads:s:5901, 5902` (the ports of the other heads on the same
+    computer, left to right after the address's own; "Ports of the computer's other
+    screens" on the dialog's Display page, advanced) and `vnc heads tablets:i:1` ("A
+    pointer device for each screen"). Ports only, and only from a file of one's own:
+    a file from elsewhere doesn't say where else the first screen's password is
+    offered. `--check` says what the session would join, or why not.
+  - **Not there:** heads above one another, or in another order than their ports';
+    a head's size asked for from here; a head added or taken away while the session
+    runs (a head the guest switches off shows QEMU's own "not active" picture).
+  - **Checked:** the arithmetic by unit tests (the layout, the steps moved, frames
+    acknowledged, input sent where it belongs, both ways); two strict test servers of
+    different sizes joined end to end, the picture theirs side by side to the pixel on
+    the strict canvas and each server's record of the input; the sign-in shared through
+    the keyring's stand-in; `scripts/vnc-smoke.sh` with two Xvnc servers as a machine's
+    screens (one desktop, the second signed in with nobody asked, clicks and keys at
+    the right server in both ways, each screen on one of two monitors);
+    `scripts/qemu-heads.sh` against QEMU 8.2.2, 24 checks: the probe's findings, and
+    the session in both ways down to the device the guest reads.
+  - **Checked, for the step:** 932 unit tests and clippy, the heads' tests twelve
+    times under full load; all twenty smoke scripts (`vnc-smoke.sh` with 257 checks);
+    the catalogue's 176 cases in 112 groups (V32 new); the branch's CI.
+  - **Not checked:** a guest with a desktop. That X, a Wayland compositor or Windows
+    spreads one tablet over two screens as expected, and keeps two tablets to their
+    screens when told to, is for live case V32 (group `vnc-qemu-heads`), not run.
 
 ### V7. Later, each on its own
 

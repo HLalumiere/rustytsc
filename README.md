@@ -44,6 +44,8 @@ everything around them is rustytsc as it runs.</sub>
     itself, as an RDP one does;
   - a virtual machine's sound from a QEMU or Proxmox display (written to QEMU's
     source and our own test server; not yet tried against a QEMU);
+  - a QEMU machine's several screens, each on a port of its own, as one desktop with
+    one pointer (checked against QEMU; not yet with a guest's desktop on two screens);
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why
@@ -120,7 +122,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.2.10**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.2.11**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);

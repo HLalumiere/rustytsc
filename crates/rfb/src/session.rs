@@ -229,6 +229,7 @@ enum Command {
     Layout(layout::Layout),
     Ack(u32),
     Show(bool),
+    Redraw,
 }
 
 struct Shared {
@@ -414,6 +415,12 @@ impl SessionHandle {
             self.shared.wake.wake();
         }
         ok
+    }
+    /// Ask the server for all of the picture again: what was drawn of it is gone (the
+    /// surface it was on was made anew by something else than this connection). False
+    /// once the session has ended.
+    pub fn redraw(&self) -> bool {
+        self.queue(Command::Redraw)
     }
     /// True once the thread has ended (after [`Handler::disconnected`]). Doesn't block.
     pub fn is_finished(&self) -> bool {
@@ -1273,6 +1280,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             }
             Command::Show(shown) => {
                 self.shown = shown;
+                Ok(())
+            }
+            // All of the picture again, with the next request: as after a change of
+            // quality.
+            Command::Redraw => {
+                self.c.all_again();
+                self.again = true;
                 Ok(())
             }
             Command::Resize(width, height) => {

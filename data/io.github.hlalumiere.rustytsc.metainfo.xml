@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.11" date="2026-12-23" type="stable">
+      <description>
+        <p>A virtual machine that shows each of its screens on a port of its own (QEMU) is one VNC session: name the other ports under "Ports of the computer's other screens", and the screens are one desktop, side by side, with one pointer and one keyboard. With "Use all my monitors" each screen fills a monitor. Checked against QEMU; not yet with a desktop on two screens.</p>
+      </description>
+    </release>
     <release version="1.2.10" date="2026-12-23" type="stable">
       <description>
         <p>A VNC session plays the sound of a virtual machine whose display sends it (QEMU, Proxmox), as an RDP session plays the remote computer's. "Remote audio playback" is in the dialog for VNC connections too. Not yet tried against a QEMU: it is checked against our own test server.</p>

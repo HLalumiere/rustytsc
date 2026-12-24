@@ -36,6 +36,13 @@
 #     our monitors, scaled, with the pointer arriving where it was clicked; a monitor
 #     unplugged leaves one window, and plugged back two; with "span monitors" the
 #     whole picture is cut over the two;
+#   - the screens of one machine, each on a port of its own ("vnc heads", as QEMU shows
+#     its heads; here two servers): one session, one desktop with the screens side by
+#     side, the second signed in with what signed the first in. With a tablet for each
+#     screen ("vnc heads tablets") a click and a key reach the server of the screen the
+#     pointer is over, in that screen's own place; with one tablet for all, the pointer
+#     goes to the first server as a place in the whole desktop. With several monitors,
+#     each screen fills one of ours;
 #   - settings: a session that only looks ("vnc view only") says so in its title and
 #     sends no click, key, size or clipboard of ours, while the server's picture and
 #     clipboard still come; a quality, the server's own pointer in the picture (there
@@ -93,6 +100,9 @@ source "$ROOT/tests/smoke/input.sh"
 VNC_DISPLAY=${VNC_DISPLAY:-78}
 VNC_PORT=$(( 5900 + VNC_DISPLAY ))
 SLOW_PORT=$(( VNC_PORT + 200 ))
+# A second server, for a machine's second screen.
+HEAD_DISPLAY=$(( VNC_DISPLAY + 3 ))
+HEAD_PORT=$(( VNC_PORT + 3 ))
 PASSWORD=smoke123
 DW=800
 DH=600
@@ -128,6 +138,12 @@ stop_server() {
 }
 # The server with a desktop of its own (tests/smoke/rfb-fixed.py), if it runs.
 stop_fixed() { [ -n "${FIXED_PID:-}" ] && kill "$FIXED_PID" 2> /dev/null; FIXED_PID=; }
+# The second screen's server, if it runs.
+stop_head() {
+    [ -n "${HEAD_XEV_PID:-}" ] && kill "$HEAD_XEV_PID" 2> /dev/null
+    [ -n "${HEAD_PID:-}" ] && kill "$HEAD_PID" 2> /dev/null
+    HEAD_XEV_PID= HEAD_PID=
+}
 # Only this run's sessions (see smoke_kill), the server and sway. Once.
 stop() {
     trap "" INT TERM HUP
@@ -140,6 +156,7 @@ stop() {
     kill ${FILM_PID:-} ${RELAY_PID:-} 2> /dev/null
     stop_server
     stop_fixed
+    stop_head
     smoke_stop_sway
 }
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
@@ -277,16 +294,17 @@ has() { grep -aqF -- "$1" "$LOG"; }
 # Those the server sent: an event with key code 0 is xev's own input method saying what
 # a dead key and a letter made (see composed).
 xkeys() {
-    since "$W/xev.log" "$1" | awk '/^Key(Press|Release) event/ { ev = ($1 == "KeyPress") ? "+" : "-" }
+    since "${XEV_LOG:-$W/xev.log}" "$1" | awk '/^Key(Press|Release) event/ { ev = ($1 == "KeyPress") ? "+" : "-" }
         /keycode 0 \(keysym 0x/ { next }
         /\(keysym 0x/ { s = $0; sub(/^.*\(keysym 0x[0-9a-f]+, /, "", s); sub(/\).*$/, "", s); printf "%s%s ", ev, s }'
 }
 # typed WHAT WANT STEPS...: the keyboard's steps arrive at xev as WANT (see xkeys), within
-# 5 s. With VK_SYMBOLS set, on a keyboard of its own with that layout.
+# 5 s. With VK_SYMBOLS set, on a keyboard of its own with that layout. With XEV_LOG set,
+# at the xev that writes there (the second screen's).
 typed() {
     local what=$1 want=$2 m i got=
     shift 2
-    m=$(mark "$W/xev.log")
+    m=$(mark "${XEV_LOG:-$W/xev.log}")
     TYPED_MARK=$m
     if [ -n "${VK_SYMBOLS:-}" ]; then timeout 20 "$W/vk" m0 s300 "$@" s200; else kb "$@"; fi
     for i in $(seq 25); do got=$(xkeys "$m"); [ "$got" = "$want" ] && break; sleep 0.2; done
@@ -1098,6 +1116,89 @@ fi
 DW=800 DH=600
 stop_server
 
+# --- The screens of one machine, each on a port of its own ------------------------------------
+# Two servers stand for a machine that shows each of its screens on a port (QEMU's
+# heads): the 800x600 one, and a second of 640x480, green, with an xev of its own. One
+# session joins them: a desktop of 1440x600, the screens side by side, black under the
+# lower one. (Where QEMU sends what each connection gives it is docs/PROTOCOLS-PLAN.md's
+# probe; two X servers are two machines, so each has a pointer of its own, as a machine
+# with a tablet for each screen has.)
+GREEN="32 160 64"
+on_head() { env -u WAYLAND_DISPLAY DISPLAY=":$HEAD_DISPLAY" "$@"; }
+start_head() {
+    env -u WAYLAND_DISPLAY Xtigervnc ":$HEAD_DISPLAY" -rfbport "$HEAD_PORT" -localhost=1 -geometry 640x480 -depth 24 \
+        -desktop "second screen" -noreset -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" -Log "*:stderr:100" > "$W/xvnc2.log" 2>&1 &
+    HEAD_PID=$!
+    local i
+    for i in $(seq 50); do on_head xsetroot -solid '#20a040' 2> /dev/null && break; sleep 0.1; done
+    kill -0 "$HEAD_PID" 2> /dev/null || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
+    on_head stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
+    HEAD_XEV_PID=$!
+    sleep 0.5
+}
+start_server -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+if start_head; then
+    DW=1440 DH=600
+    # A tablet for each screen: what the pointer does goes to the screen it is over.
+    file_with heads "vnc heads:s:$HEAD_PORT" "vnc heads tablets:i:1"
+    if start_session heads "$W/heads.rustytsc"; then
+        has "vnc: 2 screens of one computer, each a connection of its own: ports $VNC_PORT, $HEAD_PORT; the pointer is sent through the screen it is over" \
+            && pass "two ports of one computer: a connection for each" || fail "no word in the log on the two screens' connections"
+        has "vnc: 2 screens of one computer as one desktop of 1440x600" && pass "one desktop of both, side by side: 1440x600" || { fail "no desktop of 1440x600:"; grep -a "^vnc: " "$LOG" | tail -4; }
+        has "127.0.0.1:$HEAD_PORT with the password of the computer's first screen" && pass "the second screen signs in with what signed the first one in, and nobody is asked" \
+            || { fail "the second screen's sign-in:"; grep -a "^keyring: " "$LOG"; }
+        sleep 1.5
+        window_box
+        picture heads
+        check "the first screen's picture is at the left" $PIX "$W/heads.ppm" near $(box 240 10 790 290) $BLUE 6 0.99
+        check "with its red rectangle" $PIX "$W/heads.ppm" near $(box 412 312 688 488) $RED 6 0.95
+        check "the second screen's is at its right" $PIX "$W/heads.ppm" near $(box 1045 10 1430 470) $GREEN 6 0.99
+        check "and under it, where it is lower than the first, nothing" $PIX "$W/heads.ppm" near $(box 810 492 1430 592) 0 0 0 6 0.99
+        # A click in the second screen's xev: the desktop's (920, 150), that screen's
+        # (120, 150), to the two pixels the window's scale leaves open (it is smaller
+        # than the desktop).
+        XM=$(mark "$W/xevhead.log")
+        X1=$(mark "$W/xev.log")
+        tap $(at 920 150)
+        sleep 1
+        since "$W/xevhead.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(14[89]|15[012])\)" && pass "a click on the second screen arrives at its server, in that screen's own place" \
+            || { fail "no ButtonPress at 120,150 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
+        since "$W/xev.log" "$X1" | grep -qE "^(Button|Motion)" && fail "the first screen's server saw the pointer too" || pass "and the first screen's server sees nothing of it"
+        XEV_LOG=$W/xevhead.log typed "a key goes to the screen the pointer is over" "+a -a " +30 -30
+        XM=$(mark "$W/xev.log")
+        tap $(at 120 150)
+        sleep 1
+        since "$W/xev.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(14[89]|15[012])\)" && pass "back on the first screen, a click arrives at the first server" \
+            || { fail "no ButtonPress at 120,150 on the first screen's server"; since "$W/xev.log" "$XM" | grep -A3 "^Button" | head -8; }
+        typed "and so does a key" "+b -b " +48 -48
+        end_session 0
+    fi
+    # One tablet for all the screens (what a machine has unless it is set up otherwise):
+    # the pointer goes to the first screen's server, as the same part of its picture as
+    # it is of the whole desktop. The desktop's (1080, 250) is the first server's (600, 250).
+    on_x stdbuf -oL xev -root > "$W/xevroot.log" 2>&1 &
+    ROOT_XEV_PID=$!
+    file_with heads-one "vnc heads:s:$HEAD_PORT"
+    if start_session heads-one "$W/heads-one.rustytsc"; then
+        has "the pointer is sent through the first, as a place in the whole desktop (one tablet for all)" && pass "with nothing said, one tablet for all the screens" || fail "no word in the log on the one tablet"
+        sleep 1.5
+        window_box
+        XM=$(mark "$W/xevroot.log")
+        X2=$(mark "$W/xevhead.log")
+        point 1080 250
+        sleep 1
+        since "$W/xevroot.log" "$XM" | grep -A3 "^MotionNotify" | grep -qE "root:\((59[89]|60[012]),(24[89]|25[012])\)" && pass "the pointer over the second screen goes to the first server, as its place in the whole desktop" \
+            || { fail "no motion at 600,250 on the first screen's server"; since "$W/xevroot.log" "$XM" | grep -A3 "^Motion" | tail -4; }
+        since "$W/xevhead.log" "$X2" | grep -qE "^(Button|Motion|Enter)" && fail "the second screen's server saw the pointer" || pass "and the second screen's server sees nothing of it"
+        end_session 0
+    fi
+    kill "$ROOT_XEV_PID" 2> /dev/null
+    DW=800 DH=600
+else
+    fail "the second screen's server didn't start: the screens of one machine not checked"
+fi
+stop_server
+
 # --- Several monitors -------------------------------------------------------------------------
 # Two outputs, the second smaller. From here on the pointer goes by the layout (hover and
 # click of tests/smoke/outputs.sh).
@@ -1225,10 +1326,38 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
         end_session 0
     fi
     stop_fixed
+    # A machine's two screens (the two servers again), each on one of our monitors.
+    if [ -n "${HEAD_PID:-}" ] && start_server -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd"; then
+        FIRST=$(desk)
+        printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:2\nuse multimon:i:1\ndisplayconnectionbar:i:0\nvnc heads:s:%s\nvnc heads tablets:i:1\n' "$VNC_PORT" "$HEAD_PORT" > "$W/heads-multi.rustytsc"
+        hover 800 500
+        if start_multi heads-multi "$W/heads-multi.rustytsc"; then
+            smoke_wait "$LOG" "monitors: the remote desktop keeps its own layout" 10
+            has "monitors: the remote desktop keeps its own layout; each of its screens is on one of 2 monitor(s) here: $FIRST at 0,0; 640x480 at ${FIRST%x*},0" \
+                && pass "each of the machine's screens goes on one of our monitors" || { fail "the layout taken from the machine's screens:"; grep -a "monitors" "$LOG"; }
+            two_windows "a full-screen window on each monitor, one for each screen"
+            sleep 1.5
+            smoke_shot heads-1 HEADLESS-1 1
+            smoke_shot heads-2 "$OUT2" 1
+            check "the first monitor shows the first screen" $PIX "$W/heads-1.ppm" near 10 10 1590 990 $BLUE 6 0.70
+            check "the second shows the second screen" $PIX "$W/heads-2.ppm" near 810 10 1590 990 $GREEN 6 0.99
+            # The second screen fills its monitor: the monitor's (300, 250) is the
+            # screen's (120, 120).
+            XM=$(mark "$W/xevhead.log")
+            click $(( 1600 + 300 )) 250
+            since "$W/xevhead.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(11[89]|12[012])\)" && pass "a click on the second monitor arrives at the second screen's server" \
+                || { fail "no ButtonPress at 120,120 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
+            end_session 0
+        fi
+        stop_server
+    else
+        fail "the two servers aren't both there: a machine's screens on our monitors not checked"
+    fi
     smoke_one_output
 else
     fail "no second output: several monitors not checked"
 fi
+stop_head
 
 [ "$FAILED" = 0 ] && echo "vnc-smoke: all passed" || echo "vnc-smoke: FAILED"
 if [ "${1:-}" = --keep ] && [ "$FAILED" = 0 ]; then

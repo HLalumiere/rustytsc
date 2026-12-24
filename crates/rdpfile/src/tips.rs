@@ -187,6 +187,8 @@ const TIPS: &[(&str, &str)] = &[
     ("vnc encoding", "Automatic: Tight first, then ZRLE, Hextile and the others, which suits nearly every server.\nTight, ZRLE, Hextile, Raw: that one is asked for first; a server that doesn't have it uses another. Raw sends every pixel as it is: only for a very fast network and a slow server.\nH.264: video's way of packing a picture, from a server that has it (wayvnc, for one). Far less bandwidth for a picture that moves; text and lines are less sharp than with the others."),
     ("vnc security", "Use it when the server has it: connects to any server. When the session isn't encrypted, or the server doesn't show who it is, you are told before you type a password.\nRequire it: a server that would leave the session unencrypted isn't connected to.\nRequire it, with a server that shows who it is: also needs a certificate or a server key, which you are asked about the first time when nothing vouches for it."),
     ("vnc allow none", "On: a server that asks for no password at all is connected to.\nOff: such a server is refused, so a missing password is noticed."),
+    ("vnc heads", "For a virtual machine that shows each of its screens on a port of its own, as QEMU does: type the ports of the screens after the first, from left to right, such as 5901, 5902.\nThe screens then show as one desktop, side by side, with one pointer and one keyboard; with all monitors on, each screen fills a monitor.\nLeave empty for a computer with one port."),
+    ("vnc heads tablets", "Only matters with ports of other screens above.\nOff: the machine has one pointer device for all its screens, as most do. The pointer then moves in steps of as many pixels as there are screens.\nOn: the machine has a tablet for each screen, and its system keeps each tablet to its screen. The pointer is exact."),
     ("rustytsc log file", "Write the log to this file instead of the session's usual log.\nLeave empty for the usual place."),
 ];
 
@@ -209,6 +211,7 @@ const RISKS: &[(&str, &str)] = &[
     ("rustytsc tls security level", "0 accepts weak keys and methods that someone between you and the computer could break."),
     ("rustytsc authentication packages", "Allowing NTLM lets an impostor capture a form of your password it can try to crack; \"!ntlm\" refuses it."),
     ("vnc security", "\"Use it when the server has it\": with a server that has no encryption, anyone on the network between you and it can see the screen and what you type, and change it; with some servers a weak password can be worked out from the sign-in."),
+    ("vnc heads", "The password that signs you in to the first screen is also offered to these ports of the same computer."),
     ("vnc allow none", "On: nothing checks who connects, so anyone who can reach the server can use it, and nothing is encrypted unless the server uses TLS. Only for a server on a network you trust."),
     // Your password.
     ("prompt for credentials", "Off: a saved password signs in by itself, so anyone using this computer as you can open the session."),

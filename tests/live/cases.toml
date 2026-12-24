@@ -3026,6 +3026,35 @@ expect = [
     { see = "It stops with the guest's and starts again, with no click or noise at either end.", do = ["Pause the guest's player, wait ten seconds, and play again."] },
 ]
 
+# A QEMU machine's two screens (heads), each on a port of its own, as one session ("vnc
+# heads"). Unattended: the unit tests (two strict servers joined, the picture to the
+# pixel), scripts/vnc-smoke.sh (two Xvnc servers as a machine's screens) and
+# scripts/qemu-heads.sh (a real QEMU and a guest that is one program: each way to send the
+# pointer, down to the device the guest reads). Here, what those can't show: a guest's
+# desktop on two screens, and what its system does with one tablet (spread over both
+# screens, which is what the session counts on). QEMU: a display with two outputs
+# (-device virtio-vga,max_outputs=2), one tablet, and -vnc for each head: the first on the
+# address the runner asks for, the second on port 5901 (-vnc :1,head=1). In the guest, the
+# second screen right of the first, their tops level.
+[[case]]
+id = "V32"
+area = "vnc"
+title = "A QEMU machine's two screens as one desktop"
+group = "vnc-qemu-heads"
+protocol = "vnc"
+requires = ["vnc-qemu"]
+rdp = { "vnc allow none" = "i:1", "vnc heads" = "s:5901" }
+args = ["/w:1600", "/h:600", "--trust-file", "--debug=vnc"]
+consent = true
+require_log = ["signed in to the remote computer", "vnc: 2 screens of one computer as one desktop"]
+expect = [
+    "One window shows the guest's two screens side by side, the first at the left.",
+    { see = "The guest's pointer stays under yours on both screens, to a pixel or two.", do = ["Move slowly over each screen, and across from one to the other."] },
+    { see = "A click lands on what is under the pointer, on the second screen too.", do = ["On the second screen, click a small button or a menu's entry."] },
+    { see = "The window follows the pointer across, and is drawn whole on both.", do = ["Drag a window from the first screen to the second and back."] },
+    { see = "What you type is in the window you clicked, on either screen.", do = ["Click a text field on each screen in turn and type a word."] },
+]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback
