@@ -10,7 +10,7 @@ repository = "https://github.com/HLalumiere/rustytsc"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-thiserror = "1"
+thiserror = "2"
 zeroize = "1"
 
 # The packages' programs, optimised as a whole: smaller, and calls between crates (each
