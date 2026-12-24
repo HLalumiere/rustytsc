@@ -160,7 +160,8 @@ pub enum ToApp {
     /// The app asked for a format the remote doesn't give (or it failed).
     ClipFailed { mime: String },
     /// The remote pastes what was copied locally: send it as `mime`
-    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]).
+    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]). A [`ToSession::ClipOffer`]
+    /// ends the request: no answer to it follows.
     ClipRequest { mime: String },
     Title(String),
     /// The remote wants relative mouse motion (games, 3D), or no longer.

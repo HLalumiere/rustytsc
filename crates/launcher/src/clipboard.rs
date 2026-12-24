@@ -167,9 +167,11 @@ fn clear(c: &gdk::Clipboard) {
 }
 
 /// `v`'s server pastes: read the clipboard as `mime` and send it (or say it failed, as for
-/// a copy made since `v`'s session was last told of one).
+/// a copy made since `v`'s session was last told of one). A session told of another copy
+/// meanwhile has ended this read and gets nothing: it would take it for the new copy's.
 pub fn read_for(v: &Viewport, mime: String) {
-    let Some(c) = clipboard().filter(|_| told(v) == Some(CHANGE.with(Cell::get))) else {
+    let change = Some(CHANGE.with(Cell::get));
+    let Some(c) = clipboard().filter(|_| told(v) == change) else {
         v.send(&ToSession::ClipFailed { mime });
         return;
     };
@@ -178,7 +180,7 @@ pub fn read_for(v: &Viewport, mime: String) {
         let remote = c.formats().mime_types().iter().any(|m| is_owner_mime(m));
         let limit = if remote { REMOTE_READ_TIMEOUT } else { READ_TIMEOUT };
         let data = glib::future_with_timeout(limit, read_all(&c, &mime)).await.ok().flatten();
-        let Some(v) = v.upgrade() else { return };
+        let Some(v) = v.upgrade().filter(|v| told(v) == change) else { return };
         match data {
             Some(d) => send_chunks(&d, |data, more| v.send(&ToSession::clip_chunk(&mime, data, more))),
             None => v.send(&ToSession::ClipFailed { mime }),
