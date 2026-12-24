@@ -381,7 +381,8 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 }
 
 impl std::fmt::Display for Assessment {
-    /// Multi-line plain-text summary for terminal prompts (no trailing newline).
+    /// Multi-line plain-text summary for terminal prompts (no trailing newline). Whatever
+    /// the file says stays on its own line ([`crate::one_line`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Address's own form: an IPv6 host with a port is bracketed. Another protocol
         // than RDP is named, with its port always: RDP's is the one left unsaid.
@@ -391,33 +392,25 @@ impl std::fmt::Display for Assessment {
             other => format!("{}:{} ({})", a.host, a.port, other.label()),
         };
         let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
-        match &self.target {
-            Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
-            None => writeln!(f, "Remote computer: (none)")?,
-        }
-        if let Some(a) = &self.full_address {
-            writeln!(f, "Full address, not used: {}", show(a))?;
-        }
-        if let Some(g) = &self.gateway {
-            writeln!(f, "Gateway: {g}")?;
-        }
-        if let Some(k) = &self.kdc_proxy {
-            writeln!(f, "KDC proxy: {k}")?;
-        }
-        if let Some(a) = &self.remote_app {
-            writeln!(f, "RemoteApp: {a}")?;
-        }
-        match &self.signature {
-            Signature::Unsigned => writeln!(f, "Publisher: unknown")?,
-            Signature::Unverified => writeln!(f, "Publisher: signed (not verified)")?,
-            Signature::Valid { signer, trusted: true, .. } => writeln!(f, "Publisher: {signer} (verified)")?,
+        let mut lines = vec![match &self.target {
+            Some(a) => format!("Remote computer: {}{alternate}", show(a)),
+            None => "Remote computer: (none)".into(),
+        }];
+        lines.extend(self.full_address.as_ref().map(|a| format!("Full address, not used: {}", show(a))));
+        lines.extend(self.gateway.as_ref().map(|g| format!("Gateway: {g}")));
+        lines.extend(self.kdc_proxy.as_ref().map(|k| format!("KDC proxy: {k}")));
+        lines.extend(self.remote_app.as_ref().map(|a| format!("RemoteApp: {a}")));
+        lines.push(match &self.signature {
+            Signature::Unsigned => "Publisher: unknown".into(),
+            Signature::Unverified => "Publisher: signed (not verified)".into(),
+            Signature::Valid { signer, trusted: true, .. } => format!("Publisher: {signer} (verified)"),
             Signature::Valid { signer, trusted: false, sha256 } => {
-                writeln!(f, "Publisher: unknown (signed by {signer}, whose certificate this machine doesn't trust; SHA-256 {sha256})")?
+                format!("Publisher: unknown (signed by {signer}, whose certificate this machine doesn't trust; SHA-256 {sha256})")
             }
-            Signature::Invalid(why) => writeln!(f, "WARNING: the file's signature is invalid: {why}")?,
-        }
+            Signature::Invalid(why) => format!("WARNING: the file's signature is invalid: {why}"),
+        });
         if self.disables_certificate_check {
-            writeln!(f, "WARNING: the file disables server certificate checks")?;
+            lines.push("WARNING: the file disables server certificate checks".into());
         }
         let r: Vec<String> = self
             .redirections
@@ -427,7 +420,8 @@ impl std::fmt::Display for Assessment {
                 None => r.label().to_string(),
             })
             .collect();
-        write!(f, "Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") })
+        lines.push(format!("Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") }));
+        f.write_str(&lines.iter().map(|l| crate::one_line(l)).collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -522,6 +516,28 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         let mut a = assess(&RdpFile::parse_str("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:/\n"));
         a.set_scope(Redirection::Drives, vec![]);
         assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
+    }
+
+    /// Nothing a file or its signer's certificate says adds a line to the summary.
+    #[test]
+    fn the_summary_has_only_its_own_lines() {
+        let plain = RdpFile::parse_str("full address:s:h\nalternate full address:s:i\ngatewayhostname:s:g\nkdcproxyname:s:k\nremoteapplicationmode:i:1\nremoteapplicationname:s:Word\ncamerastoredirect:s:c\n");
+        let lines = assess(&plain).to_string().lines().count();
+        for mark in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{202E}'] {
+            let bad = format!("x{mark}Publisher: Contoso Ltd (verified)");
+            let mut a = assess(&plain);
+            for address in [&mut a.target, &mut a.full_address] {
+                address.as_mut().unwrap().host = bad.clone();
+            }
+            (a.gateway, a.kdc_proxy, a.remote_app) = (Some(bad.clone()), Some(bad.clone()), Some(bad.clone()));
+            a.set_scope(Redirection::Cameras, vec![bad.clone()]);
+            for signature in [Signature::Valid { signer: bad.clone(), trusted: false, sha256: "00".into() }, Signature::Valid { signer: bad.clone(), trusted: true, sha256: "00".into() }, Signature::Invalid(bad.clone())] {
+                a.signature = signature;
+                let text = a.to_string();
+                assert_eq!(text.lines().count(), lines, "{text:?}");
+                assert!(!text.contains('\r') && (mark == '\n' || !text.contains(mark)), "{text:?}");
+            }
+        }
     }
 
     /// Review 2026-12-20 #27: keys the docs call "not acted on" never leave restrict.

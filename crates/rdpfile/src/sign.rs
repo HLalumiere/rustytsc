@@ -74,7 +74,8 @@ pub enum Signature {
     Unverified,
     /// The signature matches the signed settings.
     Valid {
-        /// The signer's name (its certificate's common name, or else its subject).
+        /// The signer's name, on one line: its certificate's common name, else its
+        /// organization, else the first DNS name it is for.
         signer: String,
         /// The certificate chains to a certificate authority this machine trusts.
         trusted: bool,
@@ -257,15 +258,24 @@ fn verify_der(message: &[u8], der: &[u8]) -> Signature {
         && X509StoreBuilder::new()
             .and_then(|mut b| b.set_default_paths().map(|_| b))
             .is_ok_and(|b| chains_to(&p7, message, b));
-    let name = |nid| signer.subject_name().entries_by_nid(nid).next().map(|e| String::from_utf8_lossy(e.data().as_slice()).into_owned());
-    let signer_name = name(openssl::nid::Nid::COMMONNAME)
-        .or_else(|| name(openssl::nid::Nid::ORGANIZATIONNAME))
-        .unwrap_or_else(|| "(no name)".into());
+    let signer_name = crate::one_line(&name_of(&signer).unwrap_or_else(|| "(no name)".into()));
     let sha256 = signer
         .digest(openssl::hash::MessageDigest::sha256())
         .map(|d| d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
         .unwrap_or_default();
     Signature::Valid { signer: signer_name, trusted, sha256 }
+}
+
+/// Whose certificate `cert` is, for people. One without a subject's name (public
+/// authorities issue server certificates so) says it in the names it is for.
+#[cfg(feature = "verify")]
+fn name_of(cert: &openssl::x509::X509Ref) -> Option<String> {
+    use openssl::nid::Nid;
+    // Whichever of ASN.1's string types it is written in: older Windows authorities write
+    // UTF-16.
+    let text = |e: &openssl::x509::X509NameEntryRef| e.data().to_string().unwrap_or_else(|_| String::from_utf8_lossy(e.data().as_slice()).into_owned());
+    let subject = |nid| cert.subject_name().entries_by_nid(nid).map(text).find(|n| !n.trim().is_empty());
+    subject(Nid::COMMONNAME).or_else(|| subject(Nid::ORGANIZATIONNAME)).or_else(|| cert.subject_alt_names()?.iter().find_map(|n| n.dnsname().map(str::to_string)))
 }
 
 /// Whether the signer's certificate chains to an authority in `store`. Any purpose: left
@@ -556,6 +566,49 @@ mod tests {
         let mut encipher = KeyUsage::new();
         encipher.key_encipherment();
         assert!(!cert(eku(|e| e.server_auth()), Some(encipher)), "a key that can't sign");
+    }
+
+    #[cfg(feature = "verify")]
+    #[test]
+    fn a_signers_name_is_read_whatever_way_it_is_written() {
+        use openssl::x509::extension::SubjectAlternativeName;
+        use openssl::{asn1::Asn1Type, nid::Nid, x509};
+        let (template, key) = self_signed("x").unwrap();
+        let cert = |names: &[(Nid, &str, Asn1Type)], dns: Option<&str>| {
+            let mut name = x509::X509NameBuilder::new().unwrap();
+            for (nid, text, ty) in names {
+                name.append_entry_by_nid_with_type(*nid, text, *ty).unwrap();
+            }
+            let name = name.build();
+            let mut b = x509::X509Builder::new().unwrap();
+            b.set_version(2).unwrap();
+            b.set_serial_number(template.serial_number()).unwrap();
+            b.set_subject_name(&name).unwrap();
+            b.set_issuer_name(&name).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(template.not_before()).unwrap();
+            b.set_not_after(template.not_after()).unwrap();
+            if let Some(d) = dns {
+                let san = SubjectAlternativeName::new().dns(d).build(&b.x509v3_context(None, None)).unwrap();
+                b.append_extension(san).unwrap();
+            }
+            b.sign(&key, openssl::hash::MessageDigest::sha256()).unwrap();
+            b.build()
+        };
+        let (cn, o) = (Nid::COMMONNAME, Nid::ORGANIZATIONNAME);
+        // Written byte for byte: UTF-16 is ASCII's with NULs between.
+        let utf16 = "\0C\0o\0n\0t\0o\0s\0o";
+        let name = |names: &[(Nid, &str, Asn1Type)], dns| name_of(&cert(names, dns));
+        assert_eq!(name(&[(cn, utf16, Asn1Type::BMPSTRING)], None).as_deref(), Some("Contoso"));
+        assert_eq!(name(&[(cn, "Zürich", Asn1Type::UTF8STRING)], None).as_deref(), Some("Zürich"));
+        assert_eq!(name(&[(cn, "rds.example", Asn1Type::PRINTABLESTRING)], Some("other.example")).as_deref(), Some("rds.example"));
+        assert_eq!(name(&[(o, "Contoso Ltd", Asn1Type::UTF8STRING)], None).as_deref(), Some("Contoso Ltd"));
+        assert_eq!(name(&[], Some("rds.example")).as_deref(), Some("rds.example"));
+        assert_eq!(name(&[], None), None);
+        // A NUL doesn't end the name, nor a line break the line.
+        assert_eq!(name(&[(cn, "contoso.com\0.evil.example", Asn1Type::UTF8STRING)], None).as_deref(), Some("contoso.com\0.evil.example"));
+        let signed = sign(&RdpFile::parse_str("full address:s:h\r\n"), &cert(&[(cn, "IT)\nPublisher: Contoso", Asn1Type::UTF8STRING)], None), &key).unwrap();
+        assert!(matches!(check(&signed), Signature::Valid { signer, trusted: false, .. } if signer == "IT)?Publisher: Contoso"));
     }
 
     #[cfg(feature = "verify")]
