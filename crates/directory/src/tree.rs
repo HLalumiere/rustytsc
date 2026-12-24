@@ -617,6 +617,22 @@ impl Directory {
         Ok(self.place_copies(copies, parent))
     }
 
+    /// A directory of its own holding `id` and everything under it, with the ids they have
+    /// here, in a root that sets nothing.
+    pub(crate) fn only(&self, id: NodeId) -> Directory {
+        let mut out = Directory::new();
+        let under = self.under(id);
+        for n in self.nodes.iter().filter(|n| under.contains(&n.id)) {
+            let mut n = n.clone();
+            if n.id == id {
+                n.parent = Some(out.root);
+                n.order = 0;
+            }
+            out.push(n);
+        }
+        out
+    }
+
     /// Add the nodes [`copies`] made, the first (the copied node) after `parent`'s
     /// children.
     fn place_copies(&mut self, copies: Vec<Node>, parent: NodeId) -> NodeId {

@@ -1,10 +1,11 @@
 //! Bringing connections in and out: `.rdp` files and folders of them, other `.rtd`
 //! directories, and a connection written back as an `.rdp` file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use rdpfile::catalog::{Protocol, PROTOCOL_KEY};
 use rdpfile::trust::Redirection;
 use rdpfile::RdpFile;
 
@@ -195,6 +196,7 @@ pub fn graft(dir: &mut Directory, parent: NodeId, other: &Directory, name: &str)
         g.gateway = root.gateway.clone();
         g.notes = root.notes.clone();
     }
+    keep_protocol(dir, group, resolve::protocol(other, other.root));
     let kids = other.child_lists();
     for c in kids.get(&other.root).into_iter().flatten() {
         dir.copy_from(other, &kids, c.id, group)?;
@@ -203,32 +205,68 @@ pub fn graft(dir: &mut Directory, parent: NodeId, other: &Directory, name: &str)
 }
 
 /// `id` and what it holds as a directory of its own (for export). What it inherits
-/// becomes the new root's, so every connection keeps its effective settings.
+/// becomes the new root's, so every connection keeps its effective settings and accounts.
+/// The root is of the protocol `id`'s group is, and takes only an account for that protocol
+/// (which is what [`resolve::credentials`] goes by) that a connection in the file signs in
+/// with: a connection of another protocol that had one from further up gets it as its own.
 pub fn subtree(dir: &Directory, id: NodeId) -> Result<Directory, Error> {
-    dir.get(id).ok_or_else(|| Error::Invalid("no such entry".into()))?;
-    let mut out = Directory::new();
-    let root = out.root;
+    let node = dir.get(id).ok_or_else(|| Error::Invalid("no such entry".into()))?;
+    let Some(parent) = node.parent else { return Ok(dir.clone()) };
+    let mut out = dir.only(id);
+    let mut before = accounts(dir);
+    before.retain(|id, _| out.get(*id).is_some());
     // The chain above `id`, nearest first, folded into the new root.
-    let above: Vec<_> = dir.chain(id).into_iter().skip(1).collect();
-    {
-        let r = out.get_mut(root).expect("the root");
-        for n in &above {
-            for (k, v) in &n.settings {
-                r.settings.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            if r.server.is_none() {
-                r.server = n.server.clone();
-            }
-            if r.gateway.is_none() {
-                r.gateway = n.gateway.clone();
-            }
+    let above = dir.chain(parent);
+    let protocol = resolve::protocol(dir, parent);
+    let of_protocol = || above.iter().filter(|n| resolve::protocol(dir, n.id) == protocol);
+    let server = of_protocol().find_map(|n| n.server.as_ref()).filter(|c| before.values().any(|(s, _)| *s == Some(*c)));
+    let gateway = of_protocol().find_map(|n| n.gateway.as_ref()).filter(|c| before.values().any(|(_, g)| *g == Some(*c)));
+    let root = out.root;
+    let r = out.get_mut(root).expect("the root");
+    for n in &above {
+        for (k, v) in &n.settings {
+            r.settings.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-    if id == dir.root {
-        return Ok(dir.clone());
-    }
-    out.copy_subtree(dir, id, root)?;
+    r.server = server.cloned();
+    r.gateway = gateway.cloned();
+    keep_protocol(&mut out, root, protocol);
+    keep_accounts(&mut out, &before);
     Ok(out)
+}
+
+/// The accounts each connection signs in with: the computer's and the gateway's.
+type Accounts<'a> = HashMap<NodeId, (Option<&'a Credentials>, Option<&'a Credentials>)>;
+
+fn accounts(dir: &Directory) -> Accounts<'_> {
+    connection_accounts(dir).into_iter().map(|(id, server, gateway)| (id, (server, gateway))).collect()
+}
+
+/// Give each connection of `dir`, whose groups were just folded together, the accounts it
+/// signed in with `before`, as its own where its groups don't give it those any more. So
+/// folding never takes an account to a connection of another protocol, nor loses one.
+fn keep_accounts(dir: &mut Directory, before: &Accounts<'_>) {
+    let kept = |now: Option<&Credentials>, was: Option<&Credentials>| (now != was).then(|| was.cloned().unwrap_or_default());
+    let mut own = Vec::new();
+    for (id, server, gateway) in connection_accounts(dir) {
+        if let Some((s, g)) = before.get(&id) {
+            own.push((id, kept(server, *s), kept(gateway, *g)));
+        }
+    }
+    for (id, server, gateway) in own {
+        let n = dir.get_mut(id).expect("listed");
+        n.server = server.or(n.server.take());
+        n.gateway = gateway.or(n.gateway.take());
+    }
+}
+
+/// Name `protocol`, which the group `id` had where it was copied from, on it if it is of
+/// another one here. (One that names none is of the group's it is in.) Its accounts are for
+/// its protocol's connections, and stay so.
+fn keep_protocol(dir: &mut Directory, id: NodeId, protocol: Protocol) {
+    if resolve::protocol(dir, id) != protocol {
+        dir.get_mut(id).expect("a group here").settings.insert(PROTOCOL_KEY.into(), Value::Str(protocol.name().into()));
+    }
 }
 
 /// What to do with an imported entry whose name is taken where it goes.
@@ -323,23 +361,28 @@ pub struct Merged {
 
 /// `other` with its root's settings and accounts folded into its top entries (those that
 /// don't set them themselves): what they had through the root stays theirs once the
-/// root is gone.
+/// root is gone. As when they were inherited (see [`resolve`]), a connection gets only the
+/// settings its protocol has and never the root's protocol, and an account goes only to
+/// the root's protocol's connections.
 fn folded(other: &Directory) -> Directory {
     let mut o = other.clone();
     let root = o.get(o.root).expect("a directory has its root").clone();
+    let protocol = resolve::protocol(other, other.root);
     let tops: Vec<NodeId> = o.children(o.root).iter().map(|n| n.id).collect();
     for id in tops {
         let n = o.get_mut(id).expect("a child");
-        for (k, v) in &root.settings {
+        let connection = (n.kind == Kind::Connection).then(|| resolve::named(n, true).unwrap_or_default());
+        for (k, v) in root.settings.iter().filter(|(k, _)| connection.is_none_or(|p| resolve::given(k, p, false))) {
             n.settings.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        if n.server.is_none() {
-            n.server = root.server.clone();
-        }
-        if n.gateway.is_none() {
-            n.gateway = root.gateway.clone();
+        if connection.is_none() && resolve::named(n, false).unwrap_or(protocol) == protocol {
+            n.server = n.server.take().or_else(|| root.server.clone());
+            n.gateway = n.gateway.take().or_else(|| root.gateway.clone());
         }
     }
+    let r = o.get_mut(other.root).expect("the root");
+    (r.server, r.gateway) = (None, None);
+    keep_accounts(&mut o, &accounts(other));
     o
 }
 
@@ -363,6 +406,15 @@ pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<Stri
     let mut out = Vec::new();
     walk(dir, parent, other, other.root, &mut out);
     out
+}
+
+/// Copy `c` of `other` and what it holds into the group `at`.
+fn place(dir: &mut Directory, other: &Directory, kids: &ChildLists<'_>, c: &crate::tree::Node, at: NodeId) -> Result<NodeId, Error> {
+    let id = dir.copy_from(other, kids, c.id, at)?;
+    if c.kind == Kind::Group {
+        keep_protocol(dir, id, resolve::protocol(other, c.id));
+    }
+    Ok(id)
 }
 
 /// Merge exported directory `other` into group `parent`: same-named groups join (their
@@ -390,6 +442,7 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                         g.server = c.server.clone();
                         g.gateway = c.gateway.clone();
                         g.notes = c.notes.clone();
+                        keep_protocol(dir, e, resolve::protocol(other, c.id));
                     }
                     walk(dir, e, other, kids, c.id, on, groups, m)?;
                 }
@@ -401,12 +454,12 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                     match on {
                         OnConflict::Replace => {
                             dir.remove(e)?;
-                            dir.copy_from(other, kids, c.id, at)?;
+                            place(dir, other, kids, c, at)?;
                             m.replaced += 1;
                         }
                         OnConflict::KeepBoth => {
                             let name = free_name(dir, at, &c.name);
-                            let id = dir.copy_from(other, kids, c.id, at)?;
+                            let id = place(dir, other, kids, c, at)?;
                             dir.rename(id, &name)?;
                             m.renamed += 1;
                         }
@@ -414,7 +467,7 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                 }
                 None => {
                     m.connections += count(c.id);
-                    dir.copy_from(other, kids, c.id, at)?;
+                    place(dir, other, kids, c, at)?;
                 }
             }
         }
@@ -493,7 +546,8 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
             Kind::Connection => from_rdp(&rdpfile::trust::restrict_for_import(&f, allowed)).0,
             Kind::Group => {
                 let (kept, _) = from_rdp(&rdpfile::trust::restrict(&f, allowed));
-                let inherited = |k: &str| rdpfile::catalog::find(k).is_none_or(|s| s.inherit);
+                // (And its protocol: its account is for that one's connections.)
+                let inherited = |k: &str| k == PROTOCOL_KEY || rdpfile::catalog::find(k).is_none_or(|s| s.inherit);
                 kept.into_iter().filter(|(k, _)| own.contains(k) && inherited(k)).collect()
             }
         };
@@ -505,7 +559,6 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
 /// (as [`resolve::credentials`] finds them), in one walk down from the root: resolving
 /// each connection's chain apart would take time growing with connections times depth.
 fn connection_accounts(dir: &Directory) -> Vec<(NodeId, Option<&Credentials>, Option<&Credentials>)> {
-    use rdpfile::catalog::Protocol;
     // Above an entry: for each protocol, the nearest account of a group of that protocol
     // (a group's account is for its own protocol's connections).
     type Above<'a> = Vec<(Protocol, &'a Credentials)>;
@@ -550,7 +603,6 @@ mod tests {
 
     #[test]
     fn the_accounts_in_one_walk_are_those_found_one_by_one() {
-        use rdpfile::catalog::PROTOCOL_KEY;
         // Two protocols' groups inside each other, each with accounts: a connection takes
         // a group's only when the group is of its protocol (resolve::credentials).
         let other = rdpfile::catalog::Protocol::ALL[1];
@@ -1006,7 +1058,6 @@ mod tests {
     /// were grouped there; the ones rustytsc can't use are skipped and listed.
     #[test]
     fn other_programs_files_are_imported() {
-        use rdpfile::catalog::Protocol;
         let t = temp_dir("import-foreign");
         let top = t.join("remmina");
         fs::create_dir_all(&top).unwrap();
@@ -1117,6 +1168,187 @@ mod tests {
         assert_eq!(setting(&out, w, "audiomode").unwrap().0, Value::Int(2));
         assert_eq!(crate::resolve::credentials(&out, w, crate::Account::Server).unwrap().0.user, "admin");
         assert!(out.find("Production").is_err());
+    }
+
+    fn set(d: &mut Directory, id: NodeId, key: &str, v: &str) {
+        d.get_mut(id).unwrap().settings.insert(key.into(), Value::Str(v.into()));
+    }
+
+    /// The user name `id` signs in to its computer with.
+    fn user(d: &Directory, id: NodeId) -> Option<String> {
+        resolve::credentials(d, id, crate::Account::Server).map(|(c, _)| c.user.clone())
+    }
+
+    #[test]
+    fn an_export_never_gives_an_account_to_another_protocol() {
+        let vnc = Protocol::Vnc.name();
+        let mut d = Directory::new();
+        let root = d.root;
+        d.get_mut(root).unwrap().server = Some(account("admin", "s3cret"));
+        let walls = d.add(root, Kind::Group, "Walls").unwrap();
+        set(&mut d, walls, PROTOCOL_KEY, vnc);
+        let lab = d.add(walls, Kind::Group, "Lab").unwrap();
+        let screen = d.add(lab, Kind::Connection, "screen").unwrap();
+        set(&mut d, screen, PROTOCOL_KEY, vnc);
+        assert_eq!(user(&d, screen), None);
+        // The administrator's account isn't the screens', and no connection exported uses it.
+        let out = subtree(&d, lab).unwrap();
+        out.validate().unwrap();
+        assert_eq!(user(&out, out.find("Lab/screen").unwrap()), None);
+        assert_eq!(resolve::protocol(&out, out.find("Lab").unwrap()), Protocol::Vnc);
+        assert!(!String::from_utf8_lossy(&out.to_json()).contains("s3cret"));
+        // One that did use it keeps it.
+        d.add(lab, Kind::Connection, "pc").unwrap();
+        let out = subtree(&d, lab).unwrap();
+        assert_eq!((user(&out, out.find("Lab/pc").unwrap()), user(&out, out.find("Lab/screen").unwrap())), (Some("admin".into()), None));
+        // Brought in elsewhere by someone else, too.
+        let mut mine = Directory::new();
+        let root = mine.root;
+        merge(&mut mine, root, &restrict(&out, &[]), OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        assert_eq!((user(&mine, mine.find("Lab/pc").unwrap()), user(&mine, mine.find("Lab/screen").unwrap())), (Some("admin".into()), Some(String::new())));
+    }
+
+    #[test]
+    fn a_merge_leaves_a_connection_its_protocol_and_gives_it_no_other_ones_account() {
+        let vnc = Protocol::Vnc.name();
+        // A VNC directory: an RDP connection at its top stays one, with nothing of VNC's.
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        set(&mut theirs, r, PROTOCOL_KEY, vnc);
+        set(&mut theirs, r, "rustytsc title", "Shop");
+        theirs.get_mut(r).unwrap().settings.insert("vnc view only".into(), Value::Int(1));
+        theirs.get_mut(r).unwrap().server = Some(account("wall", "p"));
+        theirs.add(r, Kind::Connection, "web").unwrap();
+        let screen = theirs.add(r, Kind::Connection, "screen").unwrap();
+        set(&mut theirs, screen, PROTOCOL_KEY, vnc);
+        let mut mine = Directory::new();
+        let root = mine.root;
+        merge(&mut mine, root, &theirs, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        let (web, screen) = (mine.find("web").unwrap(), mine.find("screen").unwrap());
+        assert_eq!((resolve::protocol(&mine, web), user(&mine, web)), (Protocol::Rdp, None));
+        assert_eq!(mine.get(web).unwrap().settings.keys().collect::<Vec<_>>(), ["rustytsc title"]);
+        assert_eq!((resolve::protocol(&mine, screen), user(&mine, screen)), (Protocol::Vnc, Some("wall".into())));
+        assert_eq!(resolve::to_rdp(&mine, screen).get_int("vnc view only"), Some(1));
+        // The other way round, and into a group of the other protocol: a group that named
+        // none (RDP's, then) doesn't become VNC's with its account.
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        theirs.get_mut(r).unwrap().server = Some(account("admin", "p"));
+        let work = theirs.add(r, Kind::Group, "Work").unwrap();
+        theirs.add(work, Kind::Connection, "pc").unwrap();
+        for id in [r, work] {
+            let s = theirs.add(id, Kind::Connection, "screen").unwrap();
+            set(&mut theirs, s, PROTOCOL_KEY, vnc);
+        }
+        let mut mine = Directory::new();
+        let walls = mine.add(mine.root, Kind::Group, "Walls").unwrap();
+        set(&mut mine, walls, PROTOCOL_KEY, vnc);
+        let mut grafted = mine.clone();
+        merge(&mut mine, walls, &theirs, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        assert_eq!(["screen", "Work/screen", "Work/pc"].map(|p| user(&mine, mine.find(&format!("Walls/{p}")).unwrap())), [None, None, Some("admin".into())]);
+        graft(&mut grafted, walls, &theirs, "In").unwrap();
+        assert_eq!(["screen", "Work/screen", "Work/pc"].map(|p| user(&grafted, grafted.find(&format!("Walls/In/{p}")).unwrap())), [None, None, Some("admin".into())]);
+        // A group of someone else's keeps its protocol, which its account is for.
+        let mut theirs = Directory::new();
+        let g = theirs.add(theirs.root, Kind::Group, "Screens").unwrap();
+        set(&mut theirs, g, PROTOCOL_KEY, vnc);
+        theirs.get_mut(g).unwrap().server = Some(account("wall", "p"));
+        let mut out = restrict(&theirs, &[]);
+        let pc = out.add(g, Kind::Connection, "pc").unwrap();
+        assert_eq!((resolve::protocol(&out, g), user(&out, pc)), (Protocol::Vnc, None));
+    }
+
+    /// Whatever the tree of protocols and accounts, every connection comes out of an
+    /// export, a merge and a graft with the protocol, settings and accounts it went in
+    /// with, and a new connection in a group never gets an account the group didn't give.
+    #[test]
+    fn exports_and_merges_keep_what_every_connection_had() {
+        let mut seed = 0x5eed_c0de_1234_0007u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        type Had = (Protocol, Option<Credentials>, Option<Credentials>, String);
+        let had = |d: &Directory, id: NodeId| -> Had {
+            let c = |which| resolve::credentials(d, id, which).map(|(c, _)| c.clone());
+            (resolve::protocol(d, id), c(crate::Account::Server), c(crate::Account::Gateway), resolve::to_rdp(d, id).to_text())
+        };
+        let (mut moved, mut probed) = (0, 0);
+        for round in 0..150 {
+            let mut d = Directory::new();
+            let mut groups = vec![d.root];
+            for i in 0..14 {
+                let parent = groups[below(groups.len() as u64) as usize];
+                let kind = if below(2) == 0 { Kind::Group } else { Kind::Connection };
+                let id = d.add(parent, kind, &format!("e{i}")).unwrap();
+                if kind == Kind::Group {
+                    groups.push(id);
+                }
+            }
+            let ids: Vec<NodeId> = d.nodes().map(|n| n.id).collect();
+            for (i, id) in ids.iter().enumerate() {
+                let (a, b, c) = (below(3), below(4), below(6));
+                let n = d.get_mut(*id).unwrap();
+                match a {
+                    0 => drop(n.settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Vnc.name().into()))),
+                    1 if b == 0 => drop(n.settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Rdp.name().into()))),
+                    _ => {}
+                }
+                if b < 2 {
+                    n.server = Some(account(&format!("u{i}"), "p"));
+                }
+                if c == 0 {
+                    n.gateway = Some(account(&format!("g{i}"), "p"));
+                }
+                for (k, on) in [("vnc view only", c == 1), ("audiomode", c == 2), ("some future key", c == 3)] {
+                    if on {
+                        n.settings.insert(k.into(), Value::Int(i as i64));
+                    }
+                }
+            }
+            let check = |from: &Directory, to: &Directory, at: &str, moved: &mut usize| {
+                for n in from.nodes().filter(|n| n.kind == Kind::Connection) {
+                    let new = to.find(&format!("{at}{}", from.path(n.id))).unwrap();
+                    assert_eq!(had(to, new), had(from, n.id), "round {round}: {}", from.path(n.id));
+                    *moved += 1;
+                }
+            };
+            for id in ids {
+                let out = subtree(&d, id).unwrap();
+                out.validate().unwrap();
+                let under = d.under(id);
+                for n in d.nodes().filter(|n| under.contains(&n.id) && n.kind == Kind::Connection) {
+                    assert_eq!(had(&out, n.id), had(&d, n.id), "round {round}: {}", d.path(n.id));
+                }
+                // Merged and grafted into a group of the other protocol, and at the top.
+                let mut mine = Directory::new();
+                let (root, walls) = (mine.root, mine.add(mine.root, Kind::Group, "Walls").unwrap());
+                set(&mut mine, walls, PROTOCOL_KEY, Protocol::Vnc.name());
+                for (parent, at) in [(root, ""), (walls, "Walls/")] {
+                    merge(&mut mine, parent, &out, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+                    check(&out, &mine, at, &mut moved);
+                    graft(&mut mine, parent, &out, "In").unwrap();
+                    check(&out, &mine, &format!("{at}In/"), &mut moved);
+                    for g in out.nodes().filter(|n| n.kind == Kind::Group && n.id != out.root) {
+                        for p in Protocol::ALL.iter().copied() {
+                            let probe = |d: &Directory, g: NodeId| {
+                                let mut d = d.clone();
+                                let id = d.add(g, Kind::Connection, "a new one").unwrap();
+                                set(&mut d, id, PROTOCOL_KEY, p.name());
+                                user(&d, id)
+                            };
+                            if let Some(u) = probe(&mine, mine.find(&format!("{at}{}", out.path(g.id))).unwrap()) {
+                                assert_eq!(Some(u), probe(&out, g.id), "round {round}: {}, {p:?}", out.path(g.id));
+                                probed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(moved > 1000 && probed > 300, "{moved} {probed}");
     }
 
     #[test]

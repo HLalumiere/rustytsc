@@ -74,7 +74,7 @@ fn connection(dir: &Directory, id: NodeId) -> Option<Protocol> {
 
 /// Whether a group gives `key` to a connection of `protocol` in it: never the protocol
 /// itself, nor (unless `every`) a setting the catalog says `protocol` doesn't have.
-fn given(key: &str, protocol: Protocol, every: bool) -> bool {
+pub(crate) fn given(key: &str, protocol: Protocol, every: bool) -> bool {
     key != PROTOCOL_KEY && (every || catalog::find(key).is_none_or(|s| s.applies_to(protocol)))
 }
 
