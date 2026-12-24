@@ -35,6 +35,11 @@ struct Running {
     /// Ended by the launcher (Disconnect in the manager): nothing to report.
     stopped: bool,
     ended: Option<(bool, String)>,
+    /// Its exit status, once it has gone: GLib has reaped it, and its process id may be
+    /// another's. It is forgotten once its last messages are read too.
+    exit: Option<i32>,
+    /// Its socket has been read to the end.
+    read_out: bool,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
     /// Accounts from the connections directory, given when it first asks for each. Gone
@@ -567,6 +572,8 @@ impl Launcher {
                 cancelled: false,
                 stopped: false,
                 ended: None,
+                exit: None,
+                read_out: false,
                 dialogs: Vec::new(),
                 provided: Vec::new(),
                 node: None,
@@ -609,8 +616,11 @@ impl Launcher {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             while let Ok(m) = rx.recv().await {
-                let Some(l) = me.upgrade() else { break };
+                let Some(l) = me.upgrade() else { return };
                 l.on_message(id, m);
+            }
+            if let Some(l) = me.upgrade() {
+                l.on_read_out(id);
             }
         });
         // `started.child` isn't waited on: GLib reaps it and tells us here.
@@ -807,9 +817,11 @@ impl Launcher {
     /// Send session `id` SIGTERM, while it runs.
     fn terminate(&self, id: u32) {
         if let Some(r) = self.sessions.borrow().get(&id) {
-            // SAFETY: a signal to our own child, which GLib hasn't reaped yet (it is
-            // still in the table).
-            unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+            if r.exit.is_none() {
+                // SAFETY: a signal to our own child, which GLib hasn't reaped yet (its
+                // exit hasn't been told).
+                unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+            }
         }
     }
 
@@ -1288,6 +1300,11 @@ impl Launcher {
                 l.answer(id, &a);
             }
         };
+        // Nobody is left to take the answer to a question.
+        let gone = self.sessions.borrow().get(&id).is_none_or(|r| r.exit.is_some());
+        if gone && !matches!(m, ToLauncher::Status(_)) {
+            return eprintln!("session {id}: it has ended; its last question isn't shown");
+        }
         let dialog = match m {
             ToLauncher::Status(s) => {
                 let mut sessions = self.sessions.borrow_mut();
@@ -1368,7 +1385,7 @@ impl Launcher {
         // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
         // its freed window; the launcher crashed so after U2 and U7). Answered, it goes
         // from the list; `closed` never fires here (probe, 2026-12-09) and `is_visible`
-        // stays true, so `on_exit` also checks that it's still in a window.
+        // stays true, so `finish` also checks that it's still in a window.
         {
             let me = self.me.clone();
             dialog.connect_response(None, move |d, _| {
@@ -1385,7 +1402,44 @@ impl Launcher {
         }
     }
 
+    /// Session `id` has exited. What it said last (why it ended) may still be on its way
+    /// here, from the thread that reads its socket: it is finished once that is read.
     fn on_exit(&self, id: u32, status: i32) {
+        let read_out = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(r) = sessions.get_mut(&id) else { return };
+            r.exit = Some(status);
+            r.read_out
+        };
+        if read_out {
+            return self.finish(id, status);
+        }
+        // A program it started may still hold its end of the socket open.
+        let me = self.me.clone();
+        glib::timeout_add_local_once(LAST_WORDS, move || {
+            if let Some(l) = me.upgrade() {
+                l.finish(id, status);
+            }
+        });
+    }
+
+    /// Session `id` says nothing more: finished, if it has exited.
+    fn on_read_out(&self, id: u32) {
+        let exit = self.sessions.borrow_mut().get_mut(&id).and_then(|r| {
+            r.read_out = true;
+            r.exit
+        });
+        if let Some(status) = exit {
+            self.finish(id, status);
+        }
+    }
+
+    /// Session `id` is over: its views and questions go, and why it ended is shown, unless
+    /// the user ended it.
+    fn finish(&self, id: u32, status: i32) {
+        if !self.sessions.borrow().contains_key(&id) {
+            return;
+        }
         // Taken while it is still known: a failure shows where its questions would.
         // Not over its own window, which goes with it.
         let over = self.session_parent(id).filter(|w| !crate::session_window::is_session_window(w));
@@ -1484,6 +1538,9 @@ impl Launcher {
 /// sent a signal: a disconnect from the server takes a moment, a session still connecting
 /// (or stuck) may not end at all.
 const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an exited session's last messages are waited for, if its socket stays open.
+const LAST_WORDS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What opens a copy "Save a Copy…" saves when the directory changed on disk meanwhile.
 enum CopyKeys {
