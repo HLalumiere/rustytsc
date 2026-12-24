@@ -40,6 +40,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The compiler of every job but the Flatpak's (its SDK brings its own): a new Rust, with
+  # new lints, can't fail main or change the packages by itself. Raised by hand.
+  RUST_TOOLCHAIN: 1.100.1
   # The build dependencies, as scripts/setup-wsl.sh installs them (less the smoke
   # tests' compositor).
   APT_PACKAGES: >-
@@ -69,6 +72,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       # The target folder holds FreeRDP's CMake build too (about 10 minutes cold), in
       # freerdp-sys's own output: a workspace crate, so kept only with
@@ -128,6 +132,8 @@ jobs:
             gir1.2-gtk-4.0 gir1.2-secret-1 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
             x11-utils x11-xserver-utils ffmpeg
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       # The same environment as the test job's when the cache is looked up: rust-cache's
       # key covers every CARGO* variable.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -233,6 +239,33 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+  # Once a week: the oldest Rust that Cargo.toml says is enough (rust-version) still is.
+  # What a standard library call needs is clippy's to say, at each merge.
+  oldest-rust:
+    name: The oldest Rust
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - id: oldest
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.oldest.outputs.version }}
+      - name: Check
+        run: cargo check --workspace --locked
+
   # The .deb, built on the release it is for, then installed in a clean container.
   deb:
     name: Package (.deb, Ubuntu 24.04)
@@ -249,6 +282,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release
@@ -321,6 +356,8 @@ jobs:
           submodules: true
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: fedora-release
