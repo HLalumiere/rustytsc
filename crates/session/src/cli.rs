@@ -195,7 +195,9 @@ Sign-in:
                            (and its gateway), then exit
   --cert-fingerprint=sha256:HEX
                            accept this server certificate without asking; with it, any
-                           other certificate that would need a question is refused
+                           other certificate that would need a question is refused,
+                           and so is a VNC server that shows neither a certificate
+                           nor a key
 
 Connection, sound and picture:
   --fullscreen             start fullscreen (as /f)

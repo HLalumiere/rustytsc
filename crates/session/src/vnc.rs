@@ -346,6 +346,8 @@ struct SignIn {
     going_on: Arc<Mutex<Vec<(u16, Open)>>>,
     /// This session was signed in before: the connection is a new one for it.
     was_in: bool,
+    /// The user was asked about this connection, and goes on with what it lacks.
+    agreed: bool,
     /// Why the connection was given up, where the crate has no word for it.
     why: Option<String>,
     /// How often the server turned the sign-in down.
@@ -407,6 +409,7 @@ impl SignIn {
     /// A new connection is made: nothing is known of it yet.
     fn reached(&mut self) {
         self.open = None;
+        self.agreed = false;
         self.why = None;
     }
 
@@ -477,6 +480,7 @@ impl SignIn {
                 Err(e) => eprintln!("vnc: the answer couldn't be remembered ({})", prompt::clean(&e, false)),
             }
         }
+        self.agreed = true;
         self.went_on(open);
         true
     }
@@ -570,7 +574,10 @@ impl SignIn {
             eprintln!("vnc: asking for the password, to sign in again: the session keeps none, and none is held for it in the keyring");
         }
         let kind = if name { AuthKind::Server } else { AuthKind::Password };
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy() };
+        // (What was agreed to a moment ago isn't said again: the app would ask once more
+        // before it gives a password from its directory.)
+        let privacy = if self.agreed { Privacy::Private } else { self.privacy() };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
         // A VNC server's names have no domains: what was typed goes as it was typed.
@@ -1428,6 +1435,23 @@ mod tests {
         let mut third = SignIn { port: 5903, lead: Some(Lead { held: s.held.clone(), port: 5901 }), going_on: s.going_on.clone(), ..kept("back-a.example") };
         assert!(third.unprotected(Open::Plain));
         assert_eq!(third.credentials(false).unwrap().password.as_deref(), Some("typed"));
+    }
+
+    #[test]
+    fn what_a_connection_lacks_is_agreed_to_once_a_sign_in() {
+        let _g = alone();
+        let place = pins::Place::new("vnc", "agreed-a.example", 5901, What::Certificate).unwrap();
+        pins::save(place, &["0a"; 32].join(":")).unwrap();
+        let launcher = asked_about_protection(CertDecision::Once, true);
+        let mut s = kept("agreed-a.example");
+        // The question said it all: the password's says nothing more of it.
+        s.reached();
+        assert!(s.unprotected(Open::Plain) && s.credentials(false).is_some());
+        // Turned down: a new connection, whose question says it as ever.
+        assert!(s.again());
+        s.reached();
+        assert!(s.unprotected(Open::Plain) && s.credentials(false).is_some());
+        assert_eq!(asked(launcher), ["Plain before=true password=false always=true", "password Private", "password Plain"]);
     }
 
     #[test]

@@ -399,6 +399,8 @@ pub fn unprotected(q: &Unprotected, allow_store: bool) -> CertificateDecision {
     }
     if password {
         tell("If you go on, your password is sent without asking for it.");
+    } else {
+        tell("If you go on, a password saved for this computer may be sent without asking for it.");
     }
     connect_anyway(allow_store)
 }

@@ -232,6 +232,8 @@ fn unprotected_text(host: &str, port: u16, privacy: promptproto::Privacy, before
     }
     if password {
         body.push_str("\n\nIf you go on, your password is sent without asking for it.");
+    } else {
+        body.push_str("\n\nIf you go on, a password saved for this computer may be sent without asking for it.");
     }
     body
 }
@@ -544,6 +546,6 @@ mod tests {
         assert!(body.starts_with("The connection to the remote computer h:5901 isn't protected.") && body.contains(NOT_ENCRYPTED) && !body.contains("WARNING"));
         assert!(body.ends_with("your password is sent without asking for it."));
         let body = unprotected_text("h", 5901, Privacy::Unchecked, true, false);
-        assert!(body.contains(NOT_CHECKED) && body.ends_with("Someone may be pretending to be this computer."));
+        assert!(body.contains(NOT_CHECKED) && body.contains("Someone may be pretending to be this computer.") && body.ends_with("a password saved for this computer may be sent without asking for it."));
     }
 }
