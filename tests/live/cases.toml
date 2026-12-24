@@ -1443,7 +1443,7 @@ title = "Menus without a flash, and sizes the program refuses"
 terminal = true
 expect = [
     { see = "No menu shows black first, not even for a moment.", do = ["Open File, Edit and View in turn, a few times each; Esc."] },
-    { see = "Notepad comes back to the smallest size it allows within about a second, and its picture fits its window.", do = ["Drag the bottom-right corner as far up and left as it goes; let go."] },
+    { see = "Within about a second Notepad is back at its smallest size, and its picture fits its window.", do = ["Drag the bottom-right corner as far up and left as it goes; let go."] },
     { see = "It fills the screen, then comes back whole.", do = ["Click an edge quickly, without dragging it.", "Then Alt+Space, x (maximize), and Alt+Space, r (restore)."] },
     "Dragging an edge slowly still resizes it.",
 ]
