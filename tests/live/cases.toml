@@ -3092,9 +3092,9 @@ group = "guided-colour"
 requires = ["gpu"]
 args = ["/w:1600", "/h:900", "--set=rustytsc avc444:i:0", "--set=rustytsc guided colour:i:1", "--stats", "--debug=frames"]
 expect = [
-    { see = "The overlay says Codec: H.264 AVC420.", do = ["Play a video in a window on the remote, one with coloured captions or a coloured logo if you can."] },
-    "The video's colours are right: faces, sky and grass as they should be, and nothing shifted to one side.",
-    { see = "Coloured letters and thin coloured lines keep their own colour to their edge, with no fringe of another colour around them.", do = ["Pause on a picture with coloured text on a coloured ground."] },
+    { see = "The overlay says Codec: H.264 AVC420.", do = ["Play a video in a window on the remote, with coloured captions or a logo if you can."] },
+    "The video's colours are right (faces, sky, grass), and nothing is shifted to one side.",
+    { see = "Coloured letters and thin lines keep their colour to the edge, with no fringe around them.", do = ["Pause on a picture with coloured text on a coloured ground."] },
 ]
 require_log = ["with the brightness as a guide"]
 
