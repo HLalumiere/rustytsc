@@ -39,9 +39,12 @@ Only the latest release (betas until 1.0) gets fixes.
   - they go in the desktop keyring;
   - a running session keeps none: the one it signed in with is held in the keyring's
     memory until the session ends, for it to sign in again if its connection breaks;
+  - one goes to a VNC server over a connection that isn't encrypted, or whose server
+    doesn't show who it is, only once you have accepted that for this server;
   - the connections directory is encrypted (AES-256-GCM).
 - **Certificates:** they are checked against a trust store you answer once or always;
-  `/public` saves nothing.
+  `/public` saves nothing. A VNC server known by its certificate or key that later
+  shows neither is asked about, with a warning.
 - **Signed `.rdp` files:** they are checked as mstsc checks them.
 - **The audit:** a security review of the code (2026-12-02) and its findings are in
   [docs/archive/STATUS-REVIEWS.md](docs/archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02).

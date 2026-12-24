@@ -92,7 +92,7 @@ Verification: a 5-minute music clip and system sounds with no audible crackle on
 
 ### .rdp files and CLI compatibility
 - `rdpfile` has a full key table (type `s`/`i`/`b`) and keeps unknown keys and their order when round-tripping. Its typed `RdpConfig` is applied to `rdpSettings` through `freerdp`.
-- CLI mirrors mstsc: `rustytsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
+- CLI mirrors mstsc: `rustytsc [file.rdp] [/v:host[:port]] [/g:gw[:port]] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
 - Desktop integration: `.desktop` file plus the `application/x-rdp` MIME association, so double-clicking a file connects.
 
 ## The app: settings catalog, connections directory, manager and tabs (approved 2026-12-08)

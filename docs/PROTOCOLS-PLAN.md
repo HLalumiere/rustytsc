@@ -1019,7 +1019,20 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     host and port, certificate or key, SHA-256; mode 0600; not with `/public`): the
     same one isn't asked about again, another one at that place is asked about with
     a warning and the fingerprint that was remembered. `--cert-fingerprint` names the
-    only ones to take, certificates and keys alike, and then nobody is asked.
+    only ones to take, certificates and keys alike, and then nobody is asked; a
+    server that shows neither is refused with it. A server known by a certificate
+    that shows a key, or the other way round, has changed too, and one that shows
+    neither any more is asked about before anything goes on.
+  - **A password nobody typed for this connection** (saved, held for the session, the
+    first screen's) goes out where the connection isn't encrypted, or the server
+    doesn't show who it is, only once the user goes on with that for this server:
+    by typing a password there and having it remembered, or by a yes to a question of
+    its own ("Connection not protected"), whose "always" is kept in
+    `rustytsc/servers` (`unprotected`, with what is lacking). A server that lacks
+    more than was accepted is asked about again, and so is one that this session
+    reached with more. In one sign-in it is asked once: the password's question that
+    follows a yes says nothing more of it, so that the app, which asks before it gives
+    a password from its directory over such a connection, doesn't ask a second time.
   - **A session that isn't encrypted says so.** The crate tells its caller as soon as
     the security type is settled, before any password is asked for
     (`Ask::unencrypted`: None, VNC authentication, RA2ne, Diffie-Hellman
@@ -1029,7 +1042,8 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
   - **The prompt protocol is version 2** (`promptproto`): the password kind, the
     "not encrypted" flag on the credentials' question, and the key's question,
     answered as a certificate's is. The app and the session are built together; one
-    of the old version is refused at its first line, as before.
+    of the old version is refused at its first line, as before. (Version 3 adds the
+    question about a connection that isn't protected.)
   - **Checked by:** 13 more tests (807 in all): the crate's two (what is said to
     leave a session unencrypted, before any password, and a refusal of it; a sign-in
     turned down tried again on new connections, not tried again where nobody says
@@ -1720,7 +1734,8 @@ what builds on what: the measured link first, the figures last):
       one: two sandboxes count their processes alike), so no other session finds
       it and no search for a saved password does. It is removed when the session
       has ended, and when the server turns it down. A session that is killed
-      leaves it in the keyring's memory until the user logs out.
+      leaves it in the keyring's memory: its name says which process it is of, and
+      the next session that holds one removes those whose process is gone.
     - **A reconnect** signs in with what is held, else with the saved password
       read again, and asks only where neither can be: `/public` (which keeps off
       the keyring), no keyring, or one without such a collection (the log says so

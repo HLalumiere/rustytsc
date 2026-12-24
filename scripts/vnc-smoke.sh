@@ -72,7 +72,8 @@
 #   - a certificate that doesn't verify (VeNCrypt's X509Vnc) and a key nothing vouches
 #     for (RA2): refused with nobody to ask; shown and asked about on a terminal;
 #     remembered where the user says so, and then not asked about; refused when it isn't
-#     one --cert-fingerprint names; asked about with a warning when it changed;
+#     one --cert-fingerprint names; asked about with a warning when it changed; and a
+#     server known by one that shows neither isn't connected to without a yes;
 #   - TLS without a certificate (TLSVnc, which TigerVNC offers by itself) is taken before
 #     VNC authentication as it is: the session is encrypted, and the log and the
 #     password's question say that the server isn't checked.
@@ -479,6 +480,7 @@ if signed_in typed; then
     [ "$(grep -ac "vnc: reached" "$LOG")" = 2 ] && pass "each try was a connection of its own" || fail "$(grep -ac "vnc: reached" "$LOG") connections, not 2"
     grep -a "Username" "$LOG" | grep -q . && fail "a user name was asked for" || pass "no user name was asked for"
     smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 && pass "the password is saved for the server and its port" || { fail "the password wasn't saved"; grep -a "keyring" "$LOG"; }
+    grep -qx "vnc	$PLACE	unprotected	plain" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && pass "and with it, that the user goes on there with nothing encrypted" || fail "nothing says that the password may go unencrypted"
     end_session 0
     grep -aqF -e "wrong123" -e "$PASSWORD" "$LOG" && grep -av "typed \"" "$LOG" | grep -aqF -e "wrong123" -e "$PASSWORD" && fail "a password is in the log beyond what was typed" || pass "no password in the log beyond the typing"
 fi
@@ -523,7 +525,7 @@ refused cert-other "certificate refused: $PLACE's certificate \(sha256 $FINGERPR
 if start_session cert-named "$W/win.rustytsc" "--cert-fingerprint=sha256:$FINGERPRINT"; then
     pass "a certificate --cert-fingerprint names is taken, with nobody asked"
     wins | grep -q "^127.0.0.1 - Remote Desktop Connection|" && ! has "not encrypted" && pass "inside TLS nothing says 'not encrypted'" || fail "the title or the log says 'not encrypted' inside TLS: $(wins)"
-    [ -e "$SERVERS" ] && fail "and it was written to $SERVERS" || pass "and nothing is remembered for it"
+    grep -q "	certificate	" "$SERVERS" 2> /dev/null && fail "and it was written to $SERVERS" || pass "and it isn't remembered"
     end_session 0
 fi
 # Asked on a terminal: shown, accepted for always.
@@ -577,6 +579,9 @@ stop_server
 
 # --- TLS without a certificate (VeNCrypt's TLSVnc, as TigerVNC offers it by itself) ----------
 start_server -AcceptSetDesktopSize=0 -SecurityTypes TLSVnc,VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# The server was known by a certificate, and now shows nothing: not without a yes.
+refused tls-known "Connection failed: the connection to $PLACE isn't protected, and wasn't accepted"
+rm -f "$SERVERS"
 if start_session tls "$W/win.rustytsc"; then
     grep -aq "TLSVnc" "$W/xvnc.log" && pass "offered TLSVnc beside VNC authentication, the session takes TLSVnc" || { fail "the server's log names no TLSVnc:"; grep -ai "security type" "$W/xvnc.log" | tail -3; }
     has "vnc: this session is encrypted, with a server that doesn't show who it is" && pass "the log says the session is encrypted, and the server not checked" || fail "no word in the log on a server nobody checked"
