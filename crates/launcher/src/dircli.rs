@@ -353,8 +353,7 @@ fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> impor
     if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
         return kept;
     }
-    let a = rdpfile::trust::assess(file);
-    let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
+    let (mut allowed, asked): (Vec<_>, Vec<_>) = rdpfile::trust::requested(file).into_iter().partition(|r| allow.contains(r));
     if !asked.is_empty() {
         let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
         if confirm(&format!("{} asks for access to: {}. Allow it for this connection?", shown(path.display()), names.join(", "))) {

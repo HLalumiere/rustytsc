@@ -299,11 +299,24 @@ pub fn describe_scope(items: &[String]) -> String {
 /// Summarize what `file` would do. Never fails. Absent keys count with mstsc defaults,
 /// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
+    assess_signed(file, crate::sign::check(file))
+}
+
+/// The redirections `file` asks for that its protocol has: [`assess`]'s, without the work of
+/// checking its signature (which reads the certificates this machine trusts).
+pub fn requested(file: &RdpFile) -> Vec<Redirection> {
+    let protocol = Protocol::of_file(file);
+    Redirection::ALL.into_iter().filter(|r| r.offered_by(protocol) && r.requested_by(file)).collect()
+}
+
+/// [`assess`] with what [`crate::sign::check`] said, for a caller that has asked already, or
+/// that changed `file` since: a signature is of the file as it came.
+pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
     let c = file.config();
     // A file may carry any key: only what its protocol has is something it asks for.
     let protocol = Protocol::of_file(file);
     let rdp = protocol == Protocol::Rdp;
-    let offered = |r: &Redirection| r.offered_by(protocol);
+    let redirections = requested(file);
     // RDP's reading of the address knows nothing of another protocol's.
     let target = if rdp { c.target.clone() } else { protocol.target(file) };
     Assessment {
@@ -314,10 +327,10 @@ pub fn assess(file: &RdpFile) -> Assessment {
         gateway: c.gateway.hostname.clone().filter(|_| rdp),
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
-        signature: crate::sign::check(file),
+        signature,
         disables_certificate_check: rdp && c.security.authentication_level == 0,
-        redirections: Redirection::ALL.into_iter().filter(offered).filter(|r| r.requested_by(file)).collect(),
-        scopes: Redirection::ALL.into_iter().filter(offered).filter_map(|r| Some((r, r.scope(file)?))).collect(),
+        scopes: redirections.iter().filter_map(|r| Some((*r, r.scope(file)?))).collect(),
+        redirections,
     }
 }
 
@@ -516,6 +529,20 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         let mut a = assess(&RdpFile::parse_str("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:/\n"));
         a.set_scope(Redirection::Drives, vec![]);
         assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
+    }
+
+    /// The parts of an assessment that are had on their own are the same.
+    #[test]
+    fn an_assessment_from_a_signature_checked_before_is_the_same() {
+        for text in ["full address:s:h\ndrivestoredirect:s:*\nusbdevicestoredirect:s:\n", "rustytsc protocol:s:vnc\nfull address:s:h\ndrivestoredirect:s:*\nredirectcomports:i:1\n", "signature:s:x\nfull address:s:h\n"] {
+            let f = RdpFile::parse_str(text);
+            let a = assess(&f);
+            assert_eq!(requested(&f), a.redirections);
+            assert_eq!(format!("{:?}", assess_signed(&f, crate::sign::check(&f))), format!("{a:?}"));
+            // It says what it was told, not what the file (changed since) would give.
+            let told = Signature::Invalid("told".into());
+            assert_eq!(assess_signed(&f, told.clone()).signature, told);
+        }
     }
 
     /// Nothing a file or its signer's certificate says adds a line to the summary.
