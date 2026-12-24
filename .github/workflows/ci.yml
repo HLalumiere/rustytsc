@@ -9,7 +9,8 @@
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
 # can't change what builds the packages or what sees the signing key. Dependabot
 # (.github/dependabot.yml) proposes new action commits; the image digests are updated by
-# hand.
+# hand. No checkout keeps the job's token (persist-credentials): what a job runs could read
+# it there.
 name: CI
 
 on:
@@ -29,12 +30,19 @@ on:
 permissions:
   contents: read
 
+# A newer push to main stops the run of the one before it. A release being published and
+# the weekly checks run on main too (github.ref), so each has a group of its own: stopped
+# halfway, a release would be up with last version's Flatpak repository, and a stopped run
+# of main has no packages to release.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ inputs.release_tag && 'release' || github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && !inputs.release_tag && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
+  # The compiler of every job but the Flatpak's (its SDK brings its own): a new Rust, with
+  # new lints, can't fail main or change the packages by itself. Raised by hand.
+  RUST_TOOLCHAIN: 1.100.1
   # The build dependencies, as scripts/setup-wsl.sh installs them (less the smoke
   # tests' compositor).
   APT_PACKAGES: >-
@@ -57,12 +65,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       - name: Build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       # The target folder holds FreeRDP's CMake build too (about 10 minutes cold), in
       # freerdp-sys's own output: a workspace crate, so kept only with
@@ -112,6 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       - name: Build dependencies and the headless desktop
         run: |
           sudo apt-get update -q
@@ -121,6 +132,8 @@ jobs:
             gir1.2-gtk-4.0 gir1.2-secret-1 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
             x11-utils x11-xserver-utils ffmpeg
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       # The same environment as the test job's when the cache is looked up: rust-cache's
       # key covers every CARGO* variable.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -216,6 +229,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-audit
@@ -223,6 +238,48 @@ jobs:
       # warnings (docs/STATUS.md says which remain and why).
       - name: cargo audit
         run: cargo audit
+
+  # Once a week: whether FreeRDP, which the packages bundle and which reads what a server
+  # sends, has a newer release than ours. Then this fails, and GitHub writes to the owner.
+  # The Flatpak's other libraries only give a warning.
+  newer-releases:
+    name: Newer releases of what we bundle
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with their tags
+        run: bash scripts/newer-releases.sh
+
+  # Once a week: the oldest Rust that Cargo.toml says is enough (rust-version) still is.
+  # What a standard library call needs is clippy's to say, at each merge.
+  oldest-rust:
+    name: The oldest Rust
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - id: oldest
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.oldest.outputs.version }}
+      - name: Check
+        run: cargo check --workspace --locked
 
   # The .deb, built on the release it is for, then installed in a clean container.
   deb:
@@ -234,11 +291,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       - name: Build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release
@@ -309,7 +369,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: fedora-release
@@ -357,6 +420,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          persist-credentials: false
       # The notices come from the .deb job: the same crates and FreeRDP.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -387,6 +451,12 @@ jobs:
           flatpak --version
           flatpak --user install -y --noninteractive --bundle rustytsc.flatpak
           flatpak list --all --columns=application,branch,version,installation,runtime
+          # The licenses of the libraries it bundles (license-files in the manifest).
+          files="$(flatpak info --user --show-location io.github.hlalumiere.rustytsc)/files"
+          for module in cjson uriparser pcsc-lite libcbor libfido2 fuse3; do
+            [ -n "$(find "$files/share/licenses" -path "*/$module/*" -type f 2>/dev/null)" ] \
+              || echo "::warning::The Flatpak has no license file of $module"
+          done
           for t in Xvfb xvfb-run dbus-daemon dbus-run-session python3 gdbus sway xdg-dbus-proxy bwrap; do
             echo "$t: $(command -v "$t" || echo none)"
           done
@@ -424,6 +494,8 @@ jobs:
       run: ${{ steps.find.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -447,6 +519,8 @@ jobs:
       actions: read
     env:
       TAG: ${{ needs.tested.outputs.tag }}
+    outputs:
+      newest: ${{ steps.newest.outputs.newest }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -481,19 +555,39 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
+          # To check a download against: `sha256sum --ignore-missing -c SHA256SUMS`.
+          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" THIRD-PARTY-NOTICES.md > SHA256SUMS)
+          cat dist/SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file notes.md \
-            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
+            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md \
+            dist/SHA256SUMS
 
-  # A v* tag, after the release: rustytsc's own Flatpak repository, made from the release's
-  # bundle and signed (scripts/flatpak-repo.sh), published on GitHub Pages through the
-  # gh-pages branch, which is replaced each time. Users install with
-  # `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
+      # The Flatpak repository holds one build, the newest release's: publishing an older
+      # tag again (to put its files right, say) must not put that build in its place.
+      - name: Whether it is the newest release
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          released="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')"
+          newest="$(printf '%s\n' "$released" "$TAG" | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)"
+          if [ "$newest" = "$TAG" ]; then
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$newest is newer than $TAG: the Flatpak repository stays as it is."
+          fi
+
+  # A v* tag, after the release, if it is the newest: rustytsc's own Flatpak repository,
+  # made from the release's bundle and signed (scripts/flatpak-repo.sh), published on
+  # GitHub Pages through the gh-pages branch, which is replaced each time. Users install
+  # with `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
   # The signing key is the secret FLATPAK_GPG_KEY (scripts/flatpak-key.sh); without it the
   # job says so and stops.
   flatpak-repo:
     name: Flatpak repository
     needs: [tested, release]
+    if: needs.release.outputs.newest == 'true'
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
@@ -505,6 +599,8 @@ jobs:
       TAG: ${{ needs.tested.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist

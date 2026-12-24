@@ -25,10 +25,6 @@ A problem in FreeRDP itself goes to FreeRDP's own
 [security policy](https://github.com/FreeRDP/FreeRDP/security/policy); tell us too if it
 affects rustytsc.
 
-## Supported versions
-
-Only the latest release (betas until 1.0) gets fixes.
-
 ## What rustytsc already does
 
 - **Untrusted files:**

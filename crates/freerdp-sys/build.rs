@@ -168,6 +168,7 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_EMBEDDED_CLI_IN_RDP_FILES",
         ],
     );
+    harden(&mut cfg);
     // Keep our install self-contained.
     cfg.define("CMAKE_INSTALL_LIBDIR", "lib");
 
@@ -185,6 +186,29 @@ fn vendored() -> Vec<PathBuf> {
 
     let inc = dst.join("include");
     vec![inc.join("freerdp3"), inc.join("winpr3")]
+}
+
+/// The compiler's and the linker's protections for the code that reads what a server
+/// sends: checked buffer functions, stack canaries, no jump over the stack's guard page,
+/// indirect jumps only to where one may land, and the relocation tables read-only. Named
+/// here because they are a distribution's defaults, not the compiler's: Ubuntu's gcc has
+/// most of them, Fedora's adds them only inside an rpm build, which ours isn't.
+#[cfg(feature = "vendored")]
+fn harden(cfg: &mut cmake::Config) {
+    // Undefined first: where the compiler or CFLAGS defines it already, a second
+    // definition would warn in every file. (Needs optimisation, which RelWithDebInfo has.)
+    for flag in ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3", "-fstack-protector-strong", "-fstack-clash-protection"] {
+        cfg.cflag(flag);
+    }
+    match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => cfg.cflag("-fcf-protection"),
+        Ok("aarch64") => cfg.cflag("-mbranch-protection=standard"),
+        _ => cfg,
+    };
+    // The variable replaces LDFLAGS, which CMake would have started it from.
+    println!("cargo:rerun-if-env-changed=LDFLAGS");
+    let given = env::var("LDFLAGS").unwrap_or_default();
+    cfg.define("CMAKE_SHARED_LINKER_FLAGS", format!("{given} -Wl,-z,relro,-z,now").trim_start());
 }
 
 /// The git directory of the checkout at `tree`, if it has one: `tree/.git` itself when it

@@ -91,6 +91,16 @@ if sed -n 's/.*R\(UN\)\{0,1\}PATH.*\[\(.*\)\]/\2/p' <<<"$rpaths" | tr ':' '\n' |
     echo "$rpaths" >&2
     exit 1
 fi
+# FreeRDP reads what a server sends: its libraries must have the protections its build asks
+# for (crates/freerdp-sys/build.rs), whatever the compiler's own defaults are here.
+for lib in "$stage"/usr/lib/rustytsc/*.so.3; do
+    symbols="$(readelf -W --dyn-syms "$lib")"
+    missing=
+    grep -q '__stack_chk_fail' <<<"$symbols" || missing+=" stack-protector"
+    grep -qE '_chk(@|$)' <<<"$symbols" || missing+=" fortify"
+    readelf -dW "$lib" | grep -E '\(FLAGS|BIND_NOW' | grep -q NOW || missing+=" bind-now"
+    [ -z "$missing" ] || { echo "$(basename "$lib") was built without:$missing" >&2; exit 1; }
+done
 
 summary="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
 description="A connection dialog and .rdp files as mstsc has them, a connection manager
@@ -108,13 +118,17 @@ if [ "$deb" = 1 ]; then
     # dpkg-shlibdeps would name those packages for our private libraries.
     deps="$(cd "$work" && dpkg-shlibdeps -O --ignore-missing-info -l"$stage/usr/lib/rustytsc" \
         -xlibfreerdp3-3 -xlibfreerdp-client3-3 -xlibwinpr3-3 \
-        "$stage/usr/bin/rustytsc" "$stage/usr/bin/rustytsc-session" "$stage"/usr/lib/rustytsc/*.so.3 2>/dev/null \
-        | sed -n 's/^shlibs:Depends=//p')"
+        "$stage/usr/bin/rustytsc" "$stage/usr/bin/rustytsc-session" "$stage"/usr/lib/rustytsc/*.so.3 2>"$work/errors" \
+        | sed -n 's/^shlibs:Depends=//p')" || { cat "$work/errors" >&2; exit 1; }
+    [ -n "$deps" ] || { cat "$work/errors" >&2; echo "dpkg-shlibdeps named no library" >&2; exit 1; }
     if grep -q -E 'freerdp|winpr' <<<"$deps"; then
         echo "the .deb would depend on a distro FreeRDP: $deps" >&2
         exit 1
     fi
     rm -rf "$work"
+    # Loaded at run time (dlopen), so not among the libraries the programs name: libsecret
+    # for saved passwords, and PipeWire's client for sound with less delay than PulseAudio's.
+    deps="$deps, libsecret-1-0"
     pkg="$out/deb"
     rm -rf "$pkg"
     cp -a "$stage" "$pkg"
@@ -126,7 +140,7 @@ if [ "$deb" = 1 ]; then
         echo "Maintainer: HLalumiere <https://github.com/HLalumiere>"
         echo "Installed-Size: $(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
         echo "Depends: $deps"
-        echo "Recommends: gnome-keyring | kwalletmanager"
+        echo "Recommends: gnome-keyring | kwalletmanager, libpipewire-0.3-0t64 | libpipewire-0.3-0"
         echo "Section: net"
         echo "Priority: optional"
         echo "Homepage: https://github.com/HLalumiere/rustytsc"
@@ -151,6 +165,10 @@ Summary:        $summary
 License:        MIT OR Apache-2.0
 URL:            https://github.com/HLalumiere/rustytsc
 Recommends:     (gnome-keyring or kf6-kwallet)
+# Loaded at run time (dlopen), so rpmbuild doesn't find them: libsecret for saved
+# passwords, PipeWire's client for sound with less delay than PulseAudio's.
+Requires:       libsecret%{?_isa}
+Recommends:     pipewire-libs%{?_isa}
 # The private FreeRDP isn't offered to other packages.
 %global __provides_exclude_from ^/usr/lib/rustytsc/.*\$
 %global __requires_exclude ^lib(freerdp|freerdp-client|winpr)3[.]so.*\$

@@ -170,6 +170,30 @@ pub struct TestServer {
     pub fingerprint: String,
     /// The certificate in PEM, as FreeRDP's certificate store keeps it.
     pub pem: String,
+    _key: KeyFile,
+}
+
+/// The server's private key on disk, for as long as the server runs: it reads it for each
+/// connection. For us alone to read.
+struct KeyFile(PathBuf);
+
+impl KeyFile {
+    fn write(path: PathBuf, pem: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let e = |e: std::io::Error| format!("{}: {e}", path.display());
+        // One a killed run left has its own mode, which opening it wouldn't change.
+        let _ = std::fs::remove_file(&path);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(e)?;
+        f.write_all(pem).map_err(e)?;
+        Ok(KeyFile(path))
+    }
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The built server: the copy of the Sample that binds 127.0.0.1 only (the Sample itself
@@ -212,7 +236,7 @@ impl TestServer {
         let fingerprint = format!("sha256:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"));
         let (crt_path, key_path) = (dir.join("server.crt"), dir.join("server.key"));
         std::fs::write(&crt_path, &pem).map_err(|e| e.to_string())?;
-        std::fs::write(&key_path, key.private_key_to_pem_pkcs8().map_err(e)?).map_err(|e| e.to_string())?;
+        let key = KeyFile::write(key_path.clone(), &key.private_key_to_pem_pkcs8().map_err(e)?)?;
         let abs = |p: &Path| std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
         let log = std::fs::File::create(work.join("test-server.log")).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&bin);
@@ -232,7 +256,7 @@ impl TestServer {
             });
         }
         let child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
-        let mut server = TestServer { child, fingerprint, pem };
+        let mut server = TestServer { child, fingerprint, pem, _key: key };
         let t0 = Instant::now();
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -256,6 +280,20 @@ impl Drop for TestServer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_servers_key_is_ours_alone_and_goes_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("livetest-key-{}", std::process::id()));
+        // One left behind, open to all.
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let key = super::KeyFile::write(path.clone(), b"new").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        drop(key);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn the_port_from_its_variable() {
         assert_eq!(super::port_from(None), Ok(super::PORT));

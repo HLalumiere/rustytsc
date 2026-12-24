@@ -13,6 +13,12 @@ license = "MIT OR Apache-2.0"
 thiserror = "1"
 zeroize = "1"
 
+# The packages' programs, optimised as a whole: smaller, and calls between crates (each
+# rectangle of a picture makes some) can be inlined.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 # Argon2id is slow unoptimised; tests derive keys too.
 [profile.dev.package.argon2]
 opt-level = 3

@@ -53,9 +53,11 @@ cleanup:
   - /share/man
   - /share/doc/pcsc-lite
   - "*.a"
+# Each library's license goes in the bundle with it (license-files, into /app/share/licenses).
 modules:
   - name: cjson
     buildsystem: cmake-ninja
+    license-files: [LICENSE]
     config-opts:
       - -DENABLE_CJSON_TEST=OFF
       - -DENABLE_CJSON_UTILS=OFF
@@ -70,6 +72,7 @@ modules:
 
   - name: uriparser
     buildsystem: cmake-ninja
+    license-files: [COPYING.BSD-3-Clause]
     config-opts:
       - -DURIPARSER_BUILD_DOCS=OFF
       - -DURIPARSER_BUILD_TESTS=OFF
@@ -83,6 +86,7 @@ modules:
   # Only its client library is used: it talks to the system's pcscd (--socket=pcsc).
   - name: pcsc-lite
     buildsystem: meson
+    license-files: [COPYING]
     config-opts:
       - -Dlibsystemd=false
       - -Dlibudev=false
@@ -101,6 +105,7 @@ modules:
 
   - name: libcbor
     buildsystem: cmake-ninja
+    license-files: [LICENSE.md]
     config-opts:
       - -DWITH_EXAMPLES=OFF
       - -DBUILD_SHARED_LIBS=ON
@@ -112,6 +117,7 @@ modules:
 
   - name: libfido2
     buildsystem: cmake-ninja
+    license-files: [LICENSE]
     config-opts:
       - -DBUILD_EXAMPLES=OFF
       - -DBUILD_MANPAGES=OFF
@@ -128,6 +134,8 @@ modules:
   # the mount fails there and files copied on the remote are copied when pasted instead.
   - name: fuse3
     buildsystem: meson
+    # LICENSE says which parts are under which; the library is under the LGPL.
+    license-files: [LICENSE, LGPL2.txt]
     config-opts:
       - -Dutils=false
       - -Dexamples=false
