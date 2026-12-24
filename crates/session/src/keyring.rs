@@ -141,12 +141,42 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     // A password alone has no account to name.
     let label = if user.is_empty() { format!("Remote Desktop: {}", target.host) } else { format!("Remote Desktop: {user} on {}", target.host) };
     let label = CString::new(label).unwrap_or_default();
-    // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
-    lib.unlock(target.kind.attr(), &host)?;
-    lib.clear(target.kind.attr(), &host)?;
-    let res = lib.store(target.kind.attr(), None, &host, &account, &label, &secret);
+    let kind = target.kind.attr();
+    let store = || -> Result<(), String> {
+        // The accounts saved before (unlocked first, so the search sees them: see
+        // SEARCH_SCHEMA).
+        let before = lib.accounts(kind, &host)?;
+        // The new one first: were it to fail, what was saved before is still there. It
+        // takes the place of the same account's.
+        lib.store(kind, None, &host, &account, &label, &secret)?;
+        for other in others(before, user) {
+            let removed = CString::new(other.as_str()).map_err(|e| e.to_string()).and_then(|other| lib.clear(kind, &host, Some(&other)));
+            if let Err(e) = removed {
+                eprintln!("keyring: another account's credentials for {} couldn't be removed: {}", target.describe(), crate::prompt::clean(&e, false));
+            }
+        }
+        // An entry of the same account in another keyring than the default one isn't
+        // replaced, and may be the one found: then all of them go, and it is saved anew.
+        let found = lib.password(kind, &host, &account)?.map(zeroize::Zeroizing::new);
+        if found.as_ref().is_some_and(|found| found.as_str() != password) {
+            lib.clear(kind, &host, None)?;
+            lib.store(kind, None, &host, &account, &label, &secret)?;
+        }
+        Ok(())
+    };
+    let res = store();
     secret.zeroize();
     res
+}
+
+/// The accounts to remove once `user`'s credentials are saved: every other one, each
+/// once. (Compared as the keyring does, to the letter: another spelling of the same
+/// account is an entry of its own.)
+fn others(mut accounts: Vec<String>, user: &str) -> Vec<String> {
+    accounts.retain(|a| a != user);
+    accounts.sort();
+    accounts.dedup();
+    accounts
 }
 
 /// Remove what was saved for `target`. True if there was something.
@@ -154,7 +184,7 @@ pub fn forget(target: &Target) -> Result<bool, String> {
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
     lib.unlock(target.kind.attr(), &host)?;
-    lib.clear(target.kind.attr(), &host)
+    lib.clear(target.kind.attr(), &host, None)
 }
 
 // ---- A password held for one running session -------------------------------------------
@@ -233,7 +263,7 @@ mod held {
 
     pub fn remove(name: &CStr) {
         if let Ok(lib) = lib() {
-            let _ = lib.clear(HELD, name);
+            let _ = lib.clear(HELD, name, None);
         }
     }
 }
@@ -514,11 +544,15 @@ impl Lib {
         Ok(())
     }
 
-    /// Remove every entry for this host and kind. True if one was removed.
-    fn clear(&self, kind: &CStr, host: &CStr) -> Result<bool, String> {
+    /// Remove every entry for this host and kind, or only `user`'s. True if one was
+    /// removed.
+    fn clear(&self, kind: &CStr, host: &CStr, user: Option<&CStr>) -> Result<bool, String> {
         let mut err: *mut GError = null_mut();
-        // Safety: as in `accounts`.
-        let removed = unsafe { (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>()) };
+        // Safety: as in `list`: without a user, its name is the NULL that ends the pairs.
+        let removed = unsafe {
+            let (name, value) = user.map_or((null(), null()), |u| (c"user".as_ptr(), u.as_ptr()));
+            (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), name, value, null::<c_char>())
+        };
         if !err.is_null() {
             return Err(self.take_error(err));
         }
@@ -547,6 +581,15 @@ mod tests {
         drop(second);
         assert_eq!(super::held_for("held.example:5901"), 0);
         assert!(super::hold(&place, "a\0b", "x").is_err() && super::hold(&place, "a", "x\0").is_err());
+    }
+
+    #[test]
+    fn only_the_other_accounts_go_once_one_is_saved() {
+        let accounts = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::others(accounts(&["bob", "CORP\\ada", "ada", "bob"]), "CORP\\ada"), ["ada", "bob"]);
+        // Another spelling is another entry.
+        assert_eq!(super::others(accounts(&["Ada", "ada"]), "ada"), ["Ada"]);
+        assert!(super::others(accounts(&["ada"]), "ada").is_empty() && super::others(vec![], "").is_empty());
     }
 
     #[test]
