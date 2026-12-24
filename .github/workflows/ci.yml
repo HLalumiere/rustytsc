@@ -588,6 +588,11 @@ jobs:
     name: Flatpak repository
     needs: [tested, release]
     if: needs.release.outputs.newest == 'true'
+    # One at a time, whichever tag: the last step looks at what is published before it
+    # replaces it.
+    concurrency:
+      group: flatpak-repo
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
@@ -628,4 +633,14 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -q -m "rustytsc's Flatpak repository, $TAG"
-          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # A newer release may have been published since this one was found the newest
+          # (two tags pushed close together): the commit there names its tag, as above.
+          if git fetch -q --depth 1 "$url" gh-pages; then
+            published="$(git log -1 --format=%s FETCH_HEAD | sed -nE 's/^.*, (v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p')"
+            if [ -n "$published" ] && [ "$published" != "$TAG" ] && [ "$(printf '%s\n' "$published" "$TAG" | sort -V | tail -1)" = "$published" ]; then
+              echo "::notice::$published is published already and newer than $TAG: the Flatpak repository stays as it is."
+              exit 0
+            fi
+          fi
+          git push -q -f "$url" gh-pages
