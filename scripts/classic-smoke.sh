@@ -163,6 +163,7 @@ session() {
     CASE=$1
     LOG=$W/$1.log
     shift
+    CONN=
     rt_rdp "$W/$CASE.rdp" "$@"
     SERVER_MARK=$(mark "$W/rt-server.log")
     WIN='^127\.0\.0\.1 - Remote Desktop Connection$'
@@ -170,9 +171,14 @@ session() {
         --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
     SPID=$!
 }
+# stop_session: a case's session that didn't come up, ended (one that signs in late would
+# stand beside the next case's window). Its case has failed already.
+stop_session() { smoke_end "$SPID"; CONN=; }
 # connected: the session signs in (40 s at most) and shows its window; the server names
-# its connection (CONN), and answers the client's first layout, if it sends one.
-connected() {
+# its connection (CONN), and answers the client's first layout, if it sends one. One
+# that doesn't sign in is stopped.
+connected() { came_up || { stop_session; return 1; }; }
+came_up() {
     if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
         fail "$CASE: no sign-in"; tail -5 "$LOG"; return 1
     fi
@@ -231,13 +237,15 @@ look() {
 }
 # exact WHAT NAME TOL [MODE]: within 3 s, a picture whose frame is the desktop's size, in
 # the window's content rect, and every pixel the pattern within TOL (classic.py). MODE
-# "control": the same, but a picture that isn't the pattern (after 3 s) passes.
+# "control": passes when the pixels were compared and aren't the pattern (after 3 s). Its
+# picture has no green frame to be found by: it is looked at where the window is.
 exact() {
     local t0 rc=2 rect
     t0=$(now_ms)
     while :; do
         look "$2"
         rect=$(win_rect)
+        [ "${4:-}" != control ] || { BOX=${rect:-none}; read -r BX BY BW BH <<< "$BOX"; }
         if [ "$BOX" != none ] && [ -n "$D" ] && [ "${BW}x${BH}" = "$D" ] && [ "$BOX" = "$rect" ]; then
             OUT=$($CLASSIC "$W/$CASE-$2.ppm" check "$BX" "$BY" "$BW" "$BH" "${D%x*}" "${D#*x}" "$3"); rc=$?
             [ $rc = 0 ] && break
@@ -248,7 +256,11 @@ exact() {
         sleep 0.25
     done
     if [ "${4:-}" = control ]; then
-        [ $rc != 0 ] && pass "$1: not the pattern, and the check sees it ($OUT)" || fail "$1: the pattern seen ($OUT)"
+        case $rc in
+            1) pass "$1: not the pattern, and the check sees it ($OUT)" ;;
+            0) fail "$1: the pattern seen ($OUT)" ;;
+            *) fail "$1: nothing was compared ($OUT)" ;;
+        esac
     else
         [ $rc = 0 ] && pass "$1: the ${D} desktop 1:1, every pixel ($OUT)" || fail "$1: $OUT"
     fi
@@ -297,6 +309,9 @@ past() {
         named
         pass "$1: past the desktop: reconnected (connection $old, then $CONN)"
         srv_wait "^draw planar: [0-9]+x[0-9]+, " 5 || fail "$1: no classic drawing on the new connection"
+    else
+        # (The picture proves nothing then: the window still has the one from before.)
+        fail "$1: past the desktop: no reconnection in 20 s"; return 1
     fi
     exact "$1: past the desktop: nothing of it shows" past 0
 }
@@ -314,7 +329,7 @@ d9() {
     connected || return 1
     has "$NO_GFX" && pass "$id: the session runs without the graphics pipeline ('$NO_GFX')" \
         || fail "$id: no '$NO_GFX': is the pipeline still on?"
-    if [ "$kind" != planar ]; then cmd "draw $kind" "draw $kind: " || return 1; fi
+    if [ "$kind" != planar ]; then cmd "draw $kind" "draw $kind: " || { stop_session; return 1; }; fi
     if srv_wait "^draw $kind: [0-9x]+, [0-9]+ tiles in [0-9]+ updates, [0-9]+ bytes, $bpp bpp$" 3; then
         pass "$id: drawn classic: $(mine | grep -a "^draw $kind: " | tail -1)"
     else
@@ -327,7 +342,6 @@ d9() {
     resized "$id: the whole output again" "floating disable" 1600x1000 "$tol"
 }
 if want D9; then
-    CONN=
     if d9 D9 planar 32 0; then
         # The control: surface bits (grey) instead; the same check sees they aren't the
         # pattern. Then classic again, drawn whole.
@@ -337,13 +351,10 @@ if want D9; then
         past D9
         end_session
     fi
-    CONN=
     d9 D9i24 interleaved 24 0 "session bpp:i:24" && { clean_log D9i24; end_session; }
-    CONN=
     d9 D9i16 interleaved 16 8 "session bpp:i:16" && { clean_log D9i16; end_session; }
     # The control for the pipeline line: the same session with the pipeline left on (the
     # server offers none, so nothing else changes) doesn't say it.
-    CONN=
     session D9gfx "screen mode id:i:1"
     if connected; then
         has "$NO_GFX" && fail "D9gfx (control): '$NO_GFX' with the pipeline on" \
@@ -367,7 +378,7 @@ r8_dirs() {
     for n in A B; do
         printf 'full address:s:%s\r\nusername:s:%s\r\n' "$RT_HOST" "$RT_USER" > "$W/R8/R8$n.rdp"
     done
-    env XDG_CONFIG_HOME="$W/R8/config" XDG_DATA_HOME="$W/R8/data" "$BIN/rustytsc" --import="$W/R8/R8A.rdp" \
+    env XDG_CONFIG_HOME="$W/R8/config" XDG_DATA_HOME="$W/R8/data" timeout 20 "$BIN/rustytsc" --import="$W/R8/R8A.rdp" \
         --import="$W/R8/R8B.rdp" < /dev/null > "$W/R8/import.log" 2>&1
     grep -aq "2 connections added." "$W/R8/import.log" || { fail "R8: the import:"; cat "$W/R8/import.log"; return 1; }
 }
