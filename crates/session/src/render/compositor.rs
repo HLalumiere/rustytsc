@@ -262,7 +262,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
     let t = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
     clear_errors(gl);
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
     if let Some(e) = gl_error(gl) {
         gl.delete_texture(t);
         return Err(format!("a {w}x{h} texture: {e}"));
@@ -283,7 +283,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
 unsafe fn scratch_plane(gl: &glow::Context, t: glow::Texture, size: (u32, u32)) -> Result<(), String> {
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
     clear_errors(gl);
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
     gl_error(gl).map_or(Ok(()), |e| Err(format!("a {}x{} plane: {e}", size.0, size.1)))
 }
 
@@ -392,7 +392,7 @@ impl Compositor {
                 h as i32,
                 glow::RED,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(&yuv[i * plane..(i + 1) * plane]),
+                glow::PixelUnpackData::Slice(Some(&yuv[i * plane..(i + 1) * plane])),
             );
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
@@ -460,7 +460,7 @@ impl Compositor {
         for (i, (t, size, bytes)) in parts.into_iter().enumerate() {
             gl.active_texture(glow::TEXTURE0 + i as u32);
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, size.0 as i32, size.1 as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(bytes));
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, size.0 as i32, size.1 as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         let (m, off) = kind.conversion();
@@ -512,7 +512,7 @@ impl Compositor {
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(alpha));
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(alpha)));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         let (program, origin) = (a.program, a.origin);
         self.bind_draw(gl, dst);
@@ -590,7 +590,7 @@ impl Gpu {
             c.bind_read(&self.gl, tex);
             for (x, y) in points {
                 let mut px = [0u8; 4];
-                self.gl.read_pixels(x, y, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut px));
+                self.gl.read_pixels(x, y, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
                 black &= px[..3].iter().all(|&v| v < 10);
                 seen.push(px);
             }
@@ -646,7 +646,7 @@ impl Gpu {
                         texture_fits(*width, *height, max, "the desktop")?;
                         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
                         clear_errors(gl);
-                        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, *width as i32, *height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, *width as i32, *height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
                         if let Some(e) = gl_error(gl) {
                             return Err(format!("the {width}x{height} desktop texture: {e}"));
                         }
@@ -733,7 +733,7 @@ impl Gpu {
                         gl.bind_texture(glow::TEXTURE_2D, Some(s.tex));
                         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
                         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, r.x, r.y, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(bgra));
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, r.x, r.y, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bgra)));
                         s.damage.push(r);
                     }
                     GfxOp::UploadYuv { id, rect, yuv, filter } => {

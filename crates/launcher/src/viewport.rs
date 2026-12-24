@@ -1342,7 +1342,7 @@ unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32), k:
     gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
     if p.fresh {
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, p.size.0 as i32, p.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(&p.pixels));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, p.size.0 as i32, p.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&p.pixels)));
         *size = p.size;
         p.fresh = false;
     }
@@ -1441,7 +1441,7 @@ unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
     if g.size != b.size {
         gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
         gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, b.size.0 as i32, b.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(data));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, b.size.0 as i32, b.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data)));
         g.size = b.size;
     } else {
         for r in damage {
@@ -1452,7 +1452,7 @@ unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
             }
             gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, x as i32);
             gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, y as i32);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(data));
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data)));
         }
     }
     gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
