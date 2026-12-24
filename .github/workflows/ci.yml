@@ -578,10 +578,10 @@ jobs:
             echo "::notice::$newest is newer than $TAG: the Flatpak repository stays as it is."
           fi
 
-  # A v* tag, after the release, if it is the newest: rustytsc's own Flatpak repository, made from the release's
-  # bundle and signed (scripts/flatpak-repo.sh), published on GitHub Pages through the
-  # gh-pages branch, which is replaced each time. Users install with
-  # `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
+  # A v* tag, after the release, if it is the newest: rustytsc's own Flatpak repository,
+  # made from the release's bundle and signed (scripts/flatpak-repo.sh), published on
+  # GitHub Pages through the gh-pages branch, which is replaced each time. Users install
+  # with `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
   # The signing key is the secret FLATPAK_GPG_KEY (scripts/flatpak-key.sh); without it the
   # job says so and stops.
   flatpak-repo:

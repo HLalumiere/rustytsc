@@ -29,7 +29,7 @@ for arg in "$@"; do
         --user) prefix="$HOME/.local" ;;
         --prefix=*) prefix="${arg#--prefix=}" ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
