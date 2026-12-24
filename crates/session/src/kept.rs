@@ -14,11 +14,7 @@ const TURN: Duration = Duration::from_secs(3);
 /// rustytsc's folder of settings: `$XDG_CONFIG_HOME/rustytsc`, else `~/.config/rustytsc`.
 #[cfg(not(test))]
 pub fn folder() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc"))
+    Some(rdpfile::folders::xdg("XDG_CONFIG_HOME", ".config")?.join("rustytsc"))
 }
 
 /// The tests' own: a developer's lists are neither read nor written.

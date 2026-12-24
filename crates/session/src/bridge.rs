@@ -286,6 +286,9 @@ type Asked = (Target, bool);
 /// A sign-in's answer: the runner's credentials, else those held for this session (on a
 /// reconnect), else the keyring's saved ones (once per host and connection), else a
 /// prompt that offers to remember what was typed; given up after two rejected attempts.
+/// For a computer a server redirected to, only what was typed for it in this session
+/// answers without a prompt: the server chose it, so it mustn't choose which saved
+/// password is sent where.
 fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &AuthRequest) -> Option<Credentials> {
     // A security key's PIN is asked for by a program on the remote computer, whenever
     // it uses the key: no part of the sign-in, so not counted with its requests (the
@@ -310,6 +313,12 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         }
     }
     if req.reason == AuthReason::SmartcardPin {
+        let (c, _) = prompt::credentials(&prompt_request(req), None)?;
+        keyring.given(asked, &c);
+        return Some(c);
+    }
+    if req.redirected.is_some() {
+        // Not remembered either: it wouldn't be given next time.
         let (c, _) = prompt::credentials(&prompt_request(req), None)?;
         keyring.given(asked, &c);
         return Some(c);
@@ -582,6 +591,13 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::Reconnected);
     }
 
+    /// Signed in to another computer: what was typed for it goes to the keyring, as when
+    /// the session began.
+    fn redirected(&mut self) {
+        self.keyring.hold();
+        self.attempts = Attempts::default();
+    }
+
     /// Forward the reason, in the session's terms; the Wayland loop exits on it.
     fn disconnected(&mut self, reason: DisconnectReason) {
         // Before the window hears of it: the process may end on that word.
@@ -621,7 +637,8 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
         _ => promptproto::AuthKind::Server,
     };
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private }
+    let redirected = req.redirected.as_ref().map(|r| promptproto::Redirected { from: prompt::clean(&r.from, false), to: prompt::clean(&r.to, false) });
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -653,7 +670,7 @@ mod tests {
     #[test]
     fn rdps_sign_ins_in_the_prompts_terms() {
         use promptproto::AuthKind as K;
-        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false };
+        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false, redirected: None };
         for (reason, kind) in [
             (AuthReason::Nla, K::Server),
             (AuthReason::Tls, K::Server),
@@ -665,7 +682,7 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
@@ -685,7 +702,7 @@ mod tests {
             }
             _ => None,
         });
-        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false };
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
         let (gw, pc) = ("gw.held.example", "pc.held.example");
         let held = || (keyring::held_for(gw), keyring::held_for(pc));
         let parts = |c: &Credentials| (c.domain.clone(), c.username.clone(), c.password.clone());
@@ -753,6 +770,43 @@ mod tests {
         // Asked: the gateway's and the computer's, the computer's again, the card's PIN,
         // the key's seven times, and twice with /public.
         assert_eq!(launcher.join().unwrap().len(), 13);
+    }
+
+    /// A server that redirects doesn't choose which password goes where: the user is
+    /// asked, and told of both computers.
+    #[test]
+    fn a_computer_a_server_redirected_to_gets_no_saved_credentials_unasked() {
+        use crate::launcher::tests::{detach, fake_launcher, LOCK};
+        use promptproto::{CredAnswer, Redirected, Secret, ToLauncher, ToSession};
+        let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, host, .. } => {
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password: Secret::new(format!("typed for {host}")), remember: true }) })
+            }
+            _ => None,
+        });
+        let (farm, pc) = ("farm.redirect.example", "pc7.redirect.example");
+        let req = |host: &str| AuthRequest { reason: AuthReason::Nla, host: Some(host.into()), username: Some("ada".into()), domain: None, has_password: false, retry: false, redirected: None };
+        let sent_on = || AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: format!("{pc}\u{1b}") }), ..req(pc) };
+        let password = |c: Option<Credentials>| c.unwrap().password.clone().unwrap();
+        let (mut attempts, mut k) = (Attempts::default(), KeyringState { allowed: true, said_unavailable: true, ..KeyringState::default() });
+        assert_eq!(password(credentials_for(&mut attempts, &mut k, &req(farm))), format!("typed for {farm}"));
+        k.hold();
+        // Redirected in the running session: asked, without a look in the keyring, and
+        // nothing is saved for next time.
+        let looked = |k: &KeyringState| k.tried.iter().map(Target::describe).collect::<Vec<_>>();
+        let before = looked(&k);
+        assert_eq!(password(credentials_for(&mut attempts, &mut k, &sent_on())), format!("typed for {pc}"));
+        assert_eq!(looked(&k), before);
+        assert!(k.to_save.lock().unwrap().is_empty());
+        k.hold();
+        // The connection to it breaks: what was typed for it signs in again.
+        k.again();
+        assert_eq!(password(credentials_for(&mut Attempts::default(), &mut k, &sent_on())), format!("typed for {pc}"));
+        k.ended();
+        detach();
+        let asked: Vec<_> = launcher.join().unwrap().into_iter().filter_map(|m| if let ToLauncher::Credentials { host, remember, redirected, .. } = m { Some((host, remember, redirected)) } else { None }).collect();
+        assert_eq!(asked, [(farm.to_string(), false, None), (pc.to_string(), false, Some(Redirected { from: farm.into(), to: format!("{pc}?") }))]);
     }
 
     #[test]

@@ -1279,6 +1279,26 @@ fn a_large_update_comes_in_parts_and_only_the_last_is_acknowledged() {
     assert!(canvas.bgra == report.strict().framebuffer);
 }
 
+/// A few bytes may ask for the whole desktop to be drawn again and again: the update comes
+/// in parts then too, and none of it is refused.
+#[test]
+fn an_update_that_draws_far_more_than_it_holds_comes_in_parts() {
+    let copies = (0..10).map(|i| Draw::Copy { x: i, y: 1, width: 40, height: 40, from: (0, 0) }).collect();
+    let (canvas, report) = against(Server { script: vec![Step::Update(copies)], ..Server::default() }, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        assert_eq!(frame(&mut c, &mut canvas), Some(1));
+        // A copy within the desktop is drawn twice, and none counts as less than 4096
+        // pixels: three to a part.
+        c.set_cover_limit(3 * 2 * 4096);
+        c.request_update(true).unwrap();
+        let parts: Vec<_> = (0..4).map(|_| frame(&mut c, &mut canvas)).collect();
+        assert_eq!(parts, [None, None, None, Some(2)]);
+        canvas
+    });
+    assert!(canvas.bgra == report.strict().framebuffer);
+}
+
 #[test]
 fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
     // 1100×1000 pixels are 4.4 MB, in two rectangles of 2.2 MB: none is past a strip.

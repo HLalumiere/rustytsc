@@ -66,13 +66,15 @@ for bin in rustytsc-session examples/film; do
 done
 
 SESSIONS="^$BIN/rustytsc-session "
+# The film's server, if it runs: gone once this returns, for the next one takes its port.
+stop_film() { smoke_end "${FILM_PID:-}"; FILM_PID=; }
 stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
     smoke_term "$SESSIONS"
     smoke_kill KILL "$SESSIONS"
-    [ -n "${FILM_PID:-}" ] && kill "$FILM_PID" 2> /dev/null
+    stop_film
     rt_stop_server
     smoke_stop_sway
 }
@@ -205,7 +207,7 @@ vnc() {
     film "$name" "$kind" "$crf" || { fail "$name: no film"; return 1; }
     "$BIN/examples/film" "$FILM_PORT" "$PASSWORD" "${PW}x$PH" "0,0,${PW}x$PH" "$W/$name.h264" > "$W/$name.log" 2>&1 &
     FILM_PID=$!
-    log_wait_file "$W/$name.log" "^listening" 5 || { fail "the server with the film $name didn't start: $(tail -1 "$W/$name.log")"; return 1; }
+    log_wait_file "$W/$name.log" "^listening" 5 || { fail "the server with the film $name didn't start: $(tail -1 "$W/$name.log")"; stop_film; return 1; }
     stream+=", $(( $(stat -c %s "$W/$name.h264") / 6144 )) kB a frame (x264's crf $crf)"
     for how in off on shm; do
         printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$FILM_PORT" > "$W/$name-$how.rustytsc"
@@ -226,9 +228,7 @@ vnc() {
         fi
         end_session
     done
-    kill "$FILM_PID" 2> /dev/null
-    wait "$FILM_PID" 2> /dev/null
-    FILM_PID=
+    stop_film
 }
 log_wait_file() {
     local i
@@ -256,9 +256,7 @@ if film vnc-large left 22 3840:2160 24; then
     else
         fail "the server with the large film didn't start"
     fi
-    kill "$FILM_PID" 2> /dev/null
-    wait "$FILM_PID" 2> /dev/null
-    FILM_PID=
+    stop_film
 else
     fail "no large film"
 fi

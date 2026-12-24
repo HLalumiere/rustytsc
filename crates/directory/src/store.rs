@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -53,9 +53,11 @@ impl DerivedPassword {
     }
 }
 
-/// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default).
+/// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default), always an
+/// absolute path: where there is no home folder at all, one that isn't there and can't be
+/// made, never one in the folder the program was started in.
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    let base = rdpfile::folders::xdg("XDG_DATA_HOME", ".local/share").unwrap_or_else(|| "/nonexistent".into());
     base.join("rustytsc").join("connections.rtd")
 }
 
@@ -296,8 +298,12 @@ impl Store {
     /// The save itself, under [`lock`].
     fn write(&mut self) -> Result<(), Error> {
         let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
+        remove_leftovers(&self.path);
+        // The new file is on disk before a backup is touched: a save that fails for want
+        // of space changes none of them.
+        let new = Staged::write(&self.path, &bytes)?;
         rotate_backups(&self.path)?;
-        write_atomic(&self.path, &bytes)?;
+        new.put_in_place()?;
         self.on_disk = Some(crypto::sha256(&bytes));
         self.header_on_disk = Some(self.header.clone());
         if self.backups_unchecked {
@@ -427,20 +433,29 @@ fn backup(path: &Path, n: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// connections.rtd.4 → .5, ..., .1 → .2, then a copy of the current file as .1.
+/// connections.rtd.4 → .5, ..., .1 → .2, then a copy of the current file as .1. The copy is
+/// made first, so that when it can't be, the backups stay as they are. Nothing is done when
+/// the newest backup is the current file already: a save that failed after this point, or a
+/// crash there, had made it, and each new try would push an older version out for another
+/// copy of the same one. A folder at a backup's name isn't one: it stays, and is passed over.
 fn rotate_backups(path: &Path) -> Result<(), Error> {
     if !path.exists() {
         return Ok(());
     }
-    for n in (1..BACKUPS).rev() {
-        let from = backup(path, n);
-        if from.exists() {
-            fs::rename(&from, backup(path, n + 1)).map_err(|e| Error::Io(from.clone(), e))?;
+    let slots: Vec<PathBuf> = (1..=BACKUPS).map(|n| backup(path, n)).filter(|b| !fs::symlink_metadata(b).is_ok_and(|m| m.is_dir())).collect();
+    let Some(newest) = slots.first() else { return Ok(()) };
+    let current = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
+    // (Only a file of that size is read: a FIFO would hang.)
+    if fs::metadata(newest).is_ok_and(|m| m.is_file() && m.len() == current.len() as u64) && fs::read(newest).is_ok_and(|b| b == current) {
+        return Ok(());
+    }
+    let copy = Staged::write(newest, &current)?;
+    for pair in slots.windows(2).rev() {
+        if fs::symlink_metadata(&pair[0]).is_ok() {
+            fs::rename(&pair[0], &pair[1]).map_err(|e| Error::Io(pair[0].clone(), e))?;
         }
     }
-    let to = backup(path, 1);
-    fs::copy(path, &to).map_err(|e| Error::Io(to.clone(), e))?;
-    fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(|e| Error::Io(to, e))
+    copy.put_in_place()
 }
 
 /// Hold the lock of the directory at `path` (`path.lock` beside it, an flock) until the
@@ -470,29 +485,76 @@ fn lock(path: &Path) -> Result<fs::File, Error> {
     }
 }
 
-/// Write to a temporary file beside `path` (mode 0600, a name of this write's own, so
-/// two writers never share one), flush it to disk, then rename it over `path`: a crash
-/// leaves either the old file or the new one.
+/// Write `path` anew: a crash leaves either the old file or the new one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let tmp = PathBuf::from(tmp);
-    let io = |p: &Path| {
-        let p = p.to_path_buf();
-        move |e| Error::Io(p, e)
+    Staged::write(path, bytes)?.put_in_place()
+}
+
+/// What `path` will hold, in a temporary file beside it (mode 0600, a name of this write's
+/// own, so two writers never share one) that is on disk already. It goes when this does,
+/// unless it was put in place.
+struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Staged {
+    fn write(path: &Path, bytes: &[u8]) -> Result<Staged, Error> {
+        // A random name: one made of the process's number alone may be there already, left
+        // by a process that was ended while saving (in a sandbox each run may have the
+        // same number).
+        let random = u64::from_le_bytes(crypto::random());
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}-{random:016x}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| Error::Io(tmp.clone(), e))?;
+        // Made: from here on it is removed if anything fails.
+        let staged = Staged { tmp, path: path.into() };
+        f.write_all(bytes).and_then(|()| f.sync_all()).map_err(|e| Error::Io(path.into(), e))?;
+        Ok(staged)
+    }
+
+    /// Rename it over the file it is for.
+    fn put_in_place(self) -> Result<(), Error> {
+        fs::rename(&self.tmp, &self.path).map_err(|e| Error::Io(self.path.clone(), e))?;
+        if let Some(dir) = self.path.parent().and_then(|d| fs::File::open(d).ok()) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // (Not there any more once in place.)
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Remove the temporary files of saves of `path` (and of its backups) that were ended
+/// midway. Under [`lock`], so none is being written now.
+fn remove_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let left = e.file_name().as_encoded_bytes().strip_prefix(name.as_encoded_bytes()).is_some_and(is_leftover);
+        if left && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether what follows the directory file's name is what [`Staged`] adds, and no other
+/// program's or the user's: `.PID-HEX.tmp`, with a backup's `.N` before it perhaps.
+fn is_leftover(rest: &[u8]) -> bool {
+    let Some(rest) = std::str::from_utf8(rest).ok().and_then(|r| r.strip_prefix('.')?.strip_suffix(".tmp")) else { return false };
+    let own = match rest.split_once('.') {
+        Some((n, own)) if n.parse().is_ok_and(|n: usize| (1..=BACKUPS).contains(&n)) => own,
+        Some(_) => return false,
+        None => rest,
     };
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io(&tmp))?;
-    let written = f.write_all(bytes).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::Io(path.into(), e));
-    }
-    if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    let all = |s: &str, digit: fn(&u8) -> bool| !s.is_empty() && s.as_bytes().iter().all(digit);
+    own.split_once('-').is_some_and(|(pid, n)| all(pid, u8::is_ascii_digit) && all(n, u8::is_ascii_hexdigit))
 }
 
 #[cfg(test)]
@@ -502,6 +564,7 @@ pub(crate) mod tests {
     use crate::tree::{Credentials, Kind, Value};
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
 
     thread_local! {
         /// Makes this thread's next rekeying of the backups fail, as a full disk would.
@@ -781,15 +844,26 @@ pub(crate) mod tests {
         for _ in 0..3 {
             s.save().unwrap();
         }
-        // .1 and .2 become .2 and .3 on the next save.
+        // On the next save .1 becomes .3: the folder at .2 is passed over.
         fs::set_permissions(backup(&path, 1), fs::Permissions::from_mode(0o000)).unwrap();
         fs::remove_file(backup(&path, 2)).unwrap();
         fs::create_dir(backup(&path, 2)).unwrap();
         let mut s = Store::open(&path, None, Some("pw")).unwrap();
         s.save().unwrap();
-        assert!(backup(&path, 2).is_file(), "the unreadable backup stays, unchecked");
-        assert!(backup(&path, 3).is_dir(), "the folder stays");
-        s.save().unwrap();
+        assert!(backup(&path, 3).is_file(), "the unreadable backup stays, unchecked");
+        assert!(backup(&path, 2).is_dir(), "the folder stays");
+        // However many saves follow, one at the last place too.
+        for i in 0..2 * BACKUPS {
+            if i == BACKUPS {
+                fs::remove_file(backup(&path, BACKUPS)).unwrap();
+                fs::create_dir(backup(&path, BACKUPS)).unwrap();
+            }
+            s.dir.add(s.dir.root, Kind::Group, &format!("g{i}")).unwrap();
+            s.save().unwrap();
+        }
+        assert!([2, BACKUPS].iter().all(|n| backup(&path, *n).is_dir()));
+        let top = |n| Store::open(&backup(&path, n), None, Some("pw")).unwrap().dir.children(s.dir.root).len();
+        assert_eq!((top(1), top(3), top(4)), (2 * BACKUPS, 2 * BACKUPS - 1, 2 * BACKUPS - 2));
         // A file the user can't read where a new directory's backups go.
         let fresh = t.join("fresh.rtd");
         fs::write(backup(&fresh, 1), b"").unwrap();
@@ -898,6 +972,96 @@ pub(crate) mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// A save that fails leaves every backup, however often it is tried: before the new
+    /// file is written nothing is touched, and after that the same version isn't backed up
+    /// twice.
+    #[test]
+    fn saves_that_fail_keep_the_backups() {
+        let t = temp_dir("backups-kept");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        for i in 0..8 {
+            s.dir.add(s.dir.root, Kind::Group, &format!("g{i}")).unwrap();
+            s.save().unwrap();
+        }
+        let files = || -> Vec<Vec<u8>> { (1..=BACKUPS).map(|n| fs::read(backup(&path, n)).unwrap()).collect() };
+        let before = files();
+        // Files may be renamed but none made larger, as on a full disk: a child process,
+        // whose limit is its own.
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::fail_saves_for_want_of_space", "--ignored"])
+            .env("RUSTYTSC_TEST_FULL_DISK", &path)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+        assert_eq!(files(), before);
+        assert!(fs::read_dir(&t).unwrap().flatten().all(|e| e.path().extension().is_some_and(|x| x != "tmp")));
+        // The last step alone fails (or the process ends before it): the version saved is
+        // in .1 by then, once, however many tries follow.
+        for _ in 0..2 * BACKUPS {
+            rotate_backups(&path).unwrap();
+        }
+        let after = files();
+        assert_eq!(after[0], fs::read(&path).unwrap());
+        assert_eq!(after[1..], before[..BACKUPS - 1]);
+        s.save().unwrap();
+        assert_eq!(files(), after);
+        s.save().unwrap();
+        assert_eq!(files()[1..], after[..BACKUPS - 1]);
+    }
+
+    /// Not a test of its own: the part of the one above that runs with no room to write.
+    #[test]
+    #[ignore = "run by saves_that_fail_keep_the_backups"]
+    fn fail_saves_for_want_of_space() {
+        let Some(path) = std::env::var_os("RUSTYTSC_TEST_FULL_DISK").map(PathBuf::from) else { return };
+        let bytes = fs::read(&path).unwrap();
+        // Room for a part of the file only; past it a write fails (EFBIG) instead of
+        // ending the process.
+        let part = libc::rlimit { rlim_cur: bytes.len() as u64 / 2, rlim_max: bytes.len() as u64 / 2 };
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &part), 0);
+        }
+        let mut s = Store::create(&path.with_extension("other"), Directory::new(), Some(&FakeKeyring::default()), None).unwrap();
+        s.path = path;
+        s.on_disk = Some(crypto::sha256(&bytes));
+        for i in 0..40 {
+            s.dir.add(s.dir.root, Kind::Group, &format!("a group with a name {i}")).unwrap();
+        }
+        for _ in 0..2 * BACKUPS {
+            assert!(matches!(s.save(), Err(Error::Io(..))));
+        }
+    }
+
+    /// What a save that was ended midway left is no hindrance to the next one, and goes;
+    /// other files beside the directory stay.
+    #[test]
+    fn leftovers_of_ended_saves_are_removed() {
+        let t = temp_dir("leftovers");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        s.save().unwrap();
+        // The names an earlier rustytsc made with this process's number, counting from 0.
+        let pid = std::process::id();
+        for n in 0..2000 {
+            fs::write(t.join(format!("c.rtd.{pid}-{n}.tmp")), b"cut sh").unwrap();
+        }
+        fs::write(t.join("c.rtd.3.7-00c0ffee00c0ffee.tmp"), b"").unwrap();
+        let others = ["c.rtd.tmp", "c.rtd.old.tmp", "c.rtd.2025-notes.tmp", "c.rtd.9.7-1.tmp", "c.rtd.copy-7-1.tmp", "other.rtd.7-1.tmp", "c.rtd.7-1"];
+        for o in others {
+            fs::write(t.join(o), b"").unwrap();
+        }
+        s.save().unwrap();
+        let mut left: Vec<String> = fs::read_dir(&t).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut want: Vec<&str> = others.into_iter().chain(["c.rtd", "c.rtd.1", "c.rtd.lock"]).collect();
+        want.sort();
+        assert_eq!(left, want);
+    }
+
     #[test]
     fn two_writers_never_share_a_temporary_file() {
         let t = temp_dir("writers");
@@ -1004,6 +1168,7 @@ pub(crate) mod tests {
     #[test]
     fn the_default_path_follows_xdg() {
         let p = default_path();
+        assert!(p.is_absolute(), "{p:?}");
         assert!(p.ends_with("rustytsc/connections.rtd"), "{p:?}");
     }
 }

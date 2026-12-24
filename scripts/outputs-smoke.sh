@@ -687,7 +687,7 @@ U16_OK=
 smoke_outputs MAIN:2000x1250@0,0*1.25 OUT2:1600x1000@1600,0 && U16_OK=1 || fail "U16: the outputs"
 printf 'full address:s:%s\r\nusername:s:%s\r\nuse multimon:i:1\r\nselectedmonitors:s:0,1\r\nscreen mode id:i:1\r\nsmart sizing:i:1\r\n' \
     "$SAMPLE_HOST" "$SAMPLE_USER" > "$U/U16.rdp"
-in_case "$BIN/rustytsc" --import="$U/U16.rdp" < /dev/null > "$U/import.log" 2>&1
+in_case timeout 20 "$BIN/rustytsc" --import="$U/U16.rdp" < /dev/null > "$U/import.log" 2>&1
 grep -aq "1 connection added." "$U/import.log" && pass "U16: '1 connection added.'" || { fail "U16: the import:"; cat "$U/import.log"; U16_OK=; }
 if [ -n "$U16_OK" ]; then
     hover 800 500

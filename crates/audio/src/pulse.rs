@@ -20,6 +20,28 @@ struct BufferAttr {
     fragsize: u32,
 }
 
+/// `pa_channel_map`: where each channel is heard.
+#[repr(C)]
+struct ChannelMap {
+    channels: u8,
+    map: [c_int; 32],
+}
+
+/// The map for a stream of `channels`, or none for one or two, which PulseAudio's default
+/// puts right. Its default for more is AIFF's order, not the one Windows sends, and it
+/// has none for seven or eight, so the stream wouldn't open.
+fn channel_map(channels: u8) -> Option<ChannelMap> {
+    let speakers = crate::speakers(channels.into());
+    if speakers.len() < 3 {
+        return None;
+    }
+    let mut map = [0; 32];
+    for (to, s) in map.iter_mut().zip(speakers) {
+        *to = s.pulse;
+    }
+    Some(ChannelMap { channels, map })
+}
+
 #[allow(non_camel_case_types)]
 type pa_simple = c_void;
 
@@ -38,7 +60,7 @@ extern "C" {
         dev: *const c_char,
         stream_name: *const c_char,
         ss: *const SampleSpec,
-        map: *const c_void,
+        map: *const ChannelMap,
         attr: *const BufferAttr,
         error: *mut c_int,
     ) -> *mut pa_simple;
@@ -82,6 +104,7 @@ impl Stream {
             minreq: DEFAULT,
             fragsize: DEFAULT,
         };
+        let map = channel_map(channels);
         let mut err = 0;
         let s = unsafe {
             pa_simple_new(
@@ -91,7 +114,7 @@ impl Stream {
                 std::ptr::null(),
                 c"Remote audio".as_ptr(),
                 &spec,
-                std::ptr::null(),
+                map.as_ref().map_or(std::ptr::null(), |m| m),
                 &attr,
                 &mut err,
             )
@@ -113,15 +136,47 @@ impl Stream {
         }
     }
 
-    /// How long a sample written now takes to be heard, in microseconds.
-    pub fn latency_us(&mut self) -> u64 {
+    /// How long a sample written now takes to be heard, in milliseconds. `None` if
+    /// PulseAudio doesn't say (its connection broke).
+    pub fn latency_ms(&mut self) -> Option<u32> {
         let mut err = 0;
-        unsafe { pa_simple_get_latency(self.s, &mut err) }
+        latency_ms(unsafe { pa_simple_get_latency(self.s, &mut err) })
     }
+}
+
+/// `pa_simple_get_latency`'s microseconds as milliseconds; all bits set is its failure.
+fn latency_ms(us: u64) -> Option<u32> {
+    if us == u64::MAX {
+        return None;
+    }
+    Some(u32::try_from(us / 1000).unwrap_or(u32::MAX))
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         unsafe { pa_simple_free(self.s) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_latency_query_is_no_delay() {
+        assert_eq!(latency_ms(u64::MAX), None);
+        assert_eq!((latency_ms(0), latency_ms(41_999)), (Some(0), Some(41)));
+    }
+
+    #[test]
+    fn more_than_two_channels_have_their_places() {
+        assert!(channel_map(1).is_none() && channel_map(2).is_none());
+        for channels in 3..=8 {
+            assert_eq!(channel_map(channels).unwrap().channels, channels);
+        }
+        // FRONT_LEFT, FRONT_RIGHT, FRONT_CENTER, LFE, REAR_LEFT, REAR_RIGHT, SIDE_LEFT,
+        // SIDE_RIGHT (pulse/channelmap.h).
+        assert_eq!(channel_map(8).unwrap().map[..9], [1, 2, 3, 7, 5, 6, 10, 11, 0]);
+        assert_eq!(std::mem::size_of::<ChannelMap>(), 132);
     }
 }

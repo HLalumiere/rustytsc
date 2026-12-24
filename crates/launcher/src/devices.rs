@@ -72,11 +72,18 @@ pub fn items(f: &RdpFile, key: &str) -> Vec<String> {
     f.get_str(key).unwrap_or("").split(sep).map(str::trim).filter(|i| !i.is_empty()).map(str::to_string).collect()
 }
 
-/// Write a list key; duplicates (in any case) are kept once.
+/// Whether the list `key` can hold `item` as it is: not one that would be read back as
+/// others (a folder `/home/me/work;old` as all of `/home/me/work`, and `old`).
+pub fn can_hold(key: &str, item: &str) -> bool {
+    !item.is_empty() && item.trim() == item && !item.contains(separator(key)) && !item.contains(char::is_control)
+}
+
+/// Write a list key; duplicates are kept once (in any case, but for folders: `/data/Photos`
+/// and `/data/photos` are two). What the list [can't hold](can_hold) is left out.
 pub fn set_items(f: &mut RdpFile, key: &str, items: &[String]) {
     let mut seen: Vec<String> = Vec::new();
-    for i in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
-        if !seen.iter().any(|s| s.eq_ignore_ascii_case(i)) {
+    for i in items.iter().map(|i| i.trim()).filter(|i| can_hold(key, i)) {
+        if !seen.iter().any(|s| if i.starts_with('/') { s == i } else { s.eq_ignore_ascii_case(i) }) {
             seen.push(i.to_string());
         }
     }
@@ -117,6 +124,19 @@ mod tests {
         assert!(d.monitors[0].primary && !d.monitors[1].primary);
         assert_eq!(d.monitors[1].name, "DELL U2720Q");
         assert_eq!(d.usb, [Usb { id: "046d:0825".into(), local: false, name: "Logitech Webcam C270".into() }]);
+    }
+
+    #[test]
+    fn a_folder_the_list_cant_hold_shares_no_other() {
+        // Review 2026-12-24 R105.
+        let mut f = RdpFile::new();
+        let key = "drivestoredirect";
+        for bad in ["/home/me/work;old", "/home/me/ends ", "/home/me/two\nlines", ""] {
+            assert!(!can_hold(key, bad), "{bad:?}");
+        }
+        set_items(&mut f, key, &["/data/Photos".into(), "/home/me/work;old".into(), "/data/photos".into(), "/data/Photos".into(), "DynamicDrives".into(), "dynamicdrives".into()]);
+        assert_eq!(items(&f, key), ["/data/Photos", "/data/photos", "DynamicDrives"]);
+        assert!(can_hold(key, "/home/me/a, b") && !can_hold("selectedmonitors", "1,2"));
     }
 
     #[test]

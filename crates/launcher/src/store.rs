@@ -14,42 +14,192 @@ use std::path::{Path, PathBuf};
 
 /// The folder for all of it; `None` without a home folder.
 pub fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc"))
+    Some(rdpfile::folders::xdg("XDG_CONFIG_HOME", ".config")?.join("rustytsc"))
 }
 
 /// Where the sessions' logs go: `$XDG_STATE_HOME/rustytsc/logs` (else
 /// `~/.local/state/rustytsc/logs`).
 pub fn log_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("rustytsc").join("logs"))
+    Some(rdpfile::folders::xdg("XDG_STATE_HOME", ".local/state")?.join("rustytsc").join("logs"))
 }
 
-/// Where connection files for the sessions go: `$XDG_RUNTIME_DIR/rustytsc` (private to
-/// the user), else the config folder.
-pub fn runtime_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("rustytsc")).or_else(config_dir)
+/// `$XDG_RUNTIME_DIR/rustytsc`, if that is set.
+fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("rustytsc"))
 }
 
-/// A file name for a session's connection file, `{what}-{pid}-{n}.rdp`, never the same
-/// twice in this process. The number is counted for the whole launcher, not per dialog:
-/// two starts sharing a name could replace or delete each other's file before the
-/// session reads it.
-pub fn temp_name(what: &str) -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    format!("{what}-{}-{}.rdp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+/// The user this process runs as.
+fn me() -> u32 {
+    // SAFETY: geteuid only reads the process's user id.
+    unsafe { libc::geteuid() }
 }
 
-/// Where to write a session's connection file: [`temp_name`] in [`runtime_dir`].
-pub fn temp_rdp(what: &str) -> Option<PathBuf> {
-    runtime_dir().map(|d| d.join(temp_name(what)))
+/// Where connection files for the sessions go: the runtime folder, else the config
+/// folder. A session applies such a file as written, so the folder must be the user's
+/// own: whoever else owned it could put another file in its place.
+fn session_dir() -> Result<PathBuf, String> {
+    if let Some(d) = runtime_dir() {
+        match own_runtime_dir(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) => eprintln!("rustytsc: {} isn't used ({e}): the connection's settings go to the config folder", d.display()),
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    let d = config_dir().ok_or("no home folder")?;
+    let failed = |e: std::io::Error| format!("{}: {e}", d.display());
+    make_private(&d).map_err(failed)?;
+    if std::fs::metadata(&d).map_err(failed)?.uid() != me() {
+        return Err(format!("{} belongs to another user", d.display()));
+    }
+    Ok(d)
+}
+
+/// Make the runtime folder `dir`, and check that it is the user's alone: a folder of
+/// theirs (not a link), closed to others, in one where nobody else can swap it.
+/// `$XDG_RUNTIME_DIR` isn't always the user's own (another user's after `sudo -E`, or
+/// `/tmp` on a minimal system), and a folder that was already there may be anyone's.
+fn own_runtime_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    make_private(dir).map_err(|e| e.to_string())?;
+    let above = dir.parent().ok_or("no folder above it")?;
+    let a = std::fs::metadata(above).map_err(|e| e.to_string())?;
+    if a.uid() != me() && a.uid() != 0 {
+        return Err("the folder above it belongs to another user".into());
+    }
+    // Sticky (as /tmp is): others can write there, but not rename what isn't theirs.
+    if a.mode() & 0o022 != 0 && a.mode() & 0o1000 == 0 {
+        return Err("others can write in the folder above it".into());
+    }
+    let m = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !m.is_dir() || m.uid() != me() {
+        return Err("it isn't a folder of this user's".into());
+    }
+    if m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Make the folder `dir` (and those above it) for the user alone, unless it is there.
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// The folder `dir` for the user's own files, made if there is none, and closed to others
+/// (0755 is the usual default): what is in it is named after the computers connected to.
+pub fn own_folder(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    make_private(dir)?;
+    let m = std::fs::symlink_metadata(dir)?;
+    if m.is_dir() && m.uid() == me() && m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Eight characters for a file name nothing else picks. Not the process's id: in a
+/// sandbox (the Flatpak) it is the same at every start, and two sandboxes share it.
+fn random_part() -> String {
+    directory::crypto::random::<4>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A new file in `dir`, mode `mode` less the umask, named by `name` of a random part.
+fn create_new(dir: &Path, mode: u32, name: impl Fn(&str) -> String) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    loop {
+        let path = dir.join(name(&random_part()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => return r.map(|f| (path, f)),
+        }
+    }
+}
+
+/// What a session's connection file is for, the start of its name.
+const SESSION_FILES: [&str; 2] = ["connect", "entry"];
+
+/// A connection file written for one session, for the user alone (0600). It is removed
+/// when this goes, as the session ends; one left by a launcher that was killed, by
+/// [`sweep_session_files`], which knows it by the lock: a running launcher holds it.
+#[derive(Debug)]
+pub struct SessionFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl SessionFile {
+    /// `data` in a new file; `what` is one of [`SESSION_FILES`].
+    pub fn new(what: &str, data: &[u8]) -> Result<Self, String> {
+        let dir = session_dir()?;
+        Self::new_in(&dir, what, data).map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    fn new_in(dir: &Path, what: &str, data: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (path, file) = create_new(dir, 0o600, |r| format!("{what}-{r}.rdp"))?;
+        let mut f = Self { path, file };
+        // SAFETY: flock on a descriptor we own.
+        unsafe { libc::flock(f.file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        f.file.write_all(data)?;
+        Ok(f)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SessionFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Remove the session files a launcher that was killed left behind.
+pub fn sweep_session_files() {
+    // By process id and number, as up to 1.4.0: only where nobody keeps files of their own.
+    if let Some(d) = runtime_dir() {
+        sweep(&d, FRESH, |n| session_file(n) || old_session_file(n));
+    }
+    if let Some(d) = config_dir() {
+        sweep(&d, FRESH, session_file);
+    }
+}
+
+fn session_file(name: &str) -> bool {
+    SESSION_FILES.iter().any(|w| name.strip_prefix(w).and_then(|n| n.strip_prefix('-')?.strip_suffix(".rdp")).is_some_and(is_random_part))
+}
+
+fn old_session_file(name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    SESSION_FILES.iter().any(|w| name.strip_prefix(w).and_then(|n| n.strip_prefix('-')?.strip_suffix(".rdp")?.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n)))
+}
+
+fn is_random_part(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A file this new may be one just being made, its lock not taken yet.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a save that was cut short left: one still being written is never this old.
+const LEFT_BEHIND: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the user's files in `dir` whose name `ours` says is a temporary one, older than
+/// `age` and held by no running process.
+fn sweep(dir: &Path, age: std::time::Duration, ours: impl Fn(&str) -> bool) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.filter_map(Result::ok).filter(|e| e.file_name().to_str().is_some_and(&ours)) {
+        // (Not followed when it is a link.)
+        let Ok(m) = e.metadata() else { continue };
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > age);
+        if m.is_file() && m.uid() == me() && old && !crate::spawn::in_use(&e.path()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Default.rdp's path.
@@ -60,9 +210,8 @@ pub fn default_rdp() -> Option<PathBuf> {
 /// Write `data` to `path` through a new file renamed over it, mode 0600, making the
 /// folder (0700) if needed.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().ok_or("no folder")?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    make_private(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     replace(path, data, 0o600, false, None).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -88,16 +237,18 @@ pub fn write_setting(path: &Path, data: &[u8]) -> Result<(), String> {
 /// target), a file with other hard links (they would keep the old bytes), one the user
 /// doesn't own (the new one would be theirs), one with an access control list (the new
 /// one wouldn't have it), one whose group the new file can't be given (the user isn't
-/// in that group), and a folder where no new file can be made.
+/// in that group), and a folder where no new file can be made. A file the user made
+/// read-only is left alone: a rename would replace it all the same.
 pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let in_place = || std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()));
     let old = std::fs::symlink_metadata(path).ok();
-    // SAFETY: geteuid only reads the process's user id.
-    let uid = unsafe { libc::geteuid() };
     if let Some(m) = &old {
-        if !m.is_file() || m.nlink() > 1 || m.uid() != uid || has_acl(path) {
+        if !m.is_file() || m.nlink() > 1 || m.uid() != me() || has_acl(path) {
             return in_place();
+        }
+        if m.mode() & 0o200 == 0 {
+            return Err(format!("{}: the file is read-only", path.display()));
         }
     }
     let mode = old.as_ref().map(|m| m.mode() & 0o7777);
@@ -120,17 +271,17 @@ fn has_acl(path: &Path) -> bool {
 
 /// Write `data` to a new file beside `path`, created with `mode` (less the umask, unless
 /// `exact`) and given the group `gid` when set, synced, and renamed over `path`. A group
-/// the user isn't in fails as PermissionDenied.
+/// the user isn't in fails as PermissionDenied. New files that saves cut short left
+/// beside it go.
 fn replace(path: &Path, data: &[u8], mode: u32, exact: bool, gid: Option<u32>) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
     let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy();
-    let tmp = dir.join(format!(".{name}.new{}", std::process::id()));
-    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    let (tmp, f) = create_new(dir, mode, |r| format!(".{name}.new{r}"))?;
     let res = (|| {
         let mut f = f;
         // Before the mode: a change of group clears the setgid bit.
@@ -146,7 +297,15 @@ fn replace(path: &Path, data: &[u8], mode: u32, exact: bool, gid: Option<u32>) -
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return res;
     }
+    // The rename itself, which a power cut could still undo.
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    // (Up to 1.4.0 the name ended in a process id.)
+    let start = format!(".{name}.new");
+    sweep(dir, LEFT_BEHIND, |n| n.strip_prefix(&start).is_some_and(|r| is_random_part(r) || (1..=7).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_digit())));
     res
 }
 
@@ -185,6 +344,16 @@ impl Recent {
     /// The user name last used for `host`.
     pub fn user_for(&self, host: &str) -> Option<&str> {
         self.0.iter().find(|(h, _)| h.eq_ignore_ascii_case(host.trim())).map(|(_, u)| u.as_str()).filter(|u| !u.is_empty())
+    }
+
+    /// `host` was connected to: first in the saved list, with the user name it had there.
+    pub fn note(host: &str) {
+        let mut r = Self::load();
+        let user = r.user_for(host).unwrap_or_default().to_string();
+        r.push(host, &user);
+        if let Err(e) = r.save() {
+            eprintln!("rustytsc: couldn't save the recent computers: {e}");
+        }
     }
 
     pub fn load() -> Self {
@@ -407,6 +576,14 @@ pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> 
     Ok((data, trust))
 }
 
+/// The connection file at `path`, and how far it is trusted: from one read, never by
+/// opening it again (it may be a FIFO, which would hang the launcher, or another file by then).
+pub fn read_rdp(path: &Path) -> Result<(rdpfile::RdpFile, Trust), String> {
+    let (data, trust) = read_trusted(path, RDP_MAX).map_err(|e| e.to_string())?;
+    let file = rdpfile::RdpFile::parse_bytes(&data).map_err(|e| e.to_string())?;
+    Ok((file, trust))
+}
+
 /// How far `file`, read from `path`, is trusted: as recorded when the bytes on disk are
 /// what rustytsc saved there and read as `file` does. A file swapped after it was read
 /// isn't trusted.
@@ -548,20 +725,148 @@ mod tests {
         assert_eq!(SavedFiles::parse(&format!("{h}\t%2\n{h}\t%zz\n{h}\t%78\n")), SavedFiles::default());
     }
 
+    /// A folder of this test's own.
+    fn folder(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustytsc-{what}-test-{}-{}", std::process::id(), random_part()));
+        make_private(&dir).unwrap();
+        dir
+    }
+
+    /// `path` as if last written `s` seconds ago.
+    fn age(path: &Path, s: u64) {
+        let f = std::fs::File::options().append(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(s)).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
     #[test]
-    fn temp_names_are_never_reused() {
-        // Review 84: every dialog's first Connect, and every /v: start, used the same name.
-        let pid = std::process::id();
-        let names: Vec<String> = (0..4).map(|i| temp_name(if i % 2 == 0 { "connect" } else { "entry" })).collect();
-        let mut unique = names.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), names.len(), "{names:?}");
-        assert!(names[0].starts_with(&format!("connect-{pid}-")) && names[0].ends_with(".rdp"));
-        assert!(names[1].starts_with(&format!("entry-{pid}-")));
-        let a = temp_name("connect");
-        let b = temp_name("connect");
-        assert_ne!(a, b);
+    fn session_files_are_each_their_own_and_go_with_their_session() {
+        // Review 84: every dialog's first Connect, and every /v: start, used the same
+        // name. Review 2026-12-24 R95: so did two launchers with the same process id
+        // (two sandboxes), and one's file replaced the other's.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("session-files");
+        let files: Vec<SessionFile> = (0..20).map(|i| SessionFile::new_in(&dir, "connect", format!("{i}").as_bytes()).unwrap()).collect();
+        assert_eq!(names(&dir).len(), 20);
+        for (i, f) in files.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), i.to_string());
+            assert_eq!(std::fs::metadata(f.path()).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(session_file(f.path().file_name().unwrap().to_str().unwrap()));
+        }
+        drop(files);
+        assert!(names(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_killed_launcher_left_is_swept() {
+        let dir = folder("sweep");
+        let held = SessionFile::new_in(&dir, "entry", b"a running launcher's").unwrap();
+        age(held.path(), 7200);
+        for (name, old) in [("connect-0123abcd.rdp", 7200), ("connect-2-1.rdp", 7200), ("entry-89abcdef.rdp", 1), ("connect-work.rdp", 7200), ("Default.rdp", 7200)] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            age(&dir.join(name), old);
+        }
+        let held_name = held.path().file_name().unwrap().to_str().unwrap().to_string();
+        let mut left = vec!["Default.rdp".to_string(), "connect-2-1.rdp".into(), "connect-work.rdp".into(), "entry-89abcdef.rdp".into(), held_name];
+        left.sort();
+        // As in the config folder: only names that are surely ours, not held, not new.
+        sweep(&dir, FRESH, session_file);
+        assert_eq!(names(&dir), left);
+        // As in the runtime folder: those of releases before too.
+        sweep(&dir, FRESH, |n| session_file(n) || old_session_file(n));
+        left.retain(|n| n != "connect-2-1.rdp");
+        assert_eq!(names(&dir), left);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_was_cut_short_blocks_no_later_one() {
+        // Review 2026-12-24 R258: the new file was named by the process id, the same at
+        // every start in the Flatpak, so one left behind failed every later save.
+        let dir = folder("cut-short");
+        let left = dir.join(format!(".recent.new{}", std::process::id()));
+        std::fs::write(&left, b"half").unwrap();
+        write_private(&dir.join("recent"), b"one").unwrap();
+        assert_eq!(std::fs::read(dir.join("recent")).unwrap(), b"one");
+        assert!(left.exists(), "it may be another launcher's save, under way");
+        // Old enough to be nobody's, it goes with the next save; other files don't.
+        for other in [".recent.new", ".recent.newest", ".recent2.new12", "recent.new12"] {
+            std::fs::write(dir.join(other), b"x").unwrap();
+            age(&dir.join(other), 7200);
+        }
+        std::fs::write(dir.join(".recent.new0a1b2c3d"), b"half").unwrap();
+        age(&dir.join(".recent.new0a1b2c3d"), 7200);
+        age(&left, 7200);
+        write_private(&dir.join("recent"), b"two").unwrap();
+        assert_eq!(std::fs::read(dir.join("recent")).unwrap(), b"two");
+        assert_eq!(names(&dir), [".recent.new", ".recent.newest", ".recent2.new12", "recent", "recent.new12"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_runtime_folder_must_be_the_users_alone() {
+        // Review 2026-12-24 R270: any folder already there was used, whoever's it was,
+        // and what a session reads from it is applied without a question.
+        use std::os::unix::fs::PermissionsExt;
+        let above = folder("runtime");
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = above.join("rustytsc");
+        assert_eq!(own_runtime_dir(&dir), Ok(()));
+        // Its own, but open to others: closed.
+        mode(&dir, 0o777);
+        assert_eq!(own_runtime_dir(&dir), Ok(()));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Where anyone can rename it: not used, unless the folder above is sticky.
+        mode(&above, 0o777);
+        assert!(own_runtime_dir(&dir).is_err());
+        mode(&above, 0o1777);
+        assert_eq!(own_runtime_dir(&dir), Ok(()));
+        // A link someone put there, or a file.
+        std::fs::rename(&dir, above.join("real")).unwrap();
+        std::os::unix::fs::symlink(above.join("real"), &dir).unwrap();
+        assert!(own_runtime_dir(&dir).is_err());
+        // Another user's folder (root's, unless the tests run as root).
+        if me() != 0 {
+            assert!(own_runtime_dir(Path::new("/usr")).is_err());
+        }
+        std::fs::remove_dir_all(&above).unwrap();
+    }
+
+    #[test]
+    fn the_logs_folder_is_closed_to_others() {
+        // Review 2026-12-24 R271: its file names tell the computers connected to, and when.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("logs");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        own_folder(&dir.join("state/logs")).unwrap();
+        assert_eq!((mode(&dir.join("state")), mode(&dir.join("state/logs"))), (0o700, 0o700));
+        // One an earlier release made; the folder above it is not ours to change.
+        for d in ["state", "state/logs"] {
+            std::fs::set_permissions(dir.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        own_folder(&dir.join("state/logs")).unwrap();
+        assert_eq!((mode(&dir.join("state")), mode(&dir.join("state/logs"))), (0o755, 0o700));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_document_is_left_alone() {
+        // Review 2026-12-24 R96: the rename replaced it, whatever its mode.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("read-only");
+        let f = dir.join("office.rdp");
+        std::fs::write(&f, b"mine").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let e = write_document(&f, b"other").unwrap_err();
+        assert!(e.ends_with("office.rdp: the file is read-only"), "{e}");
+        assert_eq!(std::fs::read(&f).unwrap(), b"mine");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

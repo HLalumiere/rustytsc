@@ -158,7 +158,7 @@ main() {
 
     # A run of its own, whatever the caller had: what it ends (see stop) is only this run's.
     export SMOKE_RUN=$$.$RANDOM
-    HEADLESS=$(mktemp -d /tmp/rt-headless.XXXXXX)
+    HEADLESS=$(mktemp -d /tmp/rt-headless.XXXXXX) || { HEADLESS=; echo "headless-env: can't make a folder in /tmp"; exit 2; }
     export RT_HEADLESS_DIR=$HEADLESS
     mkdir -p "$HEADLESS"/{config,data,state,cache,sway,tmp} && mkdir -m 0700 "$HEADLESS/run"
     export XDG_CONFIG_HOME=$HEADLESS/config XDG_DATA_HOME=$HEADLESS/data XDG_STATE_HOME=$HEADLESS/state

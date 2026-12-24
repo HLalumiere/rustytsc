@@ -124,7 +124,11 @@ def counter(w, h, px, args):
 def main():
     if len(sys.argv) < 3:
         die("usage: classic.py FILE check|counter ...")
-    w, h, px = load(sys.argv[1])
+    # A status of its own (Python's for an exception is 1, "compared, and not the same").
+    try:
+        w, h, px = load(sys.argv[1])
+    except (OSError, ValueError) as e:
+        die(f"{sys.argv[1]}: {e}")
     {"check": check, "counter": counter}.get(sys.argv[2], lambda *a: die(f"no command {sys.argv[2]}"))(
         w, h, px, sys.argv[3:])
 

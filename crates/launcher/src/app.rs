@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use promptproto::{AuthKind, CredAnswer, LineReader, Secret, Status, ToLauncher, ToSession};
+use promptproto::{AuthKind, CredAnswer, LineReader, Privacy, Secret, Status, ToLauncher, ToSession};
 use zeroize::Zeroizing;
 
 use crate::args::Action;
@@ -26,8 +26,8 @@ struct Running {
     /// Our end of its socket, for answers.
     writer: UnixStream,
     log: Option<PathBuf>,
-    /// A connection file written for it, removed when it ends.
-    temp: Option<PathBuf>,
+    /// A connection file written for it, removed as this goes.
+    _temp: Option<store::SessionFile>,
     /// The dialog it was started from, which shows again if it fails.
     dialog: Option<Weak<Dialog>>,
     connected: bool,
@@ -35,13 +35,22 @@ struct Running {
     /// Ended by the launcher (Disconnect in the manager): nothing to report.
     stopped: bool,
     ended: Option<(bool, String)>,
+    /// Its exit status, once it has gone: GLib has reaped it, and its process id may be
+    /// another's. It is forgotten once its last messages are read too.
+    exit: Option<i32>,
+    /// Its socket has been read to the end.
+    read_out: bool,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
-    /// Accounts from the connections directory, given when it first asks for each.
+    /// Accounts from the connections directory, given when it first asks for each. Gone
+    /// once it is connected, and when the directory is locked.
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
     pid: u32,
+    /// The computer's name for the recent ones, noted once it is connected: from a file or
+    /// a link the user may still decline.
+    recent: Option<String>,
     /// The app's end of the host socket, until its viewport takes it.
     host_socket: Option<std::os::unix::net::UnixStream>,
     _hold: gio::ApplicationHoldGuard,
@@ -127,6 +136,7 @@ impl Launcher {
             tray: Default::default(),
             me: me.clone(),
         });
+        store::sweep_session_files();
         // The auto-lock looks every 15 s.
         let me = Rc::downgrade(&l);
         glib::timeout_add_seconds_local(15, move || match me.upgrade() {
@@ -214,8 +224,12 @@ impl Launcher {
         for d in editors {
             d.window().destroy();
         }
-        // Its decrypted contents are wiped as it drops.
+        // Its decrypted contents are wiped as it drops, and so are the accounts kept for
+        // sessions that haven't asked for them: the user is asked instead.
         drop(self.directory.borrow_mut().take());
+        for r in self.sessions.borrow_mut().values_mut() {
+            r.provided.clear();
+        }
         self.locked.set(true);
         eprintln!("directory: locked");
         let m = self.manager.borrow().clone();
@@ -306,10 +320,11 @@ impl Launcher {
     }
 
     /// Show a connection dialog for `file` (else Default.rdp): the one showing it already,
-    /// else a new one. (A hidden dialog belongs to its session, and stays so.)
+    /// else a new one. (A dialog hidden otherwise than in the notification area belongs to
+    /// its session, and stays so.)
     fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
         let file = file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
-        let open = self.dialogs.borrow().iter().find(|d| d.node().is_none() && d.window().is_visible() && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.node().is_none() && (d.window().is_visible() || self.in_tray(d)) && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
         if let Some(d) = open {
             d.window().present();
             return;
@@ -332,6 +347,11 @@ impl Launcher {
         self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
+    }
+
+    /// `d` is hidden in the notification area: shown again, it leaves it.
+    fn in_tray(&self, d: &Dialog) -> bool {
+        self.tray.borrow().as_ref().is_some_and(|t| t.holds(&d.window()))
     }
 
     /// Where questions and errors go: over dialog `of` when that shows, else over any
@@ -364,25 +384,39 @@ impl Launcher {
     }
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
-    /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
+    /// is a file that goes when it ends, and `settings` what `launch`'s file holds. Errors are shown (over the dialog when it shows).
     /// It shows in a window of ours (or its own windows, for full screen, several
     /// monitors and RemoteApp).
-    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
-        let size = windowed_size(&launch);
+    pub fn start(&self, launch: Launch, settings: &rdpfile::RdpFile, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
+        let size = windowed_size(&launch.switches, Some(settings));
         let id = self.start_session(launch, host, temp, dialog, true)?;
         self.host_view(id, host, None, Place::Window(size));
         Some(id)
     }
 
     /// As [`start`](Self::start), for a connection opened from a file or `/v:`: in a
-    /// window or a tab of the manager, as the preferences say.
-    pub fn start_opened(&self, mut launch: Launch, host: &str, temp: Option<PathBuf>) -> Option<u32> {
-        let size = windowed_size(&launch);
-        let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch);
+    /// window or a tab of the manager, as the preferences say. `recent` is its computer
+    /// for the recent ones: noted now if the user asked for it (their own file, or none),
+    /// else once it is connected.
+    pub fn start_opened(&self, mut launch: Launch, settings: Option<&rdpfile::RdpFile>, host: &str, recent: Option<String>, temp: Option<store::SessionFile>) -> Option<u32> {
+        let own = launch.trusted || launch.file.is_none();
+        let later = if own {
+            if let Some(r) = &recent {
+                store::Recent::note(r);
+            }
+            None
+        } else {
+            recent
+        };
+        let size = windowed_size(&launch.switches, settings);
+        let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch.switches, settings);
         if tab {
             launch.switches.push("--host-tab".into());
         }
         let id = self.start_session(launch, host, temp, None, true)?;
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.recent = later;
+        }
         self.host_view(id, host, None, if tab { Place::Tab } else { Place::Window(size) });
         Some(id)
     }
@@ -521,12 +555,12 @@ impl Launcher {
 
     /// As [`start`](Self::start); `hosted`: shown in a tab, its host socket kept for the
     /// tab to take ([`take_host`](Self::take_host)).
-    pub fn start_session(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>, hosted: bool) -> Option<u32> {
+    pub fn start_session(&self, launch: Launch, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>, hosted: bool) -> Option<u32> {
         let dialog = dialog.map(Rc::downgrade);
         let id = self.next.get();
         self.next.set(id + 1);
         let log = store::log_dir().filter(|_| !self.inherit_output).and_then(|d| {
-            std::fs::DirBuilder::new().recursive(true).create(&d).ok()?;
+            store::own_folder(&d).ok()?;
             spawn::prune_logs(&d, 30);
             let stamp = glib::DateTime::now_local().ok()?.format("%Y%m%d-%H%M%S").ok()?;
             Some(d.join(spawn::log_name(&format!("{stamp}-{id}"), host)))
@@ -534,9 +568,6 @@ impl Launcher {
         let started = match spawn::start(&self.binary, &launch, log.as_deref(), hosted) {
             Ok(s) => s,
             Err(e) => {
-                if let Some(t) = &temp {
-                    let _ = std::fs::remove_file(t);
-                }
                 self.show_error(&format!("Couldn't start {}: {e}", self.binary.display()), None, dialog.as_ref());
                 return None;
             }
@@ -545,14 +576,10 @@ impl Launcher {
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
             // The session is already running, but without its socket nothing could answer
-            // it or learn that it ended. Stop it and reap it here, and remove its settings
-            // file as the spawn error above does.
+            // it or learn that it ended. Stop it and reap it here.
             let mut child = started.child;
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(t) = &temp {
-                let _ = std::fs::remove_file(t);
-            }
             self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
             return None;
         };
@@ -562,16 +589,19 @@ impl Launcher {
                 host: host.to_string(),
                 writer: started.socket,
                 log,
-                temp,
+                _temp: temp,
                 dialog,
                 connected: false,
                 cancelled: false,
                 stopped: false,
                 ended: None,
+                exit: None,
+                read_out: false,
                 dialogs: Vec::new(),
                 provided: Vec::new(),
                 node: None,
                 pid,
+                recent: None,
                 host_socket: started.host,
                 _hold: self.app.hold(),
             },
@@ -610,8 +640,11 @@ impl Launcher {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             while let Ok(m) = rx.recv().await {
-                let Some(l) = me.upgrade() else { break };
+                let Some(l) = me.upgrade() else { return };
                 l.on_message(id, m);
+            }
+            if let Some(l) = me.upgrade() {
+                l.on_read_out(id);
             }
         });
         // `started.child` isn't waited on: GLib reaps it and tells us here.
@@ -677,9 +710,10 @@ impl Launcher {
     }
 
     /// Edit directory entry `id` (its settings and account): the editor open for it, else
-    /// a new one.
+    /// a new one. (Also one hidden in the notification area: a second editor's changes
+    /// would be lost to the first one's, or the first one's to the second's.)
     pub fn edit_node(self: &Rc<Self>, id: directory::NodeId) {
-        let open = self.dialogs.borrow().iter().find(|d| d.node() == Some(id) && d.window().is_visible()).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.node() == Some(id)).cloned();
         if let Some(d) = open {
             return d.window().present();
         }
@@ -791,12 +825,28 @@ impl Launcher {
         }
     }
 
+    /// The tab or window showing `v` was closed: its session ends, as with
+    /// [`disconnect`](Self::disconnect). Nothing if it has ended already: how it did is
+    /// still to be said.
+    pub fn disconnect_view(&self, v: &Viewport) {
+        if v.is_closed() {
+            return;
+        }
+        let id = self.views.borrow().iter().find(|(_, (x, _))| x.same(v)).map(|(id, _)| *id);
+        match id {
+            Some(id) => self.disconnect(id),
+            None => v.disconnect(),
+        }
+    }
+
     /// Send session `id` SIGTERM, while it runs.
     fn terminate(&self, id: u32) {
         if let Some(r) = self.sessions.borrow().get(&id) {
-            // SAFETY: a signal to our own child, which GLib hasn't reaped yet (it is
-            // still in the table).
-            unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+            if r.exit.is_none() {
+                // SAFETY: a signal to our own child, which GLib hasn't reaped yet (its
+                // exit hasn't been told).
+                unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+            }
         }
     }
 
@@ -1235,15 +1285,14 @@ impl Launcher {
                 return None;
             }
         };
-        let Some(temp) = store::temp_rdp("entry") else {
-            self.show_error("There is no private folder to write the connection's settings to.", None, None);
-            return None;
+        let temp = match store::SessionFile::new("entry", &file.to_bytes()) {
+            Ok(t) => t,
+            Err(e) => {
+                self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
+                return None;
+            }
         };
-        if let Err(e) = store::write_private(&temp, &file.to_bytes()) {
-            self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
-            return None;
-        }
-        let launch = Launch { file: Some(temp.clone()), trusted: true, switches: pass.to_vec() };
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: true, switches: pass.to_vec() };
         let id = self.start_session(launch, &host, Some(temp), None, hosted)?;
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
             r.provided = provided;
@@ -1263,6 +1312,12 @@ impl Launcher {
         }
     }
 
+    /// Answer session `id`'s question `q` with the directory's account.
+    fn give_account(&self, id: u32, q: u32, user: String, password: Zeroizing<String>) {
+        eprintln!("session {id}: signs in with the directory's account");
+        self.answer(id, &ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
+    }
+
     fn on_message(&self, id: u32, m: ToLauncher) {
         let me = self.me.clone();
         let reply = move |a: ToSession| {
@@ -1270,6 +1325,11 @@ impl Launcher {
                 l.answer(id, &a);
             }
         };
+        // Nobody is left to take the answer to a question.
+        let gone = self.sessions.borrow().get(&id).is_none_or(|r| r.exit.is_some());
+        if gone && !matches!(m, ToLauncher::Status(_)) {
+            return eprintln!("session {id}: it has ended; its last question isn't shown");
+        }
         let dialog = match m {
             ToLauncher::Status(s) => {
                 let mut sessions = self.sessions.borrow_mut();
@@ -1278,6 +1338,12 @@ impl Launcher {
                     Status::Connecting { host } => eprintln!("session {id}: connecting to {host}"),
                     Status::Connected => {
                         r.connected = true;
+                        // Signed in: an account it never asked for (a gateway it didn't
+                        // go through) isn't kept for the days it may run.
+                        r.provided.clear();
+                        if let Some(host) = r.recent.take() {
+                            store::Recent::note(&host);
+                        }
                         eprintln!("session {id}: connected");
                         drop(sessions);
                         self.notify_manager();
@@ -1295,17 +1361,35 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected } => {
                 // The directory's account, the first time each is asked for; asked again
-                // (refused), the dialog shows.
-                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| directory_account(&mut r.provided, kind, retry));
-                if let Some((user, password)) = given {
-                    eprintln!("session {id}: signs in with the directory's account");
-                    reply(ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
-                    return;
+                // (refused), the dialog shows. It is for the computer the user chose, not
+                // for one a server redirected to.
+                let given = self.sessions.borrow_mut().get_mut(&id).filter(|_| redirected.is_none()).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy));
+                match given {
+                    Given::Now(user, password) => return self.give_account(id, q, user, password),
+                    Given::Asked => {
+                        eprintln!("session {id}: asks before the directory's account is used ({})", if privacy == Privacy::Plain { "not encrypted" } else { "the server isn't checked" });
+                        let me = self.me.clone();
+                        prompts::saved_account(kind, &host.clone(), privacy, move |yes| {
+                            let Some(l) = me.upgrade() else { return };
+                            if !yes {
+                                return l.answer(id, &ToSession::Credentials { id: q, answer: None });
+                            }
+                            // Taken now, not kept in the dialog: the directory may have
+                            // been locked meanwhile, and then the user is asked for it.
+                            let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, Privacy::Private));
+                            match taken {
+                                Given::Now(user, password) => l.give_account(id, q, user, password),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None }),
+                            }
+                        })
+                    }
+                    Given::None => {
+                        eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
+                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, redirected.as_ref(), reply)
+                    }
                 }
-                eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                prompts::credentials(q, kind, &host, &user, retry, remember, privacy, reply)
             }
             ToLauncher::Key { id: q, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 eprintln!("session {id}: asks about a remote computer's key");
@@ -1334,7 +1418,7 @@ impl Launcher {
         // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
         // its freed window; the launcher crashed so after U2 and U7). Answered, it goes
         // from the list; `closed` never fires here (probe, 2026-12-09) and `is_visible`
-        // stays true, so `on_exit` also checks that it's still in a window.
+        // stays true, so `finish` also checks that it's still in a window.
         {
             let me = self.me.clone();
             dialog.connect_response(None, move |d, _| {
@@ -1351,7 +1435,44 @@ impl Launcher {
         }
     }
 
+    /// Session `id` has exited. What it said last (why it ended) may still be on its way
+    /// here, from the thread that reads its socket: it is finished once that is read.
     fn on_exit(&self, id: u32, status: i32) {
+        let read_out = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(r) = sessions.get_mut(&id) else { return };
+            r.exit = Some(status);
+            r.read_out
+        };
+        if read_out {
+            return self.finish(id, status);
+        }
+        // A program it started may still hold its end of the socket open.
+        let me = self.me.clone();
+        glib::timeout_add_local_once(LAST_WORDS, move || {
+            if let Some(l) = me.upgrade() {
+                l.finish(id, status);
+            }
+        });
+    }
+
+    /// Session `id` says nothing more: finished, if it has exited.
+    fn on_read_out(&self, id: u32) {
+        let exit = self.sessions.borrow_mut().get_mut(&id).and_then(|r| {
+            r.read_out = true;
+            r.exit
+        });
+        if let Some(status) = exit {
+            self.finish(id, status);
+        }
+    }
+
+    /// Session `id` is over: its views and questions go, and why it ended is shown, unless
+    /// the user ended it.
+    fn finish(&self, id: u32, status: i32) {
+        if !self.sessions.borrow().contains_key(&id) {
+            return;
+        }
         // Taken while it is still known: a failure shows where its questions would.
         // Not over its own window, which goes with it.
         let over = self.session_parent(id).filter(|w| !crate::session_window::is_session_window(w));
@@ -1367,9 +1488,6 @@ impl Launcher {
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
             d.force_close();
-        }
-        if let Some(t) = &r.temp {
-            let _ = std::fs::remove_file(t);
         }
         let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         eprintln!("session {id}: exited ({})", code.map_or_else(|| format!("signal {}", libc::WTERMSIG(status)), |c| format!("status {c}")));
@@ -1432,15 +1550,12 @@ impl Launcher {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
         // Hidden while the manager stands in for them.
         used.extend(self.manager_from.borrow().iter().map(Rc::downgrade));
-        let tray = self.tray.borrow();
-        let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
             let mut v = self.dialogs.borrow_mut();
-            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
+            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !self.in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
             *v = keep;
             gone
         };
-        drop(tray);
         // Not close(): GTK ignores it on a window without a surface, as surfaces::hide leaves
         // one. Out of `dialogs` already, all a close would still do.
         for d in gone {
@@ -1453,6 +1568,9 @@ impl Launcher {
 /// sent a signal: a disconnect from the server takes a moment, a session still connecting
 /// (or stuck) may not end at all.
 const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an exited session's last messages are waited for, if its socket stays open.
+const LAST_WORDS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What opens a copy "Save a Copy…" saves when the directory changed on disk meanwhile.
 enum CopyKeys {
@@ -1486,10 +1604,13 @@ fn ending(stopped: bool, socket: bool) -> Ending {
     }
 }
 
-/// "Always ask for credentials": the file's `prompt for credentials:i:1`, or `/prompt` among the
-/// switches.
+/// "Always ask for credentials": the file's `prompt for credentials:i:1`, unless a `--set=`
+/// among the switches says otherwise, or `/prompt` (or `-prompt`) there, as the session
+/// takes them.
 fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
-    file.get_int("prompt for credentials") == Some(1) || switches.iter().any(|a| a.eq_ignore_ascii_case("/prompt"))
+    let asked = |f: &rdpfile::RdpFile| f.get_int("prompt for credentials");
+    let set = switches.iter().rev().filter_map(|a| a.strip_prefix("--set=")).find_map(|v| asked(&rdpfile::RdpFile::parse_str(v)));
+    set.or_else(|| asked(file)) == Some(1) || switches.iter().any(|a| a.strip_prefix(['/', '-']).is_some_and(|k| k.eq_ignore_ascii_case("prompt")))
 }
 
 /// Whether a dialog showing `open` (opened with `open_switches`) is the one a start for
@@ -1525,11 +1646,11 @@ fn account_name(c: &directory::Credentials) -> String {
     }
 }
 
-/// The desktop size a windowed connection asks for: `/w:` and `/h:`, else its file's
-/// `desktopwidth` and `desktopheight` (in windowed mode).
-fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
+/// The desktop size a windowed connection asks for: `/w:` and `/h:` among its `switches`,
+/// else its file's `desktopwidth` and `desktopheight` (in windowed mode).
+fn windowed_size(switches: &[String], file: Option<&rdpfile::RdpFile>) -> Option<(u32, u32)> {
     let switch = |name: &str| {
-        launch.switches.iter().rev().find_map(|s| {
+        switches.iter().rev().find_map(|s| {
             let (k, v) = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?.split_once(':')?;
             k.eq_ignore_ascii_case(name).then(|| v.parse::<u32>().ok()).flatten()
         })
@@ -1537,19 +1658,17 @@ fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
     if let (Some(w), Some(h)) = (switch("w"), switch("h")) {
         return Some((w, h));
     }
-    let file = rdpfile::RdpFile::read(launch.file.as_ref()?).ok()?;
-    file_size(&file)
+    file_size(file?)
 }
 
 /// Whether a connection shows in its own windows from the start (full screen, or
 /// RemoteApp), whatever the app would place it in.
-fn own_windows(launch: &Launch) -> bool {
-    let switch = |names: &[&str]| launch.switches.iter().any(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('-')).is_some_and(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n) || k.to_ascii_lowercase().starts_with(&format!("{n}:")))));
-    if switch(&["f", "app"]) || launch.switches.iter().any(|s| s.starts_with("--app=")) {
+fn own_windows(switches: &[String], file: Option<&rdpfile::RdpFile>) -> bool {
+    let switch = |names: &[&str]| switches.iter().any(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('-')).is_some_and(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n) || k.to_ascii_lowercase().starts_with(&format!("{n}:")))));
+    if switch(&["f", "app"]) || switches.iter().any(|s| s.starts_with("--app=")) {
         return true;
     }
-    let Some(file) = launch.file.as_ref().and_then(|f| rdpfile::RdpFile::read(f).ok()) else { return false };
-    file.get_int("screen mode id") == Some(2) || file.get_int("remoteapplicationmode") == Some(1)
+    file.is_some_and(|f| f.get_int("screen mode id") == Some(2) || f.get_int("remoteapplicationmode") == Some(1))
 }
 
 /// How much of a session's log the error dialog reads for its last lines.
@@ -1581,25 +1700,45 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// What the directory has for a session's question about credentials.
+#[derive(Debug, PartialEq, Eq)]
+enum Given {
+    /// This account, given without a word.
+    Now(String, Zeroizing<String>),
+    /// An account, but others on the network could read what is sent, or take the
+    /// server's place: the user is told, and has to agree, before it is given.
+    Asked,
+    /// Nothing: the user types it.
+    None,
+}
+
 /// The directory's account for a question of `kind`, out of `provided`: given the first
-/// time one it answers is asked for. Asked again (it was refused), it is gone, and the
-/// user is asked.
-fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool) -> Option<(String, Zeroizing<String>)> {
-    let i = provided.iter().position(|(k, ..)| k.answers(kind))?;
+/// time one it answers is asked for, once the user agreed where `privacy` says that the
+/// connection isn't safe. Asked again (it was refused), it is gone, and the user is asked.
+fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool, privacy: Privacy) -> Given {
+    let Some(i) = provided.iter().position(|(k, ..)| k.answers(kind)) else { return Given::None };
+    if !retry && privacy != Privacy::Private {
+        return Given::Asked;
+    }
     let (_, user, password) = provided.remove(i);
-    (!retry).then_some((user, password))
+    if retry {
+        Given::None
+    } else {
+        Given::Now(user, password)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, log_end, same_dialog, stand_in_for, Ending, DISCONNECT_GRACE};
-    use promptproto::AuthKind;
+    use super::{always_asks, directory_account, ending, first_open, log_end, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
+    use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
 
     #[test]
     fn the_directorys_account_answers_once() {
         let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string())), (AuthKind::Gateway, "gw".to_string(), Zeroizing::new("g".to_string()))];
-        let user = |a: Option<(String, Zeroizing<String>)>| a.map(|(u, p)| (u, p.to_string()));
+        let user = |a: Given| if let Given::Now(u, p) = a { Some((u, p.to_string())) } else { None };
+        let directory_account = |p: &mut Vec<_>, kind, retry| directory_account(p, kind, retry, Privacy::Private);
         // Each account for its own question, once; a second time, the user is asked.
         let mut p = saved();
         assert_eq!(user(directory_account(&mut p, AuthKind::Gateway, false)), Some(("gw".into(), "g".into())));
@@ -1616,6 +1755,57 @@ mod tests {
         assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
         // A PIN is nobody's account.
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
+
+    #[test]
+    fn where_a_connection_shows_follows_its_settings_and_switches() {
+        let file = |t: &str| rdpfile::RdpFile::parse_str(t);
+        let s = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = file("screen mode id:i:1\ndesktopwidth:i:1600\ndesktopheight:i:900\n");
+        assert_eq!(windowed_size(&[], Some(&f)), Some((1600, 900)));
+        assert_eq!(windowed_size(&s(&["/w:800", "-H:600"]), Some(&f)), Some((800, 600)));
+        assert_eq!(windowed_size(&s(&["/w:800"]), None), None);
+        assert!(!own_windows(&[], Some(&f)) && !own_windows(&[], None));
+        assert!(own_windows(&s(&["/f"]), None) && own_windows(&s(&["--app=calc"]), Some(&f)));
+        let full = file("screen mode id:i:2\ndesktopwidth:i:1600\ndesktopheight:i:900\n");
+        assert!(own_windows(&[], Some(&full)) && windowed_size(&[], Some(&full)).is_none());
+        assert!(own_windows(&[], Some(&file("remoteapplicationmode:i:1\n"))));
+    }
+
+    #[test]
+    fn every_way_to_ask_for_credentials_is_heeded() {
+        // Review 2026-12-24 R84: the session took these, and the directory's password
+        // answered its question all the same.
+        let file = |t: &str| rdpfile::RdpFile::parse_str(t);
+        let asks = |f: &str, s: &[&str]| always_asks(&file(f), &s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let on = "prompt for credentials:i:1\n";
+        assert!(asks("", &["-prompt"]) && asks("", &["/f", "-Prompt"]) && asks("", &["/PROMPT"]));
+        assert!(asks("", &["--set=prompt for credentials:i:1"]));
+        assert!(!asks("", &["--set=prompt for credentials:i:0"]) && !asks("", &["--set=audiomode:i:1", "/f"]));
+        // The last --set wins, over the file too; not over /prompt.
+        assert!(!asks("", &["--set=prompt for credentials:i:1", "--set=prompt for credentials:i:0"]));
+        assert!(!asks(on, &["--set=prompt for credentials:i:0"]));
+        assert!(asks(on, &["--set=audiomode:i:1"]));
+        assert!(asks("", &["/prompt", "--set=prompt for credentials:i:0"]));
+    }
+
+    #[test]
+    fn a_sign_in_that_isnt_safe_gets_the_directorys_account_only_once_agreed_to() {
+        // Review 2026-12-24 R286: the saved password went out over a sign-in the session
+        // said was unencrypted, or with a server nobody checked, and nothing was shown.
+        let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string()))];
+        for privacy in [Privacy::Plain, Privacy::Unchecked] {
+            for kind in [AuthKind::Server, AuthKind::Password] {
+                let mut p = saved();
+                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::Asked);
+                // Still there for the answer, which takes it.
+                assert_eq!(directory_account(&mut p, kind, false, Privacy::Private), Given::Now("admin".into(), Zeroizing::new("s".into())));
+                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::None);
+            }
+            // Refused before, or none saved: the user is asked for one, as ever.
+            assert_eq!(directory_account(&mut saved(), AuthKind::Password, true, privacy), Given::None);
+            assert_eq!(directory_account(&mut Vec::new(), AuthKind::Password, false, privacy), Given::None);
+        }
     }
     use std::path::Path;
     use std::rc::Rc;

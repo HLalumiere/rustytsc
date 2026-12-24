@@ -41,7 +41,11 @@ Only the latest release (betas until 1.0) gets fixes.
     memory until the session ends, for it to sign in again if its connection breaks;
   - one goes to a VNC server over a connection that isn't encrypted, or whose server
     doesn't show who it is, only once you have accepted that for this server;
-  - the connections directory is encrypted (AES-256-GCM).
+  - if a server redirects a session to another computer, saved ones aren't looked up for it:
+    when it needs a sign-in, you are asked, and the question names both computers;
+  - the connections directory is encrypted (AES-256-GCM);
+  - one saved in the directory is used for a connection that isn't encrypted, or with a
+    server that doesn't show who it is, only after you are told so and agree.
 - **Certificates:** they are checked against a trust store you answer once or always;
   `/public` saves nothing. A VNC server known by its certificate or key that later
   shows neither is asked about, with a warning.

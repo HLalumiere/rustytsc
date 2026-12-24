@@ -445,8 +445,8 @@ static void enc_free(rtGfx* g)
 	g->enc_w = g->enc_h = 0;
 }
 
-/* An encoder for the surface's size (made again for another size: a new surface takes a
- * new stream, starting with a key frame). */
+/* An encoder for the surface's size. A new surface takes a new stream, starting with a key
+ * frame: desktop() frees the encoder with the old one. */
 static BOOL enc_ready(rtGfx* g)
 {
 	if (g->enc && g->enc_w == g->w && g->enc_h == g->h)
@@ -680,6 +680,10 @@ static BOOL desktop(rtGfx* g)
 		       g->c->id, w, h);
 		return FALSE;
 	}
+#ifdef RT_WITH_AVCODEC
+	/* The client's decoder went with its surface, also when the size is the same. */
+	enc_free(g);
+#endif
 	static const BYTE grey[4] = { 0xA0, 0xA0, 0xA0, 0xFF }, green[4] = { 0x00, 0xFF, 0x00, 0xFF };
 	ref_fill(g, 0, 0, w, h, grey);
 	ref_fill(g, 0, 0, w, 1, green);

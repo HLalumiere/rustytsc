@@ -224,8 +224,7 @@ pub(crate) fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
 /// Where pasted files go: `$XDG_CACHE_HOME/rustytsc/pasted` (`~/.cache` without it). In
 /// the Flatpak that is `~/.var/app/<id>/cache`, which the host sees at the same path.
 pub(crate) fn root() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(cache.join("rustytsc").join("pasted"))
+    Some(rdpfile::folders::xdg("XDG_CACHE_HOME", ".cache")?.join("rustytsc").join("pasted"))
 }
 
 /// The lock file in each paste's folder (hidden: pastes name only the files beside it).

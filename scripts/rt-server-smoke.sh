@@ -408,10 +408,16 @@ if want A14; then
     fi
 fi
 
-# rt-server itself: a command it doesn't know is said so, not taken as another; every
-# client hung up after a close.
+# rt-server itself: a command it doesn't know is said so, not taken as another; one that
+# waits for a connection isn't lost to the next; every client hung up after a close.
 rt_command "set remote-guard maybe" "^rt-server: control: unknown command \"set remote-guard maybe\"$" \
     && pass "rt-server: an unknown command is refused" || fail "rt-server: an unknown command wasn't refused"
+if rt_command logoff "^rt-server: control: queued \"logoff\"$" && rt_command disconnect "^rt-server: control: busy: \"logoff\" isn't taken yet$" \
+    && rt_command cancel "^rt-server: control: cancelled \"logoff\"$"; then
+    pass "rt-server: with nobody signed in, a second command is refused and the first kept"
+else
+    fail "rt-server: two commands with nobody signed in: $(tail -3 "$W/rt-server.log" | tr '\n' ';')"
+fi
 grep -aq "^rt-server: connection [0-9]*: the client didn't hang up" "$W/rt-server.log" \
     && fail "rt-server: a client didn't hang up after the close" || pass "rt-server: every client hung up after its close"
 

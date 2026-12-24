@@ -422,12 +422,16 @@ impl Manager {
         self.right.set_visible_child_name("details");
         {
             let me = self.me.clone();
+            let launcher = self.launcher.clone();
             self.tabs.connect_close_page(move |view, page| {
                 // SAFETY: set in `add_tab` with this type, never changed. Closing the
                 // tab ends its session, unless the session is moving elsewhere.
                 if let Some(v) = unsafe { page.child().steal_data::<crate::viewport::Viewport>("viewport") } {
                     if !v.take_moving() {
-                        v.disconnect();
+                        match launcher.upgrade() {
+                            Some(l) => l.disconnect_view(&v),
+                            None => v.disconnect(),
+                        }
                     }
                     v.reset_cursor();
                 }
@@ -692,7 +696,7 @@ impl Manager {
         } else {
             let hits = s.dir.nodes().filter(|n| n.kind == Kind::Connection && matches(&s.dir, n.id, &query)).map(|n| n.id).collect::<Vec<_>>();
             let mut hits = hits;
-            hits.sort_by_key(|id| s.dir.path(*id).to_lowercase());
+            hits.sort_by_cached_key(|id| s.dir.path(*id).to_lowercase());
             gtk::TreeListModel::new(ids_store(hits), false, false, |_| None)
         };
         let empty = s.dir.children(s.dir.root).is_empty();
@@ -978,11 +982,21 @@ impl Manager {
         ask_name(&self.window(), &format!("New {what}"), "", move |name| {
             let Some(m) = me.upgrade() else { return };
             let Some(parent) = m.target_group() else { return };
+            let made = std::cell::Cell::new(None);
             // (A connection starts as the protocol its group gives its new ones.)
-            m.change(|d| d.add_new(parent, kind, &name).map(Some));
-            if kind == Kind::Connection {
-                // Straight to its settings.
-                glib::idle_add_local_once(move || m.edit_selected());
+            let changed = m.change(|d| {
+                let id = d.add_new(parent, kind, &name)?;
+                made.set(Some(id));
+                Ok(Some(id))
+            });
+            if let (true, Kind::Connection, Some(id)) = (changed, kind, made.get()) {
+                // Straight to its settings. By its id, not as the entry selected: with a
+                // search it may not be among the rows shown, and another one stays selected.
+                glib::idle_add_local_once(move || {
+                    if let Some(l) = m.launcher() {
+                        l.edit_node(id);
+                    }
+                });
             }
         });
     }
@@ -1062,10 +1076,12 @@ impl Manager {
         }
     }
 
-    /// The tab showing entry `id`, if one does.
+    /// The tab showing entry `id`, if one does: the tab in front if that does (an entry
+    /// opened twice from the command line has two).
     fn tab_of(&self, id: NodeId) -> Option<adw::TabPage> {
         let name = id.to_string();
-        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
+        let front = self.tabs.selected_page().filter(|p| p.child().widget_name() == name.as_str());
+        front.or_else(|| (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str()))
     }
 
     /// The tab showing `widget` (a viewport's, or the tab's own holder of it), if one does.
@@ -1328,10 +1344,11 @@ impl Manager {
 
     /// Disconnect every session shown in a tab (the manager is closing).
     pub fn disconnect_tabs(&self) {
+        let Some(l) = self.launcher() else { return };
         for i in 0..self.tabs.n_pages() {
             // SAFETY: as in the close handler.
             if let Some(v) = unsafe { self.tabs.nth_page(i).child().data::<crate::viewport::Viewport>("viewport") } {
-                unsafe { v.as_ref() }.disconnect();
+                l.disconnect_view(unsafe { v.as_ref() });
             }
         }
     }
@@ -1371,6 +1388,16 @@ impl Manager {
     /// each file rustytsc didn't save wants to reach here.
     /// Import files or a folder: at the top of the directory, or (`here`, from a group's
     /// right-click menu) into the selected group.
+    /// Whether an import has to stop, the directory locked while its dialogs were up (its
+    /// passwords have gone with it): said, as nothing of it came in.
+    fn import_locked_out(&self) -> bool {
+        let locked = self.launcher().is_none_or(|l| l.store().is_none());
+        if locked {
+            self.toast("The directory was locked meanwhile: nothing was imported.");
+        }
+        locked
+    }
+
     fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
@@ -1405,6 +1432,9 @@ impl Manager {
                     Err(_) => return,
                 }
             };
+            if m.import_locked_out() {
+                return;
+            }
             // Exported directories: opened with their password, each becomes a group.
             let (exported, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_rtd(p));
             let mut opened = Vec::new();
@@ -1445,6 +1475,9 @@ impl Manager {
                     let answer = d.choose_future(Some(&m.win)).await;
                     let pw = crate::prompts::secret_text(&row);
                     row.set_text("");
+                    if m.import_locked_out() {
+                        return;
+                    }
                     if answer != "ok" {
                         break;
                     }
@@ -1487,7 +1520,11 @@ impl Manager {
                         d.set_body_use_markup(false);
                         d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
                         d.set_close_response("cancel");
-                        match d.choose_future(Some(&m.win)).await.as_str() {
+                        let answer = d.choose_future(Some(&m.win)).await;
+                        if m.import_locked_out() {
+                            return;
+                        }
+                        match answer.as_str() {
                             "allow" => allowed = wanted,
                             "deny" => {}
                             _ => continue 'files,
@@ -1510,7 +1547,11 @@ impl Manager {
                     d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
                     d.set_default_response(Some("mine"));
                     d.set_close_response("cancel");
-                    match d.choose_future(Some(&m.win)).await.as_str() {
+                    let answer = d.choose_future(Some(&m.win)).await;
+                    if m.import_locked_out() {
+                        return;
+                    }
+                    match answer.as_str() {
                         "mine" => directory::import::GroupSettings::Mine,
                         "theirs" => directory::import::GroupSettings::Theirs,
                         _ => continue 'files,
@@ -1539,7 +1580,11 @@ impl Manager {
                 d.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
                 d.set_default_response(Some("keep"));
                 d.set_close_response("cancel");
-                let on = match d.choose_future(Some(&m.win)).await.as_str() {
+                let answer = d.choose_future(Some(&m.win)).await;
+                if m.import_locked_out() {
+                    return;
+                }
+                let on = match answer.as_str() {
                     "replace" => directory::import::OnConflict::Replace,
                     "keep" => directory::import::OnConflict::KeepBoth,
                     _ => continue,
@@ -1547,7 +1592,7 @@ impl Manager {
                 merging.push((p, other, on, groups));
             }
             // Every file that will come in, then a question for each untrusted one that
-            // asks for something.
+            // asks for something, or one answer for all that are left.
             let mut files = Vec::new();
             for p in &paths {
                 if p.is_dir() {
@@ -1560,6 +1605,7 @@ impl Manager {
             // The trusted ones, as read here: a file still reading the same at import
             // comes in as its trust says, without a second look at the disk.
             let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
+            let mut asking = Vec::new();
             for f in &files {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
@@ -1571,21 +1617,42 @@ impl Manager {
                     trusted.push((f.clone(), file.to_text(), trust));
                     continue;
                 }
-                let wanted = rdpfile::trust::assess(&file).redirections;
+                let wanted = rdpfile::trust::requested(&file);
                 if wanted.is_empty() {
-                    answers.push((f.clone(), Vec::new()));
-                    continue;
+                    answers.push((f.clone(), wanted));
+                } else {
+                    asking.push((f.clone(), wanted));
                 }
+            }
+            let mut asking = std::collections::VecDeque::from(asking);
+            while let Some((f, wanted)) = asking.pop_front() {
                 let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
                 let d = adw::AlertDialog::new(
                     Some("Allow what this file asks for?"),
                     Some(&format!("{}\nasks for access to: {}.\n\nThis file wasn't saved by rustytsc. What you allow is kept with the connection.", f.display(), names.join(", "))),
                 );
                 d.set_body_use_markup(false);
-                d.add_responses(&[("deny", "_Don't Allow"), ("allow", "_Allow")]);
-                d.set_close_response("deny");
-                let r = d.choose_future(Some(&m.win)).await;
-                answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
+                d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+                d.set_close_response("cancel");
+                let all = gtk::CheckButton::new();
+                if !asking.is_empty() {
+                    let l = gtk::Label::builder().label(same_for_the_rest(asking.iter().map(|(_, w)| w.as_slice()))).wrap(true).xalign(0.0).build();
+                    all.set_child(Some(&l));
+                    d.set_extra_child(Some(&all));
+                }
+                let answer = d.choose_future(Some(&m.win)).await;
+                if m.import_locked_out() {
+                    return;
+                }
+                let allow = match answer.as_str() {
+                    "allow" => true,
+                    "deny" => false,
+                    _ => return m.toast("The import was cancelled: nothing was imported."),
+                };
+                let rest = if all.is_active() { std::mem::take(&mut asking) } else { Default::default() };
+                for (f, wanted) in std::iter::once((f, wanted)).chain(rest) {
+                    answers.push((f, if allow { wanted } else { Vec::new() }));
+                }
             }
             // Fails closed: a file nobody answered for (one that came in after the
             // questions, or was unreadable then) comes in as it is only if it reads as
@@ -1604,13 +1671,20 @@ impl Manager {
             let parent = match l.store().as_ref() {
                 Some(s) if s.dir.get(into).is_some() => into,
                 Some(s) => s.dir.root,
-                None => return,
+                None => {
+                    m.import_locked_out();
+                    return;
+                }
             };
             let mut count = 0;
+            let mut changed = false;
             let mut errors = Vec::new();
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
             if let Some(s) = l.store_mut().as_mut() {
+                // (A merge may join groups without adding one.)
+                changed = !merging.is_empty();
+                let before = s.dir.nodes().count();
                 for (p, other, on, groups) in &merging {
                     match directory::import::merge(&mut s.dir, parent, other, *on, *groups) {
                         Ok(r) => {
@@ -1632,11 +1706,16 @@ impl Manager {
                         Err(e) => errors.push(e.to_string()),
                     }
                 }
+                changed |= s.dir.nodes().count() != before;
             }
             for e in &errors {
                 eprintln!("import: {e}");
             }
             let skipped = errors.len();
+            if !changed {
+                // Not saved: it would only push a version out of the backups.
+                return m.toast(&if skipped > 0 { format!("Nothing was imported ({skipped} skipped)") } else { "Nothing was imported".to_string() });
+            }
             let me2 = m.me.clone();
             l.save_directory(Some(&m.window()), move |_| {
                 if let Some(m) = me2.upgrade() {
@@ -1665,24 +1744,25 @@ impl Manager {
     /// file protected by a password asked for here; saved passwords go with it.
     fn export(self: &Rc<Self>, id: Option<NodeId>) {
         let Some(l) = self.launcher() else { return };
-        let picked = {
+        // Only counted here. What goes into the file is taken from the directory at the
+        // end: held by the dialogs, it would outlast a lock, for whoever is at the
+        // keyboard then to export under a password of their own.
+        let counted = {
             let store = l.store();
             let Some(s) = store.as_ref() else {
                 drop(store);
                 return self.toast("There is no directory yet: add a connection first.");
             };
-            let r = match id {
-                None => Ok(s.dir.clone()),
-                Some(id) => directory::import::subtree(&s.dir, id),
-            };
-            r.map(|d| (d, id.and_then(|i| s.dir.get(i).map(|n| n.name.clone())).unwrap_or_else(|| "Connections".into())))
+            to_export(&s.dir, id).map(|d| {
+                let conns = d.nodes().filter(|n| n.kind == Kind::Connection).count();
+                let saved = d.nodes().filter(|n| [&n.server, &n.gateway].iter().any(|c| c.as_ref().is_some_and(|c| !c.password.is_empty()))).count();
+                (conns, saved, id.and_then(|i| s.dir.get(i).map(|n| n.name.clone())).unwrap_or_else(|| "Connections".into()))
+            })
         };
-        let (dir, name) = match picked {
-            Ok(p) => p,
+        let (conns, saved, name) = match counted {
+            Ok(c) => c,
             Err(e) => return self.toast(&e.to_string()),
         };
-        let conns = dir.nodes().filter(|n| n.kind == Kind::Connection).count();
-        let saved = dir.nodes().filter(|n| [&n.server, &n.gateway].iter().any(|c| c.as_ref().is_some_and(|c| !c.password.is_empty()))).count();
         let what = if id.is_none() { format!("All your connections ({conns})") } else { format!("“{name}” ({conns} connection{})", if conns == 1 { "" } else { "s" }) };
         let pw_note = match saved {
             0 => String::new(),
@@ -1704,6 +1784,12 @@ impl Manager {
                 if same_file(&path, &directory::default_path()) {
                     return m.toast("That is your connections directory itself: pick another file.");
                 }
+                let dir = m.launcher().and_then(|l| l.store().as_ref().map(|s| to_export(&s.dir, id)));
+                let dir = match dir {
+                    Some(Ok(dir)) => dir,
+                    Some(Err(e)) => return m.toast(&format!("Couldn't export: {e}")),
+                    None => return m.toast("The directory was locked meanwhile: nothing was exported."),
+                };
                 let me = m.me.clone();
                 glib::spawn_future_local(async move {
                     let target = path.clone();
@@ -1726,6 +1812,31 @@ impl Manager {
             });
         });
         d.present(Some(&self.win));
+    }
+}
+
+/// The check button that answers for the other files of an import too, `rest` being what
+/// each of them asks for: how many, and all they would get.
+fn same_for_the_rest<'a>(rest: impl Iterator<Item = &'a [rdpfile::trust::Redirection]>) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let mut n = 0;
+    for wanted in rest {
+        n += 1;
+        for r in wanted {
+            if !names.contains(&r.label()) {
+                names.push(r.label());
+            }
+        }
+    }
+    let files = if n == 1 { "the other file that asks".to_string() } else { format!("the other {n} files that ask") };
+    format!("Do the same for {files} (for access to: {})", names.join(", "))
+}
+
+/// What an export of entry `id` holds, with what it inherits (`None`: the whole directory).
+fn to_export(dir: &directory::Directory, id: Option<NodeId>) -> Result<directory::Directory, directory::Error> {
+    match id {
+        None => Ok(dir.clone()),
+        Some(id) => directory::import::subtree(dir, id),
     }
 }
 
@@ -1908,6 +2019,14 @@ mod tests {
         assert!(is_rtd(std::path::Path::new("/x/WORK.RTD")));
         assert!(!is_rtd(std::path::Path::new("/x/web01.rdp")));
         assert!(!is_rtd(std::path::Path::new("/x/rtd")));
+    }
+
+    #[test]
+    fn one_answer_for_the_rest_says_all_it_allows() {
+        use rdpfile::trust::Redirection::{Clipboard, Drives};
+        let (c, d) = (Clipboard.label(), Drives.label());
+        assert_eq!(super::same_for_the_rest([&[Clipboard][..]].into_iter()), format!("Do the same for the other file that asks (for access to: {c})"));
+        assert_eq!(super::same_for_the_rest([&[Clipboard][..], &[Drives, Clipboard]].into_iter()), format!("Do the same for the other 2 files that ask (for access to: {c}, {d})"));
     }
 
     #[test]

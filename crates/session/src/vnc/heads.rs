@@ -881,6 +881,7 @@ mod tests {
             frames: Default::default(),
             gfx_queued: Default::default(),
             gfx_bytes: Default::default(),
+            gfx_cover: Default::default(),
             closing: AtomicBool::new(false),
             audio: Default::default(),
             times: Default::default(),
@@ -946,6 +947,7 @@ mod tests {
                         assert!(connected.is_some(), "a frame before the session was connected");
                         shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
                         shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
+                        shared.gfx_cover.fetch_sub(frame.cover(), Ordering::AcqRel);
                         canvas.apply(&frame).unwrap();
                         frames += 1;
                         lasts.retain(|last| !frame.ops.iter().any(|op| matches!(op, GfxOp::Upload { rect, .. } if rect == last)));

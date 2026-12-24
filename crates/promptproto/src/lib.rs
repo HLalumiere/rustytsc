@@ -171,6 +171,22 @@ impl Privacy {
     }
 }
 
+/// A server sent the connection on to another remote computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirected {
+    /// The one the user chose.
+    pub from: String,
+    /// The one the server named (cleaned).
+    pub to: String,
+}
+
+impl Redirected {
+    /// What the question says of it.
+    pub fn text(&self) -> String {
+        format!("{} redirected this connection to {}.", self.from, self.to)
+    }
+}
+
 /// How the connection goes, for the launcher (no answer expected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -196,8 +212,9 @@ pub enum ToLauncher {
     /// account to pre-fill (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the
     /// last ones were rejected. `remember`: offer to save them in the keyring (mstsc's
     /// "Remember me"). `privacy`: the session won't be encrypted, or will be with a
-    /// server nobody checked, which the question says.
-    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool, privacy: Privacy },
+    /// server nobody checked, which the question says. `redirected`: they sign in to a
+    /// remote computer the user didn't choose, so no saved account may answer.
+    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool, privacy: Privacy, redirected: Option<Redirected> },
     /// A certificate that can't be verified. `fingerprint` is empty when FreeRDP gave a
     /// PEM; `previous` is the stored one's when `changed`. `allow_always`: offer to
     /// remember it (not with `/public`).
@@ -409,8 +426,9 @@ impl ToLauncher {
     /// One line, newline included.
     pub fn encode(&self) -> Zeroizing<String> {
         match self {
-            Self::Credentials { id, kind, host, user, retry, remember, privacy } => {
-                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember), privacy.name()])
+            Self::Credentials { id, kind, host, user, retry, remember, privacy, redirected } => {
+                let (from, to) = redirected.as_ref().map_or(("", ""), |r| (&r.from, &r.to));
+                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember), privacy.name(), b(redirected.is_some()), from, to])
             }
             Self::Key { id, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 line_within(&["key", &id.to_string(), host, &port.to_string(), &bits.to_string(), sha1, sha256, previous, b(*changed), b(*allow_always)])
@@ -450,12 +468,13 @@ impl ToLauncher {
     pub fn decode(l: &str) -> Option<Self> {
         let mut f = Fields::parse(l);
         Some(match (f.tag(), f.len()) {
-            ("credentials", 8) => Self::Credentials {
+            ("credentials", 11) => Self::Credentials {
                 id: f.num(1)?,
                 kind: AuthKind::from_name(&f.0[2])?,
                 retry: f.flag(5)?,
                 remember: f.flag(6)?,
                 privacy: Privacy::from_name(&f.0[7])?,
+                redirected: f.flag(8)?.then(|| Redirected { from: f.take(9), to: f.take(10) }),
                 host: f.take(3),
                 user: f.take(4),
             },
@@ -678,10 +697,10 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         let all = [
-            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false, privacy: Privacy::Private },
-            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true, privacy: Privacy::Private },
-            ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain },
-            ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked },
+            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false, privacy: Privacy::Private, redirected: Some(Redirected { from: "farm".into(), to: "host\t7".into() }) },
+            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true, privacy: Privacy::Private, redirected: None },
+            ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain, redirected: None },
+            ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked, redirected: None },
             ToLauncher::Key { id: 7, host: "h".into(), port: 5901, bits: 2048, sha1: "aa:bb".into(), sha256: "cc:dd".into(), previous: "ee:ff".into(), changed: true, allow_always: false },
             ToLauncher::Unprotected { id: 9, host: "h".into(), port: 5901, privacy: Privacy::Plain, before: true, password: false, allow_always: true },
             ToLauncher::Unprotected { id: 10, host: "h".into(), port: 5901, privacy: Privacy::Unchecked, before: false, password: true, allow_always: false },
@@ -724,6 +743,11 @@ mod tests {
     }
 
     #[test]
+    fn a_redirection_names_both_computers() {
+        assert_eq!(Redirected { from: "farm".into(), to: "host7".into() }.text(), "farm redirected this connection to host7.");
+    }
+
+    #[test]
     fn answers_round_trip() {
         let all = [
             ToSession::Credentials { id: 1, answer: None },
@@ -757,11 +781,11 @@ mod tests {
         assert!(AuthKind::Server.has_user() && AuthKind::Gateway.has_user());
         assert!(!AuthKind::Password.has_user() && !AuthKind::SmartcardPin.has_user() && !AuthKind::FidoPin.has_user());
         assert!(!AuthKind::Password.is_pin());
-        // A session of the version before (no word on the session's privacy) isn't read
-        // as one of ours, nor is a word we don't know.
-        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\n"), None);
-        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tsecret\n"), None);
-        assert!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\n").is_some());
+        // A session of the version before (no word on a redirection) isn't read as one of
+        // ours, nor is a word we don't know.
+        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\n"), None);
+        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tsecret\t0\t\t\n"), None);
+        assert!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\t0\t\t\n").is_some());
     }
 
     #[test]

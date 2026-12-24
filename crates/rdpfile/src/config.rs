@@ -45,7 +45,7 @@ pub struct Address {
 
 impl Address {
     /// Parse `host`, `host:port`, `[v6]`, `[v6]:port`. A bare IPv6 address (several colons, no brackets) is kept whole.
-    /// `None` for blank input, a non-numeric, zero or out-of-range port (FreeRDP refuses those), or junk after `]`.
+    /// `None` for blank input, no host before the port or in the brackets, a non-numeric, zero or out-of-range port (FreeRDP refuses those), or junk after `]`.
     pub fn parse(s: &str, default_port: u16) -> Option<Self> {
         let s = s.trim();
         if s.is_empty() {
@@ -58,16 +58,21 @@ impl Address {
                 None if after.is_empty() => default_port,
                 None => return None,
             };
-            return Some(Self { host: host.to_string(), port });
+            return Self::named(host, port);
         }
         match s.matches(':').count() {
-            0 => Some(Self { host: s.to_string(), port: default_port }),
+            0 => Self::named(s, default_port),
             1 => {
                 let (h, p) = s.split_once(':')?;
-                Some(Self { host: h.to_string(), port: p.parse().ok().filter(|p| *p != 0)? })
+                Self::named(h, p.parse().ok().filter(|p| *p != 0)?)
             }
-            _ => Some(Self { host: s.to_string(), port: default_port }),
+            _ => Self::named(s, default_port),
         }
+    }
+
+    /// `host` at `port`, unless it names no computer.
+    fn named(host: &str, port: u16) -> Option<Self> {
+        (!host.trim().is_empty()).then(|| Self { host: host.to_string(), port })
     }
 }
 
@@ -385,6 +390,9 @@ mod tests {
         assert_eq!(p("srv:0"), None);
         assert_eq!(p("[fe80::1]:0"), None);
         assert_eq!(p("  "), None);
+        for no_host in [":3389", " :1", "[]", "[]:1", "[ ]"] {
+            assert_eq!(p(no_host), None, "{no_host}");
+        }
         for s in ["srv", "srv:3390", "[fe80::1]:4000", "fe80::1"] {
             assert_eq!(p(s).unwrap().to_string(), s);
         }

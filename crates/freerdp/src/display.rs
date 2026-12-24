@@ -24,13 +24,22 @@ pub(crate) struct Display {
     ready: AtomicBool,
     /// Most monitors the server accepts in a layout (0 until its capabilities arrive).
     max_monitors: AtomicU32,
+    /// Counts the capabilities received, each from a channel just opened.
+    opened: AtomicU32,
     /// A requested layout not sent yet (newest wins).
-    pending: Mutex<Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>>>,
+    pending: Mutex<Option<Pending>>,
     /// Wakes the session thread (its command event).
     wake: AtomicPtr<c_void>,
     /// The last whole layout requested: a reconnect connects with it, not the layout
     /// the session started with.
     latest: Mutex<Option<layout::Layout>>,
+}
+
+struct Pending {
+    monitors: Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>,
+    /// The channel (as `opened` counts them) sending it failed on: it is closing, so the
+    /// request waits for the next one.
+    failed_on: Option<u32>,
 }
 
 impl Display {
@@ -40,6 +49,7 @@ impl Display {
             disp: AtomicPtr::new(std::ptr::null_mut()),
             ready: AtomicBool::new(false),
             max_monitors: AtomicU32::new(0),
+            opened: AtomicU32::new(0),
             pending: Mutex::new(None),
             wake: AtomicPtr::new(wake),
             latest: Mutex::new(None),
@@ -68,7 +78,11 @@ impl Display {
     }
 
     fn set_pending(&self, monitors: Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>) {
-        *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(monitors);
+        *self.pending() = Some(Pending { monitors, failed_on: None });
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Send the waiting request, if any and if the channel is ready. Session thread only.
@@ -83,10 +97,12 @@ impl Display {
         if disp.is_null() {
             return;
         }
-        let Some(mut monitors) = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
-            return;
-        };
         let Some(send) = (*disp).SendMonitorLayout else { return };
+        // (Read before sending: a channel opened while it fails is another one.)
+        let channel = self.opened.load(Ordering::Acquire);
+        let Some(request) = self.pending().take_if(|p| p.failed_on != Some(channel)) else { return };
+        // A copy goes out: the next channel may take more monitors.
+        let mut monitors = request.monitors.clone();
         fit_max(&mut monitors, self.max_monitors.load(Ordering::Acquire));
         if monitors.is_empty() {
             return;
@@ -100,6 +116,7 @@ impl Display {
                 first.Width,
                 first.Height
             );
+            self.pending().get_or_insert(Pending { failed_on: Some(channel), ..request });
         }
     }
 }
@@ -136,13 +153,6 @@ fn layout_monitors(l: &layout::Layout) -> Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOU
         .collect()
 }
 
-impl Display {
-    /// For tests: the layout waiting to be sent.
-    #[cfg(test)]
-    fn pending(&self) -> Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>> {
-        self.pending.lock().unwrap().clone()
-    }
-}
 
 /// The scale a resize asks for: the connection's own (a file's `desktopscalefactor` and
 /// `devicescalefactor`), so resizing the window keeps the remote desktop's scale.
@@ -221,6 +231,7 @@ unsafe extern "C" fn caps(disp: *mut sys::DispClientContext, max_monitors: u32, 
         let display = (*disp).custom as *const Display;
         if let Some(d) = display.as_ref() {
             d.max_monitors.store(max_monitors, Ordering::Release);
+            d.opened.fetch_add(1, Ordering::AcqRel);
             d.ready.store(true, Ordering::Release);
             let wake = d.wake.load(Ordering::Acquire);
             if !wake.is_null() {
@@ -234,6 +245,11 @@ unsafe extern "C" fn caps(disp: *mut sys::DispClientContext, max_monitors: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The layout waiting to be sent.
+    fn waiting(d: &Display) -> Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>> {
+        d.pending().as_ref().map(|p| p.monitors.clone())
+    }
 
     #[test]
     fn sizes_are_kept_in_protocol_range() {
@@ -255,7 +271,7 @@ mod tests {
         s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DeviceScaleFactor, 140).unwrap();
         let d = Display::new(std::ptr::null_mut());
         d.request(1280, 720, Scale::of(&s));
-        let m = d.pending().unwrap()[0];
+        let m = waiting(&d).unwrap()[0];
         assert_eq!((m.DesktopScaleFactor, m.DeviceScaleFactor), (150, 140));
         assert_eq!(Scale::from_factors(0, 0), Scale::default());
         assert_eq!(Scale::from_factors(501, 120), Scale::default());
@@ -267,7 +283,7 @@ mod tests {
         let d = Display::new(std::ptr::null_mut());
         d.request(1280, 720, Scale::default());
         unsafe { d.flush() }; // not ready: kept
-        let size = |d: &Display| d.pending().map(|v| v.iter().map(|m| (m.Width, m.Height)).collect::<Vec<_>>());
+        let size = |d: &Display| waiting(d).map(|v| v.iter().map(|m| (m.Width, m.Height)).collect::<Vec<_>>());
         assert_eq!(size(&d), Some(vec![(1280, 720)]));
         d.request(1920, 1080, Scale::default()); // newest wins
         assert_eq!(size(&d), Some(vec![(1920, 1080)]));
@@ -289,6 +305,50 @@ mod tests {
             orientation: layout::Orientation::Landscape,
         };
         layout::build(&[out(1, 0, 2560), out(2, 2560, 1920)], 2, &layout::Mode::Multimon { selected: vec![] }).unwrap()
+    }
+
+    /// A send that fails (the server is closing the channel) loses nothing: the request
+    /// goes out on the next channel, whole, unless a newer one took its place.
+    #[test]
+    fn a_layout_that_couldnt_be_sent_goes_out_on_the_next_channel() {
+        use std::sync::atomic::AtomicUsize;
+        static SENT: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        static FAILED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn fails(_: *mut sys::DispClientContext, _: u32, _: *mut sys::DISPLAY_CONTROL_MONITOR_LAYOUT) -> u32 {
+            FAILED.fetch_add(1, Ordering::SeqCst);
+            20 // CHANNEL_RC_NOT_OPEN
+        }
+        unsafe extern "C" fn sends(_: *mut sys::DispClientContext, n: u32, m: *mut sys::DISPLAY_CONTROL_MONITOR_LAYOUT) -> u32 {
+            SENT.lock().unwrap().push((n, (*m).Width));
+            0
+        }
+        let d = Display::new(std::ptr::null_mut());
+        let mut closing: sys::DispClientContext = unsafe { std::mem::zeroed() };
+        let mut next: sys::DispClientContext = unsafe { std::mem::zeroed() };
+        let next = &raw mut next;
+        closing.SendMonitorLayout = Some(fails);
+        unsafe { (*next).SendMonitorLayout = Some(sends) };
+        unsafe {
+            connected(&d, &mut closing);
+            caps(&mut closing, 1, 0, 0);
+            d.request_layout(&two_monitors());
+            (0..3).for_each(|_| d.flush());
+            assert_eq!(FAILED.load(Ordering::SeqCst), 1, "not tried again on a channel that is closing");
+            connected(&d, next);
+            d.flush();
+            assert!(SENT.lock().unwrap().is_empty(), "no capabilities yet");
+            caps(next, 2, 0, 0);
+            (0..3).for_each(|_| d.flush());
+            assert_eq!(SENT.lock().unwrap()[..], [(2, 1920)], "both monitors, once");
+            // A newer request is tried at once, and replaces one that failed.
+            (*next).SendMonitorLayout = Some(fails);
+            d.request(800, 600, Scale::default());
+            d.flush();
+            (*next).SendMonitorLayout = Some(sends);
+            d.request(1024, 768, Scale::default());
+            (0..3).for_each(|_| d.flush());
+            assert_eq!(SENT.lock().unwrap()[1..], [(1, 1024)]);
+        }
     }
 
     #[test]

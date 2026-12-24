@@ -51,7 +51,7 @@ pub struct Args {
 }
 
 impl Args {
-    /// The file made absolute against `cwd`, the folder the command was given in (a
+    /// The files (and the session's `--log-file=`) made absolute against `cwd`, the folder the command was given in (a
     /// running instance gets the command line of another start, from its folder).
     pub fn resolve(mut self, cwd: Option<&std::path::Path>) -> Self {
         if let (Some(cwd), Action::Dialog(Some(f)) | Action::Connect(Some(f))) = (cwd, &mut self.action) {
@@ -62,6 +62,15 @@ impl Args {
         if let (Some(cwd), Action::Import { paths, .. }) = (cwd, &mut self.action) {
             for f in paths.iter_mut().filter(|f| f.is_relative()) {
                 *f = cwd.join(&*f);
+            }
+        }
+        if let Some(cwd) = cwd {
+            for a in &mut self.pass {
+                let Some(path) = a.strip_prefix("--log-file=").filter(|p| !p.is_empty()) else { continue };
+                // (A folder whose name isn't text can't be passed on in a switch.)
+                if let Some(abs) = cwd.join(path).to_str() {
+                    *a = format!("--log-file={abs}");
+                }
             }
         }
         self
@@ -187,6 +196,10 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
                 continue;
             }
             Some("import") => {
+                // (An unset variable in a script: the folder it runs in isn't meant.)
+                if a.is_empty() {
+                    return Err("--import=PATH".into());
+                }
                 imports.push(PathBuf::from(a));
                 continue;
             }
@@ -195,6 +208,11 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
         if files_only || !is_switch(&a.to_string_lossy()) {
             // A link that names its protocol (vnc://host:5901), as a desktop hands one over.
             if let Some(l) = a.to_str().filter(|t| !files_only && rdpfile::catalog::Protocol::of_address(t).0.is_some()) {
+                // It is written into a connection file, where a line of its own would be a
+                // setting of its own.
+                if l.trim().chars().any(char::is_control) {
+                    return Err("a link can't have line breaks or other control characters in it".into());
+                }
                 if link.replace(l.trim().to_string()).is_some() {
                     return Err(format!("more than one link ({l})"));
                 }
@@ -357,6 +375,36 @@ mod tests {
         assert!(pv(&["--list", "--import=a.rdp"]).is_err());
         assert!(pv(&["--into=Lab"]).is_err());
         assert!(pv(&["--connect=x", "pc.rdp"]).is_err());
+    }
+
+    #[test]
+    fn an_empty_import_is_refused() {
+        // Review 2026-12-24 R102: it was the folder rustytsc ran in, and all below it.
+        assert!(pv(&["--import", ""]).is_err());
+        assert!(pv(&["--import", "a.rdp", "--import", ""]).is_err());
+        assert!(pv(&["--import="]).is_err());
+    }
+
+    #[test]
+    fn a_link_says_where_to_connect_and_nothing_more() {
+        // Review 2026-12-24 R104: a line break in it added settings of its own to the
+        // connection file.
+        for link in ["vnc://pc.example\nredirectclipboard:i:1", "vnc://pc.example\rx", "vnc://pc\u{85}x", "vnc://a\tb"] {
+            assert!(pv(&[link]).is_err(), "{link:?}");
+        }
+        // What only surrounds it goes, as before.
+        assert_eq!(pv(&["vnc://pc.example\n"]).unwrap().action, Action::Link("vnc://pc.example".into()));
+    }
+
+    #[test]
+    fn a_log_file_is_made_in_the_callers_folder() {
+        // Review 2026-12-24 R273: a running rustytsc took it from its own.
+        let cwd = Path::new("/home/me/work");
+        let a = pv(&["pc.rdp", "--log-file=trace.log", "/f"]).unwrap().resolve(Some(cwd));
+        assert_eq!(a.pass, ["--log-file=/home/me/work/trace.log", "/f"]);
+        let a = pv(&["pc.rdp", "--log-file=/tmp/t.log", "--log-file="]).unwrap().resolve(Some(cwd));
+        assert_eq!(a.pass, ["--log-file=/tmp/t.log", "--log-file="]);
+        assert_eq!(pv(&["pc.rdp", "--log-file=t.log"]).unwrap().resolve(None).pass, ["--log-file=t.log"]);
     }
 
     #[test]

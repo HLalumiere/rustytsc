@@ -14,6 +14,7 @@
 mod config;
 mod encoding;
 pub mod catalog;
+pub mod folders;
 pub mod foreign;
 pub mod keys;
 pub mod sign;
@@ -483,6 +484,15 @@ impl RdpFile {
 /// line splitting or C string handling would read differently from us.
 fn has_control(s: &str) -> bool {
     s.chars().any(|c| c.is_control() && c != '\t')
+}
+
+/// `s` as one line of a summary the user decides on: what would start another line or
+/// reorder what is shown (control characters, the Unicode line and paragraph separators,
+/// bidi controls) becomes `?`. A name out of a file or a certificate could otherwise write
+/// lines of its own there.
+pub fn one_line(s: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    s.chars().map(|c| if breaks(c) { '?' } else { c }).collect()
 }
 
 /// Classify one line (without terminator). A line is an entry only if it has a non-empty

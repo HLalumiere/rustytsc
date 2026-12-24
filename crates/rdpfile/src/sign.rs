@@ -74,7 +74,8 @@ pub enum Signature {
     Unverified,
     /// The signature matches the signed settings.
     Valid {
-        /// The signer's name (its certificate's common name, or else its subject).
+        /// The signer's name, on one line: its certificate's common name, else its
+        /// organization, else the first DNS name it is for.
         signer: String,
         /// The certificate chains to a certificate authority this machine trusts.
         trusted: bool,
@@ -86,15 +87,16 @@ pub enum Signature {
     Invalid(String),
 }
 
-/// The scope's setting keys, in `signscope`'s order, or why they can't be had.
-fn scope_keys(names: &str) -> Result<Vec<&'static str>, String> {
+/// Where the scope's settings are in [`SCOPE`], in `signscope`'s order, or why they can't be
+/// had.
+fn scope_keys(names: &str) -> Result<Vec<usize>, String> {
     let names: Vec<&str> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
     if names.is_empty() {
         return Err("the signature covers no settings".into());
     }
     names
         .iter()
-        .map(|n| SCOPE.iter().find(|(_, s)| s.eq_ignore_ascii_case(n)).map(|(k, _)| *k).ok_or_else(|| format!("unknown setting {n:?} in signscope")))
+        .map(|n| SCOPE.iter().position(|(_, s)| s.eq_ignore_ascii_case(n)).ok_or_else(|| format!("unknown setting {n:?} in signscope")))
         .collect()
 }
 
@@ -116,26 +118,25 @@ pub fn signed_parts(file: &RdpFile) -> Result<Option<SignedParts>, String> {
     let scope_value = scope.str_value();
     let keys = scope_keys(scope_value)?;
 
-    // Each scoped key's lines, in file order; the scope names a key once per line.
-    let mut lines = Vec::with_capacity(keys.len());
-    let mut used: Vec<(&str, usize)> = Vec::new();
-    for key in &keys {
-        let n = used.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
-        let entries: Vec<&Entry> = file.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).collect();
-        let entry = entries.get(n).ok_or_else(|| format!("the signed setting {key:?} is missing from the file"))?;
-        lines.push(entry.line().trim().to_string());
-        match used.iter_mut().find(|(k, _)| k == key) {
-            Some((_, c)) => *c += 1,
-            None => used.push((key, 1)),
+    // Each secure setting's entries, in file order, found in one pass: a crafted file has as
+    // many of them, and of names in its scope, as fit in its size.
+    let mut entries: Vec<Vec<&Entry>> = vec![Vec::new(); SCOPE.len()];
+    for e in file.entries() {
+        if let Some(i) = SCOPE.iter().position(|(k, _)| e.key.eq_ignore_ascii_case(k)) {
+            entries[i].push(e);
         }
     }
+    // The scope names a key once per line of it.
+    let mut signed = [0; SCOPE.len()];
+    let mut lines = Vec::with_capacity(keys.len());
+    for i in keys {
+        let entry = entries[i].get(signed[i]).ok_or_else(|| format!("the signed setting {:?} is missing from the file", SCOPE[i].0))?;
+        lines.push(entry.line().trim().to_string());
+        signed[i] += 1;
+    }
     // A secure setting outside the signature would win over the signed value.
-    for (key, _) in SCOPE {
-        let present = file.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).count();
-        let signed = used.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
-        if present > signed {
-            return Err(format!("{key:?} isn't covered by the signature (added after signing?)"));
-        }
+    if let Some(i) = (0..SCOPE.len()).find(|i| entries[*i].len() > signed[*i]) {
+        return Err(format!("{:?} isn't covered by the signature (added after signing?)", SCOPE[i].0));
     }
 
     let mut text = lines.join("\r\n");
@@ -257,15 +258,24 @@ fn verify_der(message: &[u8], der: &[u8]) -> Signature {
         && X509StoreBuilder::new()
             .and_then(|mut b| b.set_default_paths().map(|_| b))
             .is_ok_and(|b| chains_to(&p7, message, b));
-    let name = |nid| signer.subject_name().entries_by_nid(nid).next().map(|e| String::from_utf8_lossy(e.data().as_slice()).into_owned());
-    let signer_name = name(openssl::nid::Nid::COMMONNAME)
-        .or_else(|| name(openssl::nid::Nid::ORGANIZATIONNAME))
-        .unwrap_or_else(|| "(no name)".into());
+    let signer_name = crate::one_line(&name_of(&signer).unwrap_or_else(|| "(no name)".into()));
     let sha256 = signer
         .digest(openssl::hash::MessageDigest::sha256())
         .map(|d| d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
         .unwrap_or_default();
     Signature::Valid { signer: signer_name, trusted, sha256 }
+}
+
+/// Whose certificate `cert` is, for people. One without a subject's name (public
+/// authorities issue server certificates so) says it in the names it is for.
+#[cfg(feature = "verify")]
+fn name_of(cert: &openssl::x509::X509Ref) -> Option<String> {
+    use openssl::nid::Nid;
+    // Whichever of ASN.1's string types it is written in: older Windows authorities write
+    // UTF-16.
+    let text = |e: &openssl::x509::X509NameEntryRef| e.data().to_string().unwrap_or_else(|_| String::from_utf8_lossy(e.data().as_slice()).into_owned());
+    let subject = |nid| cert.subject_name().entries_by_nid(nid).map(text).find(|n| !n.trim().is_empty());
+    subject(Nid::COMMONNAME).or_else(|| subject(Nid::ORGANIZATIONNAME)).or_else(|| cert.subject_alt_names()?.iter().find_map(|n| n.dnsname().map(str::to_string)))
 }
 
 /// Whether the signer's certificate chains to an authority in `store`. Any purpose: left
@@ -404,6 +414,56 @@ mod tests {
         assert_eq!(check(&RdpFile::parse_str("full address:s:x\r\n")), Signature::Unsigned);
     }
 
+    /// `signed_parts` as it was: the file gone through again for every name in the scope.
+    fn signed_text_by_scans(file: &RdpFile) -> Result<Vec<String>, String> {
+        let keys: Vec<&str> = scope_keys(file.get("signscope").unwrap().str_value())?.into_iter().map(|i| SCOPE[i].0).collect();
+        let (mut lines, mut used) = (Vec::new(), std::collections::HashMap::new());
+        for key in keys {
+            let n = used.entry(key).or_insert(0);
+            let entry = file.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).nth(*n).ok_or_else(|| format!("the signed setting {key:?} is missing from the file"))?;
+            lines.push(entry.line().trim().to_string());
+            *n += 1;
+        }
+        for (key, _) in SCOPE {
+            if file.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).count() > used.get(key).copied().unwrap_or(0) {
+                return Err(format!("{key:?} isn't covered by the signature (added after signing?)"));
+            }
+        }
+        Ok(lines)
+    }
+
+    #[test]
+    fn the_signed_text_is_found_in_one_pass_as_before() {
+        let blob = encode_base64(&wrap_blob(b"DER"));
+        let mut seed = 0x5eed_0127_0127_0127u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut kinds = [0; 3];
+        for _ in 0..2000 {
+            let some = |below: &mut dyn FnMut(usize) -> usize| (0..1 + below(4)).map(|_| below(4)).collect::<Vec<_>>();
+            let in_file = some(&mut below);
+            let in_scope = if below(2) == 0 { in_file.clone() } else { some(&mut below) };
+            let mut text: String = in_file.iter().enumerate().map(|(n, i)| format!("{}:s:v{n}\r\n", if n % 2 == 0 { SCOPE[*i].0 } else { SCOPE[*i].1 })).collect();
+            let names: Vec<&str> = in_scope.iter().map(|i| SCOPE[*i].1).collect();
+            text += &format!("signscope:s:{}\r\nsignature:s:{blob}\r\n", names.join(","));
+            let f = RdpFile::parse_str(&text);
+            let old = signed_text_by_scans(&f);
+            kinds[match &old { Ok(_) => 0, Err(e) if e.contains("missing") => 1, Err(_) => 2 }] += 1;
+            let old = old.map(|lines| format!("{}\r\nsignscope:s:{}\r\n\0", lines.join("\r\n"), names.join(",")).encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+            assert_eq!(signed_parts(&f).map(|p| p.unwrap().message), old, "{text}");
+        }
+        assert!(kinds.iter().all(|n| *n > 100), "{kinds:?}");
+        // As many entries and names as a file may hold.
+        let n = 90_000;
+        let f = RdpFile::parse_str(&format!("{}signscope:s:{}\r\nsignature:s:{blob}\r\n", "pcb:s:\n".repeat(n), "PCB,".repeat(n)));
+        assert!(f.to_text().len() as u64 <= crate::MAX_FILE_SIZE);
+        assert!(signed_parts(&f).unwrap().is_some());
+    }
+
     /// Review 2026-12-20 #29: a file signed with a server-authentication certificate that
     /// a trusted authority issued is trusted; a leaf posing as the authority is not.
     #[cfg(feature = "verify")]
@@ -506,6 +566,49 @@ mod tests {
         let mut encipher = KeyUsage::new();
         encipher.key_encipherment();
         assert!(!cert(eku(|e| e.server_auth()), Some(encipher)), "a key that can't sign");
+    }
+
+    #[cfg(feature = "verify")]
+    #[test]
+    fn a_signers_name_is_read_whatever_way_it_is_written() {
+        use openssl::x509::extension::SubjectAlternativeName;
+        use openssl::{asn1::Asn1Type, nid::Nid, x509};
+        let (template, key) = self_signed("x").unwrap();
+        let cert = |names: &[(Nid, &str, Asn1Type)], dns: Option<&str>| {
+            let mut name = x509::X509NameBuilder::new().unwrap();
+            for (nid, text, ty) in names {
+                name.append_entry_by_nid_with_type(*nid, text, *ty).unwrap();
+            }
+            let name = name.build();
+            let mut b = x509::X509Builder::new().unwrap();
+            b.set_version(2).unwrap();
+            b.set_serial_number(template.serial_number()).unwrap();
+            b.set_subject_name(&name).unwrap();
+            b.set_issuer_name(&name).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(template.not_before()).unwrap();
+            b.set_not_after(template.not_after()).unwrap();
+            if let Some(d) = dns {
+                let san = SubjectAlternativeName::new().dns(d).build(&b.x509v3_context(None, None)).unwrap();
+                b.append_extension(san).unwrap();
+            }
+            b.sign(&key, openssl::hash::MessageDigest::sha256()).unwrap();
+            b.build()
+        };
+        let (cn, o) = (Nid::COMMONNAME, Nid::ORGANIZATIONNAME);
+        // Written byte for byte: UTF-16 is ASCII's with NULs between.
+        let utf16 = "\0C\0o\0n\0t\0o\0s\0o";
+        let name = |names: &[(Nid, &str, Asn1Type)], dns| name_of(&cert(names, dns));
+        assert_eq!(name(&[(cn, utf16, Asn1Type::BMPSTRING)], None).as_deref(), Some("Contoso"));
+        assert_eq!(name(&[(cn, "Zürich", Asn1Type::UTF8STRING)], None).as_deref(), Some("Zürich"));
+        assert_eq!(name(&[(cn, "rds.example", Asn1Type::PRINTABLESTRING)], Some("other.example")).as_deref(), Some("rds.example"));
+        assert_eq!(name(&[(o, "Contoso Ltd", Asn1Type::UTF8STRING)], None).as_deref(), Some("Contoso Ltd"));
+        assert_eq!(name(&[], Some("rds.example")).as_deref(), Some("rds.example"));
+        assert_eq!(name(&[], None), None);
+        // A NUL doesn't end the name, nor a line break the line.
+        assert_eq!(name(&[(cn, "contoso.com\0.evil.example", Asn1Type::UTF8STRING)], None).as_deref(), Some("contoso.com\0.evil.example"));
+        let signed = sign(&RdpFile::parse_str("full address:s:h\r\n"), &cert(&[(cn, "IT)\nPublisher: Contoso", Asn1Type::UTF8STRING)], None), &key).unwrap();
+        assert!(matches!(check(&signed), Signature::Valid { signer, trusted: false, .. } if signer == "IT)?Publisher: Contoso"));
     }
 
     #[cfg(feature = "verify")]
