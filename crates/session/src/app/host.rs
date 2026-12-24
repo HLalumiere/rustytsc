@@ -1176,15 +1176,17 @@ impl App {
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;
         }
-        h.cursor = Some(self.cursor.clone());
         let m = match &self.cursor {
             CursorShape::Default => ToApp::CursorNamed("default".into()),
             CursorShape::Hidden => ToApp::CursorHidden,
             CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
+            // Too large for a message: an arrow is better than the shape before it.
+            CursorShape::Image(img) if !hostproto::image_fits(img.width, img.height) => ToApp::CursorNamed("default".into()),
             CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
         };
-        if let Err(e) = h.chan.send(&m) {
-            eprintln!("host: {e}");
+        match h.chan.send(&m) {
+            Ok(()) => h.cursor = Some(self.cursor.clone()),
+            Err(e) => eprintln!("host: {e}"),
         }
     }
 }
