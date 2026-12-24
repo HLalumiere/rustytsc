@@ -324,6 +324,21 @@ fn fix_alpha(bgra: &mut [u8], w: u32, h: u32, bpp: u32, mask: Option<&[u8]>) {
     }
 }
 
+/// Keep `icon` in the cache slot the server gave it (cache id 0xFF: none). One that
+/// couldn't be read empties the slot: the server means it, not the icon there before.
+fn cache_icon(icons: &mut std::collections::HashMap<(u32, u32), RailIcon>, slot: (u32, u32), icon: Option<&RailIcon>) {
+    if slot.0 == 0xff {
+        return;
+    }
+    let Some(icon) = icon else {
+        icons.remove(&slot);
+        return;
+    };
+    if icons.len() < MAX_CACHED_ICONS || icons.contains_key(&slot) {
+        icons.insert(slot, icon.clone());
+    }
+}
+
 unsafe extern "C" fn window_icon(ctx: *mut sys::rdpContext, info: *const sys::WINDOW_ORDER_INFO, order: *const sys::WINDOW_ICON_ORDER) -> sys::BOOL {
     guard(1, || {
         let (info, ii) = (&*info, (*order).iconInfo);
@@ -331,17 +346,12 @@ unsafe extern "C" fn window_icon(ctx: *mut sys::rdpContext, info: *const sys::WI
             return 1;
         }
         let ii = &*ii;
-        let Some(icon) = icon(ii) else {
+        let icon = icon(ii);
+        cache_icon(&mut state(ctx).rail.icons(), (ii.cacheId, ii.cacheEntry), icon.as_ref());
+        let Some(icon) = icon else {
             eprintln!("remoteapp: a window icon couldn't be read ({}x{}, {} bits)", ii.width, ii.height, ii.bpp);
             return 1;
         };
-        // Cache id 0xFF: not to be cached.
-        if ii.cacheId != 0xff {
-            let mut icons = state(ctx).rail.icons();
-            if icons.len() < MAX_CACHED_ICONS || icons.contains_key(&(ii.cacheId, ii.cacheEntry)) {
-                icons.insert((ii.cacheId, ii.cacheEntry), icon.clone());
-            }
-        }
         emit(ctx, RailEvent::Icon { id: info.windowId, big: info.fieldFlags & sys::WINDOW_ORDER_FIELD_ICON_BIG != 0, icon });
         1
     })
@@ -478,7 +488,23 @@ pub fn exec_error(code: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::fix_alpha;
+    use super::{cache_icon, fix_alpha, RailIcon, MAX_CACHED_ICONS};
+
+    #[test]
+    fn an_icon_that_cant_be_read_empties_its_cache_slot() {
+        let icon = |width| RailIcon { width, height: 1, bgra: vec![0; 4].into() };
+        let mut icons = Default::default();
+        cache_icon(&mut icons, (0, 3), Some(&icon(1)));
+        cache_icon(&mut icons, (0xff, 3), Some(&icon(2)));
+        cache_icon(&mut icons, (0xff, 3), None);
+        assert_eq!((icons.len(), icons[&(0, 3)].width), (1, 1));
+        cache_icon(&mut icons, (0, 3), None);
+        assert!(icons.is_empty());
+        // A full cache takes no new slot, but replaces one it has.
+        (0..=MAX_CACHED_ICONS as u32).for_each(|k| cache_icon(&mut icons, (1, k), Some(&icon(1))));
+        cache_icon(&mut icons, (1, 0), Some(&icon(5)));
+        assert_eq!((icons.len(), icons[&(1, 0)].width), (MAX_CACHED_ICONS, 5));
+    }
 
     #[test]
     fn old_style_icons_take_their_transparency_from_the_mask() {
