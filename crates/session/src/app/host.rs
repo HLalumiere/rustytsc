@@ -369,15 +369,18 @@ impl App {
     }
 
     /// Send the test runner's panel to the app at `at` (device pixels; `None` hides it).
-    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) {
-        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+    /// True if it goes.
+    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) -> bool {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return false };
         let m = match img {
             Some((i, (x, y))) => ToApp::TestPanel { x, y, width: i.width, height: i.height, pixels: i.pixels.clone() },
             None => ToApp::TestPanel { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
-        if let Err(e) = h.chan.send(&m) {
+        let sent = h.chan.send(&m);
+        if let Err(e) = &sent {
             eprintln!("host: {e}");
         }
+        sent.is_ok()
     }
 
     /// The plain arrow over our own controls in the app's view (the test panel); the
@@ -1191,6 +1194,23 @@ impl App {
     }
 }
 
+/// What `draw` makes at `scale`, or lower by `step` at a time (to 1) until its image, of
+/// `size`, goes in one message to the app; and the scale that was.
+pub(super) fn drawn_to_fit<T>(scale: f64, step: f64, draw: impl Fn(f64) -> Option<T>, size: impl Fn(&T) -> (u32, u32)) -> Option<(T, f64)> {
+    let mut s = scale.max(1.0);
+    loop {
+        let drawn = draw(s)?;
+        let (w, h) = size(&drawn);
+        if hostproto::image_fits(w, h) {
+            return Some((drawn, s));
+        }
+        if s <= 1.0 {
+            return None;
+        }
+        s = (s - step).max(1.0);
+    }
+}
+
 /// The scaling asked for, as far as the connection can do it: a desktop that can't be
 /// resized is stretched to its view (mstsc's smart sizing) instead.
 fn allowed_scaling(s: Scaling, caps: remote::Capabilities) -> Scaling {
@@ -1214,6 +1234,20 @@ mod tests {
         assert_eq!(allowed_scaling(Scaling::Resize, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Stretch, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Fit, fixed), Scaling::Fit);
+    }
+
+    #[test]
+    fn a_panel_too_large_for_a_message_is_drawn_smaller() {
+        // The statistics' panel, about 713x200 at scale 1.
+        let draw = |s: f64| Some(((713.0 * s) as u32, (200.0 * s) as u32));
+        let at = |scale: f64| drawn_to_fit(scale, 0.5, draw, |&d| d).unwrap();
+        assert_eq!(at(1.0), ((713, 200), 1.0));
+        assert_eq!(at(2.0), ((1426, 400), 2.0));
+        assert!(!hostproto::image_fits(2139, 600));
+        assert_eq!(at(3.0), ((1782, 500), 2.5));
+        // One that never fits isn't sent, and nothing drawn is nothing.
+        assert!(drawn_to_fit(2.0, 0.5, |_| Some(()), |_| (5000, 5000)).is_none());
+        assert!(drawn_to_fit(2.0, 0.5, |_| None::<()>, |_| (1, 1)).is_none());
     }
 
     #[test]

@@ -283,13 +283,16 @@ impl App {
     fn draw_test_panel_for_app(&mut self) {
         let Some(((vw, vh), scale, _)) = self.host_shown() else { return };
         let Some(look) = look(&self.test) else { return };
-        let Some((img, rects)) = ui::test_panel(&look, scale) else { return };
+        let drawn = super::host::drawn_to_fit(scale.ceil(), 1.0, |s| ui::test_panel(&look, s), |(i, _)| (i.width, i.height));
+        let Some(((img, rects), _)) = drawn else { return };
         self.test.buttons = rects;
         let s = (img.width / ui::PANEL_WIDTH).max(1);
         let (x, y) = place(self.test.corner, (vw / s, vh / s), (ui::PANEL_WIDTH, img.height / s));
         let at = (x.max(0) as u32 * s, y.max(0) as u32 * s);
-        self.test.shown = Some(Shown { at, size: (img.width, img.height), scale: s });
-        self.host_test_panel(Some((&img, at)));
+        // One the app doesn't get takes no clicks.
+        if self.host_test_panel(Some((&img, at))) {
+            self.test.shown = Some(Shown { at, size: (img.width, img.height), scale: s });
+        }
     }
 
     /// True if `e` is for the panel's surface; the panel then handles it.
