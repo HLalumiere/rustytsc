@@ -167,29 +167,30 @@ pub fn remote_formats(list: &[(u32, Option<&str>)]) -> Vec<Remote> {
     out
 }
 
-/// Turns local data into what the server asked for (`None`: it can't be converted).
-pub type Convert = fn(&[u8]) -> Option<Vec<u8>>;
+/// Turns local data into what the server asked for (`None`: it can't be converted). Data
+/// that needs no work is kept, not copied (up to [`MAX_DATA`]).
+pub type Convert = fn(Vec<u8>) -> Option<Vec<u8>>;
 
 /// What the server asks for when it pastes our format `id`: the kind to read locally
 /// and how to convert it. `None` for formats we didn't offer.
 pub fn local_request(id: u32) -> Option<(Kind, Convert)> {
     use remote::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
-    fn unicode(b: &[u8]) -> Option<Vec<u8>> {
-        Some(crate::cliptext::to_unicode_text(&String::from_utf8_lossy(b)))
+    fn unicode(b: Vec<u8>) -> Option<Vec<u8>> {
+        Some(crate::cliptext::to_unicode_text(&String::from_utf8_lossy(&b)))
     }
-    fn ansi(b: &[u8]) -> Option<Vec<u8>> {
-        Some(crate::cliptext::to_ansi_text(&String::from_utf8_lossy(b)))
+    fn ansi(b: Vec<u8>) -> Option<Vec<u8>> {
+        Some(crate::cliptext::to_ansi_text(&String::from_utf8_lossy(&b)))
     }
-    fn html(b: &[u8]) -> Option<Vec<u8>> {
-        Some(html_to_cf(&String::from_utf8_lossy(b)))
+    fn html(b: Vec<u8>) -> Option<Vec<u8>> {
+        Some(html_to_cf(&String::from_utf8_lossy(&b)))
     }
-    fn rtf(b: &[u8]) -> Option<Vec<u8>> {
-        let mut v = until_nul(b).to_vec();
-        v.push(0);
-        Some(v)
+    fn rtf(mut b: Vec<u8>) -> Option<Vec<u8>> {
+        b.truncate(until_nul(&b).len());
+        b.push(0);
+        Some(b)
     }
-    fn png(b: &[u8]) -> Option<Vec<u8>> {
-        b.starts_with(b"\x89PNG").then(|| b.to_vec())
+    fn png(b: Vec<u8>) -> Option<Vec<u8>> {
+        b.starts_with(b"\x89PNG").then_some(b)
     }
     let pick: (Kind, Convert) = match id {
         CF_UNICODETEXT => (Kind::Text, unicode),
@@ -197,9 +198,10 @@ pub fn local_request(id: u32) -> Option<(Kind, Convert)> {
         OUR_HTML => (Kind::Html, html),
         OUR_RTF => (Kind::Rtf, rtf),
         OUR_PNG => (Kind::Image, png),
-        CF_DIB | CF_DIBV5 => (Kind::Image, png_to_dib),
+        CF_DIB => (Kind::Image, |b| png_to_dib(&b)),
+        CF_DIBV5 => (Kind::Image, |b| png_to_dibv5(&b)),
         // Normalised to a uri-list here; the app turns it into the server's file list.
-        OUR_FILES => (Kind::Files, to_uri_list),
+        OUR_FILES => (Kind::Files, |b| to_uri_list(&b)),
         _ => return None,
     };
     Some(pick)
@@ -397,6 +399,28 @@ pub fn rgba_to_dib(img: &Rgba) -> Vec<u8> {
     out
 }
 
+/// RGBA as a CF_DIBV5: a 124-byte BITMAPV5HEADER that says where the alpha is, then the
+/// rows as in [`rgba_to_dib`].
+pub fn rgba_to_dibv5(img: &Rgba) -> Vec<u8> {
+    let dib = rgba_to_dib(img);
+    let mut out = Vec::with_capacity(dib.len() + 84);
+    out.extend_from_slice(&124u32.to_le_bytes());
+    out.extend_from_slice(&dib[4..16]);
+    out.extend_from_slice(&BI_BITFIELDS.to_le_bytes());
+    out.extend_from_slice(&dib[20..40]);
+    // The masks (red, green, blue, alpha), then the colour space: sRGB.
+    for v in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000, 0x7352_4742] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // Its end points and gammas, which sRGB has no need of; how to render it (as a
+    // picture, LCS_GM_IMAGES); no colour profile.
+    out.resize(108, 0);
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.resize(124, 0);
+    out.extend_from_slice(&dib[40..]);
+    out
+}
+
 /// PNG bytes as RGBA (any colour type and depth, expanded to 8-bit RGBA).
 pub fn png_to_rgba(png_bytes: &[u8]) -> Option<Rgba> {
     let mut d = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -442,6 +466,11 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(rgba_to_dib(&png_to_rgba(png_bytes)?))
 }
 
+/// PNG to CF_DIBV5.
+pub fn png_to_dibv5(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    Some(rgba_to_dibv5(&png_to_rgba(png_bytes)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,9 +493,11 @@ mod tests {
         assert_eq!(offer_for(&[Kind::Text, Kind::Image]), vec![(13, None), (OUR_PNG, Some("PNG")), (CF_DIB, None)]);
         assert_eq!(local_request(OUR_HTML).map(|(k, _)| k), Some(Kind::Html));
         assert_eq!(local_request(CF_DIB).map(|(k, _)| k), Some(Kind::Image));
+        // The bitmap a VNC server is told of (the "PNG" format is Windows' own).
+        assert!(offer_for(&[Kind::Image]).contains(&(rfb::session::CF_DIB, None)));
         assert!(local_request(0xBEEF).is_none());
         let (_, to_unicode) = local_request(13).unwrap();
-        assert_eq!(to_unicode(b"a\nb").unwrap(), vec![b'a', 0, 13, 0, 10, 0, b'b', 0, 0, 0]);
+        assert_eq!(to_unicode(b"a\nb".to_vec()).unwrap(), vec![b'a', 0, 13, 0, 10, 0, b'b', 0, 0, 0]);
         assert_eq!(Kind::of_mime("image/png"), Some(Kind::Image));
         assert_eq!(Kind::of_mime("UTF8_STRING"), Some(Kind::Text));
         assert_eq!(Kind::Text.pick(&["STRING".into(), "text/plain;charset=utf-8".into()]), Some("text/plain;charset=utf-8"));
@@ -474,7 +505,15 @@ mod tests {
         assert_eq!(Remote::Rtf(1).to_local(b"{\\rtf1 hi}\0junk".to_vec()).as_deref(), Some(&b"{\\rtf1 hi}"[..]));
         assert_eq!(Remote::Rtf(1).to_local(b"not rtf".to_vec()), None);
         let (kind, to_rtf) = local_request(OUR_RTF).unwrap();
-        assert_eq!((kind, to_rtf(b"{\\rtf1 x}").unwrap()), (Kind::Rtf, b"{\\rtf1 x}\0".to_vec()));
+        assert_eq!((kind, to_rtf(b"{\\rtf1 x}".to_vec()).unwrap()), (Kind::Rtf, b"{\\rtf1 x}\0".to_vec()));
+        assert_eq!(to_rtf(b"{\\rtf1 x}\0junk".to_vec()).unwrap(), b"{\\rtf1 x}\0");
+        // A PNG goes as it is, in the buffer it was read into; what isn't one, not at all.
+        let (_, to_png) = local_request(OUR_PNG).unwrap();
+        let png = b"\x89PNG\r\n".to_vec();
+        let at = png.as_ptr();
+        let sent = to_png(png).unwrap();
+        assert_eq!((&sent[..], sent.as_ptr()), (&b"\x89PNG\r\n"[..], at));
+        assert_eq!(to_png(b"GIF89a".to_vec()), None);
         assert_eq!(Kind::of_mime("text/rtf"), Some(Kind::Rtf));
         // A PNG that isn't one is refused both ways.
         assert_eq!(Remote::Png(1).to_local(b"GIF89a".to_vec()), None);
@@ -557,6 +596,16 @@ mod tests {
         assert_eq!(dib.len(), 40 + 3 * 2 * 4);
         assert_eq!(&dib[40..44], &[255, 255, 255, 255], "bottom row first, BGRA");
         assert_eq!(dib_to_rgba(&dib), Some(sample()));
+    }
+
+    #[test]
+    fn a_version_5_bitmap_has_its_header() {
+        let dib = rgba_to_dibv5(&sample());
+        assert_eq!((le32(&dib, 0), dib.len()), (Some(124), 124 + 3 * 2 * 4));
+        assert_eq!((le32(&dib, 16), le32(&dib, 52), le32(&dib, 108)), (Some(BI_BITFIELDS), Some(0xFF00_0000), Some(4)));
+        assert_eq!(dib_to_rgba(&dib), Some(sample()));
+        let (kind, to_v5) = local_request(CF_DIBV5).unwrap();
+        assert_eq!((kind, to_v5(rgba_to_png(&sample()).unwrap())), (Kind::Image, Some(dib)));
     }
 
     #[test]

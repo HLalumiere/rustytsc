@@ -67,6 +67,8 @@ use std::time::{Duration, Instant};
 
 /// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
 pub const CF_DIBV5: u32 = 17;
+/// The same with an older header: either is a bitmap, whichever a program offers.
+pub const CF_DIB: u32 = 8;
 /// The numbers we give the two formats Windows knows by name alone.
 pub const HTML_ID: u32 = 0xC001;
 pub const RTF_ID: u32 = 0xC002;
@@ -841,9 +843,16 @@ fn format_of(f: &ClipFormat) -> Option<Format> {
         (_, Some(HTML_NAME)) => Some(Format::Html),
         (_, Some(RTF_NAME)) => Some(Format::Rtf),
         (CF_UNICODETEXT, None) => Some(Format::Text),
-        (CF_DIBV5, None) => Some(Format::Dib),
+        (CF_DIB | CF_DIBV5, None) => Some(Format::Dib),
         _ => None,
     }
+}
+
+/// The Extended Clipboard's format for one of ours, and the number to ask for it by: a
+/// bitmap with the header it is sent with, whichever was offered.
+fn asked_as(f: &ClipFormat) -> Option<(Format, u32)> {
+    let format = format_of(f)?;
+    Some((format, if format == Format::Dib { CF_DIBV5 } else { f.id }))
 }
 
 /// And back, with the numbers we give.
@@ -1349,7 +1358,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 }
             }
             Event::ClipboardRequest(formats) => {
-                let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(|f| Some((format_of(f)?, f.id))).filter(|(f, _)| formats.has(*f)).collect();
+                let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(asked_as).filter(|(f, _)| formats.has(*f)).collect();
                 self.giving = Some(Giving::Formats(wanted, Clip::default()));
                 self.give(handler)?;
             }
@@ -1751,8 +1760,13 @@ mod tests {
         }
         // Another program's number for HTML: the name decides.
         assert_eq!(format_of(&ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }), Some(Format::Html));
-        // Windows' older bitmap, plain text and what we don't know: not ours.
-        for id in [1, 8, 0xC050] {
+        // A bitmap is one with either header, and is asked for with the one that is sent.
+        let old = ClipFormat { id: CF_DIB, name: None };
+        assert_eq!(format_of(&old), Some(Format::Dib));
+        assert_eq!(asked_as(&old), Some((Format::Dib, CF_DIBV5)));
+        assert_eq!(asked_as(&ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }), Some((Format::Html, 0xC123)));
+        // Windows' plain text and what we don't know: not ours.
+        for id in [1, 0xC050] {
             assert_eq!(format_of(&ClipFormat { id, name: None }), None);
         }
     }

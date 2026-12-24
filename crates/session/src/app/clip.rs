@@ -574,7 +574,7 @@ impl App {
             return self.clip_event(ClipEvent::LocalData { channel, data: None });
         };
         std::thread::spawn(move || {
-            let mut data = (r.convert)(&r.data);
+            let mut data = (r.convert)(r.data);
             if let Some(f) = &r.files {
                 data = data.and_then(|uris| f.files_for_server(&uris));
             }
@@ -641,7 +641,7 @@ impl App {
         self.clip.reading = true;
         let channel = self.clip.channel;
         std::thread::spawn(move || {
-            let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
+            let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(convert);
             // A file list: the server's packed descriptors (FreeRDP then serves the contents).
             if let Some(f) = &files {
                 data = data.and_then(|uris| f.files_for_server(&uris));
