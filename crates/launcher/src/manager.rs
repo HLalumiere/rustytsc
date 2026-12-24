@@ -1384,10 +1384,6 @@ impl Manager {
         });
     }
 
-    /// Import connection files (or a folder) into the selected group, asking first about what
-    /// each file rustytsc didn't save wants to reach here.
-    /// Import files or a folder: at the top of the directory, or (`here`, from a group's
-    /// right-click menu) into the selected group.
     /// Whether an import has to stop, the directory locked while its dialogs were up (its
     /// passwords have gone with it): said, as nothing of it came in.
     fn import_locked_out(&self) -> bool {
@@ -1398,6 +1394,9 @@ impl Manager {
         locked
     }
 
+    /// Import connection files or a folder: at the top of the directory, or (`here`, from a
+    /// group's right-click menu) into the selected group, asking first about what each file
+    /// rustytsc didn't save wants to reach here.
     fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
