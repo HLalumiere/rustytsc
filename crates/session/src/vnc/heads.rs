@@ -77,6 +77,15 @@ pub struct Desk {
     next: u32,
 }
 
+/// Whether a desktop of this size can be shown: the limit each connection holds its
+/// server to, for all of them together (each screen may fit, and the row of them not).
+fn fits(width: u32, height: u32) -> Result<(), String> {
+    if width <= rfb::MAX_SIDE && height <= rfb::MAX_SIDE && u64::from(width) * u64::from(height) <= rfb::MAX_PIXELS {
+        return Ok(());
+    }
+    Err(format!("the computer's screens side by side make a desktop of {width}x{height}, which is too large to show (at most {} on a side, and {} pixels)", rfb::MAX_SIDE, rfb::MAX_PIXELS))
+}
+
 impl Desk {
     pub fn new(screens: usize, own_tablets: bool) -> Self {
         Self { places: vec![Place::default(); screens], own_tablets, live: false, pointer: 0, buttons: Vec::new(), keys: HashMap::new(), waiting: VecDeque::new(), next: 1 }
@@ -442,6 +451,10 @@ impl Head {
             return;
         }
         let (width, height) = s.desk.size();
+        if let Err(why) = fits(width, height) {
+            drop(s);
+            return j.end(EndReason::Error(why));
+        }
         eprintln!("vnc: {} screens of one computer as one desktop of {width}x{height}", s.sessions.len());
         crate::launcher::status(promptproto::Status::Connected);
         let _ = j.tx.send(Event::Connected(width, height));
@@ -478,6 +491,10 @@ impl Head {
             let (frame, anew) = s.desk.frame(self.index, frame);
             if anew {
                 let (width, height) = s.desk.size();
+                if let Err(why) = fits(width, height) {
+                    drop(s);
+                    return j.end(EndReason::Error(why));
+                }
                 eprintln!("vnc: screen {} has a new size: the desktop is now {width}x{height}", self.number());
                 let _ = j.tx.send(Event::Screens(s.desk.screens()));
                 for (i, session) in s.sessions.iter().enumerate() {
@@ -713,6 +730,32 @@ mod tests {
         level.signed_in(0, 800, 600);
         level.signed_in(1, 1024, 600);
         assert_eq!((level.gaps(), level.blanks(), level.made().len()), (vec![], None, 4));
+    }
+
+    #[test]
+    fn a_desktop_too_large_to_show_ends_the_session() {
+        let _g = crate::launcher::tests::alone();
+        assert!(fits(16384, 4096).is_ok() && fits(8192, 8192).is_ok());
+        assert!(fits(5 * 3840, 2160).unwrap_err().contains("19200x2160"));
+        assert!(fits(8193, 8192).is_err() && fits(100, 16385).is_err());
+        // Each screen fits, the two together don't: at the sign-in, and when one grows.
+        for grows in [false, true] {
+            let (tx, rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+            let joint = Joint::new(shared(), tx, 2, true);
+            let (first, second) = (joint.head(0), joint.head(1));
+            first.connected(16000, 100);
+            second.connected(if grows { 100 } else { 16000 }, 100);
+            if grows {
+                second.frame(frame(surface(16000, 100), None));
+            }
+            let mut told = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                told.push(event);
+            }
+            assert!(matches!(told.last(), Some(Event::Ended(EndReason::Error(why))) if why.contains("32000x100")), "{grows}");
+            // No surface of that size was asked for.
+            assert!(!told.iter().any(|e| matches!(e, Event::Gfx(f) if f.ops.iter().any(|op| matches!(op, GfxOp::Create { width, .. } if *width > 16100)))));
+        }
     }
 
     #[test]
