@@ -17,7 +17,8 @@ fn interactive() -> bool {
     unsafe { libc::isatty(0) == 1 }
 }
 
-/// Read a line from the terminal with echo off. `None` without a terminal.
+/// Read a line from the terminal with echo off. `None` without a terminal, and when it is
+/// cancelled: Ctrl+C, or Ctrl+D with nothing typed (an empty line is an empty password).
 pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     if !interactive() {
         return None;
@@ -40,7 +41,10 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
         if echo_off {
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
         }
-        read.ok()?;
+        if !read.ok()? {
+            let _ = writeln!(out);
+            return None;
+        }
         let end = if echo_off { line_end(&bytes, &old) } else { End::Line };
         if end == End::Line {
             break;
@@ -110,21 +114,22 @@ fn line_end(line: &[u8], old: &libc::termios) -> End {
 /// One line from the terminal into `out`, as the session's prompt reads it: straight
 /// from the descriptor (no BufReader buffer left behind) into a buffer reserved up front
 /// (no regrowth leaving copies), the chunk wiped after.
-/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys).
-fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<usize> {
+/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys). False when the input
+/// ended (Ctrl+D) before anything was typed.
+fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<bool> {
     const MAX: usize = 4096; // a terminal's line editor holds no more
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
     let res = loop {
         match std::io::Read::read(&mut tty, &mut chunk) {
-            Ok(0) => break Ok(out.len()),
+            Ok(0) => break Ok(!out.is_empty()),
             Ok(n) => {
                 let room = MAX - out.len();
                 out.extend_from_slice(&chunk[..n.min(room)]);
                 // A read in canonical mode returns at most one line, so whatever ended
                 // it (a newline, or a key `ends` names) is its last byte.
                 if chunk[..n].contains(&b'\n') || ends.contains(&chunk[n - 1]) || out.len() == MAX {
-                    break Ok(out.len());
+                    break Ok(true);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -245,7 +250,9 @@ pub fn open(path: &Path) -> Result<Store, String> {
         other => return other.map_err(|e| e.to_string()),
     }
     for _ in 0..3 {
-        let pw = read_password("Directory password: ").ok_or("the directory needs its password, and there is no terminal to ask on")?;
+        let Some(pw) = read_password("Directory password: ") else {
+            return Err(if interactive() { "the directory needs its password, and none was given" } else { "the directory needs its password, and there is no terminal to ask on" }.into());
+        };
         match Store::open(path, Some(&Keyring), Some(&pw)) {
             Err(Error::WrongPassword) => eprintln!("That password is wrong."),
             other => return other.map_err(|e| e.to_string()),
@@ -254,7 +261,7 @@ pub fn open(path: &Path) -> Result<Store, String> {
     Err("the password was wrong three times".into())
 }
 
-/// A new password typed twice; `None` if they differ or no terminal.
+/// A new password typed twice; `None` if they differ, it was cancelled, or no terminal.
 fn new_password(prompt: &str) -> Option<Zeroizing<String>> {
     let a = read_password(prompt)?;
     let b = read_password("Again: ")?;
@@ -528,7 +535,7 @@ pub fn set_password() -> ExitCode {
         Err(e) => return fail(e),
     };
     let prompt = if s.has_password() { "New directory password (empty removes it): " } else { "Directory password: " };
-    let Some(pw) = new_password(prompt) else { return ExitCode::FAILURE };
+    let Some(pw) = new_password(prompt) else { return fail("the directory's password wasn't changed".into()) };
     let keyring = Some(&Keyring as &dyn directory::Secrets);
     let r = if pw.is_empty() { s.set_password(None, keyring) } else { s.set_password(Some(&pw), keyring) };
     if let Err(e) = r.map_err(|e| e.to_string()).and_then(|_| save(&mut s)) {
@@ -564,6 +571,25 @@ mod tests {
         old.c_cc[libc::VSUSP] = 0;
         old.c_cc[libc::VQUIT] = 0;
         assert_eq!(super::line_end(b"a\0", &old), super::End::Line);
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_not_an_empty_password() {
+        // Review 2026-12-24 R98: Ctrl+D at "New directory password (empty removes it)"
+        // removed the password.
+        use std::io::Write;
+        let read = |typed: &[u8]| {
+            let (r, mut w) = std::io::pipe().unwrap();
+            w.write_all(typed).unwrap();
+            drop(w);
+            let mut out = Vec::new();
+            let some = super::read_secret_line(&std::fs::File::from(std::os::fd::OwnedFd::from(r)), &mut out, b"\n").unwrap();
+            (some, out)
+        };
+        assert_eq!(read(b""), (false, vec![]));
+        assert_eq!(read(b"\n"), (true, b"\n".to_vec()), "Enter alone is an empty one");
+        assert_eq!(read(b"secret\n"), (true, b"secret\n".to_vec()));
+        assert_eq!(read(b"secret"), (true, b"secret".to_vec()));
     }
 
     #[test]
