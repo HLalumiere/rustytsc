@@ -154,6 +154,32 @@ pub fn credentials(
     d
 }
 
+/// What the question before the directory's account is used says: its body, and its warning.
+fn saved_account_text(kind: AuthKind, host: &str, privacy: promptproto::Privacy) -> (String, &'static str) {
+    let target = match kind {
+        AuthKind::Gateway => format!("the RD Gateway {host}"),
+        _ if host.is_empty() => "the remote computer".to_string(),
+        _ => host.to_string(),
+    };
+    let warning = if privacy == promptproto::Privacy::Plain { NOT_ENCRYPTED } else { NOT_CHECKED };
+    (format!("The password saved in your connections directory will be used to connect to {target}."), warning)
+}
+
+/// The question before the directory's account is used where others on the network could
+/// read the session, or take the server's place: what that means, and Cancel (the
+/// default) or Sign In. `answer` gets whether to sign in.
+pub fn saved_account(kind: AuthKind, host: &str, privacy: promptproto::Privacy, answer: impl Fn(bool) + 'static) -> adw::AlertDialog {
+    let (body, text) = saved_account_text(kind, host, privacy);
+    let d = adw::AlertDialog::new(Some("Sign in with the saved password?"), Some(&body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Sign In")]);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.set_extra_child(Some(&warning(text)));
+    d.connect_response(None, move |_, resp| answer(resp == "ok"));
+    d
+}
+
 /// The certificate dialog, as mstsc's: what is wrong, the certificate, and "Don't ask me
 /// again for connections to this computer" when it may be remembered.
 #[allow(clippy::too_many_arguments)]
@@ -494,6 +520,13 @@ mod tests {
         // A password alone: no account is spoken of.
         assert_eq!(credentials_text(AuthKind::Password, "h:5901", false), ("Enter the password", "This password will be used to connect to h:5901.".into()));
         assert_eq!(credentials_text(AuthKind::Password, "", true).1, "The password was not accepted. Try again.\n\nThis password will be used to connect to the remote computer.");
+    }
+
+    #[test]
+    fn the_saved_password_is_used_only_after_saying_what_is_unsafe() {
+        use promptproto::Privacy;
+        assert_eq!(saved_account_text(AuthKind::Password, "h:5901", Privacy::Plain), ("The password saved in your connections directory will be used to connect to h:5901.".into(), NOT_ENCRYPTED));
+        assert_eq!(saved_account_text(AuthKind::Server, "", Privacy::Unchecked), ("The password saved in your connections directory will be used to connect to the remote computer.".into(), NOT_CHECKED));
     }
 
     #[test]

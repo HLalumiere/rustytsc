@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use promptproto::{AuthKind, CredAnswer, LineReader, Secret, Status, ToLauncher, ToSession};
+use promptproto::{AuthKind, CredAnswer, LineReader, Privacy, Secret, Status, ToLauncher, ToSession};
 use zeroize::Zeroizing;
 
 use crate::args::Action;
@@ -1263,6 +1263,12 @@ impl Launcher {
         }
     }
 
+    /// Answer session `id`'s question `q` with the directory's account.
+    fn give_account(&self, id: u32, q: u32, user: String, password: Zeroizing<String>) {
+        eprintln!("session {id}: signs in with the directory's account");
+        self.answer(id, &ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
+    }
+
     fn on_message(&self, id: u32, m: ToLauncher) {
         let me = self.me.clone();
         let reply = move |a: ToSession| {
@@ -1298,14 +1304,31 @@ impl Launcher {
             ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows.
-                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| directory_account(&mut r.provided, kind, retry));
-                if let Some((user, password)) = given {
-                    eprintln!("session {id}: signs in with the directory's account");
-                    reply(ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
-                    return;
+                let given = self.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, retry, privacy));
+                match given {
+                    Given::Now(user, password) => return self.give_account(id, q, user, password),
+                    Given::Asked => {
+                        eprintln!("session {id}: asks before the directory's account is used ({})", if privacy == Privacy::Plain { "not encrypted" } else { "the server isn't checked" });
+                        let me = self.me.clone();
+                        prompts::saved_account(kind, &host.clone(), privacy, move |yes| {
+                            let Some(l) = me.upgrade() else { return };
+                            if !yes {
+                                return l.answer(id, &ToSession::Credentials { id: q, answer: None });
+                            }
+                            // Taken now, not kept in the dialog: the directory may have
+                            // been locked meanwhile, and then the user is asked for it.
+                            let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, Privacy::Private));
+                            match taken {
+                                Given::Now(user, password) => l.give_account(id, q, user, password),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy }),
+                            }
+                        })
+                    }
+                    Given::None => {
+                        eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
+                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, reply)
+                    }
                 }
-                eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                prompts::credentials(q, kind, &host, &user, retry, remember, privacy, reply)
             }
             ToLauncher::Key { id: q, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 eprintln!("session {id}: asks about a remote computer's key");
@@ -1577,25 +1600,45 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// What the directory has for a session's question about credentials.
+#[derive(Debug, PartialEq, Eq)]
+enum Given {
+    /// This account, given without a word.
+    Now(String, Zeroizing<String>),
+    /// An account, but others on the network could read what is sent, or take the
+    /// server's place: the user is told, and has to agree, before it is given.
+    Asked,
+    /// Nothing: the user types it.
+    None,
+}
+
 /// The directory's account for a question of `kind`, out of `provided`: given the first
-/// time one it answers is asked for. Asked again (it was refused), it is gone, and the
-/// user is asked.
-fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool) -> Option<(String, Zeroizing<String>)> {
-    let i = provided.iter().position(|(k, ..)| k.answers(kind))?;
+/// time one it answers is asked for, once the user agreed where `privacy` says that the
+/// connection isn't safe. Asked again (it was refused), it is gone, and the user is asked.
+fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool, privacy: Privacy) -> Given {
+    let Some(i) = provided.iter().position(|(k, ..)| k.answers(kind)) else { return Given::None };
+    if !retry && privacy != Privacy::Private {
+        return Given::Asked;
+    }
     let (_, user, password) = provided.remove(i);
-    (!retry).then_some((user, password))
+    if retry {
+        Given::None
+    } else {
+        Given::Now(user, password)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, log_end, same_dialog, stand_in_for, Ending, DISCONNECT_GRACE};
-    use promptproto::AuthKind;
+    use super::{always_asks, directory_account, ending, first_open, log_end, same_dialog, stand_in_for, Ending, Given, DISCONNECT_GRACE};
+    use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
 
     #[test]
     fn the_directorys_account_answers_once() {
         let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string())), (AuthKind::Gateway, "gw".to_string(), Zeroizing::new("g".to_string()))];
-        let user = |a: Option<(String, Zeroizing<String>)>| a.map(|(u, p)| (u, p.to_string()));
+        let user = |a: Given| if let Given::Now(u, p) = a { Some((u, p.to_string())) } else { None };
+        let directory_account = |p: &mut Vec<_>, kind, retry| directory_account(p, kind, retry, Privacy::Private);
         // Each account for its own question, once; a second time, the user is asked.
         let mut p = saved();
         assert_eq!(user(directory_account(&mut p, AuthKind::Gateway, false)), Some(("gw".into(), "g".into())));
@@ -1612,6 +1655,25 @@ mod tests {
         assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
         // A PIN is nobody's account.
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
+
+    #[test]
+    fn a_sign_in_that_isnt_safe_gets_the_directorys_account_only_once_agreed_to() {
+        // Review 2026-12-24 R286: the saved password went out over a sign-in the session
+        // said was unencrypted, or with a server nobody checked, and nothing was shown.
+        let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string()))];
+        for privacy in [Privacy::Plain, Privacy::Unchecked] {
+            for kind in [AuthKind::Server, AuthKind::Password] {
+                let mut p = saved();
+                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::Asked);
+                // Still there for the answer, which takes it.
+                assert_eq!(directory_account(&mut p, kind, false, Privacy::Private), Given::Now("admin".into(), Zeroizing::new("s".into())));
+                assert_eq!(directory_account(&mut p, kind, false, privacy), Given::None);
+            }
+            // Refused before, or none saved: the user is asked for one, as ever.
+            assert_eq!(directory_account(&mut saved(), AuthKind::Password, true, privacy), Given::None);
+            assert_eq!(directory_account(&mut Vec::new(), AuthKind::Password, false, privacy), Given::None);
+        }
     }
     use std::path::Path;
     use std::rc::Rc;
