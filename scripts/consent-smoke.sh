@@ -226,7 +226,7 @@ u25_export() {
     # Saved by rustytsc in A (as Save As records it): imported whole, every key kept.
     # (Else the import would strip them, and the checks below would prove nothing.)
     record "$W/U25.rdp"
-    in_home "$BIN/rustytsc" --import="$W/U25.rdp" < /dev/null > "$W/A/import-rdp.log" 2>&1; rc=$?
+    in_home timeout 20 "$BIN/rustytsc" --import="$W/U25.rdp" < /dev/null > "$W/A/import-rdp.log" 2>&1; rc=$?
     [ $rc = 0 ] && has "1 connection added." "$W/A/import-rdp.log" || { fail "U25: A's connection wasn't imported (exit $rc, see $W/A/import-rdp.log)"; return 1; }
     has "asks for access to" "$W/A/import-rdp.log" && { fail "U25: A's own file was asked about (see $W/A/import-rdp.log)"; return 1; }
     # The export: the directory with a password (an export is one: Store::export writes
