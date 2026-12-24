@@ -2117,7 +2117,7 @@ what builds on what: the measured link first, the figures last):
     gets the same 210 Mbit/s; none with JPEG); and with a JPEG quality fixed in the
     file the slow link decides, the two viewers showing the same (next point).
   - **The slow link's row with JPEG 8 was not like for like** (looked into
-    2026-12-23, after the merge; it read as 5.2 frames a second for us against 7.5
+    2026-12-23, after the merge, and merged as 1.2.13; it read as 5.2 frames a second for us against 7.5
     for TigerVNC's viewer). TigerVNC's viewer doesn't hold the quality it starts
     with: its log says "Throughput 15103 kbit/s - changing to quality 6" (its
     AutoSelect goes from 8 to 6 under 16 Mbit/s), and the server's count shows it,

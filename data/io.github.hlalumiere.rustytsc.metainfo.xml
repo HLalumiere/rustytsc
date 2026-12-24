@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.13" date="2026-12-23" type="stable">
+      <description>
+        <p>Nothing new in the app: one figure of the comparison with other VNC viewers is put right. With a JPEG quality of your own on a slow connection, rustytsc and TigerVNC's viewer show the same; TigerVNC's viewer had lowered its quality by itself.</p>
+      </description>
+    </release>
     <release version="1.2.12" date="2026-12-23" type="stable">
       <description>
         <p>Nothing new in the app: its VNC sessions were measured beside TigerVNC's viewer, remote-viewer and Remmina (processor time, frames shown, the time from a key to its picture, on a fast and on a slow link). The figures are in the wiki's "Graphics and Performance".</p>
