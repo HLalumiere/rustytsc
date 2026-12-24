@@ -129,19 +129,38 @@ done
 
 # on_x COMMAND...: an X client on the server's desktop (and nowhere near sway).
 on_x() { env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" "$@"; }
+# on_x_bg COMMAND... &: the same in the background: the program in this shell's place, so
+# that $! is the program's (on_x's would be a shell's, and ending that one leaves the
+# program running). Only ever with "&".
+on_x_bg() { exec env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" "$@"; }
 
+# Gone once it returns: the next server takes the same display and port.
 stop_server() {
     [ -n "${XEV_PID:-}" ] && kill "$XEV_PID" 2> /dev/null
     [ -n "${XMSG_PID:-}" ] && kill "$XMSG_PID" 2> /dev/null
-    [ -n "${XVNC_PID:-}" ] && kill "$XVNC_PID" 2> /dev/null
+    smoke_end "${XVNC_PID:-}"
     XEV_PID= XMSG_PID= XVNC_PID=
+}
+# server_up PID LOG DISPLAY COLOUR: the server PID, writing LOG, listens and has its
+# desktop painted, within 10 s. By its own word first: another server on the display (one
+# a killed run left) would answer xsetroot as well. Each try has its end: a server that
+# stands still answers never, and the watchdog can't break a command the script waits on.
+server_up() {
+    local i
+    for i in $(seq 100); do
+        kill -0 "$1" 2> /dev/null || return 1
+        grep -aq "Listening for VNC connections" "$2" \
+            && timeout 2 env -u WAYLAND_DISPLAY DISPLAY=":$3" xsetroot -solid "$4" 2> /dev/null && return 0
+        sleep 0.1
+    done
+    return 1
 }
 # The server with a desktop of its own (tests/smoke/rfb-fixed.py), if it runs.
 stop_fixed() { [ -n "${FIXED_PID:-}" ] && kill "$FIXED_PID" 2> /dev/null; FIXED_PID=; }
 # The second screen's server, if it runs.
 stop_head() {
     [ -n "${HEAD_XEV_PID:-}" ] && kill "$HEAD_XEV_PID" 2> /dev/null
-    [ -n "${HEAD_PID:-}" ] && kill "$HEAD_PID" 2> /dev/null
+    smoke_end "${HEAD_PID:-}"
     HEAD_XEV_PID= HEAD_PID=
 }
 # Only this run's sessions (see smoke_kill), the server and sway. Once.
@@ -183,12 +202,10 @@ start_server() {
     env -u WAYLAND_DISPLAY Xtigervnc ":$VNC_DISPLAY" -rfbport "$VNC_PORT" -localhost=1 -geometry "${DW}x${DH}" -depth 24 \
         -desktop "smoke desktop" -noreset -Log "*:stderr:100" "$@" > "$W/xvnc.log" 2>&1 &
     XVNC_PID=$!
-    local i
-    for i in $(seq 50); do on_x xsetroot -solid '#205080' 2> /dev/null && break; sleep 0.1; done
-    kill -0 "$XVNC_PID" 2> /dev/null || { echo "Xvnc didn't start:"; tail -5 "$W/xvnc.log"; return 2; }
-    on_x xmessage -geometry 300x200+400+300 -bg '#a03020' -fg '#a03020' -buttons "" " " > /dev/null 2>&1 &
+    server_up "$XVNC_PID" "$W/xvnc.log" "$VNC_DISPLAY" '#205080' || { echo "Xvnc didn't start:"; tail -5 "$W/xvnc.log"; return 2; }
+    on_x_bg xmessage -geometry 300x200+400+300 -bg '#a03020' -fg '#a03020' -buttons "" " " > /dev/null 2>&1 &
     XMSG_PID=$!
-    on_x stdbuf -oL xev -geometry 200x200+20+20 > "$W/xev.log" 2>&1 &
+    on_x_bg stdbuf -oL xev -geometry 200x200+20+20 > "$W/xev.log" 2>&1 &
     XEV_PID=$!
     sleep 0.5
 }
@@ -497,7 +514,10 @@ has "keyring: not used (/public)" && ! has "signed in to the remote computer" &&
 if start_session gone "$W/win.rustytsc"; then
     stop_server
     gone 0 "the server going away"
-    has "the server closed the connection" || has "ended" && pass "the end is the server's, in the log" || fail "nothing in the log says the server ended it"
+    # (Every end is logged as "ended: REASON": the reason has to be the server's.)
+    ENDED=$(grep -aoE "vnc: ended: .*" "$LOG" | tail -1)
+    [[ $ENDED == "vnc: ended: Server {"* || $ENDED == 'vnc: ended: Error("the server closed the connection'* ]] \
+        && pass "the end is the server's, in the log ($ENDED)" || fail "the log doesn't say that the server ended it: ${ENDED:-no 'ended:' line}"
 fi
 
 # --- Nobody listening ----------------------------------------------------------------------
@@ -858,9 +878,7 @@ fi
 # for the small rectangles of either: all three kinds come).
 if command -v ffmpeg > /dev/null && command -v ffplay > /dev/null; then
     ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=1" -frames:v 1 "$W/still.png"
-    # (Not through on_x: a function in the background is a shell of its own, and ending
-    # that one leaves the picture standing where the next checks click.)
-    env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 "$W/still.png" > /dev/null 2>&1 &
+    on_x_bg SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 "$W/still.png" > /dev/null 2>&1 &
     FILM_PID=$!
     sleep 2
     for quality in 2 5; do
@@ -1094,7 +1112,7 @@ kill -CONT "$XVNC_PID" 2> /dev/null
 # "slow"), and a moving picture for it to carry. The quality, left to the connection,
 # goes down, and the trace says why.
 if command -v ffplay > /dev/null; then
-    on_x env SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
+    on_x_bg SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
     FILM_PID=$!
     "$BIN/examples/slow" "$SLOW_PORT" "127.0.0.1:$VNC_PORT" 4000 > "$W/slow.log" 2>&1 &
     RELAY_PID=$!
@@ -1124,15 +1142,14 @@ stop_server
 # probe; two X servers are two machines, so each has a pointer of its own, as a machine
 # with a tablet for each screen has.)
 GREEN="32 160 64"
-on_head() { env -u WAYLAND_DISPLAY DISPLAY=":$HEAD_DISPLAY" "$@"; }
+# on_head_bg COMMAND... &: an X client on the second server's desktop, as on_x_bg.
+on_head_bg() { exec env -u WAYLAND_DISPLAY DISPLAY=":$HEAD_DISPLAY" "$@"; }
 start_head() {
     env -u WAYLAND_DISPLAY Xtigervnc ":$HEAD_DISPLAY" -rfbport "$HEAD_PORT" -localhost=1 -geometry 640x480 -depth 24 \
         -desktop "second screen" -noreset -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" -Log "*:stderr:100" > "$W/xvnc2.log" 2>&1 &
     HEAD_PID=$!
-    local i
-    for i in $(seq 50); do on_head xsetroot -solid '#20a040' 2> /dev/null && break; sleep 0.1; done
-    kill -0 "$HEAD_PID" 2> /dev/null || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
-    on_head stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
+    server_up "$HEAD_PID" "$W/xvnc2.log" "$HEAD_DISPLAY" '#20a040' || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
+    on_head_bg stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
     HEAD_XEV_PID=$!
     sleep 0.5
 }
@@ -1176,7 +1193,7 @@ if start_head; then
     # One tablet for all the screens (what a machine has unless it is set up otherwise):
     # the pointer goes to the first screen's server, as the same part of its picture as
     # it is of the whole desktop. The desktop's (1080, 250) is the first server's (600, 250).
-    on_x stdbuf -oL xev -root > "$W/xevroot.log" 2>&1 &
+    on_x_bg stdbuf -oL xev -root > "$W/xevroot.log" 2>&1 &
     ROOT_XEV_PID=$!
     file_with heads-one "vnc heads:s:$HEAD_PORT"
     if start_session heads-one "$W/heads-one.rustytsc"; then
@@ -1245,9 +1262,9 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
         has "frames: hold released, the whole desktop drawn anew" && ! has "frames: hold released after" && pass "the new size's first whole picture is shown at once" \
             || { fail "the picture was held after the new size:"; grep -a "frames: hold" "$LOG"; }
         # Something to see and to click on the second screen.
-        on_x xmessage -geometry 300x200+1800+200 -bg '#20a040' -fg '#20a040' -buttons "" " " > /dev/null 2>&1 &
+        on_x_bg xmessage -geometry 300x200+1800+200 -bg '#20a040' -fg '#20a040' -buttons "" " " > /dev/null 2>&1 &
         XMSG2_PID=$!
-        on_x stdbuf -oL xev -geometry 200x200+1800+500 > "$W/xev2.log" 2>&1 &
+        on_x_bg stdbuf -oL xev -geometry 200x200+1800+500 > "$W/xev2.log" 2>&1 &
         XEV2_PID=$!
         sleep 1.5
         smoke_shot ours-1 HEADLESS-1 1
