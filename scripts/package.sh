@@ -116,6 +116,9 @@ if [ "$deb" = 1 ]; then
         exit 1
     fi
     rm -rf "$work"
+    # Loaded at run time (dlopen), so not among the libraries the programs name: libsecret
+    # for saved passwords, and PipeWire's client for sound with less delay than PulseAudio's.
+    deps="$deps, libsecret-1-0"
     pkg="$out/deb"
     rm -rf "$pkg"
     cp -a "$stage" "$pkg"
@@ -127,7 +130,7 @@ if [ "$deb" = 1 ]; then
         echo "Maintainer: HLalumiere <https://github.com/HLalumiere>"
         echo "Installed-Size: $(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
         echo "Depends: $deps"
-        echo "Recommends: gnome-keyring | kwalletmanager"
+        echo "Recommends: gnome-keyring | kwalletmanager, libpipewire-0.3-0t64 | libpipewire-0.3-0"
         echo "Section: net"
         echo "Priority: optional"
         echo "Homepage: https://github.com/HLalumiere/rustytsc"
@@ -152,6 +155,10 @@ Summary:        $summary
 License:        MIT OR Apache-2.0
 URL:            https://github.com/HLalumiere/rustytsc
 Recommends:     (gnome-keyring or kf6-kwallet)
+# Loaded at run time (dlopen), so rpmbuild doesn't find them: libsecret for saved
+# passwords, PipeWire's client for sound with less delay than PulseAudio's.
+Requires:       libsecret%{?_isa}
+Recommends:     pipewire-libs%{?_isa}
 # The private FreeRDP isn't offered to other packages.
 %global __provides_exclude_from ^/usr/lib/rustytsc/.*\$
 %global __requires_exclude ^lib(freerdp|freerdp-client|winpr)3[.]so.*\$
