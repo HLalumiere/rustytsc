@@ -3,12 +3,17 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-/// A new memfd of `size` bytes, close-on-exec, its size sealed so the other end can't
+/// A new memfd of `size` bytes, close-on-exec, never executable, its size sealed so the other end can't
 /// shrink it under a mapping.
 pub fn create(name: &str, size: usize) -> io::Result<OwnedFd> {
     let name = std::ffi::CString::new(name).map_err(|_| io::Error::other("a NUL in the name"))?;
     // SAFETY: a valid C string; the result is checked.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let mut fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL) };
+    // Before Linux 6.3 there is no such thing as one that can't be executed.
+    if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // SAFETY: as above.
+        fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    }
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -107,6 +112,22 @@ mod tests {
         let mut m = Mapping::new(fd.as_fd(), 4096, true).unwrap();
         m.as_mut_slice()[4095] = 1;
         assert_eq!(Mapping::new(fd.as_fd(), 4096, false).unwrap().as_slice()[4095], 1);
+    }
+
+    /// A buffer is data only, where the kernel can say so.
+    #[test]
+    fn a_buffer_cant_be_executed() {
+        let name = std::ffi::CString::new("t").unwrap();
+        // SAFETY: a plain call; the descriptor is owned at once.
+        let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_NOEXEC_SEAL) };
+        if raw < 0 {
+            return; // before Linux 6.3
+        }
+        // SAFETY: a new descriptor.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        let fd = create("t", 4096).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::File::from(fd).metadata().unwrap().permissions());
+        assert_eq!(mode & 0o111, 0);
     }
 
     /// A buffer its sender could still shrink is refused (issue #12).
