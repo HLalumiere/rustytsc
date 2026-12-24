@@ -1545,7 +1545,9 @@ impl App {
         self.shortcuts.focus = None;
         self.drop_test_panel();
         self.drop_notice();
-        // The surface under the pointer goes: no leave or release will come from it.
+        // The surface with the keyboard and the pointer goes: no leave or release may
+        // come from it.
+        self.keys_left();
         self.release_buttons();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
@@ -1792,12 +1794,16 @@ impl SeatHandler for App {
 
     /// Drop the device when the seat loses it.
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        // A device that goes sends no leave: what it held down is released here.
         if cap == Capability::Keyboard {
             if let Some(kb) = self.keyboard.take() {
                 kb.release();
             }
+            self.keys_left();
         }
         if cap == Capability::Pointer {
+            self.release_buttons();
+            self.forget_pointer();
             if let Some(p) = self.pointer.take() {
                 p.pointer().release();
             }
@@ -1817,11 +1823,14 @@ impl KeyboardHandler for App {
         if let Some(t) = self.release_timer.take() {
             self.loop_handle.remove(t);
         }
-        let (kept, released) = still_held(std::mem::take(&mut self.held_on_leave), keys);
+        // (Those `pressed`: down when a surface of ours went without a leave.)
+        let mut held = std::mem::take(&mut self.held_on_leave);
+        held.extend(std::mem::take(&mut self.pressed));
+        let (kept, released) = still_held(held, keys);
         for sc in released {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }
-        self.pressed.extend(kept);
+        self.pressed = kept;
         self.swallowed.retain(|k| keys.contains(k));
         self.sync_locks = true;
         self.rail_focus(Some(surface));
@@ -1833,20 +1842,7 @@ impl KeyboardHandler for App {
     /// waits a moment: Wayland sends leave before enter, and focus may only be moving to
     /// another of our surfaces with the keys still held (Ctrl-click into another window).
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
-        if let Some(t) = self.release_timer.take() {
-            self.loop_handle.remove(t);
-        }
-        let timer = Timer::from_duration(RELEASE_AFTER);
-        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
-            app.release_timer = None;
-            app.release_held_on_leave();
-            TimeoutAction::Drop
-        });
-        match token {
-            Ok(t) => self.release_timer = Some(t),
-            Err(_) => self.release_held_on_leave(),
-        }
+        self.keys_left();
         self.locks_sent = None;
         // A grab that took the keyboard and the pointer.
         if self.pointer_serial.is_none() {
@@ -1910,8 +1906,28 @@ fn lock_sync(enter: bool, locks: (bool, bool, bool), sent: Option<(bool, bool, b
 }
 
 impl App {
+    /// The keyboard left our surface, or the surface went with it: the keys down on the
+    /// server go up there in a moment ([`RELEASE_AFTER`]), unless another surface of ours
+    /// has the keyboard by then with them still held.
+    pub(super) fn keys_left(&mut self) {
+        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        let timer = Timer::from_duration(RELEASE_AFTER);
+        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+            app.release_timer = None;
+            app.release_held_on_leave();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(t) => self.release_timer = Some(t),
+            Err(_) => self.release_held_on_leave(),
+        }
+    }
+
     /// Release the keys held when focus left (it didn't come back to us).
-    fn release_held_on_leave(&mut self) {
+    pub(super) fn release_held_on_leave(&mut self) {
         for sc in std::mem::take(&mut self.held_on_leave) {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }

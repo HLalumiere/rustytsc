@@ -468,15 +468,10 @@ impl App {
         self.update_bar();
         // Our window's keyboard set the modifiers until now; from here the app's keys do,
         // starting with none held (Ctrl and Alt of Ctrl+Alt+Enter may have been let go
-        // where neither saw it).
-        self.host_modifiers(None);
-        if let Some(h) = self.hosted.as_mut() {
-            h.held_keys.clear();
-            // The lock keys too start over: our window set them; the view's next focus-in does.
-            h.locks = None;
-            h.locks_sent = None;
-            h.focus_in = false;
-        }
+        // where neither saw it). The lock keys too start over: our window set them; the
+        // view's next focus-in does.
+        self.release_held_on_leave();
+        self.host_keys_left();
         self.shortcuts.release();
         if self.rel.active() {
             self.release_pointer();
@@ -506,7 +501,13 @@ impl App {
         if stats {
             self.toggle_overlay();
         }
-        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        if !self.shown_by_app() {
+            return;
+        }
+        // The app's keys end here: it isn't heard when they are let go (Ctrl and Alt of
+        // Ctrl+Alt+Enter, most often).
+        self.host_keys_left();
+        let Some(h) = self.hosted.as_mut() else { return };
         h.detached = true;
         h.returns = fullscreen;
         h.bufs.clear();
@@ -535,6 +536,23 @@ impl App {
         }
         if stats {
             self.toggle_overlay();
+        }
+    }
+
+    /// The app's keys count no longer (its view lost the keyboard, or the session moves
+    /// to a window of its own or back): the keys down on the server go up there, and the
+    /// lock keys wait for the next focus-in.
+    fn host_keys_left(&mut self) {
+        for sc in std::mem::take(&mut self.pressed) {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
+        }
+        self.swallowed.clear();
+        self.host_modifiers(None);
+        if let Some(h) = self.hosted.as_mut() {
+            h.held_keys.clear();
+            h.locks = None;
+            h.locks_sent = None;
+            h.focus_in = false;
         }
     }
 
@@ -567,19 +585,7 @@ impl App {
                 }
                 self.host_present();
             }
-            ToSession::Focus { focused: false, .. } => {
-                for sc in std::mem::take(&mut self.pressed) {
-                    self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
-                }
-                self.swallowed.clear();
-                self.host_modifiers(None);
-                if let Some(h) = self.hosted.as_mut() {
-                    h.held_keys.clear();
-                    h.locks = None;
-                    h.locks_sent = None;
-                    h.focus_in = false;
-                }
-            }
+            ToSession::Focus { focused: false, .. } => self.host_keys_left(),
             ToSession::Focus { focused: true, locks, .. } => {
                 // Our shortcuts read the modifiers the app's keys left held (our own
                 // window's keyboard may have set others meanwhile).
