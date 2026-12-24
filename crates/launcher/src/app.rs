@@ -48,6 +48,9 @@ struct Running {
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
     pid: u32,
+    /// The computer's name for the recent ones, noted once it is connected: from a file or
+    /// a link the user may still decline.
+    recent: Option<String>,
     /// The app's end of the host socket, until its viewport takes it.
     host_socket: Option<std::os::unix::net::UnixStream>,
     _hold: gio::ApplicationHoldGuard,
@@ -392,14 +395,28 @@ impl Launcher {
     }
 
     /// As [`start`](Self::start), for a connection opened from a file or `/v:`: in a
-    /// window or a tab of the manager, as the preferences say.
-    pub fn start_opened(&self, mut launch: Launch, settings: Option<&rdpfile::RdpFile>, host: &str, temp: Option<store::SessionFile>) -> Option<u32> {
+    /// window or a tab of the manager, as the preferences say. `recent` is its computer
+    /// for the recent ones: noted now if the user asked for it (their own file, or none),
+    /// else once it is connected.
+    pub fn start_opened(&self, mut launch: Launch, settings: Option<&rdpfile::RdpFile>, host: &str, recent: Option<String>, temp: Option<store::SessionFile>) -> Option<u32> {
+        let own = launch.trusted || launch.file.is_none();
+        let later = if own {
+            if let Some(r) = &recent {
+                store::Recent::note(r);
+            }
+            None
+        } else {
+            recent
+        };
         let size = windowed_size(&launch.switches, settings);
         let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch.switches, settings);
         if tab {
             launch.switches.push("--host-tab".into());
         }
         let id = self.start_session(launch, host, temp, None, true)?;
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.recent = later;
+        }
         self.host_view(id, host, None, if tab { Place::Tab } else { Place::Window(size) });
         Some(id)
     }
@@ -584,6 +601,7 @@ impl Launcher {
                 provided: Vec::new(),
                 node: None,
                 pid,
+                recent: None,
                 host_socket: started.host,
                 _hold: self.app.hold(),
             },
@@ -1323,6 +1341,9 @@ impl Launcher {
                         // Signed in: an account it never asked for (a gateway it didn't
                         // go through) isn't kept for the days it may run.
                         r.provided.clear();
+                        if let Some(host) = r.recent.take() {
+                            store::Recent::note(&host);
+                        }
                         eprintln!("session {id}: connected");
                         drop(sessions);
                         self.notify_manager();

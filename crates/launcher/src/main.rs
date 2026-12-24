@@ -198,13 +198,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
     let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trusted, switches: pass.to_vec() };
     // (Default.rdp's own computer isn't the one meant: `/v:` says which.)
     let (host, recent) = named(file.map(|_| settings.clone()), server.as_deref());
-    if let Some(recent) = recent {
-        let mut r = store::Recent::load();
-        let user = r.user_for(&recent).unwrap_or_default().to_string();
-        r.push(&recent, &user);
-        let _ = r.save();
-    }
-    launcher.start_opened(launch, Some(&settings), &host, temp);
+    launcher.start_opened(launch, Some(&settings), &host, recent, temp);
 }
 
 /// `rustytsc vnc://host:5901`: connect to the computer a link names. A link may come
@@ -220,13 +214,7 @@ pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[Str
         Err(e) => return launcher.show_error(&format!("{link} can't be opened: {e}."), None, None),
     };
     let (host, recent) = named(Some(settings.clone()), None);
-    if let Some(recent) = recent {
-        let mut r = store::Recent::load();
-        let user = r.user_for(&recent).unwrap_or_default().to_string();
-        r.push(&recent, &user);
-        let _ = r.save();
-    }
-    launcher.start_opened(Launch { file: Some(copy.path().to_path_buf()), trusted: false, switches: pass.to_vec() }, Some(&settings), &host, Some(copy));
+    launcher.start_opened(Launch { file: Some(copy.path().to_path_buf()), trusted: false, switches: pass.to_vec() }, Some(&settings), &host, recent, Some(copy));
 }
 
 /// What a connection started from the command line is called, from its file's

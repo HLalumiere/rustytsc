@@ -354,6 +354,16 @@ impl Recent {
         self.0.iter().find(|(h, _)| h.eq_ignore_ascii_case(host.trim())).map(|(_, u)| u.as_str()).filter(|u| !u.is_empty())
     }
 
+    /// `host` was connected to: first in the saved list, with the user name it had there.
+    pub fn note(host: &str) {
+        let mut r = Self::load();
+        let user = r.user_for(host).unwrap_or_default().to_string();
+        r.push(host, &user);
+        if let Err(e) = r.save() {
+            eprintln!("rustytsc: couldn't save the recent computers: {e}");
+        }
+    }
+
     pub fn load() -> Self {
         config_dir().and_then(|d| std::fs::read_to_string(d.join("recent")).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
     }
