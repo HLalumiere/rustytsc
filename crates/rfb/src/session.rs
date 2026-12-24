@@ -84,6 +84,10 @@ pub const AHEAD: usize = 3;
 /// oldest of them is taken as shown, so a picture nobody acknowledges still moves, a
 /// frame at a time.
 const HOLD: Duration = Duration::from_secs(1);
+/// How long a format asked of the server's clipboard may take to come before the
+/// request is taken as failed: the protocol lets a server leave one unanswered. (What
+/// is being read meanwhile, a large picture of the clipboard's too, isn't cut short.)
+const CLIPBOARD_ANSWER: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(60) };
 /// The least time between two fences that measure the trip there and back.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
@@ -825,9 +829,16 @@ struct Driver<'a, S> {
     // The clipboard.
     ours: Vec<ClipFormat>,
     giving: Option<Giving>,
+    /// Counts what `giving` was set to: an answer of the session's is for the count its
+    /// question went out with.
+    round: u64,
+    /// The session was asked for a format, in this round, and hasn't answered. One
+    /// question at a time: an answer doesn't say what it answers.
+    questioned: Option<u64>,
     theirs: Theirs,
     list: u64,
-    asked: Option<u32>,
+    /// The format asked of the server's clipboard and not come yet, and since when.
+    asked: Option<(u32, Instant)>,
     gfx_bytes: u64,
 }
 
@@ -927,6 +938,8 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             cursor: carried.cursor,
             ours: Vec::new(),
             giving: None,
+            round: 0,
+            questioned: None,
             theirs: Theirs::Nothing,
             list: carried.list,
             asked: None,
@@ -1054,10 +1067,12 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 self.empty |= self.shared.wake.nothing(socket.as_fd()).map_err(Error::Io)?;
                 // Nothing of the server's is waiting: a still picture's repair, if due.
                 self.mend(handler)?;
-                let patience = match (self.patience(), self.mend_due()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let answer = self.asked.map(|(_, since)| CLIPBOARD_ANSWER.saturating_sub(since.elapsed()));
+                if answer.is_some_and(|left| left.is_zero()) {
+                    self.unanswered(handler);
+                    continue;
+                }
+                let patience = [self.patience(), self.mend_due(), answer].into_iter().flatten().min();
                 let begun = Instant::now();
                 let readable = self.shared.wake.wait_for(socket.as_fd(), patience).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
@@ -1360,18 +1375,22 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             Event::Audio(audio) => handler.audio(audio),
             Event::Undecoded(why) => handler.undecoded(&why),
             Event::CutText(text) => {
+                self.unanswered(handler);
                 self.theirs = Theirs::Text(text);
                 self.list += 1;
                 handler.clipboard(ClipboardEvent::RemoteFormats(&[windows_format(Format::Text)]));
             }
+            // (What was asked of the clipboard that is gone won't come, or comes late.)
             Event::ClipboardFormats(formats) => {
+                self.unanswered(handler);
                 self.theirs = Theirs::Formats(formats);
                 self.list += 1;
                 let formats: Vec<ClipFormat> = formats.iter().map(windows_format).collect();
                 handler.clipboard(ClipboardEvent::RemoteFormats(&formats));
             }
             Event::Clipboard(clip) => {
-                if let Some(format) = self.asked.take() {
+                if let Some((format, since)) = self.asked.take() {
+                    let nothing = clip == Clip::default();
                     let data = match format_of(&windows_format_by_id(format)) {
                         Some(Format::Text) => clip.text.as_deref().map(text_to_windows),
                         Some(Format::Rtf) => clip.rtf,
@@ -1379,18 +1398,20 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         Some(Format::Dib) => clip.dib,
                         None => None,
                     };
+                    // Other formats than the one asked for: the answer to a request
+                    // that was given up. Ours is still to come.
+                    if data.is_none() && !nothing {
+                        self.asked = Some((format, since));
+                        return Ok(());
+                    }
                     handler.clipboard(ClipboardEvent::RemoteData { format, data: data.as_deref(), list: self.list });
                 }
             }
             // Too long to keep: a request for it has failed, and nothing else is said.
-            Event::CutTextTooLong(_) => {
-                if let Some(format) = self.asked.take() {
-                    handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list: self.list });
-                }
-            }
+            Event::CutTextTooLong(_) => self.unanswered(handler),
             Event::ClipboardRequest(formats) => {
                 let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(|f| Some((format_of(f)?, f.id))).filter(|(f, _)| formats.has(*f)).collect();
-                self.giving = Some(Giving::Formats(wanted, Clip::default()));
+                self.begin_giving(Some(Giving::Formats(wanted, Clip::default())));
                 self.give(handler)?;
             }
             Event::Cursor(shape) => {
@@ -1426,20 +1447,38 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         Ok(())
     }
 
+    /// What was asked of the server's clipboard, if something was, won't come.
+    fn unanswered<H: Handler>(&mut self, handler: &mut H) {
+        if let Some((format, _)) = self.asked.take() {
+            handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list: self.list });
+        }
+    }
+
+    /// Something else of our clipboard is to be given from now on, or nothing.
+    fn begin_giving(&mut self, giving: Option<Giving>) {
+        self.giving = giving;
+        self.round += 1;
+    }
+
     /// Ask the session for the next format the server wants of our clipboard, or, with
-    /// all of them in hand, send them.
+    /// all of them in hand, send them. While the session has a question it hasn't
+    /// answered, the next one waits.
     fn give<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
-        match &mut self.giving {
+        let format = match &mut self.giving {
             Some(Giving::Formats(wanted, clip)) => match wanted.front() {
-                Some((_, id)) => handler.clipboard(ClipboardEvent::DataRequest { format: *id }),
+                Some((_, id)) => *id,
                 None => {
                     let clip = std::mem::take(clip);
                     self.giving = None;
-                    dropped(self.c.clipboard_provide(&clip))?;
+                    return dropped(self.c.clipboard_provide(&clip));
                 }
             },
-            Some(Giving::Text) => handler.clipboard(ClipboardEvent::DataRequest { format: CF_UNICODETEXT }),
-            None => {}
+            Some(Giving::Text) => CF_UNICODETEXT,
+            None => return Ok(()),
+        };
+        if self.questioned.is_none() {
+            self.questioned = Some(self.round);
+            handler.clipboard(ClipboardEvent::DataRequest { format });
         }
         Ok(())
     }
@@ -1506,19 +1545,25 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             }
             Command::Offer(formats) => {
                 self.ours = formats;
-                self.giving = None;
+                self.begin_giving(None);
                 let ours = Formats::of(&self.ours.iter().filter_map(format_of).collect::<Vec<_>>());
                 if self.c.confirmed().clipboard.is_some_and(|caps| caps.notify) {
                     return dropped(self.c.clipboard_offer(ours));
                 }
                 // A server that isn't told what our clipboard holds is given its text.
                 if ours.has(Format::Text) {
-                    self.giving = Some(Giving::Text);
+                    self.begin_giving(Some(Giving::Text));
                     self.give(handler)?;
                 }
                 Ok(())
             }
             Command::Respond(data) => {
+                // The answer to a question of an earlier round: of a clipboard that has
+                // changed, or for a request that another replaced. What is wanted now is
+                // asked for instead.
+                if self.questioned.take() != Some(self.round) {
+                    return self.give(handler);
+                }
                 match self.giving.take() {
                     Some(Giving::Formats(mut wanted, mut clip)) => {
                         match (wanted.pop_front(), data) {
@@ -1552,8 +1597,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         let data = text_to_windows(text);
                         handler.clipboard(ClipboardEvent::RemoteData { format, data: Some(&data), list: self.list });
                     }
-                    (Theirs::Formats(formats), Some(wanted)) if formats.has(wanted) && self.asked.is_none() => match self.c.clipboard_request(Formats::of(&[wanted])) {
-                        Ok(()) => self.asked = Some(format),
+                    // (One request at a time: a caller that asks again has given up the
+                    // one before.)
+                    (Theirs::Formats(formats), Some(wanted)) if formats.has(wanted) => match self.c.clipboard_request(Formats::of(&[wanted])) {
+                        Ok(()) => self.asked = Some((format, Instant::now())),
                         Err(Error::NotConfirmed(_)) => failed(handler, self.list),
                         Err(e) => return Err(e),
                     },

@@ -763,6 +763,74 @@ fn the_extended_clipboard_goes_both_ways_in_its_formats() {
     );
 }
 
+/// A server with the Extended Clipboard, whose clipboard holds text and HTML from its
+/// second update on; then `script`.
+fn with_clipboard(script: Vec<Step>) -> Server {
+    let takes = Caps { formats: Formats::of(&[Format::Text, Format::Html]), request: true, peek: true, notify: true, provide: true, sizes: [0; 4] };
+    let first = [Step::Update(vec![]), Step::Sent(clipboard::notify(3, takes.formats)), Step::Update(vec![])];
+    Server { clipboard: Some(takes), script: first.into_iter().chain(script).collect(), ..Server::default() }
+}
+
+#[test]
+fn a_clipboard_request_the_server_never_answers_fails_and_blocks_no_other() {
+    let formats = Formats::of(&[Format::Text, Format::Html]);
+    let html = |data: &[u8]| Step::Sent(clipboard::provide(3, &Clip { html: Some(data.to_vec()), ..Clip::default() }));
+    let text = Step::Sent(clipboard::provide(3, &Clip { text: Some("late".into()), ..Clip::default() }));
+    let script = vec![Step::Sent(clipboard::notify(3, formats)), Step::Update(vec![]), text, html(b"<p>"), Step::Update(vec![])];
+    let s = start(with_clipboard(script));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    // Asked for, and the server's clipboard changes before it answers: that request has
+    // failed, said before the new list is.
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 1));
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    // The next one goes out, and the late answer to the first isn't taken for its own.
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.after(3), []);
+    assert_eq!(s.next(), Seen::Data(HTML_ID, Some(b"<p>".to_vec()), 2));
+    assert_eq!(s.after(4), []);
+    // Never answered, and nothing changes: failed after its time. And asked for again.
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.next(), Seen::Data(HTML_ID, None, 2));
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 2));
+    let (report, _) = s.end();
+    let asked = sent(&report).iter().filter(|m| matches!(m, Message::Clipboard { flags, .. } if flags >> 24 == 2)).count();
+    assert_eq!(asked, 4);
+}
+
+#[test]
+fn an_answer_to_an_earlier_question_isnt_given_as_what_is_wanted_now() {
+    let (both, html) = (Formats::of(&[Format::Text, Format::Html]), Formats::of(&[Format::Html]));
+    let script = vec![Step::Sent(clipboard::request(3, both)), Step::Update(vec![]), Step::Sent(clipboard::request(3, html)), Step::Update(vec![]), Step::Update(vec![])];
+    let s = start(with_clipboard(script));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let ours = vec![ClipFormat { id: CF_UNICODETEXT, name: None }, ClipFormat { id: HTML_ID, name: Some(HTML_NAME.into()) }];
+    assert!(s.handle.clipboard_offer(ours));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert_eq!(s.after(2), []);
+    // Asked for the text; before the answer the server wants the HTML alone. The text
+    // that comes now is nobody's, and only then is the HTML asked for.
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert_eq!(s.after(3), []);
+    s.quiet();
+    assert!(s.handle.clipboard_respond(Some(windows("text"))));
+    assert_eq!(s.next(), Seen::DataRequest(HTML_ID));
+    assert!(s.handle.clipboard_respond(Some(b"<b>".to_vec())));
+    assert_eq!(s.after(4), []);
+    let (report, _) = s.end();
+    let given: Vec<Message> = sent(&report).into_iter().filter(|m| matches!(m, Message::Clipboard { flags, .. } if flags >> 24 == 0x10)).collect();
+    assert_eq!(given, [Message::Clipboard { flags: 0x1000_0004, content: b"\0\0\0\x03<b>".to_vec() }]);
+}
+
 #[test]
 fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
     // The Extended Clipboard without "notify" (libvncserver's): text up to the length
