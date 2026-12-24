@@ -1030,9 +1030,10 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     its own ("Connection not protected"), whose "always" is kept in
     `rustytsc/servers` (`unprotected`, with what is lacking). A server that lacks
     more than was accepted is asked about again, and so is one that this session
-    reached with more. In one sign-in it is asked once: the password's question that
-    follows a yes says nothing more of it, so that the app, which asks before it gives
-    a password from its directory over such a connection, doesn't ask a second time.
+    reached with more. The app asks before it gives a password from its directory
+    over such a connection, unless the session says that the user goes on with it
+    already; its "don't ask me again" is kept by the session in the same list, so
+    each server is accepted once, in whichever question came first.
   - **A session that isn't encrypted says so.** The crate tells its caller as soon as
     the security type is settled, before any password is asked for
     (`Ask::unencrypted`: None, VNC authentication, RA2ne, Diffie-Hellman
@@ -1043,7 +1044,8 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     "not encrypted" flag on the credentials' question, and the key's question,
     answered as a certificate's is. The app and the session are built together; one
     of the old version is refused at its first line, as before. (Version 3 adds the
-    question about a connection that isn't protected.)
+    question about a connection that isn't protected, and to the credentials'
+    whether the user goes on with one already.)
   - **Checked by:** 13 more tests (807 in all): the crate's two (what is said to
     leave a session unencrypted, before any password, and a refusal of it; a sign-in
     turned down tried again on new connections, not tried again where nobody says

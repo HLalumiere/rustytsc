@@ -45,7 +45,8 @@ Only the latest release (betas until 1.0) gets fixes.
     when it needs a sign-in, you are asked, and the question names both computers;
   - the connections directory is encrypted (AES-256-GCM);
   - one saved in the directory is used for a connection that isn't encrypted, or with a
-    server that doesn't show who it is, only after you are told so and agree.
+    server that doesn't show who it is, only after you are told so and agree (once for
+    each server, if you then choose not to be asked again).
 - **Certificates:** they are checked against a trust store you answer once or always;
   `/public` saves nothing. A VNC server known by its certificate or key that later
   shows neither is asked about, with a warning.
