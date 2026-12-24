@@ -17,7 +17,7 @@ Decisions already made:
 ### Cargo workspace layout
 ```
 crates/
-  freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds the vendored FreeRDP (git submodule, pinned 3.33.1) via the cmake crate with chosen CHANNEL_*/WITH_* flags, or links the system's (--features system)
+  freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds the vendored FreeRDP (git submodule, pinned 3.35.0) via the cmake crate with chosen CHANNEL_*/WITH_* flags, or links the system's (--features system)
   freerdp/        safe wrapper: instance lifecycle, settings from .rdp files, callback trampolines, the GPU graphics pipeline's channel side, our rdpsnd device, RAIL, location, device translation (drives, cameras, USB)
   rdpfile/        .rdp parser/writer (UTF-16LE/UTF-8, BOM, every known key, round-trips unknown keys, trust rules, signed .rdp verification)
   remote/         what a session shares with any protocol, with none in it: input, graphics operations, the pointer, the clipboard, credentials, trait Backend (a connection), Capabilities (docs/PROTOCOLS-PLAN.md, V1)

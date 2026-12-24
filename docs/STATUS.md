@@ -67,7 +67,7 @@ A third review from scratch, of the code at 1.4.0: 302 reports, of which 247 dis
 - **Left as they are:** R10, R113, R137, R280, R283, R284 (no gain measured, or a risk larger than it), R50 and R80 (the cost is next to nothing), R52 (cached bitmaps on the GPU only: decided before, item 73 below), R32 (Wayland can't tell which of two copies is newer).
 - **Checked:** @@TESTS@@
 - **Not checked:** many of the window, tab and RemoteApp fixes have no test of their own and haven't met a real compositor, GPU or Windows server: live cases K2 to K9, K12, K13 and the new K14, U17, B1 to B3; mirrored screens with "Use all my monitors"; a desktop wider than 8192 pixels; redirection on a farm with a broker; a PulseAudio server that hangs; `/g:` with a port; the saved-password question by eye.
-- **FreeRDP 3.35.0 is out** (we build 3.33.1): the weekly check fails until the submodule is raised.
+- **FreeRDP 3.35.0** (3.33.1 before), for the security advisories FreeRDP published in December 2026, fixed in 3.34.0; which of them reach our build was not worked out. Its new channels for the mouse cursor (ours stays), the core input and a screen reader are left out of the build. From 3.34 on it offers the graphics pipeline's 10.x sets also with AVC444 off, under which a server may send AVC444: `no_avc444_without_h264` filters them (`gfx-smoke.sh`, D3d).
 
 ## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7, step 4 as 1.2.8, step 5 as 1.2.9, step 6 as 1.2.10, step 7 as 1.2.11, step 8 as 1.2.12: V6 is done)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.

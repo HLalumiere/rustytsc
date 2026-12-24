@@ -1,7 +1,7 @@
 //! The mouse cursor channel (MS-RDPEMSC): pointer shapes and positions on a dynamic
 //! channel of their own, `Microsoft::Windows::RDS::MouseCursor`, in place of the main
 //! channel's pointer updates. It lets them travel over UDP with the rest of the session.
-//! FreeRDP has only the server side; this is the client.
+//! This is the client: ours is older than FreeRDP's own (3.35), which our build leaves out.
 //!
 //! When the server opens the channel the client advertises version 1, the server
 //! confirms, and from then on sends shapes, cached shapes and positions. Shapes are

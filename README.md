@@ -185,7 +185,7 @@ Bug reports from desktops we haven't tested are the most useful help right now. 
 
 ## Credits
 
-rustytsc is built on [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.33.1, which implements the RDP protocol, its codecs and channels, and on GTK, libadwaita, FFmpeg and many Rust crates. [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits) lists them all. Thank you to everyone who built them.
+rustytsc is built on [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.35.0, which implements the RDP protocol, its codecs and channels, and on GTK, libadwaita, FFmpeg and many Rust crates. [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits) lists them all. Thank you to everyone who built them.
 
 ## License
 

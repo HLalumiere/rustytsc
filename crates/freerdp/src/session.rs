@@ -1624,6 +1624,16 @@ fn decision_code(d: CertificateDecision) -> u32 {
     }
 }
 
+/// The `VERIFY_CERT_FLAG_*` of the certificate callbacks. Named here, since the header has
+/// them as an enum from 3.34 on and as macros before, which bindgen gives different names.
+mod cert_flag {
+    pub const REDIRECT: u32 = 0x10;
+    pub const GATEWAY: u32 = 0x20;
+    pub const CHANGED: u32 = 0x40;
+    pub const MISMATCH: u32 = 0x80;
+    pub const FP_IS_PEM: u32 = 0x200;
+}
+
 /// Collect certificate callback arguments into a [`CertificateInfo`]; null strings become "".
 ///
 /// # Safety
@@ -1646,14 +1656,14 @@ unsafe fn cert_info(
         subject: s(subject),
         issuer: s(issuer),
         fingerprint: s(fingerprint),
-        fingerprint_is_pem: flags & sys::VERIFY_CERT_FLAG_FP_IS_PEM != 0,
-        changed: flags & sys::VERIFY_CERT_FLAG_CHANGED != 0,
+        fingerprint_is_pem: flags & cert_flag::FP_IS_PEM != 0,
+        changed: flags & cert_flag::CHANGED != 0,
         old_subject: None,
         old_issuer: None,
         old_fingerprint: None,
-        mismatch: flags & sys::VERIFY_CERT_FLAG_MISMATCH != 0,
-        gateway: flags & sys::VERIFY_CERT_FLAG_GATEWAY != 0,
-        redirect: flags & sys::VERIFY_CERT_FLAG_REDIRECT != 0,
+        mismatch: flags & cert_flag::MISMATCH != 0,
+        gateway: flags & cert_flag::GATEWAY != 0,
+        redirect: flags & cert_flag::REDIRECT != 0,
     }
 }
 

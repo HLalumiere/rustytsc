@@ -423,6 +423,17 @@ if want D3; then
             cmd "gfx codec avc420" "gfx codec avc420: not allowed by the client's capabilities$" && pass "D3c (control): AVC420 refused at the server"
         fi
         [ -n "$CONN" ] && end_session
+        # AVC444 off alone: AVC420 stays, and nothing newer than 8.1 is offered, since a
+        # 10.x set would let the server send AVC444 (FreeRDP offers them from 3.34 on).
+        session D3d "screen mode id:i:1" "rustytsc avc444:i:0"
+        if connected && gfx_up; then
+            if mine | grep -aq "^graphics: version 8\.1 confirmed .*AVC420 yes" && ! mine | grep -a "^graphics: the client advertises " | grep -aq "10\."; then
+                pass "D3d: AVC444 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
+            else
+                fail "D3d: AVC444 off in the file: $(mine | grep -a '^graphics: the client advertises ') / $(mine | grep -a 'confirmed')"
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
     fi
 fi
 

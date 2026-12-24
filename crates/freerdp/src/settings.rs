@@ -5,6 +5,11 @@ use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_St
     FreeRDP_Settings_Keys_UInt32 as U};
 use crate::Error;
 
+/// `GfxCapsFilter` for the graphics pipeline's capability sets 10.0 and later: a bit for
+/// each set not to offer, counted from 8.0 and 8.1 (a FreeRDP built with AV1 counts its own
+/// sets first; ours isn't).
+const GFX_CAPS_FROM_10: u32 = !0b11;
+
 /// How far to trust an `.rdp` file's choices of what to expose.
 #[derive(Debug, Clone, Copy)]
 pub enum FileTrust<'a> {
@@ -206,10 +211,17 @@ impl SettingsRef {
     /// off, so H.264 off alone would still let the server send it (issue #32). Applying a
     /// file or catalog settings calls this, and so does the connection just before it
     /// starts, after every other source of settings.
+    ///
+    /// The other way round, H.264 on with AVC444 off: a 10.x capability set can't say
+    /// "AVC420 only", so none is offered and the server stays at 8.1, which can. FreeRDP
+    /// left them out by itself until 3.34.
     pub fn no_avc444_without_h264(&mut self) -> Result<(), Error> {
         if !self.get_bool(B::FreeRDP_GfxH264) {
             self.set_bool(B::FreeRDP_GfxAVC444, false)?;
             self.set_bool(B::FreeRDP_GfxAVC444v2, false)?;
+        } else if !self.get_bool(B::FreeRDP_GfxAVC444) {
+            let filter = unsafe { sys::freerdp_settings_get_uint32(self.ptr, U::FreeRDP_GfxCapsFilter) };
+            self.set_u32(U::FreeRDP_GfxCapsFilter, filter | GFX_CAPS_FROM_10)?;
         }
         Ok(())
     }
@@ -847,6 +859,16 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         };
         assert_eq!(with("full address:s:h\n"), (true, true, true), "the defaults stay");
         assert_eq!(with("full address:s:h\nrustytsc avc444:i:0\n"), (true, false, true), "AVC444 off alone keeps H.264");
+        // It then offers no capability set the server could send AVC444 under.
+        let filter = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            unsafe { sys::freerdp_settings_get_uint32(s.ptr, U::FreeRDP_GfxCapsFilter) }
+        };
+        assert_eq!(filter("full address:s:h\nrustytsc avc444:i:0\n"), GFX_CAPS_FROM_10);
+        assert_eq!(filter("full address:s:h\n"), 0, "all of them otherwise");
+        assert_eq!(filter("full address:s:h\nrustytsc h264:i:0\n"), 0, "10.x can say no H.264 at all");
         assert_eq!(with("full address:s:h\nrustytsc h264:i:0\n"), (false, false, false));
         // `--set` without a file: only the key, so FreeRDP's parser has nothing to read.
         assert_eq!(with("rustytsc h264:i:0\n"), (false, false, false));
