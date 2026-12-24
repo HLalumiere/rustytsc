@@ -1027,7 +1027,8 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
   - **A password nobody typed for this connection** (saved, held for the session, the
     first screen's) goes out where the connection isn't encrypted, or the server
     doesn't show who it is, only once the user goes on with that for this server:
-    by typing a password there and having it remembered, or by a yes to a question of
+    by typing a password there (for that session only: having it remembered accepts
+    nothing for the next one, which asks before it sends it), or by a yes to a question of
     its own ("Connection not protected"), whose "always" is kept in
     `rustytsc/servers` (`unprotected`, with what is lacking). A server that lacks
     more than was accepted is asked about again, and so is one that this session
