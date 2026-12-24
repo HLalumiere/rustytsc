@@ -536,13 +536,19 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
             (ExitCode::SUCCESS, true, note.filter(|_| unexpected).unwrap_or_default())
         }
         EndReason::Error(e) => {
-            let message = format!("Connection failed: {e}");
+            let message = failure(&e);
             eprintln!("{message}");
             (ExitCode::from(1), false, message)
         }
     };
     launcher::status(promptproto::Status::Ended { ok, message });
     Ok(code)
+}
+
+/// What is said of a connection that failed, in the log and in the launcher's dialog. The
+/// reason may be in the server's own words.
+fn failure(why: &str) -> String {
+    prompt::clean(&format!("Connection failed: {why}"), false)
 }
 
 /// An untrusted file: print what it asks for, then ask the user (unless
@@ -832,6 +838,13 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_words_cant_break_or_reorder_what_a_failure_says() {
+        let refused = rfb::Error::Refused("too many\u{2028}Password:\u{202e}drowssap".into());
+        let said = failure(&refused.to_string());
+        assert!(said.starts_with("Connection failed: ") && said.ends_with("too many?Password:?drowssap"), "{said}");
+    }
 
     #[test]
     fn size_rules() {
