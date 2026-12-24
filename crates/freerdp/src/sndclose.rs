@@ -1,7 +1,7 @@
 //! The server's Close of a sound stream (SNDC_CLOSE), noted on its way in.
 //!
 //! FreeRDP's rdpsnd client only logs the Close: its rdpsnd_recv_close_pdu calls no device
-//! callback (FreeRDP 3.33.1). So our device would never hear that a sound ended, and the
+//! callback (FreeRDP 3.35.0). So our device would never hear that a sound ended, and the
 //! player would take the silence after it for an underrun when the next sound comes soon
 //! (issue #26). The session watches the channel data as it arrives (the instance's
 //! `ReceiveChannelData`, ahead of FreeRDP's own handling) and counts the Close PDUs of

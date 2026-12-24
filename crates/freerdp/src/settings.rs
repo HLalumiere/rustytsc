@@ -297,6 +297,9 @@ impl SettingsRef {
         for (key, _) in rdpfile::catalog::LEFT_OUT {
             file.remove(key);
         }
+        // Nor the screens to use, which the session picks from rdpfile's reading: for one bad
+        // entry (`-1`, a comma at the end) FreeRDP refuses the whole file from 3.34 on.
+        file.remove("selectedmonitors");
         // mstsc's old "never redirect" keys win over the switches; FreeRDP parses them but
         // never applies them.
         for (old, key) in rdpfile::trust::NEVER_REDIRECT {
@@ -843,6 +846,18 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         assert_eq!(s.get_by_name("ProxyType").as_deref(), Some("0"));
         assert_eq!(s.get_by_name("TLSMinVersion").as_deref(), Some("771"));
         assert_eq!(s.get_by_name("GfxAVC444").as_deref(), Some("FALSE"));
+    }
+
+    /// A list of screens FreeRDP can't read doesn't cost the file.
+    #[test]
+    fn a_bad_list_of_screens_leaves_the_rest_of_the_file() {
+        for list in ["-1", "0,1,", "0,x", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18"] {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            let f = rdpfile::RdpFile::parse_str(&format!("full address:s:h\nselectedmonitors:s:{list}\nusername:s:me\n"));
+            s.apply_rdp_file(&f, FileTrust::Trusted).unwrap_or_else(|e| panic!("{list}: {e}"));
+            assert_eq!(s.get_string(S::FreeRDP_Username).as_deref(), Some("me"), "{list}");
+        }
     }
 
     /// Issue #32: H.264 off turns AVC444 off as well, whatever turned it on (the client's

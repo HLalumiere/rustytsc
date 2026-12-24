@@ -1188,6 +1188,20 @@ unsafe fn is_channel(e: *const sys::ChannelConnectedEventArgs, name: &[u8]) -> b
     !e.name.is_null() && !e.pInterface.is_null() && std::ffi::CStr::from_ptr(e.name).to_bytes_with_nul() == name
 }
 
+/// Certificates accepted under FreeRDP's old file names, for the computer and the gateway.
+fn carry_over_certificates(s: &SettingsRef) {
+    use sys::FreeRDP_Settings_Keys_String as S;
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    let Some(config) = s.get_string(S::FreeRDP_ConfigPath) else { return };
+    // FreeRDP looks the computer up under the certificate's name, if one is set.
+    let computer = s.get_string(S::FreeRDP_CertificateName).or_else(|| s.server_hostname());
+    for (host, port) in [(computer, U::FreeRDP_ServerPort), (s.get_string(S::FreeRDP_GatewayHostname), U::FreeRDP_GatewayPort)] {
+        if let Some(host) = host {
+            crate::certstore::carry_over(config.as_ref(), &host, s.get_u32(port));
+        }
+    }
+}
+
 /// Before connecting (session thread): subscribe to channel events and adjust settings.
 /// Returning 0 (also after a panic) aborts the connection.
 unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
@@ -1215,6 +1229,7 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         if s.no_avc444_without_h264().is_err() {
             return 0;
         }
+        carry_over_certificates(&s);
         // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP
         // literal Negotiate goes straight to NTLM. Otherwise every attempt waits out KDC
         // discovery (around 30 s) before falling back.

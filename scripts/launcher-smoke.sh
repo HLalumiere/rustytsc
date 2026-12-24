@@ -1246,7 +1246,9 @@ case_U3() {
 
 # U1: the dialog, Save As, Connect; the file's clipboard (Save As keeps a file from
 # elsewhere untrusted), the certificate and the account asked in the window.
-U1_BOX_DX=-232 U1_BOX_DY=72
+# The box's place from the question's middle (no line on a name that doesn't match: the
+# certificate names 127.0.0.1).
+U1_BOX_DX=-232 U1_BOX_DY=54
 # banner_above NAME: the banner of U1's dialog ends above its rows, in a full-size
 # picture NAME of the output. The banner's band is looked for in the dialog's left edge,
 # which nothing else of it reaches (its content keeps 18 px off, the header's icon 10):
