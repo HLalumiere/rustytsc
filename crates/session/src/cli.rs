@@ -95,6 +95,9 @@ pub struct Options {
     pub domain: Option<String>,
     /// `--cert-fingerprint`: certificates to accept without asking, `sha256:aa:bb:...`.
     pub cert_fingerprints: Vec<String>,
+    /// The window's title is a file's own that isn't trusted (`rustytsc title`): it is
+    /// shown after the computer's name, not in its place.
+    pub title_untrusted: bool,
     // Ours: connection and media.
     /// `--tcp-only`: decline the server's reliable UDP tunnel.
     pub tcp_only: bool,

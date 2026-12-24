@@ -101,7 +101,10 @@ fn main() -> ExitCode {
     if let Some(s) = pipe::take_prompt() {
         launcher::attach(s);
     }
-    let parsed = parsed.and_then(with_file_options);
+    // Read once: a file given as a pipe can't be read again.
+    let file = parsed.as_ref().ok().filter(|o| !o.help && !o.version).and_then(|o| o.file.as_ref()).map(|p| RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display())));
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let parsed = parsed.and_then(|o| with_file_options(o, file.as_ref().and_then(|f| f.as_ref().ok()), &args));
     render::quiet_driver_probing();
     line_buffered_stdout();
     let opts = match parsed {
@@ -125,7 +128,8 @@ fn main() -> ExitCode {
         launcher::status(promptproto::Status::Ended { ok: false, message: e });
         return ExitCode::from(2);
     }
-    match run(opts) {
+    let ended = run(opts, file);
+    match ended {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rustytsc-session: {e}");
@@ -135,16 +139,43 @@ fn main() -> ExitCode {
     }
 }
 
-/// Add the session options the connection file sets (`rustytsc ...` keys) before the
-/// command line's, which win. A file that can't be read is left for [`run`] to report.
-fn with_file_options(o: cli::Options) -> Result<cli::Options, String> {
-    let Some(f) = o.file.as_ref().and_then(|p| RdpFile::read(p).ok()) else { return Ok(o) };
-    let extra = cli::file_arguments(&f, o.trust_file);
-    if extra.is_empty() {
+/// Add the session options the connection file sets (`rustytsc ...` keys), and those
+/// `--set` does in place of the file's, before the command line's (`args`), which win. A
+/// file that can't be read is left for [`run`] to report.
+fn with_file_options(o: cli::Options, file: Option<&RdpFile>, args: &[std::ffi::OsString]) -> Result<cli::Options, String> {
+    let set = applied_file(None, None, &o.set).unwrap_or_default();
+    let mut file = file.cloned().unwrap_or_default();
+    for e in set.entries() {
+        file.remove(&e.key);
+    }
+    // (What the user typed needs no trust.)
+    let (from_file, from_set) = (cli::file_arguments(&file, o.trust_file), cli::file_arguments(&set, true));
+    if from_file.is_empty() && from_set.is_empty() {
         return Ok(o);
     }
-    let file = o.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-    cli::parse(extra.into_iter().map(std::ffi::OsString::from).chain(std::env::args_os().skip(1))).map_err(|e| format!("{file}: {e}"))
+    let parse = |extra: &[&[String]]| cli::parse(extra.iter().copied().flatten().map(std::ffi::OsString::from).chain(args.iter().cloned()));
+    let name = o.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    parse(&[&from_file]).map_err(|e| format!("{name}: {e}"))?;
+    let mut all = parse(&[&from_file, &from_set]).map_err(|e| format!("--set: {e}"))?;
+    all.title_untrusted = !o.trust_file && o.title.is_none() && set.get("rustytsc title").is_none() && file.get("rustytsc title").is_some();
+    Ok(all)
+}
+
+/// The window's title: the one chosen, or the computer's name (`shown`, cleaned). One
+/// that an untrusted file chose comes after the computer's name, so it can't pass the
+/// session off as another computer's.
+fn window_title(opts: &cli::Options, shown: &str) -> String {
+    match &opts.title {
+        Some(t) if opts.title_untrusted => prompt::title(&format!("{shown} - {t}")),
+        Some(t) => prompt::title(t),
+        None => prompt::title(&format!("{shown} - Remote Desktop Connection")),
+    }
+}
+
+/// `public mode` in the file (or `--set`) is `/public`. Any file may turn it on: it only
+/// keeps things from this machine.
+fn honour_public_mode(opts: &mut cli::Options, named: &RdpFile) {
+    opts.public |= named.config().security.public_mode;
 }
 
 /// The options that act on the whole process: the log's destination and level, debug
@@ -190,13 +221,11 @@ fn apply_process_options(o: &cli::Options) -> Result<(), String> {
 ///
 /// What is one protocol's own (its library, its settings, its connection) is its
 /// module's ([`module`]); the rest is the same for every protocol.
-fn run(opts: cli::Options) -> Result<ExitCode, String> {
-    let file = match &opts.file {
-        Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
-        None => None,
-    };
+fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<ExitCode, String> {
+    let file = file.transpose()?;
     // The protocol, from the file and the switches together (`/v:vnc://host` names one).
     let named = with_switches(&opts, &applied_file(file.as_ref(), None, &opts.set).unwrap_or_default());
+    honour_public_mode(&mut opts, &named);
     let protocol = Protocol::of_file(&named);
     module::check(protocol)?;
     // --check and --forget connect to nothing: they work for any file (--check reports
@@ -399,10 +428,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     launcher::status(promptproto::Status::Connecting { host: shown.clone() });
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
-    app.title = match &opts.title {
-        Some(t) => prompt::title(t),
-        None => prompt::title(&format!("{shown} - Remote Desktop Connection")),
-    };
+    app.title = window_title(&opts, &shown);
     // A session that only looks says so where its title starts, whoever chose the title:
     // keys that do nothing would be a puzzle otherwise.
     if module.view_only() {
@@ -694,21 +720,26 @@ fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
     f
 }
 
-/// `--forget`: remove what the keyring holds for the computer and its gateway (from
-/// the switches, else the file).
-fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
-    let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    let named = with_switches(opts, &file.cloned().unwrap_or_default());
-    let targets: Vec<keyring::Target> = match Protocol::of_file(&named) {
+/// The entries of the keyring for the computer and the gateway a session with these
+/// switches and this file connects to.
+fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::Target> {
+    let named = with_switches(opts, &applied_file(file, None, &opts.set).unwrap_or_default());
+    let given = |key: &str| named.get_str(key).filter(|v| !v.trim().is_empty());
+    match Protocol::of_file(&named) {
         Protocol::Rdp => {
             // Saved per computer FreeRDP connects to: the alternate address when there is one.
-            let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
-            let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
-            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?)).collect()
+            let server = given("alternate full address").or_else(|| given("full address"));
+            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
         }
         // A VNC server's password is kept for its host and port together.
         protocol @ Protocol::Vnc => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Vnc, &a.host, a.port)).into_iter().collect(),
-    };
+    }
+}
+
+/// `--forget`: remove what the keyring holds for the computer and its gateway (from
+/// the switches, else the file).
+fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
+    let targets = forget_targets(opts, file);
     if targets.is_empty() {
         return Err("--forget: no remote computer given (full address or /v:)".into());
     }
@@ -808,6 +839,73 @@ mod tests {
         assert_eq!(desktop_size(&o, &cfg, false, None), (1280, 800));
         let o = cli::parse(["/v:h", "/w:1023", "/h:700"].map(String::from)).unwrap();
         assert_eq!(desktop_size(&o, &cfg, false, None), (1022, 700));
+    }
+
+    fn options(args: &[&str], file: Option<&str>) -> Result<cli::Options, String> {
+        let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        with_file_options(cli::parse(args.clone())?, file.map(RdpFile::parse_str).as_ref(), &args)
+    }
+
+    #[test]
+    fn set_gives_the_sessions_own_options_too() {
+        let tcp_only = |args: &[&str], file: Option<&str>| options(args, file).unwrap().tcp_only;
+        assert!(tcp_only(&["/v:h", "--set", "rustytsc tcp only:i:1"], None));
+        // In place of the file's, and before the switches.
+        let file = Some("full address:s:h\nrustytsc tcp only:i:1\nrustytsc title:s:theirs\n");
+        assert!(tcp_only(&["f.rdp"], file) && !tcp_only(&["f.rdp", "--set", "rustytsc tcp only:i:0"], file));
+        let title = |args: &[&str]| options(args, file).unwrap().title;
+        assert_eq!(title(&["f.rdp"]).as_deref(), Some("theirs"));
+        assert_eq!(title(&["f.rdp", "--set", "rustytsc title:s:typed"]).as_deref(), Some("typed"));
+        assert_eq!(title(&["f.rdp", "--set", "rustytsc title:s:typed", "--title=last"]).as_deref(), Some("last"));
+        // What only a file of one's own may say, the user's --set may; a file from
+        // elsewhere still can't.
+        let log = "rustytsc log file:s:/tmp/x.log";
+        assert!(options(&["/v:h", "--set", log], None).unwrap().log_file.is_some());
+        assert!(options(&["f.rdp", "--set", "rustytsc tcp only:i:1"], Some(&format!("full address:s:h\n{log}\n"))).unwrap().log_file.is_none());
+        // An error names where it is.
+        let bad = "rustytsc audio latency:i:7";
+        assert!(options(&["f.rdp", "--set", bad], file).unwrap_err().starts_with("--set: "));
+        assert!(options(&["f.rdp"], Some(&format!("full address:s:h\n{bad}\n"))).unwrap_err().starts_with("f.rdp: "));
+    }
+
+    #[test]
+    fn an_untrusted_files_title_comes_after_the_computers_name() {
+        let title = |args: &[&str], file: &str| window_title(&options(args, Some(file)).unwrap(), "evil.example");
+        let file = "full address:s:evil.example\nrustytsc title:s:files.corp - Remote Desktop Connection\n";
+        assert_eq!(title(&["f.rdp"], file), "evil.example - files.corp - Remote Desktop Connection");
+        assert_eq!(title(&["f.rdp", "--trust-file"], file), "files.corp - Remote Desktop Connection");
+        // The user's own words stand alone.
+        assert_eq!(title(&["f.rdp", "--title=Mine"], file), "Mine");
+        assert_eq!(title(&["f.rdp", "--set", "rustytsc title:s:Mine"], file), "Mine");
+        assert_eq!(title(&["f.rdp"], "full address:s:evil.example\n"), "evil.example - Remote Desktop Connection");
+    }
+
+    #[test]
+    fn a_file_can_turn_public_mode_on() {
+        let public = |args: &[&str], text: &str| {
+            let mut o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            let named = applied_file(Some(&RdpFile::parse_str(text)), None, &o.set).unwrap();
+            honour_public_mode(&mut o, &named);
+            o.public
+        };
+        assert!(public(&["f.rdp"], "full address:s:h\npublic mode:i:1\n") && public(&["f.rdp"], "full address:s:vnc://h\npublic mode:i:1\n"));
+        assert!(public(&["f.rdp", "--set", "public mode:i:1"], "full address:s:h\n"));
+        assert!(!public(&["f.rdp"], "full address:s:h\n") && !public(&["f.rdp"], "full address:s:h\npublic mode:i:0\n"));
+        // The switch holds, whatever the file says.
+        assert!(public(&["f.rdp", "/public"], "full address:s:h\npublic mode:i:0\n"));
+    }
+
+    #[test]
+    fn forget_names_what_the_session_would_connect_to() {
+        let targets = |args: &[&str], file: Option<&str>| forget_targets(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file.map(RdpFile::parse_str).as_ref()).iter().map(keyring::Target::describe).collect::<Vec<_>>();
+        let file = Some("full address:s:file.example\ngatewayhostname:s:gw.example\n");
+        assert_eq!(targets(&["f.rdp"], file), ["the remote computer file.example", "the gateway gw.example"]);
+        assert_eq!(targets(&["--set", "full address:s:pc.example"], None), ["the remote computer pc.example"]);
+        assert_eq!(targets(&["f.rdp", "--set", "full address:s:other.example"], file), ["the remote computer other.example", "the gateway gw.example"]);
+        assert_eq!(targets(&["f.rdp", "/v:typed.example:3390", "/g:gw2.example"], file), ["the remote computer typed.example", "the gateway gw2.example"]);
+        assert_eq!(targets(&["f.rdp"], Some("full address:s:a\nalternate full address:s:b\n")), ["the remote computer b"]);
+        assert_eq!(targets(&["f.rdp", "--set", "full address:s:vnc://v.example:5901"], file), ["the VNC server v.example:5901"]);
+        assert!(targets(&["f.rdp"], Some("gatewayhostname:s:\n")).is_empty());
     }
 
     #[test]
