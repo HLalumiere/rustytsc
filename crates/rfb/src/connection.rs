@@ -12,7 +12,7 @@ use crate::pixel::PixelFormat;
 use crate::pseudo::{self, Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen};
 use crate::repair::{self, Lossy};
 use crate::wire::Wire;
-use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES};
+use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES, MAX_BATCH_COVER};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -66,7 +66,8 @@ fn list(asked: &[i32], extras: &[i32], levels: Levels) -> Vec<i32> {
 pub enum Event {
     /// Steps for the GPU. One FramebufferUpdate is one frame, whose `frame_id` is set:
     /// acknowledge it once it is on screen, and ask for the next update then. An update
-    /// past `remote::MAX_BATCH_BYTES` comes in parts, the earlier ones with no id.
+    /// past `remote::MAX_BATCH_BYTES` or `remote::MAX_BATCH_COVER` comes in parts, the
+    /// earlier ones with no id.
     Frame(GfxFrame),
     /// Bell (RFC 6143, 7.6.3).
     Bell,
@@ -114,6 +115,8 @@ struct Update {
     raw: Option<Raw>,
     ops: Vec<GfxOp>,
     bytes: usize,
+    /// The pixels `ops` draw: a rectangle of a few bytes may cover the whole desktop.
+    cover: u64,
     /// The pixels its rectangles have covered so far, to say when it is the whole desktop.
     area: u64,
     /// One of its rectangles was a JPEG picture.
@@ -124,6 +127,7 @@ struct Update {
 impl Update {
     fn push(&mut self, op: GfxOp) {
         self.bytes += op.bytes();
+        self.cover += op.cover();
         self.ops.push(op);
     }
 
@@ -212,8 +216,10 @@ pub struct Connection<S> {
     rectangles: u64,
     last_encoding: Option<i32>,
     next_frame: u32,
-    /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`).
+    /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`), and the
+    /// pixels they may draw (`remote::MAX_BATCH_COVER`).
     batch_limit: usize,
+    cover_limit: u64,
 }
 
 impl<S: Read + Write> Connection<S> {
@@ -272,6 +278,7 @@ impl<S: Read + Write> Connection<S> {
             last_encoding: None,
             next_frame: 1,
             batch_limit: MAX_BATCH_BYTES,
+            cover_limit: MAX_BATCH_COVER,
         })
     }
 
@@ -279,6 +286,12 @@ impl<S: Read + Write> Connection<S> {
     #[cfg(test)]
     pub(crate) fn set_batch_limit(&mut self, bytes: usize) {
         self.batch_limit = bytes;
+    }
+
+    /// And once they draw this many pixels, however few bytes hold them.
+    #[cfg(test)]
+    pub(crate) fn set_cover_limit(&mut self, pixels: u64) {
+        self.cover_limit = pixels;
     }
 
     pub fn version(&self) -> Version {
@@ -619,7 +632,7 @@ impl<S: Read + Write> Connection<S> {
                         let started = Instant::now();
                         self.wire.u8("an update")?;
                         let rects_left = self.wire.u16("an update")?;
-                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, area: 0, jpeg: false, started });
+                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, cover: 0, area: 0, jpeg: false, started });
                         // One with no rectangles is whole already.
                         if rects_left > 0 {
                             return Ok(None);
@@ -973,8 +986,8 @@ impl<S: Read + Write> Connection<S> {
             self.updated = true;
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }
-        let part = (u.bytes >= self.batch_limit).then(|| {
-            u.bytes = 0;
+        let part = (u.bytes >= self.batch_limit || u.cover >= self.cover_limit).then(|| {
+            (u.bytes, u.cover) = (0, 0);
             GfxFrame { ops: std::mem::take(&mut u.ops), frame_id: None, started: None, whole: false }
         });
         self.update = Some(u);

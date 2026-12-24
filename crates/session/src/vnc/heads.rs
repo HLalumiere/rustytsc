@@ -838,6 +838,7 @@ mod tests {
             frames: Default::default(),
             gfx_queued: Default::default(),
             gfx_bytes: Default::default(),
+            gfx_cover: Default::default(),
             closing: AtomicBool::new(false),
             audio: Default::default(),
             times: Default::default(),
@@ -855,6 +856,7 @@ mod tests {
         use smithay_client_toolkit::reexports::calloop::channel;
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
+
 
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
@@ -891,6 +893,7 @@ mod tests {
                         assert!(connected.is_some(), "a frame before the session was connected");
                         shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
                         shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
+                        shared.gfx_cover.fetch_sub(frame.cover(), Ordering::AcqRel);
                         canvas.apply(&frame).unwrap();
                         frames += 1;
                         if let Some(id) = frame.frame_id {

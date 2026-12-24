@@ -13,6 +13,21 @@ use crate::Rect;
 /// the batch without bound. Splitting a frame only shows it in two parts.
 pub const MAX_BATCH_BYTES: usize = 64 << 20;
 
+/// Most pixels a batch draws before it goes out, even mid-frame (as [`GfxOp::cover`]
+/// counts them), and as many as may wait to be drawn before the module's thread waits
+/// too. A fill or a copy costs a server a few bytes however much it covers, so
+/// [`MAX_BATCH_BYTES`] says nothing of the drawing it asks for. This is 64 screens of 4K,
+/// which no real frame draws, and well under a second's work for a GPU.
+pub const MAX_BATCH_COVER: u64 = 1 << 29;
+
+/// The least a step or one of its rectangles counts as drawing, in pixels: a small one
+/// costs its setting up, not its pixels.
+const LEAST_COVER: u64 = 4096;
+
+/// What clearing every surface counts as ([`GfxOp::Reset`]): the most pixels a module
+/// has in surfaces (three desktops of 8192×8192).
+const RESET_COVER: u64 = 3 * 8192 * 8192;
+
 /// How [`GfxOp::UploadPlanes`] holds a picture: its brightness for every pixel, and its
 /// two colour values for every pixel or for every second one, as JPEG and video keep
 /// them. The GPU fills in the colours between and converts; so does [`Planes::to_bgra`],
@@ -219,8 +234,9 @@ pub enum GfxOp {
     /// to `target` (the same size unless the server asked for scaling).
     Map { id: u16, x: i32, y: i32, width: u32, height: u32, target: (u32, u32) },
     /// RemoteApp: the surface's top-left `width`×`height` is the picture of remote
-    /// window `window` (RDP's `RailEvent`s name it), scaled to `target`.
-    MapWindow { id: u16, window: u64, width: u32, height: u32, target: (u32, u32) },
+    /// window `window` (RDP's `RailEvent`s name it), scaled to `target`. `surface`: the
+    /// surface's whole size, which the picture the window had is copied into.
+    MapWindow { id: u16, window: u64, width: u32, height: u32, target: (u32, u32), surface: (u32, u32) },
     /// New pixels: `bgra` holds `rect.width`×`rect.height` BGRA pixels, rows packed.
     Upload { id: u16, rect: Rect, bgra: Vec<u8> },
     /// New pixels as YUV 4:4:4: `yuv` holds the Y, U and V planes of `rect`, one after
@@ -268,10 +284,31 @@ impl GfxOp {
         };
         size_of::<Self>() + held
     }
+
+    /// About how many pixels this op has drawn, however little it holds: what a queue of
+    /// ops costs in time (see [`MAX_BATCH_COVER`]). Each rectangle and point counts, and
+    /// none as nothing.
+    pub fn cover(&self) -> u64 {
+        let area = |width: u32, height: u32| (u64::from(width) * u64::from(height)).max(LEAST_COVER);
+        let of = |r: &Rect| area(r.width.max(0) as u32, r.height.max(0) as u32);
+        match self {
+            Self::Reset { .. } => RESET_COVER,
+            Self::Create { width, height, .. } => area(*width, *height),
+            Self::Map { target, .. } => area(target.0, target.1),
+            // Cleared, and the window's picture copied in.
+            Self::MapWindow { surface, .. } => 2 * area(surface.0, surface.1),
+            Self::Upload { rect, .. } | Self::UploadYuv { rect, .. } | Self::UploadPlanes { rect, .. } | Self::UploadAlpha { rect, .. } | Self::ToCache { rect, .. } => of(rect),
+            Self::Fill { rects, .. } => rects.iter().map(of).sum::<u64>().max(LEAST_COVER),
+            // Within one surface: once more, by way of another texture.
+            Self::Copy { src, dst, rect, to } => of(rect) * (to.len() as u64 + u64::from(src == dst)).max(1),
+            Self::FromCache { width, height, to, .. } => area(*width, *height) * (to.len() as u64).max(1),
+            Self::Delete { .. } | Self::Evict { .. } => LEAST_COVER,
+        }
+    }
 }
 
-/// The ops of one server frame (or of updates outside any frame, or the first part of a
-/// frame past [`MAX_BATCH_BYTES`]).
+/// The ops of one server frame (or of updates outside any frame, or a part of a frame
+/// past [`MAX_BATCH_BYTES`] or [`MAX_BATCH_COVER`]).
 #[derive(Debug, Default)]
 pub struct GfxFrame {
     pub ops: Vec<GfxOp>,
@@ -292,6 +329,11 @@ impl GfxFrame {
     pub fn bytes(&self) -> usize {
         self.ops.iter().map(GfxOp::bytes).sum()
     }
+
+    /// Pixels the frame's ops draw (see [`GfxOp::cover`]).
+    pub fn cover(&self) -> u64 {
+        self.ops.iter().map(GfxOp::cover).sum()
+    }
 }
 
 #[cfg(test)]
@@ -309,7 +351,7 @@ mod tests {
             GfxOp::Create { id: 1, width: 64, height: 64, alpha: false },
             GfxOp::Delete { id: 1 },
             GfxOp::Map { id: 1, x: 0, y: 0, width: 64, height: 64, target: (64, 64) },
-            GfxOp::MapWindow { id: 1, window: 7, width: 64, height: 64, target: (64, 64) },
+            GfxOp::MapWindow { id: 1, window: 7, width: 64, height: 64, target: (64, 64), surface: (64, 64) },
             GfxOp::ToCache { id: 1, rect: r, slot: 2 },
             GfxOp::Evict { slot: 2 },
         ] {
@@ -334,6 +376,38 @@ mod tests {
             whole: false,
         };
         assert_eq!(frame.bytes(), 2 * op + 65535 * 16);
+    }
+
+    /// What holds next to nothing but draws a lot counts for what it draws.
+    #[test]
+    fn every_op_counts_for_the_pixels_it_draws() {
+        let r = Rect { x: 0, y: 0, width: 1000, height: 500 };
+        let px = 500_000;
+        let copy = |src, points: usize| GfxOp::Copy { src, dst: 1, rect: r, to: vec![(0, 0); points] };
+        for (op, cover) in [
+            (GfxOp::Reset { width: 1, height: 1 }, RESET_COVER),
+            (GfxOp::Create { id: 1, width: 1000, height: 500, alpha: false }, px),
+            (GfxOp::Map { id: 1, x: 0, y: 0, width: 10, height: 10, target: (1000, 500) }, px),
+            (GfxOp::MapWindow { id: 1, window: 7, width: 10, height: 10, target: (10, 10), surface: (1000, 500) }, 2 * px),
+            (GfxOp::ToCache { id: 1, rect: r, slot: 2 }, px),
+            (GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![] }, px),
+            (GfxOp::Fill { id: 1, rects: vec![r; 3], bgra: [0; 4] }, 3 * px),
+            (copy(2, 5), 5 * px),
+            (copy(1, 1), 2 * px),
+            (GfxOp::FromCache { slot: 2, id: 1, width: 1000, height: 500, to: vec![(0, 0); 7] }, 7 * px),
+            // Nothing is free.
+            (GfxOp::Fill { id: 1, rects: vec![], bgra: [0; 4] }, LEAST_COVER),
+            (GfxOp::FromCache { slot: 2, id: 1, width: 1, height: 1, to: vec![(0, 0); 9] }, 9 * LEAST_COVER),
+            (copy(2, 0), px),
+            (GfxOp::Evict { slot: 2 }, LEAST_COVER),
+        ] {
+            assert_eq!(op.cover(), cover, "{op:?}");
+        }
+        // The largest one PDU can ask for doesn't overflow.
+        let all = Rect { x: 0, y: 0, width: 8192, height: 8192 };
+        assert_eq!(GfxOp::Fill { id: 1, rects: vec![all; 65535], bgra: [0; 4] }.cover(), 65535 << 26);
+        let frame = GfxFrame { ops: vec![copy(2, 1), GfxOp::Delete { id: 1 }], ..GfxFrame::default() };
+        assert_eq!(frame.cover(), px + LEAST_COVER);
     }
 
     #[test]
