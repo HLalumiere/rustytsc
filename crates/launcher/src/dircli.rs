@@ -422,7 +422,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
                 Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
+            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|m| Added::Merged(group, m)))
         } else {
             import::import_rdp(dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         }
@@ -459,22 +459,23 @@ fn import_all(dir: &mut Directory, paths: &[PathBuf], mut one: impl FnMut(&mut D
 }
 
 /// What one path given to `--import` added.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Added {
     /// An `.rdp` file: its new connection.
     Connection(NodeId),
     /// A folder: its new group, and how many connections came in.
     Group(NodeId, usize),
     /// An `.rtd` file: the group it was merged into (one already there, the top level
-    /// without `--into`), and how many connections came in.
-    Merged(NodeId, usize),
+    /// without `--into`), and what that did.
+    Merged(NodeId, import::Merged),
 }
 
 impl Added {
-    fn connections(self) -> usize {
+    fn connections(&self) -> usize {
         match self {
             Added::Connection(_) => 1,
-            Added::Group(_, n) | Added::Merged(_, n) => n,
+            Added::Group(_, n) => *n,
+            Added::Merged(_, m) => m.connections,
         }
     }
 }
@@ -488,20 +489,18 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
     match added {
         Added::Connection(c) => format!("{file} → {}", shown(dir.path(c))),
         Added::Group(g, _) => format!("{file} → {}/", shown(dir.path(g))),
-        Added::Merged(g, n) => {
-            let what = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
-            if g == dir.root {
-                format!("{file}: {what} merged into the top level.")
-            } else {
-                format!("{file}: {what} merged into the group {}.", shown(dir.path(g)))
-            }
+        Added::Merged(g, m) => {
+            let what = if m.connections == 1 { "1 connection".to_string() } else { format!("{} connections", m.connections) };
+            let place = if g == dir.root { "the top level".to_string() } else { format!("the group {}", shown(dir.path(g))) };
+            let how = if m.replaced + m.renamed > 0 { format!(" ({} replaced, {} kept beside)", m.replaced, m.renamed) } else { String::new() };
+            format!("{file}: {what} merged into {place}{how}.")
         }
     }
 }
 
 /// Another directory (exported with a password, or a copy of this one), merged into
-/// `group`; `None` if skipped.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<(NodeId, usize)>, Error> {
+/// `group`: what that did, `None` if skipped.
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<import::Merged>, Error> {
     // One read: whether it is an export of ours is decided on the bytes opened, not on a
     // second read that may find another file.
     let (bytes, trust) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
@@ -532,11 +531,7 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
     let clash = import::conflicts(dir, group, &other.dir);
     let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
     let Some(on) = on else { return Ok(None) };
-    let m = import::merge(dir, group, &other.dir, on, groups)?;
-    if m.replaced + m.renamed > 0 {
-        println!("{} replaced, {} kept beside", m.replaced, m.renamed);
-    }
-    Ok(Some((group, m.connections)))
+    import::merge(dir, group, &other.dir, on, groups).map(Some)
 }
 
 /// `--directory-password`: set or change it; an empty one removes it (if the keyring
@@ -670,10 +665,14 @@ mod tests {
         assert_eq!(import_line(&d, "/tmp/U25.rdp", Added::Connection(c)), "/tmp/U25.rdp → Lab/U25");
         assert_eq!(import_line(&d, "/tmp/Servers", Added::Group(sub, 3)), "/tmp/Servers → Lab/Servers/");
         // An .rtd file names the group it was merged into, the top level included.
-        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(d.root, 1)), "/tmp/U25.rtd: 1 connection merged into the top level.");
-        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
-        assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
-        assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
+        let merged = |connections, replaced, renamed| import::Merged { connections, replaced, renamed };
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(d.root, merged(1, 0, 0))), "/tmp/U25.rtd: 1 connection merged into the top level.");
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, merged(2, 0, 0))), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
+        // What it did to the entries already there is said with it, once it is saved
+        // (review 2026-12-24 R101: it was printed before, whatever came of the import).
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(lab, merged(5, 3, 1))), "/tmp/U25.rtd: 5 connections merged into the group Lab (3 replaced, 1 kept beside).");
+        assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, merged(0, 0, 0))), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
+        assert_eq!(Added::Merged(lab, merged(4, 0, 0)).connections() + Added::Connection(c).connections(), 5);
     }
 
     /// A keyring in memory.
@@ -708,7 +707,7 @@ mod tests {
         s.save_copy_keyring_only(&copy, &k).unwrap();
         let mut d = Directory::new();
         let root = d.root;
-        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some((root, 1)));
+        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some(import::Merged { connections: 1, replaced: 0, renamed: 0 }));
         assert!(d.find("web01").is_ok());
         // Another keyring doesn't open it (and no password is asked for: it has none).
         assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));
