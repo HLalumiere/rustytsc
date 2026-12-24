@@ -590,6 +590,16 @@ fn never_started(started: bool, asked_at: std::time::Instant, now: std::time::In
 /// is black.
 const POPUP_BLACK_MAX: Duration = Duration::from_millis(150);
 
+/// Whether the difference between a rectangle sent and the one that came back (left, top,
+/// right, bottom) is a window's invisible borders: a few pixels, the same (to a pixel's
+/// rounding) at the left, the right and the bottom, and at the top the same or none.
+/// Anything else is the server's own choice (a program's size limits, a console's whole
+/// characters).
+fn are_borders(m: (i32, i32, i32, i32)) -> bool {
+    let near = |v: i32| (v - m.0).abs() <= 1;
+    (1..=32).contains(&m.0) && m.2 > 0 && m.3 > 0 && near(m.2) && near(m.3) && (m.1 == 0 || near(m.1))
+}
+
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
 
@@ -1217,9 +1227,7 @@ impl App {
         }
         let got = (r.offset.0, r.offset.1, r.offset.0 + r.size.0 as i32, r.offset.1 + r.size.1 as i32);
         let m = (got.0 - i32::from(sent.0), got.1 - i32::from(sent.1), i32::from(sent.2) - got.2, i32::from(sent.3) - got.3);
-        // Borders are a few pixels; anything else is the server's own choice (limits).
-        let plausible = |v: i32| (0..=32).contains(&v);
-        if !(plausible(m.0) && plausible(m.1) && plausible(m.2) && plausible(m.3)) || m == (0, 0, 0, 0) {
+        if !are_borders(m) {
             return false;
         }
         let m = (m.0 as i16, m.1 as i16, m.2 as i16, m.3 as i16);
@@ -2355,6 +2363,17 @@ mod tests {
         assert!(!never_started(false, at, at + RESIZE_START_MAX / 2));
         assert!(never_started(false, at, at + RESIZE_START_MAX));
         assert!(!never_started(true, at, at + RESIZE_START_MAX * 10));
+    }
+
+    #[test]
+    fn only_a_frame_is_taken_for_borders() {
+        for m in [(7, 0, 7, 7), (5, 0, 5, 5), (8, 8, 8, 8), (11, 0, 10, 11)] {
+            assert!(are_borders(m), "{m:?}");
+        }
+        // Nothing, a console's whole characters, a size limit, a window moved, too much.
+        for m in [(0, 0, 0, 0), (0, 0, 5, 9), (0, 0, 7, 0), (7, 0, -7, 7), (7, 0, 7, 20), (40, 0, 40, 40)] {
+            assert!(!are_borders(m), "{m:?}");
+        }
     }
 
     #[test]
