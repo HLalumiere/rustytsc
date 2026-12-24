@@ -323,6 +323,8 @@ pub(crate) struct Local {
     /// shown before would show at the parent's corner, over its title bar, and take
     /// the pointer there).
     placed: bool,
+    /// Popups: the position last given to its subsurface, and the crop it was for.
+    position: Option<((i32, i32), (u32, u32, u32, u32))>,
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
@@ -874,6 +876,7 @@ impl App {
                         }
                     }
                     l.shown = (0, 0);
+                    l.position = None;
                     l.dirty = true;
                     rescaled.push(*id);
                 }
@@ -1498,7 +1501,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1560,9 +1563,13 @@ impl App {
                     let at = (offset.0 - poff.0, offset.1 - poff.1);
                     l.crop = popup_cut(at, size, scale);
                     let pos = offset_to_local((at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32), scale);
-                    sub.set_position(pos.0, pos.1);
-                    l.dirty = true;
-                    l.placed = true;
+                    // Only where that changes: its window is drawn again for it.
+                    if l.position != Some((pos, l.crop)) {
+                        sub.set_position(pos.0, pos.1);
+                        l.position = Some((pos, l.crop));
+                        l.dirty = true;
+                        l.placed = true;
+                    }
                 }
             }
             // Shown (again): its popups still up come back on it.
