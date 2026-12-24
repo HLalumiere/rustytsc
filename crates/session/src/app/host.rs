@@ -146,6 +146,15 @@ impl Hosted {
         self.size.map(|(w, h)| Rect { x: 0, y: 0, width: w as i32, height: h as i32 })
     }
 
+    /// Every buffer lacks the whole picture.
+    fn damage_all(&mut self) {
+        let Some(full) = self.full() else { return };
+        add_damage(&mut self.unsent, full);
+        for b in &mut self.bufs {
+            add_damage(&mut b.stale, full);
+        }
+    }
+
     /// `damage` (desktop pixels) changed, the tab showing the desktop's `view`: every
     /// buffer lacks it. Shown scaled, any change in the view redraws the whole tab.
     fn add(&mut self, damage: &[Rect], view: Rect) {
@@ -731,6 +740,13 @@ impl App {
         }
     }
 
+    /// The tab shows another part of the desktop from now on: all of it is drawn again.
+    pub(super) fn host_damage_all(&mut self) {
+        if let Some(h) = self.hosted.as_mut() {
+            h.damage_all();
+        }
+    }
+
     /// What the app shows of the desktop: one remote monitor of a multi-monitor desktop
     /// (as a windowed session of our own does), else all of it.
     fn host_view(&self) -> Rect {
@@ -837,12 +853,7 @@ impl App {
         let s = allowed_scaling(h.wanted, caps);
         let changed = h.scaling != s;
         h.scaling = s;
-        if let Some(full) = h.full() {
-            add_damage(&mut h.unsent, full);
-            for b in &mut h.bufs {
-                add_damage(&mut b.stale, full);
-            }
-        }
+        h.damage_all();
         let size = h.size;
         if changed {
             eprintln!("host: scaling {s:?}");
@@ -940,14 +951,7 @@ impl App {
         self.shown_monitor = Some(ids[(at + step).rem_euclid(ids.len() as i32) as usize]);
         // It takes the view's size, the one before its own again.
         self.relayout();
-        if let Some(h) = self.hosted.as_mut() {
-            if let Some(full) = h.full() {
-                add_damage(&mut h.unsent, full);
-                for b in &mut h.bufs {
-                    add_damage(&mut b.stale, full);
-                }
-            }
-        }
+        self.host_damage_all();
         self.host_send_monitor();
         self.host_present();
         true

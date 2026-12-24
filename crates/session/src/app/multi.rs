@@ -320,6 +320,7 @@ impl App {
         self.plan = Some(plan);
         if layout_changed {
             self.host_send_monitor();
+            self.host_damage_all();
         }
         let qh = self.qh();
         let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
@@ -568,6 +569,7 @@ impl App {
         if let Some(win) = self.win.as_ref().filter(|w| w.configured) {
             win.window.commit();
         }
+        self.host_damage_all();
         self.present(&qh);
     }
 
