@@ -140,6 +140,16 @@ fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> 
     res
 }
 
+/// A line answering a question on `tty`; `None` when no more comes (Ctrl+D, or a terminal
+/// that has gone, which would be asked again for good).
+fn answer(tty: impl std::io::Read) -> Option<String> {
+    let mut line = String::new();
+    match std::io::BufReader::new(tty).read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line),
+    }
+}
+
 /// Ask a yes/no question on the terminal (no terminal: no).
 fn confirm(question: &str) -> bool {
     if !interactive() {
@@ -150,10 +160,8 @@ fn confirm(question: &str) -> bool {
     let mut out = &tty;
     let _ = write!(out, "{question} [y/N] ");
     let _ = out.flush();
-    let mut line = String::new();
-    std::io::BufReader::new(&tty).read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
+    answer(&tty).is_some_and(|line| matches!(line.trim(), "y" | "Y" | "yes" | "Yes"))
 }
-
 
 /// Group setting differences as lines for a question: `Work: Use all my monitors (use
 /// multimon): not set → 1`, at most `max` lines.
@@ -195,11 +203,7 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import
         let mut out = &tty;
         let _ = write!(out, "[m]ine (keep these groups' settings), [t]heirs (use the file's), or [s]kip this file? ");
         let _ = out.flush();
-        let mut line = String::new();
-        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
-            return None;
-        }
-        match line.trim() {
+        match answer(&tty)?.trim() {
             "m" | "M" => return Some(import::GroupSettings::Mine),
             "t" | "T" => return Some(import::GroupSettings::Theirs),
             "s" | "S" => return None,
@@ -227,11 +231,7 @@ fn ask_conflict(file: &Path, clash: &[String]) -> Option<import::OnConflict> {
         let mut out = &tty;
         let _ = write!(out, "[r]eplace them, [k]eep both (the imported ones get a number), or [s]kip this file? ");
         let _ = out.flush();
-        let mut line = String::new();
-        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
-            return None;
-        }
-        match line.trim() {
+        match answer(&tty)?.trim() {
             "r" | "R" => return Some(import::OnConflict::Replace),
             "k" | "K" => return Some(import::OnConflict::KeepBoth),
             "s" | "S" => return None,
@@ -590,6 +590,14 @@ mod tests {
         assert_eq!(read(b"\n"), (true, b"\n".to_vec()), "Enter alone is an empty one");
         assert_eq!(read(b"secret\n"), (true, b"secret\n".to_vec()));
         assert_eq!(read(b"secret"), (true, b"secret".to_vec()));
+    }
+
+    #[test]
+    fn the_end_of_the_input_answers_a_question() {
+        // Review 2026-12-24 R99: it was asked again, without end.
+        assert_eq!(super::answer(&b""[..]), None);
+        assert_eq!(super::answer(&b"\n"[..]).as_deref(), Some("\n"));
+        assert_eq!(super::answer(&b"t\nm\n"[..]).as_deref(), Some("t\n"));
     }
 
     #[test]
