@@ -563,9 +563,10 @@ impl App {
         if !self.shown_by_app() {
             return;
         }
-        // The app's keys end here: it isn't heard when they are let go (Ctrl and Alt of
-        // Ctrl+Alt+Enter, most often).
+        // The app's keys and buttons end here: it isn't heard when they are let go (Ctrl
+        // and Alt of Ctrl+Alt+Enter, most often).
         self.host_keys_left();
+        self.release_buttons();
         let Some(h) = self.hosted.as_mut() else { return };
         h.detached = true;
         h.returns = fullscreen;
@@ -680,6 +681,7 @@ impl App {
                 if let Some(h) = self.hosted.as_mut() {
                     h.at = (x, y);
                 }
+                self.pointer_at = (x, y);
                 self.send(InputEvent::MouseMove { x, y });
             }
             ToSession::Button { button: code, pressed } => {
@@ -688,6 +690,8 @@ impl App {
                 }
                 let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
                 let (x, y) = h.at;
+                self.pointer_at = (x, y);
+                super::note_button(&mut self.buttons_down, b, pressed, false);
                 self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
             }
             ToSession::Axis { horizontal, value120 } => {
@@ -1002,6 +1006,11 @@ impl App {
                 false
             }
         }
+    }
+
+    /// How much of what was sent to the app waits for it to read.
+    pub(super) fn host_queued(&self) -> usize {
+        self.hosted.as_ref().map_or(0, |h| h.chan.queued())
     }
 
     /// Write the rest of what was sent to the app as its socket takes it.

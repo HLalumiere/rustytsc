@@ -1680,8 +1680,9 @@ impl App {
             if matches!(l.role, Role::Popup { .. }) && !l.painted {
                 if g.window_black(u64::from(*id), r.size) {
                     let since = l.black_since.unwrap_or_else(|| {
-                        let timer = Timer::from_duration(POPUP_BLACK_MAX);
+                        // Never before the time is over: nothing else would show it.
                         let now = std::time::Instant::now();
+                        let timer = Timer::from_deadline(now + POPUP_BLACK_MAX);
                         let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
                             app.rail_present(&app.qh.clone());
                             TimeoutAction::Drop

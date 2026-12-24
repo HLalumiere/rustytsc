@@ -134,13 +134,19 @@ fn wait(fd: &impl AsFd, events: i16, deadline: Instant) -> io::Result<()> {
 }
 
 /// Read until EOF, at most `limit` bytes (more is an `InvalidData` error), giving up
-/// with `TimedOut` after `timeout` in total.
-pub fn read_all<R: Read + AsFd>(r: &mut R, limit: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+/// with `TimedOut` after `timeout` in total, or with `ConnectionAborted` soon after
+/// `stop` says the data is no longer wanted.
+pub fn read_all<R: Read + AsFd>(r: &mut R, limit: usize, timeout: Duration, stop: impl Fn() -> bool) -> io::Result<Vec<u8>> {
+    /// How often `stop` is asked while nothing comes.
+    const ASK_EVERY: Duration = Duration::from_millis(100);
     set_nonblocking(r)?;
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
+        if stop() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         match r.read(&mut buf) {
             Ok(0) => return Ok(out),
             Ok(n) => {
@@ -149,7 +155,10 @@ pub fn read_all<R: Read + AsFd>(r: &mut R, limit: usize, timeout: Duration) -> i
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(r, libc::POLLIN, deadline)?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => match wait(r, libc::POLLIN, deadline.min(Instant::now() + ASK_EVERY)) {
+                Err(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {}
+                waited => waited?,
+            },
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -222,20 +231,32 @@ mod tests {
         let (mut r, mut w) = io::pipe().unwrap();
         w.write_all(b"hello").unwrap();
         drop(w);
-        assert_eq!(read_all(&mut r, 5, Duration::from_secs(1)).unwrap(), b"hello");
+        assert_eq!(read_all(&mut r, 5, Duration::from_secs(1), || false).unwrap(), b"hello");
         let (mut r, mut w) = io::pipe().unwrap();
         w.write_all(b"hello!").unwrap();
         drop(w);
-        assert_eq!(read_all(&mut r, 5, Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_all(&mut r, 5, Duration::from_secs(1), || false).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn silent_writer_times_out() {
         let (mut r, _w) = io::pipe().unwrap();
         let t = Instant::now();
-        let e = read_all(&mut r, 100, Duration::from_millis(100)).unwrap_err();
+        let e = read_all(&mut r, 100, Duration::from_millis(100), || false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_read_no_longer_wanted_stops() {
+        let (mut r, _w) = io::pipe().unwrap();
+        // Wanted as it begins, and no more once it has waited a little.
+        let asked = std::cell::Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) > 1;
+        let t = Instant::now();
+        let e = read_all(&mut r, 100, Duration::from_secs(60), stop).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(t.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

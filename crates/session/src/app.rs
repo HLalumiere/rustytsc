@@ -173,6 +173,9 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
+    /// The size we last gave the window ourselves, with none suggested. A compositor may
+    /// repeat it in each configure (sway does): nobody chose another then.
+    chosen: Option<(u32, u32)>,
     /// The size the window takes where it is ours to choose, in desktop pixels, when
     /// that isn't its view's: a size asked for at the start that the desktop takes
     /// only later (the window has it first, and the desktop follows the window).
@@ -731,6 +734,7 @@ impl App {
             fractional,
             scale: 1.0,
             suggested: None,
+            chosen: None,
             natural: None,
             floating: true,
             size: (0, 0),
@@ -2242,6 +2246,9 @@ fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
         Some(vp) => {
             let natural = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), max);
             win.size = win.suggested.unwrap_or(natural);
+            if win.suggested.is_none() {
+                win.chosen = Some(natural);
+            }
             if win.size.0 > 0 && win.size.1 > 0 {
                 vp.set_destination(win.size.0 as i32, win.size.1 as i32);
             }

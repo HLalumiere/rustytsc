@@ -209,8 +209,11 @@ impl App {
             }
         } else if self.dynamic_resolution {
             self.follow_window_size();
-        } else if self.win.as_ref().is_some_and(|w| follows_desktop(w.configured, w.floating, w.fullscreen, w.suggested.is_some())) {
+        } else if self.win.as_ref().is_some_and(|w| follows_desktop(w.configured, w.floating, w.fullscreen, w.suggested, w.chosen)) {
             // The other way round: the window has the desktop's size.
+            if let Some(win) = self.win.as_mut() {
+                win.suggested = None;
+            }
             self.apply_size();
             self.place_configured();
             // Drawn at its new size with the next picture, whatever that changes.
@@ -223,9 +226,9 @@ impl App {
 
 /// Whether a window goes on having the desktop's size as that changes: one whose size is
 /// ours to choose, and that neither the user nor the compositor (`suggested`) has given
-/// another.
-fn follows_desktop(configured: bool, floating: bool, fullscreen: bool, suggested: bool) -> bool {
-    configured && floating && !fullscreen && !suggested
+/// another than we chose last (`chosen`).
+fn follows_desktop(configured: bool, floating: bool, fullscreen: bool, suggested: Option<(u32, u32)>, chosen: Option<(u32, u32)>) -> bool {
+    configured && floating && !fullscreen && (suggested.is_none() || suggested == chosen)
 }
 
 /// Whether a window takes the size asked for at the start: one whose size is ours to
@@ -240,13 +243,17 @@ mod tests {
 
     #[test]
     fn a_window_of_the_desktops_size_follows_it() {
-        assert!(follows_desktop(true, true, false, false));
+        let ours = Some((1280, 720));
+        assert!(follows_desktop(true, true, false, None, ours));
+        // The compositor repeats the size we chose.
+        assert!(follows_desktop(true, true, false, ours, ours));
         // Sized by the user or the compositor, or not there yet (its first configure
         // takes the size there is then).
-        assert!(!follows_desktop(true, true, false, true));
-        assert!(!follows_desktop(true, false, false, false));
-        assert!(!follows_desktop(true, true, true, false));
-        assert!(!follows_desktop(false, true, false, false));
+        assert!(!follows_desktop(true, true, false, Some((1000, 700)), ours));
+        assert!(!follows_desktop(true, true, false, Some((1000, 700)), None));
+        assert!(!follows_desktop(true, false, false, None, ours));
+        assert!(!follows_desktop(true, true, true, None, ours));
+        assert!(!follows_desktop(false, true, false, None, ours));
     }
 
     #[test]

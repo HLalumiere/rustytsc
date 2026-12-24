@@ -29,7 +29,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -125,8 +125,11 @@ pub struct Clip {
     offered: bool,
     /// A helper thread is reading the local selection for the server.
     reading: bool,
-    /// Counts the channel's starts: a read for an older one isn't sent on.
-    channel: u64,
+    /// Counts those reads as they begin, and as they are ended early: one with an older
+    /// number stops, and what it gives is dropped.
+    read: Arc<AtomicU64>,
+    /// What the local selection was last seen to offer.
+    seen: Vec<String>,
     /// Server data requests that came in during that read, in order (`None`: answer
     /// with a failure, past [`MAX_QUEUED_REQUESTS`]). CLIPRDR replies carry no request
     /// id, so each must be answered in turn, never ahead of an earlier one.
@@ -140,6 +143,36 @@ impl Clip {
     /// Empty state; `manager` is None when the compositor has no wl_data_device_manager.
     pub fn new(manager: Option<DataDeviceManagerState>) -> Self {
         Self { manager, ..Default::default() }
+    }
+
+    /// A read of the local selection begins: its number.
+    fn begin_read(&mut self) -> u64 {
+        self.reading = true;
+        self.read.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// End the read under way, if any, and forget the requests waiting behind it: how
+    /// many the server still has to have an answer to.
+    fn end_reads(&mut self) -> usize {
+        self.read.fetch_add(1, Ordering::AcqRel);
+        let waiting = self.queued.len();
+        self.queued.clear();
+        if std::mem::take(&mut self.reading) { waiting + 1 } else { 0 }
+    }
+
+    /// Read number `read` is done: false if it was ended before.
+    fn end_read(&mut self, read: u64) -> bool {
+        self.read.load(Ordering::Acquire) == read && std::mem::take(&mut self.reading)
+    }
+
+    /// The local selection offers `mimes` now, by the app's word (`told`) or by the
+    /// compositor's: whether it is another than before. The app tells of each copy once.
+    /// The compositor also tells of the one there is each time we get the focus: one that
+    /// offers the same is taken for that, and a paste goes on across it.
+    fn sees(&mut self, mimes: &[String], told: bool) -> bool {
+        let other = told || self.seen != mimes;
+        self.seen = mimes.to_vec();
+        other
     }
 
     /// How long the local selection's owner gets to hand it over.
@@ -232,10 +265,8 @@ impl App {
                 // A new channel (a reconnection): what the old one asked of either side
                 // won't be answered there, and the server's clipboard was emptied (we
                 // sent it an empty list), so ours lets go of the old remote copy.
-                self.clip.channel += 1;
                 self.clip.awaiting = None;
-                self.clip.reading = false;
-                self.clip.queued.clear();
+                self.clip.end_reads();
                 self.end_app_read();
                 self.clip.offered = false;
                 self.forget_remote();
@@ -246,11 +277,10 @@ impl App {
             ClipEvent::Data { format, data, list } => self.on_remote_data(format, data, list),
             ClipEvent::Converted { kind, request, data } => self.serve_remote(kind, request, data),
             ClipEvent::Request(format) => self.on_data_request(format),
-            ClipEvent::LocalData { channel, data } => {
-                if channel != self.clip.channel {
-                    return; // read for a channel that is gone
+            ClipEvent::LocalData { read, data } => {
+                if !self.clip.end_read(read) {
+                    return; // of a selection or a channel that is gone
                 }
-                self.clip.reading = false;
                 if let Some(s) = &self.session {
                     s.clipboard_respond(data);
                 }
@@ -277,14 +307,26 @@ impl App {
         if !self.clip.ready {
             return;
         }
-        let (offer, mimes) = if self.shown_by_app() {
+        let from_app = self.shown_by_app();
+        let (offer, mimes) = if from_app {
             (Some(Local::App), self.clip.app_offer.clone())
         } else {
             let offer = self.clip.device.as_ref().and_then(|d| d.data().selection_offer());
             let mimes = offer.as_ref().map(|o| o.with_mime_types(|m| m.to_vec())).unwrap_or_default();
             (offer.map(Local::Wayland), mimes)
         };
+        // What the server asked for was the last copy, which may be slow to come: it gets
+        // nothing of it any more, so that it can ask for this one.
+        if self.clip.sees(&mimes, from_app) {
+            self.end_app_read();
+            for _ in 0..self.clip.end_reads() {
+                if let Some(s) = &self.session {
+                    s.clipboard_respond(None);
+                }
+            }
+        }
         if mimes.iter().any(|m| m == owner_mime()) {
+            self.clip.local = None;
             return;
         }
         let kinds: Vec<(Kind, &'static str)> = Kind::ALL.into_iter().filter_map(|k| k.pick(&mimes).map(|m| (k, m))).collect();
@@ -505,7 +547,14 @@ impl App {
                 }
             }
             Target::App => {
-                let Some(d) = data else {
+                let d = data.filter(|d| {
+                    let room = queue_takes(self.host_queued(), d.len());
+                    if !room {
+                        debug(|| "the app has too much clipboard data to read already".to_string());
+                    }
+                    room
+                });
+                let Some(d) = d else {
                     self.host_send(ToApp::ClipFailed { mime: mime.to_string() });
                     return;
                 };
@@ -578,16 +627,18 @@ impl App {
     /// (images take a moment) and answer the server as for a Wayland read.
     fn finish_app_read(&mut self, ok: bool) {
         let Some(r) = self.end_app_read() else { return };
-        let channel = self.clip.channel;
+        let current = self.clip.read.clone();
+        let read = current.load(Ordering::Acquire);
         let Some(tx) = self.tx.clone().filter(|_| ok) else {
-            return self.clip_event(ClipEvent::LocalData { channel, data: None });
+            return self.clip_event(ClipEvent::LocalData { read, data: None });
         };
         std::thread::spawn(move || {
             let mut data = (r.convert)(r.data);
-            if let Some(f) = &r.files {
+            // (Files of a copy that is gone must not take the place of the next one's.)
+            if let Some(f) = r.files.filter(|_| current.load(Ordering::Acquire) == read) {
                 data = data.and_then(|uris| f.files_for_server(&uris));
             }
-            let _ = tx.send(Event::Clip(ClipEvent::LocalData { channel, data }));
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData { read, data }));
         });
     }
 
@@ -605,7 +656,7 @@ impl App {
     /// [`ClipEvent::LocalData`]. Only one read runs at a time and it gives up after
     /// [`Clip::read_timeout`], so a server spamming requests or a local app that never writes
     /// can't pile up threads. A request during a read waits for it (replies must keep the
-    /// requests' order). Fails at once for formats we didn't offer.
+    /// requests' order), and another local copy ends both ([`offer_local`](Self::offer_local)). Fails at once for formats we didn't offer.
     fn on_data_request(&mut self, format: u32) {
         debug(|| format!("server pastes format {format:#x}"));
         if self.clip.reading {
@@ -621,7 +672,7 @@ impl App {
         });
         let limit = self.clip.read_timeout();
         if let Some((mime, convert)) = from_app {
-            self.clip.reading = true;
+            self.clip.begin_read();
             let timer = self
                 .loop_handle
                 .insert_source(Timer::from_duration(limit), |_, _, app: &mut App| {
@@ -648,15 +699,16 @@ impl App {
             }
             return;
         };
-        self.clip.reading = true;
-        let channel = self.clip.channel;
+        let read = self.clip.begin_read();
+        let current = self.clip.read.clone();
         std::thread::spawn(move || {
-            let mut data = pipe::read_all(&mut pipe, MAX_DATA, limit).ok().and_then(convert);
+            let ended = || current.load(Ordering::Acquire) != read;
+            let mut data = pipe::read_all(&mut pipe, MAX_DATA, limit, ended).ok().and_then(convert);
             // A file list: the server's packed descriptors (FreeRDP then serves the contents).
-            if let Some(f) = &files {
+            if let Some(f) = files.filter(|_| !ended()) {
                 data = data.and_then(|uris| f.files_for_server(&uris));
             }
-            let _ = tx.send(Event::Clip(ClipEvent::LocalData { channel, data }));
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData { read, data }));
         });
     }
 }
@@ -670,6 +722,14 @@ fn debug(msg: impl FnOnce() -> String) {
 
 /// GNOME's file list, which [`for_mime`] builds from the remote data.
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
+
+/// Whether clipboard data of `len` bytes goes to the app behind the `queued` ones it
+/// hasn't read. Several large answers at once (pastes that waited for one fetch) don't
+/// make it an app that has stopped reading ([`hostproto::MAX_QUEUED`]): the rest of the
+/// room is for everything else that is sent.
+fn queue_takes(queued: usize, len: usize) -> bool {
+    queued + len <= hostproto::MAX_QUEUED - MAX_DATA
+}
 
 /// Cached remote data in the shape `mime` wants (GNOME's file list differs from a
 /// uri-list): borrowed, unless it is that list.
@@ -786,6 +846,50 @@ mod tests {
         assert!(!c.owes_reply(t0 + FETCH_TIMEOUT));
         c.sent(Kind::Text, t0);
         assert_eq!(c.reply(), Some(Kind::Text));
+    }
+
+    #[test]
+    fn clipboard_data_alone_never_fills_the_apps_queue() {
+        let mut queued = 0;
+        let mut taken = 0;
+        while queue_takes(queued, MAX_DATA) {
+            queued += MAX_DATA;
+            taken += 1;
+        }
+        assert!(taken >= 2, "a healthy app gets several at once");
+        // With each chunk's own bytes, and the largest message there is after it.
+        assert!(queued + queued / CLIP_CHUNK * 8192 + hostproto::MAX_MESSAGE < hostproto::MAX_QUEUED);
+        assert!(queue_takes(0, MAX_DATA + 4096) && !queue_takes(queued, 1));
+    }
+
+    /// Another local copy ends the read of the last one: each request is answered once, and
+    /// what the old read gives late is nobody's.
+    #[test]
+    fn another_local_copy_ends_the_read_under_way() {
+        let mut c = Clip::default();
+        assert_eq!(c.end_reads(), 0, "nothing asked, nothing owed");
+        let old = c.begin_read();
+        c.queued.extend([Some(13), None]);
+        assert_eq!(c.end_reads(), 3);
+        assert!(!c.reading && c.queued.is_empty());
+        assert!(!c.end_read(old), "answered already");
+        // The server asks for the new copy while the old one's data is on its way.
+        let new = c.begin_read();
+        assert!(!c.end_read(old));
+        assert!(c.reading);
+        assert!(c.end_read(new));
+        assert!(!c.end_read(new), "one answer");
+    }
+
+    #[test]
+    fn the_same_selection_told_again_is_no_other_copy() {
+        let list = |l: &[&str]| l.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let (files, text) = (list(&["text/uri-list", "x-owner-a"]), list(&["text/plain"]));
+        let mut c = Clip::default();
+        assert!(c.sees(&files, false));
+        assert!(!c.sees(&files, false), "the focus came back");
+        assert!(c.sees(&text, false));
+        assert!(c.sees(&text, true), "the app tells of copies alone");
     }
 
     /// Review 2026-12-20 #63: a failed fetch fails the pastes of its kind only briefly,
