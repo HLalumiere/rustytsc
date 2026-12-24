@@ -30,7 +30,8 @@
 #   V4   a VNC server on this machine (TigerVNC's Xvnc; skipped without it) from the
 #        app: its password asked for in the app, the desktop in a tab, the tab's sign
 #        for a connection that isn't encrypted; with the password saved in the
-#        directory nobody is asked, and its own window's title says "Not encrypted";
+#        directory it is only used once the user agrees to a connection that isn't
+#        encrypted, and its own window's title says "Not encrypted";
 #   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
 #        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -973,8 +974,16 @@ v4_from_the_app() {
     alt 31                              # _Save
     wait_gone '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't close on Save"; picture 5-not-saved; return; }
     sleep 1
-    # In a window of its own: nobody is asked, and the title says what the tab's sign did.
+    # In a window of its own: the saved password isn't asked for, but it isn't sent
+    # either until the user agrees; and the title says what the tab's sign did.
     act "$m" connect-window
+    if wait_line "session 2: asks before the directory's account is used (not encrypted)" 30; then
+        sleep 1; picture 5-saved-asked
+        never "session 2: signs in with the directory's account"
+        alt 31                          # _Sign In
+    else
+        fail "V4: session 2 used the saved password without a word"
+    fi
     if wait_line "session 2: connected" 30; then
         want "session 2: signs in with the directory's account"
         never "session 2: asks for credentials"

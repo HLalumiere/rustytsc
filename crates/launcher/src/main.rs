@@ -62,14 +62,8 @@ fn main() -> ExitCode {
         }
     };
     match a.action {
-        Action::Help => {
-            println!("{}", args::USAGE);
-            return ExitCode::SUCCESS;
-        }
-        Action::Version => {
-            println!("rustytsc {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
+        Action::Help => return dircli::print(&format!("{}\n", args::USAGE)),
+        Action::Version => return dircli::print(concat!("rustytsc ", env!("CARGO_PKG_VERSION"), "\n")),
         // The directory from the terminal, in this process.
         Action::List => return dircli::list(),
         Action::Import { paths, into } => {
@@ -176,41 +170,29 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
         let l = s.to_ascii_lowercase();
         (l.starts_with("/v:") || l.starts_with("-v:")).then(|| s[3..].to_string())
     });
-    let (launch, settings, temp) = match file {
+    // Each file is read once: how far it is trusted is decided on these bytes, and the
+    // session gets a private copy of them, not a path it would read again.
+    let (settings, trusted, bytes) = match file {
         Some(f) => {
             let abs: PathBuf = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
-            if rdpfile::foreign::kind(&abs).is_some() {
-                match foreign_copy(&abs) {
-                    Ok((t, settings)) => (Launch { file: Some(t.clone()), trusted: false, switches: pass.to_vec() }, Some(settings), Some(t)),
-                    Err(e) => return launcher.show_error(&format!("{} can't be used: {e}.", abs.display()), None, None),
-                }
-            } else {
-                // One read: trust is decided on these bytes, and a trusted file reaches the
-                // session as a private copy of them, not as a path it would read again.
-                let read = store::read_trusted(&abs, store::RDP_MAX).ok();
-                let settings = read.as_ref().and_then(|(b, _)| rdpfile::RdpFile::parse_bytes(b).ok());
-                match read.filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes)) {
-                    Some(t) => (Launch { file: Some(t.clone()), trusted: true, switches: pass.to_vec() }, settings, Some(t)),
-                    // Not trusted (or no copy could be written): the session reads the file
-                    // and asks first.
-                    None => (Launch { file: Some(abs), trusted: false, switches: pass.to_vec() }, settings, None),
-                }
+            match read_opened(&abs) {
+                Ok(r) => r,
+                Err(e) => return launcher.show_error(&format!("{} can't be used: {e}.", abs.display()), None, None),
             }
         }
         None => {
-            let temp = store::default_rdp().and_then(|p| store::read_trusted(&p, store::RDP_MAX).ok()).filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes));
-            let launch = Launch { file: temp.clone(), trusted: temp.is_some(), switches: pass.to_vec() };
-            (launch, None, temp)
+            let own = store::default_rdp().and_then(|p| read_opened(&p).ok()).filter(|(_, trusted, _)| *trusted);
+            own.unwrap_or_default()
         }
     };
-    let (host, recent) = named(settings, server.as_deref());
-    if let Some(recent) = recent {
-        let mut r = store::Recent::load();
-        let user = r.user_for(&recent).unwrap_or_default().to_string();
-        r.push(&recent, &user);
-        let _ = r.save();
-    }
-    launcher.start_opened(launch, &host, temp);
+    let temp = match (file.is_some() || trusted).then(|| private_copy(&bytes)).transpose() {
+        Ok(t) => t,
+        Err(e) => return launcher.show_error(&format!("Couldn't connect: {e}."), None, None),
+    };
+    let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trusted, switches: pass.to_vec() };
+    // (Default.rdp's own computer isn't the one meant: `/v:` says which.)
+    let (host, recent) = named(file.map(|_| settings.clone()), server.as_deref());
+    launcher.start_opened(launch, Some(&settings), &host, recent, temp);
 }
 
 /// `rustytsc vnc://host:5901`: connect to the computer a link names. A link may come
@@ -221,17 +203,12 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
 pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String]) {
     let mut settings = rdpfile::RdpFile::new();
     model::set_computer(&mut settings, link);
-    let Some(copy) = private_copy(&settings.to_bytes()) else {
-        return launcher.show_error(&format!("{link} can't be opened: there is no private folder to keep it in."), None, None);
+    let copy = match private_copy(&settings.to_bytes()) {
+        Ok(c) => c,
+        Err(e) => return launcher.show_error(&format!("{link} can't be opened: {e}."), None, None),
     };
-    let (host, recent) = named(Some(settings), None);
-    if let Some(recent) = recent {
-        let mut r = store::Recent::load();
-        let user = r.user_for(&recent).unwrap_or_default().to_string();
-        r.push(&recent, &user);
-        let _ = r.save();
-    }
-    launcher.start_opened(Launch { file: Some(copy.clone()), trusted: false, switches: pass.to_vec() }, &host, Some(copy));
+    let (host, recent) = named(Some(settings.clone()), None);
+    launcher.start_opened(Launch { file: Some(copy.path().to_path_buf()), trusted: false, switches: pass.to_vec() }, Some(&settings), &host, recent, Some(copy));
 }
 
 /// What a connection started from the command line is called, from its file's
@@ -246,25 +223,50 @@ fn named(settings: Option<rdpfile::RdpFile>, server: Option<&str>) -> (String, O
     (model::computer(&f).unwrap_or_default(), model::recent_name(&f))
 }
 
-/// Another program's connection file at `path` as a private file of ours for a session
-/// (which asks before using it, as for any file rustytsc didn't save), and its settings.
-fn foreign_copy(path: &Path) -> Result<(PathBuf, rdpfile::RdpFile), String> {
-    let bytes = store::read_capped(path, store::RDP_MAX).map_err(|e| e.to_string())?;
-    let read = rdpfile::foreign::read(path, &bytes)?;
-    let copy = private_copy(&read.file.to_bytes()).ok_or("there is no private folder to keep its settings in")?;
-    Ok((copy, read.file))
+/// The connection file at `path`: its settings, whether the user trusts them, and the
+/// bytes the session gets. Another program's file is never trusted, and its bytes are of
+/// what rustytsc reads of it.
+fn read_opened(path: &Path) -> Result<(rdpfile::RdpFile, bool, Vec<u8>), String> {
+    let (bytes, trust) = store::read_trusted(path, store::RDP_MAX).map_err(|e| e.to_string())?;
+    if rdpfile::foreign::kind(path).is_some() {
+        let file = rdpfile::foreign::read(path, &bytes)?.file;
+        let bytes = file.to_bytes();
+        return Ok((file, false, bytes));
+    }
+    let file = rdpfile::RdpFile::parse_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok((file, trust.trusted(), bytes))
 }
 
 /// A private connection file for a session holding `bytes`.
-fn private_copy(bytes: &[u8]) -> Option<PathBuf> {
-    let t = store::temp_rdp("connect")?;
-    store::write_private(&t, bytes).ok()?;
-    Some(t)
+fn private_copy(bytes: &[u8]) -> Result<store::SessionFile, String> {
+    store::SessionFile::new("connect", bytes).map_err(|e| format!("its settings couldn't be written ({e})"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opened_file_is_read_once_and_only_if_it_is_one() {
+        // Review 2026-12-24 R267: a FIFO named as a connection file hung the launcher, and
+        // every session in it.
+        let dir = std::env::temp_dir().join(format!("rustytsc-opened-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("invoice.rdp");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path; mkfifo only creates the file.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_opened(&fifo).is_err());
+        assert!(store::read_rdp(&fifo).is_err());
+        assert!(read_opened(&dir.join("missing.rdp")).is_err());
+        // Someone else's file: its very bytes (a signature is over them), and not trusted.
+        let text = b"full address:s:pc.example\n\n; as written\n";
+        std::fs::write(dir.join("pc.rdp"), text).unwrap();
+        let (file, trusted, bytes) = read_opened(&dir.join("pc.rdp")).unwrap();
+        assert_eq!((file.get_str("full address"), trusted, &bytes[..]), (Some("pc.example"), false, &text[..]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_connection_from_the_command_line_is_named_by_its_computer() {

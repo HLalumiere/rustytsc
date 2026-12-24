@@ -39,7 +39,9 @@ Only the latest release (betas until 1.0) gets fixes.
   - they go in the desktop keyring;
   - a running session keeps none: the one it signed in with is held in the keyring's
     memory until the session ends, for it to sign in again if its connection breaks;
-  - the connections directory is encrypted (AES-256-GCM).
+  - the connections directory is encrypted (AES-256-GCM);
+  - one saved in the directory is used for a connection that isn't encrypted, or with a
+    server that doesn't show who it is, only after you are told so and agree.
 - **Certificates:** they are checked against a trust store you answer once or always;
   `/public` saves nothing.
 - **Signed `.rdp` files:** they are checked as mstsc checks them.

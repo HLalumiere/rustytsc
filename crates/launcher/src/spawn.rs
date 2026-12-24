@@ -92,8 +92,9 @@ pub fn prune_logs(dir: &Path, keep: usize) {
     }
 }
 
-/// Whether a running session holds the log at `p` (its shared lock is taken).
-fn in_use(p: &Path) -> bool {
+/// Whether a running process holds the file at `p` (its shared lock is taken): a session
+/// its log, a launcher the connection file it wrote for one.
+pub fn in_use(p: &Path) -> bool {
     let Ok(f) = std::fs::File::open(p) else { return false };
     // SAFETY: flock on a descriptor we own; the lock goes with `f`.
     unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) }

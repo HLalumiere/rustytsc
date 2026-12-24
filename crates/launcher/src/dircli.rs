@@ -17,7 +17,8 @@ fn interactive() -> bool {
     unsafe { libc::isatty(0) == 1 }
 }
 
-/// Read a line from the terminal with echo off. `None` without a terminal.
+/// Read a line from the terminal with echo off. `None` without a terminal, and when it is
+/// cancelled: Ctrl+C, or Ctrl+D with nothing typed (an empty line is an empty password).
 pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     if !interactive() {
         return None;
@@ -40,7 +41,10 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
         if echo_off {
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
         }
-        read.ok()?;
+        if !read.ok()? {
+            let _ = writeln!(out);
+            return None;
+        }
         let end = if echo_off { line_end(&bytes, &old) } else { End::Line };
         if end == End::Line {
             break;
@@ -110,21 +114,22 @@ fn line_end(line: &[u8], old: &libc::termios) -> End {
 /// One line from the terminal into `out`, as the session's prompt reads it: straight
 /// from the descriptor (no BufReader buffer left behind) into a buffer reserved up front
 /// (no regrowth leaving copies), the chunk wiped after.
-/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys).
-fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<usize> {
+/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys). False when the input
+/// ended (Ctrl+D) before anything was typed.
+fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<bool> {
     const MAX: usize = 4096; // a terminal's line editor holds no more
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
     let res = loop {
         match std::io::Read::read(&mut tty, &mut chunk) {
-            Ok(0) => break Ok(out.len()),
+            Ok(0) => break Ok(!out.is_empty()),
             Ok(n) => {
                 let room = MAX - out.len();
                 out.extend_from_slice(&chunk[..n.min(room)]);
                 // A read in canonical mode returns at most one line, so whatever ended
                 // it (a newline, or a key `ends` names) is its last byte.
                 if chunk[..n].contains(&b'\n') || ends.contains(&chunk[n - 1]) || out.len() == MAX {
-                    break Ok(out.len());
+                    break Ok(true);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -133,6 +138,16 @@ fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> 
     };
     chunk.zeroize();
     res
+}
+
+/// A line answering a question on `tty`; `None` when no more comes (Ctrl+D, or a terminal
+/// that has gone, which would be asked again for good).
+fn answer(tty: impl std::io::Read) -> Option<String> {
+    let mut line = String::new();
+    match std::io::BufReader::new(tty).read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line),
+    }
 }
 
 /// Ask a yes/no question on the terminal (no terminal: no).
@@ -145,10 +160,8 @@ fn confirm(question: &str) -> bool {
     let mut out = &tty;
     let _ = write!(out, "{question} [y/N] ");
     let _ = out.flush();
-    let mut line = String::new();
-    std::io::BufReader::new(&tty).read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
+    answer(&tty).is_some_and(|line| matches!(line.trim(), "y" | "Y" | "yes" | "Yes"))
 }
-
 
 /// Group setting differences as lines for a question: `Work: Use all my monitors (use
 /// multimon): not set → 1`, at most `max` lines.
@@ -190,11 +203,7 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import
         let mut out = &tty;
         let _ = write!(out, "[m]ine (keep these groups' settings), [t]heirs (use the file's), or [s]kip this file? ");
         let _ = out.flush();
-        let mut line = String::new();
-        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
-            return None;
-        }
-        match line.trim() {
+        match answer(&tty)?.trim() {
             "m" | "M" => return Some(import::GroupSettings::Mine),
             "t" | "T" => return Some(import::GroupSettings::Theirs),
             "s" | "S" => return None,
@@ -222,11 +231,7 @@ fn ask_conflict(file: &Path, clash: &[String]) -> Option<import::OnConflict> {
         let mut out = &tty;
         let _ = write!(out, "[r]eplace them, [k]eep both (the imported ones get a number), or [s]kip this file? ");
         let _ = out.flush();
-        let mut line = String::new();
-        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
-            return None;
-        }
-        match line.trim() {
+        match answer(&tty)?.trim() {
             "r" | "R" => return Some(import::OnConflict::Replace),
             "k" | "K" => return Some(import::OnConflict::KeepBoth),
             "s" | "S" => return None,
@@ -245,7 +250,9 @@ pub fn open(path: &Path) -> Result<Store, String> {
         other => return other.map_err(|e| e.to_string()),
     }
     for _ in 0..3 {
-        let pw = read_password("Directory password: ").ok_or("the directory needs its password, and there is no terminal to ask on")?;
+        let Some(pw) = read_password("Directory password: ") else {
+            return Err(if interactive() { "the directory needs its password, and none was given" } else { "the directory needs its password, and there is no terminal to ask on" }.into());
+        };
         match Store::open(path, Some(&Keyring), Some(&pw)) {
             Err(Error::WrongPassword) => eprintln!("That password is wrong."),
             other => return other.map_err(|e| e.to_string()),
@@ -254,7 +261,7 @@ pub fn open(path: &Path) -> Result<Store, String> {
     Err("the password was wrong three times".into())
 }
 
-/// A new password typed twice; `None` if they differ or no terminal.
+/// A new password typed twice; `None` if they differ, it was cancelled, or no terminal.
 fn new_password(prompt: &str) -> Option<Zeroizing<String>> {
     let a = read_password(prompt)?;
     let b = read_password("Again: ")?;
@@ -313,6 +320,22 @@ fn fail(e: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Print `text` (whole lines), as the last thing a command does. What reads it may stop
+/// before the end (`rustytsc --list | head`): that is no failure.
+pub fn print(text: &str) -> ExitCode {
+    match write_to(std::io::stdout().lock(), text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(format!("couldn't write the output: {e}")),
+    }
+}
+
+fn write_to(mut out: impl Write, text: &str) -> std::io::Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
+}
+
 /// `--list`: the tree, one entry a line, groups ending in `/`, connections with their
 /// computer.
 pub fn list() -> ExitCode {
@@ -323,10 +346,9 @@ pub fn list() -> ExitCode {
     let mut out = String::new();
     print_tree(&s.dir, s.dir.root, 0, &mut out);
     if out.is_empty() {
-        println!("(the directory is empty)");
+        out.push_str("(the directory is empty)\n");
     }
-    print!("{out}");
-    ExitCode::SUCCESS
+    print(&out)
 }
 
 fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
@@ -400,7 +422,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
                 Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
+            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|m| Added::Merged(group, m)))
         } else {
             import::import_rdp(dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         }
@@ -413,11 +435,9 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
     if let Err(e) = save(&mut s) {
         return fail(format!("{e} (nothing was imported)"));
     }
-    for l in lines {
-        println!("{l}");
-    }
-    println!("{total} connection{} added.", if total == 1 { "" } else { "s" });
-    ExitCode::SUCCESS
+    let mut out: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    out.push_str(&format!("{total} connection{} added.\n", if total == 1 { "" } else { "s" }));
+    print(&out)
 }
 
 /// Each of `paths` into `dir` by `one`: the line to print for each, and how many
@@ -439,22 +459,23 @@ fn import_all(dir: &mut Directory, paths: &[PathBuf], mut one: impl FnMut(&mut D
 }
 
 /// What one path given to `--import` added.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Added {
     /// An `.rdp` file: its new connection.
     Connection(NodeId),
     /// A folder: its new group, and how many connections came in.
     Group(NodeId, usize),
     /// An `.rtd` file: the group it was merged into (one already there, the top level
-    /// without `--into`), and how many connections came in.
-    Merged(NodeId, usize),
+    /// without `--into`), and what that did.
+    Merged(NodeId, import::Merged),
 }
 
 impl Added {
-    fn connections(self) -> usize {
+    fn connections(&self) -> usize {
         match self {
             Added::Connection(_) => 1,
-            Added::Group(_, n) | Added::Merged(_, n) => n,
+            Added::Group(_, n) => *n,
+            Added::Merged(_, m) => m.connections,
         }
     }
 }
@@ -468,20 +489,18 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
     match added {
         Added::Connection(c) => format!("{file} → {}", shown(dir.path(c))),
         Added::Group(g, _) => format!("{file} → {}/", shown(dir.path(g))),
-        Added::Merged(g, n) => {
-            let what = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
-            if g == dir.root {
-                format!("{file}: {what} merged into the top level.")
-            } else {
-                format!("{file}: {what} merged into the group {}.", shown(dir.path(g)))
-            }
+        Added::Merged(g, m) => {
+            let what = if m.connections == 1 { "1 connection".to_string() } else { format!("{} connections", m.connections) };
+            let place = if g == dir.root { "the top level".to_string() } else { format!("the group {}", shown(dir.path(g))) };
+            let how = if m.replaced + m.renamed > 0 { format!(" ({} replaced, {} kept beside)", m.replaced, m.renamed) } else { String::new() };
+            format!("{file}: {what} merged into {place}{how}.")
         }
     }
 }
 
 /// Another directory (exported with a password, or a copy of this one), merged into
-/// `group`; `None` if skipped.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<(NodeId, usize)>, Error> {
+/// `group`: what that did, `None` if skipped.
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<import::Merged>, Error> {
     // One read: whether it is an export of ours is decided on the bytes opened, not on a
     // second read that may find another file.
     let (bytes, trust) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
@@ -512,11 +531,7 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
     let clash = import::conflicts(dir, group, &other.dir);
     let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
     let Some(on) = on else { return Ok(None) };
-    let m = import::merge(dir, group, &other.dir, on, groups)?;
-    if m.replaced + m.renamed > 0 {
-        println!("{} replaced, {} kept beside", m.replaced, m.renamed);
-    }
-    Ok(Some((group, m.connections)))
+    import::merge(dir, group, &other.dir, on, groups).map(Some)
 }
 
 /// `--directory-password`: set or change it; an empty one removes it (if the keyring
@@ -528,14 +543,13 @@ pub fn set_password() -> ExitCode {
         Err(e) => return fail(e),
     };
     let prompt = if s.has_password() { "New directory password (empty removes it): " } else { "Directory password: " };
-    let Some(pw) = new_password(prompt) else { return ExitCode::FAILURE };
+    let Some(pw) = new_password(prompt) else { return fail("the directory's password wasn't changed".into()) };
     let keyring = Some(&Keyring as &dyn directory::Secrets);
     let r = if pw.is_empty() { s.set_password(None, keyring) } else { s.set_password(Some(&pw), keyring) };
     if let Err(e) = r.map_err(|e| e.to_string()).and_then(|_| save(&mut s)) {
         return fail(e);
     }
-    println!("{}", if pw.is_empty() { "The directory's password is removed; the keyring opens it." } else { "The directory's password is set." });
-    ExitCode::SUCCESS
+    print(if pw.is_empty() { "The directory's password is removed; the keyring opens it.\n" } else { "The directory's password is set.\n" })
 }
 
 #[cfg(test)]
@@ -564,6 +578,43 @@ mod tests {
         old.c_cc[libc::VSUSP] = 0;
         old.c_cc[libc::VQUIT] = 0;
         assert_eq!(super::line_end(b"a\0", &old), super::End::Line);
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_not_an_empty_password() {
+        // Review 2026-12-24 R98: Ctrl+D at "New directory password (empty removes it)"
+        // removed the password.
+        use std::io::Write;
+        let read = |typed: &[u8]| {
+            let (r, mut w) = std::io::pipe().unwrap();
+            w.write_all(typed).unwrap();
+            drop(w);
+            let mut out = Vec::new();
+            let some = super::read_secret_line(&std::fs::File::from(std::os::fd::OwnedFd::from(r)), &mut out, b"\n").unwrap();
+            (some, out)
+        };
+        assert_eq!(read(b""), (false, vec![]));
+        assert_eq!(read(b"\n"), (true, b"\n".to_vec()), "Enter alone is an empty one");
+        assert_eq!(read(b"secret\n"), (true, b"secret\n".to_vec()));
+        assert_eq!(read(b"secret"), (true, b"secret".to_vec()));
+    }
+
+    #[test]
+    fn the_end_of_the_input_answers_a_question() {
+        // Review 2026-12-24 R99: it was asked again, without end.
+        assert_eq!(super::answer(&b""[..]), None);
+        assert_eq!(super::answer(&b"\n"[..]).as_deref(), Some("\n"));
+        assert_eq!(super::answer(&b"t\nm\n"[..]).as_deref(), Some("t\n"));
+    }
+
+    #[test]
+    fn a_reader_that_stops_early_is_no_failure() {
+        // Review 2026-12-24 R100: `rustytsc --list | head -n 1` ended in a panic.
+        let (r, w) = std::io::pipe().unwrap();
+        drop(r);
+        assert!(super::write_to(w, "a\n").is_ok());
+        // Another error is one. (Nobody can write to a descriptor open for reading.)
+        assert!(super::write_to(std::fs::File::open("/dev/null").unwrap(), "a\n").is_err());
     }
 
     #[test]
@@ -614,10 +665,14 @@ mod tests {
         assert_eq!(import_line(&d, "/tmp/U25.rdp", Added::Connection(c)), "/tmp/U25.rdp → Lab/U25");
         assert_eq!(import_line(&d, "/tmp/Servers", Added::Group(sub, 3)), "/tmp/Servers → Lab/Servers/");
         // An .rtd file names the group it was merged into, the top level included.
-        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(d.root, 1)), "/tmp/U25.rtd: 1 connection merged into the top level.");
-        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
-        assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
-        assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
+        let merged = |connections, replaced, renamed| import::Merged { connections, replaced, renamed };
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(d.root, merged(1, 0, 0))), "/tmp/U25.rtd: 1 connection merged into the top level.");
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, merged(2, 0, 0))), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
+        // What it did to the entries already there is said with it, once it is saved
+        // (review 2026-12-24 R101: it was printed before, whatever came of the import).
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(lab, merged(5, 3, 1))), "/tmp/U25.rtd: 5 connections merged into the group Lab (3 replaced, 1 kept beside).");
+        assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, merged(0, 0, 0))), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
+        assert_eq!(Added::Merged(lab, merged(4, 0, 0)).connections() + Added::Connection(c).connections(), 5);
     }
 
     /// A keyring in memory.
@@ -652,7 +707,7 @@ mod tests {
         s.save_copy_keyring_only(&copy, &k).unwrap();
         let mut d = Directory::new();
         let root = d.root;
-        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some((root, 1)));
+        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some(import::Merged { connections: 1, replaced: 0, renamed: 0 }));
         assert!(d.find("web01").is_ok());
         // Another keyring doesn't open it (and no password is asked for: it has none).
         assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));

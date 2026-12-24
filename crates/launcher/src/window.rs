@@ -23,12 +23,42 @@ use crate::store::{self, Recent, Trust};
 /// The settings being edited.
 struct Doc {
     file: RdpFile,
-    /// The file they came from (`None`: Default.rdp, or nothing yet).
+    /// The file they came from (`None`: Default.rdp, another program's file, or a
+    /// directory entry).
     path: Option<PathBuf>,
+    /// They are Default.rdp's, which Connect saves them back to. Never another program's
+    /// file: it has no path here either, and would take the place of the user's defaults.
+    default: bool,
     /// Applied as written when connecting when trusted: Default.rdp or a file rustytsc
     /// saved, and nobody changed since, or settings the user trusted. Otherwise the
     /// session asks first, as for any file.
     trust: Trust,
+}
+
+impl Doc {
+    /// Default.rdp's settings, or the ones to start with where there is none.
+    fn default_rdp(file: RdpFile, trust: Trust) -> Self {
+        Doc { file, path: None, default: true, trust }
+    }
+
+    /// Settings no file of ours is behind: another program's, or a directory entry's.
+    fn apart(file: RdpFile, trust: Trust) -> Self {
+        Doc { file, path: None, default: false, trust }
+    }
+
+    /// The settings of the connection file at `path`.
+    fn of_file(file: RdpFile, path: PathBuf, trust: Trust) -> Self {
+        Doc { file, path: Some(path), default: false, trust }
+    }
+
+    /// Where they are kept, for the General page.
+    fn shown(&self) -> String {
+        match &self.path {
+            Some(p) => p.display().to_string(),
+            None if self.default => "Default.rdp".into(),
+            None => "Not saved to a file yet".into(),
+        }
+    }
 }
 
 /// A settings row and how to set it without echoing the change back.
@@ -377,7 +407,7 @@ impl Dialog {
         };
         let d = Self::create(launcher, Vec::new(), Some(entry));
         d.win.set_title(Some(&format!("rustytsc - {name}")));
-        *d.doc.borrow_mut() = Doc { file, path: None, trust: Trust::Own };
+        *d.doc.borrow_mut() = Doc::apart(file, Trust::Own);
         d.user_typed.set(true);
         d.refresh();
         Some(d)
@@ -410,7 +440,7 @@ impl Dialog {
         let file_row = adw::ActionRow::builder().title("Connection settings").build();
         let d = Rc::new(Self {
             win,
-            doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trust: Trust::Own }),
+            doc: RefCell::new(Doc::default_rdp(RdpFile::new(), Trust::Own)),
             rows: RefCell::new(Vec::new()),
             groups: RefCell::new(Vec::new()),
             pages: RefCell::new(Vec::new()),
@@ -1076,10 +1106,21 @@ impl Dialog {
                 let fd = gtk::FileDialog::builder().title("Share a Folder").modal(true).build();
                 let folders = folders.clone();
                 let fill = fill.clone();
+                let over = win.clone();
                 fd.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
-                    if let Some(p) = res.ok().and_then(|f| f.path()) {
-                        folders.borrow_mut().push(p.display().to_string());
-                        fill();
+                    let Some(p) = res.ok().and_then(|f| f.path()) else { return };
+                    match p.to_str().filter(|p| devices::can_hold(key, p)) {
+                        Some(p) => {
+                            folders.borrow_mut().push(p.to_string());
+                            fill();
+                        }
+                        None => {
+                            let body = format!("{}\n\nIts path has a semicolon, a line break or another character that a connection's list of folders can't hold. Rename the folder, or share the one above it.", p.display());
+                            let d = adw::AlertDialog::new(Some("This folder can't be shared"), Some(&body));
+                            d.set_body_use_markup(false);
+                            d.add_response("close", "_Close");
+                            d.present(Some(&over));
+                        }
                     }
                 });
             });
@@ -1435,11 +1476,7 @@ Only when {}", why.join(" and "));
                 }
             }
         }
-        let shown = match &doc.path {
-            Some(p) => p.display().to_string(),
-            None => "Default.rdp".into(),
-        };
-        self.file_row.set_subtitle(&glib::markup_escape_text(&shown));
+        self.file_row.set_subtitle(&glib::markup_escape_text(&doc.shown()));
         drop(doc);
         self.loading.set(false);
         // Another protocol than the rows were shown for: its rows and pages, a search
@@ -1478,17 +1515,14 @@ Only when {}", why.join(" and "));
     fn load_default(&self) {
         let path = store::default_rdp();
         let doc = match path.as_ref().filter(|p| p.exists()) {
-            Some(p) => match RdpFile::read(p) {
-                Ok(file) => {
-                    let trust = store::trust_of_content(p, &file);
-                    Doc { file, path: None, trust }
-                }
+            Some(p) => match store::read_rdp(p) {
+                Ok((file, trust)) => Doc::default_rdp(file, trust),
                 Err(e) => {
                     eprintln!("rustytsc: {}: {e}; starting from mstsc's defaults", p.display());
-                    Doc { file: RdpFile::new(), path: None, trust: Trust::Own }
+                    Doc::default_rdp(RdpFile::new(), Trust::Own)
                 }
             },
-            None => Doc { file: RdpFile::new(), path: None, trust: Trust::Own },
+            None => Doc::default_rdp(RdpFile::new(), Trust::Own),
         };
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
@@ -1501,10 +1535,9 @@ Only when {}", why.join(" and "));
         if rdpfile::foreign::kind(&abs).is_some() {
             return self.open_foreign(&abs);
         }
-        match RdpFile::read(&abs) {
-            Ok(file) => {
-                let trust = store::trust_of_content(&abs, &file);
-                *self.doc.borrow_mut() = Doc { file, path: Some(abs), trust };
+        match store::read_rdp(&abs) {
+            Ok((file, trust)) => {
+                *self.doc.borrow_mut() = Doc::of_file(file, abs, trust);
                 self.user_typed.set(true);
                 self.refresh();
             }
@@ -1520,7 +1553,7 @@ Only when {}", why.join(" and "));
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match store::read_capped(path, store::RDP_MAX).map_err(|e| e.to_string()).and_then(|b| rdpfile::foreign::read(path, &b)) {
             Ok(read) => {
-                *self.doc.borrow_mut() = Doc { file: read.file, path: None, trust: Trust::None };
+                *self.doc.borrow_mut() = Doc::apart(read.file, Trust::None);
                 self.user_typed.set(true);
                 self.refresh();
                 self.toast(&opened_foreign(&name, &read.left_out));
@@ -1560,6 +1593,7 @@ Only when {}", why.join(" and "));
                 let mut doc = self.doc.borrow_mut();
                 self.toast(&format!("Saved {}", abs.display()));
                 doc.path = Some(abs);
+                doc.default = false;
                 drop(doc);
                 self.refresh();
             }
@@ -1594,9 +1628,9 @@ Only when {}", why.join(" and "));
     /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
-        let (host, bytes, trust, from_default) = {
+        let (host, file, trust, from_default) = {
             let doc = self.doc.borrow();
-            (model::computer(&doc.file), doc.file.to_bytes(), doc.trust, doc.path.is_none())
+            (model::computer(&doc.file), doc.file.clone(), doc.trust, doc.default)
         };
         let Some(host) = host else {
             self.toast("Enter the name of the remote computer.");
@@ -1617,6 +1651,7 @@ Only when {}", why.join(" and "));
             });
             return;
         }
+        let bytes = file.to_bytes();
         if from_default {
             // Recorded as rustytsc's own only when it is: a Default.rdp written by
             // something else stays untrusted, and its next start asks again, until the
@@ -1631,22 +1666,18 @@ Only when {}", why.join(" and "));
             let mut r = self.recent.borrow_mut();
             // What the Computer field holds, as typed (with its protocol's name, where the
             // address alone doesn't say it): choosing it fills that field again.
-            let typed = model::recent_name(&self.doc.borrow().file);
+            let typed = model::recent_name(&file);
             r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
             if let Err(e) = r.save() {
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
         }
-        let Some(temp) = store::temp_rdp("connect") else {
-            self.toast("No folder to write the connection file to.");
-            return;
+        let temp = match store::SessionFile::new("connect", &bytes) {
+            Ok(t) => t,
+            Err(e) => return self.toast(&format!("Couldn't write the connection file: {e}")),
         };
-        if let Err(e) = store::write_private(&temp, &bytes) {
-            self.toast(&format!("Couldn't write the connection file: {e}"));
-            return;
-        }
-        let launch = Launch { file: Some(temp.clone()), trusted: trust.trusted(), switches: self.switches.clone() };
-        if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: trust.trusted(), switches: self.switches.clone() };
+        if launcher.start(launch, &file, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
         self.fill_recent();
@@ -1745,19 +1776,19 @@ Only when {}", why.join(" and "));
     /// [`trust_settings`](Self::trust_settings) once answered: `allowed`, the
     /// redirections that stay on.
     fn trust_as(&self, allowed: &[rdpfile::trust::Redirection]) {
-        let (path, bytes) = {
+        let (default, bytes) = {
             let mut doc = self.doc.borrow_mut();
             doc.file = trusted_settings(&doc.file, allowed);
             doc.trust = Trust::Answered;
-            (doc.path.clone(), doc.file.to_bytes())
+            (doc.default, doc.file.to_bytes())
         };
         self.refresh();
-        match (path, store::default_rdp()) {
-            (None, Some(p)) => match store::save_rdp(&p, &bytes, Trust::Answered) {
+        match store::default_rdp().filter(|_| default) {
+            Some(p) => match store::save_rdp(&p, &bytes, Trust::Answered) {
                 Ok(()) => self.toast("These settings are trusted now: Connect uses them as they are."),
                 Err(e) => self.toast(&format!("Couldn't save Default.rdp: {e}")),
             },
-            _ => self.toast("These settings are trusted now. Save them to keep them so."),
+            None => self.toast("These settings are trusted now. Save them to keep them so."),
         }
     }
 
@@ -1887,6 +1918,22 @@ mod entry_tests {
 
     fn rdp(text: &str) -> RdpFile {
         RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn only_default_rdps_own_settings_are_saved_back_to_it() {
+        // Review 2026-12-24 R106: Connect on a .vnc file opened in the dialog took it for
+        // Default.rdp (neither has a path) and wrote it over the user's defaults.
+        let file = || rdp("full address:s:wall\n");
+        let d = Doc::default_rdp(file(), Trust::Own);
+        assert!(d.default);
+        assert_eq!(d.shown(), "Default.rdp");
+        let other = Doc::apart(file(), Trust::None);
+        assert!(!other.default && other.path.is_none(), "no file to save to, theirs or ours");
+        assert_eq!(other.shown(), "Not saved to a file yet");
+        let own = Doc::of_file(file(), "/home/me/pc.rdp".into(), Trust::Own);
+        assert!(!own.default);
+        assert_eq!(own.shown(), "/home/me/pc.rdp");
     }
 
     #[test]
