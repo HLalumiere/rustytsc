@@ -44,6 +44,8 @@ everything around them is rustytsc as it runs.</sub>
     itself, as an RDP one does;
   - a virtual machine's sound from a QEMU or Proxmox display (written to QEMU's
     source and our own test server; not yet tried against a QEMU);
+  - a QEMU machine's several screens, each on a port of its own, as one desktop with
+    one pointer (checked against QEMU; not yet with a guest's desktop on two screens);
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why

@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 111 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 112 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/111: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/112: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -648,7 +648,13 @@ The whole live test in run order: 111 groups, one connection each. Each group li
 - Needs you, in order:
   1. **V31** A QEMU guest's sound, played here
 
-## 111. `decoder-fallback`: the hardware decoder fails mid-stream
+## 111. `vnc-qemu-heads`: a QEMU machine's two screens as one desktop
+- Only when the VNC server is QEMU's (`qemu`), with two outputs, one tablet and a `-vnc` for each head, the second on port 5901. Setup: `vnc allow none:i:1`, `vnc heads:s:5901` and `--trust-file`, a 1600×600 window, `--debug=vnc`.
+- Without anyone, in part: scripts/vnc-smoke.sh (two Xvnc servers as a machine's screens) and scripts/qemu-heads.sh (a real QEMU, down to the device its guest reads).
+- Needs you, in order:
+  1. **V32** A QEMU machine's two screens as one desktop
+
+## 112. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

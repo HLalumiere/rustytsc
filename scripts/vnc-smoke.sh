@@ -1132,7 +1132,7 @@ start_head() {
     local i
     for i in $(seq 50); do on_head xsetroot -solid '#20a040' 2> /dev/null && break; sleep 0.1; done
     kill -0 "$HEAD_PID" 2> /dev/null || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
-    on_head stdbuf -oL xev -geometry 200x200+20+20 > "$W/xev2.log" 2>&1 &
+    on_head stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
     HEAD_XEV_PID=$!
     sleep 0.5
 }
@@ -1157,14 +1157,14 @@ if start_head; then
         # A click in the second screen's xev: the desktop's (920, 150), that screen's
         # (120, 150), to the two pixels the window's scale leaves open (it is smaller
         # than the desktop).
-        XM=$(mark "$W/xev2.log")
+        XM=$(mark "$W/xevhead.log")
         X1=$(mark "$W/xev.log")
         tap $(at 920 150)
         sleep 1
-        since "$W/xev2.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(14[89]|15[012])\)" && pass "a click on the second screen arrives at its server, in that screen's own place" \
-            || { fail "no ButtonPress at 120,150 on the second screen's server"; since "$W/xev2.log" "$XM" | grep -A3 "^Button" | head -8; }
+        since "$W/xevhead.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(14[89]|15[012])\)" && pass "a click on the second screen arrives at its server, in that screen's own place" \
+            || { fail "no ButtonPress at 120,150 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
         since "$W/xev.log" "$X1" | grep -qE "^(Button|Motion)" && fail "the first screen's server saw the pointer too" || pass "and the first screen's server sees nothing of it"
-        XEV_LOG=$W/xev2.log typed "a key goes to the screen the pointer is over" "+a -a " +30 -30
+        XEV_LOG=$W/xevhead.log typed "a key goes to the screen the pointer is over" "+a -a " +30 -30
         XM=$(mark "$W/xev.log")
         tap $(at 120 150)
         sleep 1
@@ -1184,12 +1184,12 @@ if start_head; then
         sleep 1.5
         window_box
         XM=$(mark "$W/xevroot.log")
-        X2=$(mark "$W/xev2.log")
+        X2=$(mark "$W/xevhead.log")
         point 1080 250
         sleep 1
         since "$W/xevroot.log" "$XM" | grep -A3 "^MotionNotify" | grep -qE "root:\((59[89]|60[012]),(24[89]|25[012])\)" && pass "the pointer over the second screen goes to the first server, as its place in the whole desktop" \
             || { fail "no motion at 600,250 on the first screen's server"; since "$W/xevroot.log" "$XM" | grep -A3 "^Motion" | tail -4; }
-        since "$W/xev2.log" "$X2" | grep -qE "^(Button|Motion|Enter)" && fail "the second screen's server saw the pointer" || pass "and the second screen's server sees nothing of it"
+        since "$W/xevhead.log" "$X2" | grep -qE "^(Button|Motion|Enter)" && fail "the second screen's server saw the pointer" || pass "and the second screen's server sees nothing of it"
         end_session 0
     fi
     kill "$ROOT_XEV_PID" 2> /dev/null
@@ -1341,11 +1341,12 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
             smoke_shot heads-2 "$OUT2" 1
             check "the first monitor shows the first screen" $PIX "$W/heads-1.ppm" near 10 10 1590 990 $BLUE 6 0.70
             check "the second shows the second screen" $PIX "$W/heads-2.ppm" near 810 10 1590 990 $GREEN 6 0.99
-            # The second monitor's (300, 250) is the second screen's (120, 120).
-            XM=$(mark "$W/xev2.log")
+            # The second screen fills its monitor: the monitor's (300, 250) is the
+            # screen's (120, 120).
+            XM=$(mark "$W/xevhead.log")
             click $(( 1600 + 300 )) 250
-            since "$W/xev2.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(11[89]|12[012])\)" && pass "a click on the second monitor arrives at the second screen's server" \
-                || { fail "no ButtonPress at 120,120 on the second screen's server"; since "$W/xev2.log" "$XM" | grep -A3 "^Button" | head -8; }
+            since "$W/xevhead.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(11[89]|12[012])\)" && pass "a click on the second monitor arrives at the second screen's server" \
+                || { fail "no ButtonPress at 120,120 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
             end_session 0
         fi
         stop_server
