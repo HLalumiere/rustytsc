@@ -1223,7 +1223,30 @@ impl App {
             rail_log!("window {id} has invisible borders {m:?}");
         }
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
         true
+    }
+
+    /// A size or place was just sent for window `id`: a server that changes nothing (a
+    /// window at its smallest already, say) may not answer. After [`AWAIT_SIZE_MAX`] the
+    /// window shows as the server has it.
+    fn rail_await_answer(&mut self, id: u32) {
+        let sent_at = move |app: &App| app.rail.as_ref()?.windows.get(&id)?.local.as_ref().filter(|l| l.awaiting_size)?.sent_at;
+        let Some(at) = sent_at(self) else { return };
+        let timer = Timer::from_deadline(at + AWAIT_SIZE_MAX);
+        let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
+            // Answered, or something else was sent since (with a timer of its own).
+            if sent_at(app) != Some(at) {
+                return TimeoutAction::Drop;
+            }
+            if let Some(l) = app.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.local.as_mut()) {
+                l.awaiting_size = false;
+                l.sent = None;
+            }
+            let qh = app.qh();
+            app.rail_sync(id, &qh);
+            TimeoutAction::Drop
+        });
     }
 
     /// Send toplevel `id` to its place (`Rail::place`) if it isn't there: shown normally,
@@ -1256,6 +1279,7 @@ impl App {
         l.sent_at = Some(std::time::Instant::now());
         l.awaiting_size = true;
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
     }
 
     /// A resize the compositor never started: back to the window's own size.
@@ -2000,6 +2024,7 @@ impl App {
         l.sent_size = Some(l.size);
         let resizing = l.resize.is_some();
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
         // Without an answer in time, the latest size goes anyway.
         if resizing {
             let timer = Timer::from_duration(LIVE_RESIZE_WAIT);
