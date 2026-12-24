@@ -140,6 +140,19 @@ struct Buf {
     pending: Vec<Rect>,
 }
 
+impl Drop for Win {
+    /// The objects that hang off its surface go with it (they don't by themselves).
+    fn drop(&mut self) {
+        self.gl = None;
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
+    }
+}
+
 /// The session window and its presentation state.
 struct Win {
     /// The window's EGL surface, when the GPU is used; dropped before the window.
@@ -155,7 +168,7 @@ struct Win {
     frame_maximized: bool,
     window: Window,
     viewport: Option<WpViewport>,
-    _fractional: Option<WpFractionalScaleV1>,
+    fractional: Option<WpFractionalScaleV1>,
     /// Preferred scale (fractional if the compositor supports it, else integer).
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
@@ -710,7 +723,7 @@ impl App {
             frame_maximized: false,
             window,
             viewport,
-            _fractional: fractional,
+            fractional,
             scale: 1.0,
             suggested: None,
             natural: None,
