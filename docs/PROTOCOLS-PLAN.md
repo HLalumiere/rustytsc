@@ -682,7 +682,8 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     Where the server takes "notify", ours is announced and each format it then wants
     is asked of the session; where it doesn't, the text is given as it is copied (a
     "provide" nobody asked for, up to the length the server says it takes; longer
-    text, or a server without the extension, gets ClientCutText in Latin-1). A plain
+    text, or a server without the extension, gets ClientCutText in Latin-1, up to a
+    megabyte: libvncserver closes the connection of a client that sends more). A plain
     ServerCutText is "the clipboard holds text", kept for whoever asks.
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent

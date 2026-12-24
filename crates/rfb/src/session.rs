@@ -224,6 +224,11 @@ pub trait Handler: Ask + Send + 'static {
     fn undecoded(&mut self, why: &str) {
         let _ = why;
     }
+    /// Our clipboard's text, of this many bytes, wasn't sent: longer than a server that
+    /// takes text as it is copied is given ([`crate::MAX_OUR_CUT_TEXT`]).
+    fn text_too_long(&mut self, bytes: usize) {
+        let _ = bytes;
+    }
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
     fn paced(&mut self, continuous: bool) {
@@ -1584,7 +1589,11 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         if text.len() < unasked as usize {
                             dropped(self.c.clipboard_provide(&Clip { text: Some(text), ..Clip::default() }))
                         } else {
-                            self.c.cut_text(&text).map(|_| ())
+                            match self.c.cut_text(&text) {
+                                Err(Error::Ours(_)) => handler.text_too_long(text.len()),
+                                sent => drop(sent?),
+                            }
+                            Ok(())
                         }
                     }
                     None => Ok(()),

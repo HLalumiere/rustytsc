@@ -122,6 +122,9 @@ impl Handler for Printer {
     fn undecoded(&mut self, why: &str) {
         println!("H.264 not decoded: {why}");
     }
+    fn text_too_long(&mut self, bytes: usize) {
+        println!("clipboard: our text of {bytes} bytes wasn't sent: too long");
+    }
     fn pointer_mode(&mut self, relative: bool) {
         println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" });
     }

@@ -60,7 +60,7 @@ mod wire;
 
 pub use audio::Audio;
 pub use client::{encoding, fence, latin1};
-pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
+pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_OUR_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};
 pub use handshake::{Options, Require, Version};
 pub use security::ra2::ServerKey;

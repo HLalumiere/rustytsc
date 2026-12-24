@@ -35,6 +35,7 @@ enum Seen {
     Bell,
     Sound(crate::Audio),
     Paced(bool),
+    TextTooLong(usize),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
     /// A step of a still picture's repair.
@@ -127,6 +128,9 @@ impl Handler for Recorder {
     }
     fn audio(&mut self, audio: crate::Audio) {
         self.tx.send(Seen::Sound(audio)).unwrap();
+    }
+    fn text_too_long(&mut self, bytes: usize) {
+        self.tx.send(Seen::TextTooLong(bytes)).unwrap();
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
@@ -846,6 +850,11 @@ fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
     assert!(s.handle.clipboard_offer(text()));
     assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
     assert!(s.handle.clipboard_respond(Some(windows("longer than it takes: €"))));
+    // Longer than such a server takes without closing the connection: said, not sent.
+    assert!(s.handle.clipboard_offer(text()));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows(&"x".repeat(crate::MAX_OUR_CUT_TEXT + 1)))));
+    assert_eq!(s.next(), Seen::TextTooLong(crate::MAX_OUR_CUT_TEXT + 1));
     // Copied, and gone before it could be read: nothing to give.
     assert!(s.handle.clipboard_offer(text()));
     assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
@@ -960,6 +969,22 @@ fn the_desktop_takes_our_size_and_our_monitors_where_the_server_has_screens() {
     );
     assert_eq!(requests(&report), [(false, 64, 48), (false, 100, 40), (false, 140, 50)]);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn a_desktop_larger_than_we_draw_isnt_asked_for() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let s = start(Server { screens: Some(vec![one]), script: vec![Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert!(matches!([s.next(), s.next()], [Seen::Screens(_), Seen::Caps(_)]));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Each side is one we take, and the pixels are too many: as a window's size, and as
+    // two monitors side by side. The server would grant it, and the session end.
+    assert!(s.handle.resize_desktop(16384, 4320));
+    let monitors = layout::Layout { monitors: vec![monitor(1, 0, 8192, 4320), monitor(2, 8192, 8192, 4320)], outputs: vec![], desktop_left: 0, desktop_top: 0, desktop_width: 16384, desktop_height: 4320 };
+    assert!(s.handle.send_layout(&monitors));
+    assert_eq!(s.after(1), []);
+    assert_eq!(sent(&s.end().0), []);
 }
 
 #[test]
