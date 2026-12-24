@@ -297,10 +297,13 @@ impl Buffer {
         self.q.extend(&b[..whole - from_a]);
         if self.frames() > self.max_frames() {
             // Back to the target, from the oldest end (the target can be past the cap
-            // for a moment, while it follows a lower hold: then nothing goes).
+            // for a moment, while it follows a lower hold: then nothing goes, and it is
+            // no overflow).
             let drop = self.frames().saturating_sub(self.target_frames()) * self.ch();
-            self.q.drain(..drop.min(self.q.len()));
-            self.counters.overflows += 1;
+            if drop > 0 {
+                self.q.drain(..drop.min(self.q.len()));
+                self.counters.overflows += 1;
+            }
         }
         // Room for the frame `pull` puts in front when playback starts, made here (on
         // the session's thread), not there.
@@ -540,7 +543,7 @@ fn best_period(x: &[f32], lo: usize, hi: usize, step: usize, coarse: &mut Vec<f3
     coarse.clear();
     coarse.extend(x[..2 * hi].chunks(step).map(|c| c.iter().sum::<f32>() / c.len() as f32));
     let coarse = &coarse[..];
-    let around = (lo / step..=hi / step).filter(|&l| l > 0 && 2 * l <= coarse.len()).max_by(|&a, &b| corr(coarse, a).total_cmp(&corr(coarse, b)))? * step;
+    let around = (lo / step..=hi / step).filter(|&l| l > 0 && 2 * l <= coarse.len()).map(|l| (l, corr(coarse, l))).max_by(|a, b| a.1.total_cmp(&b.1))?.0 * step;
     (around.saturating_sub(step).max(lo)..=(around + step).min(hi)).map(|l| (l, corr(x, l))).max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
@@ -591,6 +594,81 @@ mod tests {
             let want: Vec<i16> = samples[..ch].iter().chain(&samples[..2 * ch]).copied().collect();
             assert_eq!(front, want, "{ch} channel(s)");
         }
+    }
+
+    /// Every sample played, and what is left waiting, over a feed that bursts, stops and
+    /// comes at the wrong speed: as hashed before `best_period` kept each correlation it
+    /// worked out. Making this faster may not change a sample.
+    #[test]
+    fn what_is_played_is_the_same_to_the_bit() {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut note = |v: u64| hash = (hash ^ v).wrapping_mul(0x100_0000_01b3);
+        let (mut trimmed, mut underruns, mut overflows) = (0, 0, 0);
+        for (rate, channels, quantum) in [(48_000u32, 2u16, 1024usize), (44_100, 1, 441), (22_050, 6, 100)] {
+            let mut b = Buffer::new(Config { rate, channels, target_ms: 150 });
+            let mut seed = 0x1357_9bdfu32;
+            let (mut at, mut out) = (0u64, vec![0i16; quantum * usize::from(channels)]);
+            for step in 0..rate as usize * 20 / quantum {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Nothing for a while, then several blocks at once; some a little too long.
+                let blocks = match step * quantum / (rate as usize / 10) {
+                    40..=43 => 0,
+                    44 => 3,
+                    90..=91 => 8,
+                    _ => usize::from(seed >> 28 != 0) + usize::from(seed >> 28 == 1),
+                };
+                for _ in 0..blocks {
+                    let block: Vec<i16> = (0..quantum + usize::from(step % 200 < 40) * quantum / 33)
+                        .flat_map(|_| {
+                            at += 1;
+                            // Triangles (whole numbers: the same on every machine).
+                            let wave = |hz: u32, high: i64| {
+                                let period = i64::from(rate / hz);
+                                ((at as i64 % period - period / 2).abs() * 4 - period) * high / period
+                            };
+                            (0..channels).map(move |c| (wave(220, 9000) + wave(97 * u32::from(c + 1), 300)) as i16).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    b.push(&block);
+                }
+                b.pull(&mut out);
+                out.iter().for_each(|&s| note(u64::from(s as u16)));
+                note(b.frames() as u64);
+            }
+            trimmed += b.trimmed_ms();
+            underruns += b.counters().underruns;
+            overflows += b.counters().overflows;
+        }
+        assert!(trimmed > 0 && underruns > 0 && overflows > 0, "every path taken: {trimmed} ms cut, {underruns} underrun(s), {overflows} overflow(s)");
+        assert_eq!(hash, 0xe5e9_6658_ebc0_f4fb, "{hash:#x}");
+    }
+
+
+    /// The pictures' wait ends: the cap falls at once, the target second by second. The
+    /// blocks that come meanwhile lose nothing, and aren't counted as if they did.
+    #[test]
+    fn a_target_above_the_cap_is_no_overflow() {
+        let mut b = Buffer::new(cfg());
+        b.set_align_ms(900);
+        b.push(&ramp(0, 110));
+        b.pull(&mut [0; 2 * 10]);
+        // A second later the target follows the pictures, and then the fill.
+        for _ in 0..100 {
+            b.push(&ramp(0, 10));
+            b.pull(&mut [0; 2 * 10]);
+        }
+        assert_eq!(b.target_ms(), 900);
+        b.push(&ramp(0, 750));
+        b.set_align_ms(0);
+        assert!(b.frames() > b.max_frames() && b.frames() < b.target_frames());
+        for _ in 0..10 {
+            b.push(&ramp(0, 5));
+            b.pull(&mut [0; 2 * 5]);
+        }
+        assert_eq!(b.counters().overflows, 0);
+        // More than the target is cut back to it, and counted.
+        b.push(&ramp(0, 200));
+        assert_eq!((b.counters().overflows, b.frames()), (1, b.target_frames()));
     }
 
     #[test]
