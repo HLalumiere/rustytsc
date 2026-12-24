@@ -62,6 +62,7 @@ use std::sync::{Arc, Mutex};
 
 use rdpfile::catalog::Protocol;
 use remote::EndReason;
+use rdpfile::sign::Signature;
 use rdpfile::trust::Redirection;
 use rdpfile::{RdpConfig, RdpFile, ScreenMode};
 use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
@@ -209,8 +210,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     // Like mstsc, a signed file whose signature doesn't hold (changed after signing, or
     // a setting slipped in outside the signature) isn't used, unless you vouch for it.
-    if let Some(rdpfile::sign::Signature::Invalid(why)) = file.as_ref().map(rdpfile::sign::check) {
-        let why = prompt::clean(&why, false);
+    // (Checked once: the consent question says the same.)
+    let signature = file.as_ref().map_or(Signature::Unsigned, rdpfile::sign::check);
+    if let Signature::Invalid(why) = &signature {
+        let why = prompt::clean(why, false);
         if !opts.trust_file {
             return Err(format!("the file's signature is invalid: {why}. Not connecting (--trust-file connects anyway, for a file you made yourself)"));
         }
@@ -235,7 +238,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match untrusted {
-        Some(f) => Some(file_consent(&opts, f, drives.as_ref())?),
+        Some(f) => Some(file_consent(&opts, f, signature, drives.as_ref())?),
         None => None,
     };
     // What the module gets: the file (restricted unless trusted), then `--set` on top,
@@ -514,10 +517,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
 /// An untrusted file: print what it asks for, then ask the user (unless
 /// `--connect-untrusted`, or the user said not to ask again for this computer: see
-/// `remembered`). `drives`: what [`freerdp::drives_for_untrusted`] gave for `f`. The
+/// `remembered`). `signature`: what [`rdpfile::sign::check`] said of `f`; `drives`: what [`freerdp::drives_for_untrusted`] gave for `f`. The
 /// redirections allowed, or an error if the user said no.
-fn file_consent(opts: &cli::Options, f: &RdpFile, drives: Option<&freerdp::Drives>) -> Result<Vec<Redirection>, String> {
-    let a = untrusted_assessment(opts, f, drives);
+fn file_consent(opts: &cli::Options, f: &RdpFile, signature: Signature, drives: Option<&freerdp::Drives>) -> Result<Vec<Redirection>, String> {
+    let a = untrusted_assessment(opts, f, signature, drives);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
     // Not with /public: nothing is kept on this machine.
     let place = remembered::Place::of(&a).filter(|_| !opts.public);
@@ -563,11 +566,9 @@ fn file_consent(opts: &cli::Options, f: &RdpFile, drives: Option<&freerdp::Drive
 /// and `drives`, the drives it would share here, as [`freerdp::drives_for_untrusted`]
 /// gave them for `f`: folders by their real path, never `/`. The prompts and the
 /// remembered answer use this.
-fn untrusted_assessment(opts: &cli::Options, f: &RdpFile, drives: Option<&freerdp::Drives>) -> rdpfile::trust::Assessment {
-    let effective = with_switches(opts, f);
-    let mut a = rdpfile::trust::assess(&effective);
+fn untrusted_assessment(opts: &cli::Options, f: &RdpFile, signature: Signature, drives: Option<&freerdp::Drives>) -> rdpfile::trust::Assessment {
     // The signature is the file's own; the switches aren't part of it.
-    a.signature = rdpfile::sign::check(f);
+    let mut a = rdpfile::trust::assess_signed(&with_switches(opts, f), signature);
     if a.redirections.contains(&Redirection::Drives) {
         a.set_scope(Redirection::Drives, drives.map(|d| d.shared.clone()).unwrap_or_default());
     }
@@ -723,13 +724,13 @@ fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, Strin
 /// `--check`: what the file and switches would do, without connecting.
 fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
     let eff = with_switches(opts, &applied_file(file, None, &opts.set).unwrap_or_default());
-    let mut a = rdpfile::trust::assess(&eff);
     // The signature is the file's own; the switches aren't part of it.
-    a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
+    let mut a = rdpfile::trust::assess_signed(&eff, file.map_or(Signature::Unsigned, rdpfile::sign::check));
     // An untrusted file's drives as the consent prompt shows them.
     let drives = file.filter(|_| !opts.trust_file).and_then(|f| module::drives(Protocol::of_file(&eff), f));
-    if let Some(f) = file.filter(|_| !opts.trust_file) {
-        if let Some(items) = untrusted_assessment(opts, f, drives.as_ref()).scope(Redirection::Drives) {
+    let untrusted = file.filter(|_| !opts.trust_file).map(|f| untrusted_assessment(opts, f, a.signature.clone(), drives.as_ref()));
+    if let Some(u) = &untrusted {
+        if let Some(items) = u.scope(Redirection::Drives) {
             a.set_scope(Redirection::Drives, items.to_vec());
         }
     }
@@ -758,9 +759,8 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         let labels = |v: &[Redirection]| if v.is_empty() { "nothing".to_string() } else { v.iter().map(|r| r.label()).collect::<Vec<_>>().join(", ") };
         let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
         // The same answer kept as the connection would find (see `file_consent`).
-        let kept = file.filter(|_| !opts.connect_untrusted && !opts.public).and_then(|f| {
-            let u = untrusted_assessment(opts, f, drives.as_ref());
-            let place = remembered::Place::of(&u)?;
+        let kept = untrusted.as_ref().filter(|_| !opts.connect_untrusted && !opts.public).and_then(|u| {
+            let place = remembered::Place::of(u)?;
             remembered::lookup(&place, &u.redirections, &u.scopes).map(|v| (place.host, v))
         });
         match kept {
@@ -885,7 +885,7 @@ mod tests {
         let o = cli::parse(["f.rdp".to_string()]).unwrap();
         let f = RdpFile::parse_str("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:/;x(/);/tmp/..\n");
         let drives = freerdp::drives_for_untrusted(&f);
-        let a = untrusted_assessment(&o, &f, drives.as_ref());
+        let a = untrusted_assessment(&o, &f, Signature::Unsigned, drives.as_ref());
         assert_eq!(a.scope(Redirection::Drives), Some(&[][..]));
         assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
         // What reaches FreeRDP is that list, not the file's.
@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(applied.get_str("drivestoredirect"), Some(""));
         let f = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*;/tmp/.\n");
         let drives = freerdp::drives_for_untrusted(&f);
-        assert_eq!(untrusted_assessment(&o, &f, drives.as_ref()).scope(Redirection::Drives), Some(&["%".to_string(), "DynamicDrives".to_string(), "/tmp".to_string()][..]));
+        assert_eq!(untrusted_assessment(&o, &f, Signature::Unsigned, drives.as_ref()).scope(Redirection::Drives), Some(&["%".to_string(), "DynamicDrives".to_string(), "/tmp".to_string()][..]));
     }
 
     /// Review 2026-12-20 #69 (fix review): the connection shares the folders the prompt

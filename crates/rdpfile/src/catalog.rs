@@ -509,7 +509,7 @@ const AUDIO_QUALITY: &[(i64, &str)] = &[(0, "Adjust to the connection"), (1, "Me
 const HOOK: &[(i64, &str)] = &[(0, "On this computer"), (1, "On the remote computer"), (2, "Only when using the full screen")];
 const AUTH_LEVEL: &[(i64, &str)] = &[(0, "Connect and don't warn me"), (2, "Warn me"), (1, "Do not connect")];
 const GW_USAGE: &[(i64, &str)] =
-    &[(0, "Don't use an RD Gateway server"), (1, "Always use this RD Gateway server"), (2, "Use it if a direct connection fails"), (3, "Detect the settings automatically"), (4, "Use it, but bypass it for local addresses")];
+    &[(0, "Don't use an RD Gateway server"), (1, "Always use this RD Gateway server"), (2, "Use it if a direct connection fails"), (3, "Detect the settings automatically"), (4, "Don't use an RD Gateway server (bypass for local addresses)")];
 const GW_CREDS: &[(i64, &str)] =
     &[(4, "Allow me to select later"), (0, "Ask for password (NTLM)"), (1, "Smart card"), (2, "Use my local credentials"), (3, "Basic"), (5, "Cookie")];
 const GW_PROFILE: &[(i64, &str)] = &[(0, "Use the default settings"), (1, "Use these settings")];
@@ -656,17 +656,17 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc kerberos renewable lifetime", page: Page::Advanced, section: "Kerberos", label: "Renewable lifetime", help: "How long the ticket can be renewed", applies: Applies::FreeRdp("KerberosRenewableLifeTime"), advanced: true, ..S },
     // RD Gateway.
     Setting { key: "gatewayusagemethod", page: Page::Gateway, section: "Connection settings", label: "Use an RD Gateway server", help: "Whether to connect through an RD Gateway server", widget: Widget::Choice(GW_USAGE), ..BASE },
-    Setting { key: "gatewayhostname", page: Page::Gateway, section: "Connection settings", label: "Server name", help: "The RD Gateway server's name", switch: Some("/g"), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..S },
-    Setting { key: "gatewaycredentialssource", page: Page::Gateway, section: "Connection settings", label: "Logon method", help: "How to sign in to the gateway", default: Default::Int(4), widget: Widget::Choice(GW_CREDS), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), applies: Applies::Ignored("the settings on this page are always used"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "promptcredentialonce", page: Page::Gateway, section: "Logon settings", label: "Use my RD Gateway credentials for the remote computer", help: "Sign in once for both the gateway and the computer", default: ON, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "gatewayhostname", page: Page::Gateway, section: "Connection settings", label: "Server name", help: "The RD Gateway server's name", switch: Some("/g"), needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..S },
+    Setting { key: "gatewaycredentialssource", page: Page::Gateway, section: "Connection settings", label: "Logon method", help: "How to sign in to the gateway", default: Default::Int(4), widget: Widget::Choice(GW_CREDS), needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), applies: Applies::Ignored("the settings on this page are always used"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "promptcredentialonce", page: Page::Gateway, section: "Logon settings", label: "Use my RD Gateway credentials for the remote computer", help: "Sign in once for both the gateway and the computer", default: ON, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
     Setting { key: "use redirection server name", page: Page::Gateway, section: "Connection settings", label: "Use the redirection server name", help: "Follow a connection broker's redirection by name", applies: Applies::Ignored("FreeRDP follows the broker's choice"), advanced: true, ..BASE },
-    Setting { key: "rdgiskdcproxy", page: Page::Gateway, section: "Connection settings", label: "The gateway is a KDC proxy", help: "Send Kerberos sign-ins through the gateway", advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "rustytsc gateway http", page: Page::Gateway, section: "Transport", label: "HTTP transport", help: "Reach the gateway over HTTP (the usual way)", default: ON, applies: Applies::FreeRdp("GatewayHttpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "rustytsc gateway websocket", page: Page::Gateway, section: "Transport", label: "WebSocket over HTTP", help: "Reach the gateway through a WebSocket", default: ON, applies: Applies::FreeRdp("GatewayHttpUseWebsockets"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "rustytsc gateway rpc", page: Page::Gateway, section: "Transport", label: "RPC transport (older gateways)", help: "Reach older gateways over RPC", default: ON, applies: Applies::FreeRdp("GatewayRpcTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "rustytsc gateway udp", page: Page::Gateway, section: "Transport", label: "UDP transport", help: "Use UDP through the gateway when it offers it", default: ON, applies: Applies::FreeRdp("GatewayUdpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "gatewaybrokeringtype", page: Page::Gateway, section: "Brokering", label: "Brokering type", help: "How the gateway's broker picks the computer", applies: Applies::Ignored("Cloud-brokered desktops aren't supported"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "rdgiskdcproxy", page: Page::Gateway, section: "Connection settings", label: "The gateway is a KDC proxy", help: "Send Kerberos sign-ins through the gateway", advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "rustytsc gateway http", page: Page::Gateway, section: "Transport", label: "HTTP transport", help: "Reach the gateway over HTTP (the usual way)", default: ON, applies: Applies::FreeRdp("GatewayHttpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "rustytsc gateway websocket", page: Page::Gateway, section: "Transport", label: "WebSocket over HTTP", help: "Reach the gateway through a WebSocket", default: ON, applies: Applies::FreeRdp("GatewayHttpUseWebsockets"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "rustytsc gateway rpc", page: Page::Gateway, section: "Transport", label: "RPC transport (older gateways)", help: "Reach older gateways over RPC", default: ON, applies: Applies::FreeRdp("GatewayRpcTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "rustytsc gateway udp", page: Page::Gateway, section: "Transport", label: "UDP transport", help: "Use UDP through the gateway when it offers it", default: ON, applies: Applies::FreeRdp("GatewayUdpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
+    Setting { key: "gatewaybrokeringtype", page: Page::Gateway, section: "Brokering", label: "Brokering type", help: "How the gateway's broker picks the computer", applies: Applies::Ignored("Cloud-brokered desktops aren't supported"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3, 4])], ..BASE },
     Setting { key: "gatewayaccesstoken", page: Page::Gateway, section: "Brokering", label: "Access token", help: "", widget: Widget::Hidden, trust: Trust::Trusted, advanced: true, ..S },
     // RemoteApp.
     Setting { key: "remoteapplicationmode", page: Page::RemoteApp, section: "Program", label: "Start a program instead of a desktop", help: "Show one program's windows instead of the whole desktop", ..BASE },
@@ -1056,6 +1056,16 @@ mod tests {
         assert!(!get("displayconnectionbar").needs_met(&f));
         assert!(!get("pinconnectionbar").needs_met(&f));
         assert_eq!(get("rustytsc proxy host").needs[0].describe(), "Proxy isn't No proxy");
+        // The gateway page has an effect exactly where a gateway may be used ([`crate::GatewayUsage`]:
+        // 4 is "never", as 0 is; 3 takes the company's settings instead of the page's).
+        for v in 0..=4 {
+            let f = RdpFile::parse_str(&format!("gatewayusagemethod:i:{v}\n"));
+            let used = matches!(f.config().gateway.usage, crate::GatewayUsage::Always | crate::GatewayUsage::IfDirectFails);
+            assert_eq!(get("gatewayhostname").needs_met(&f), used, "{v}");
+            let never = matches!(f.config().gateway.usage, crate::GatewayUsage::Never | crate::GatewayUsage::NeverAndBypassLocal);
+            let Widget::Choice(choices) = get("gatewayusagemethod").widget else { panic!("a choice") };
+            assert_eq!(choices.iter().find(|(o, _)| *o == v).unwrap().1.starts_with("Don't use"), never, "{v}");
+        }
     }
 
     #[test]

@@ -8,8 +8,8 @@ use remote::{CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
 
 /// Make text from the server or an untrusted file safe to print on a terminal. Control
-/// characters (which start escape sequences that could repaint a prompt) and Unicode
-/// bidi controls (which reorder what is shown) become `?`. Newlines survive only with
+/// characters (which start escape sequences that could repaint a prompt), Unicode's own line
+/// breaks and its bidi controls (which reorder what is shown) become `?`. Newlines survive only with
 /// `multiline`.
 /// The longest window title we pass on, in bytes: the compositor's messages are at most
 /// 4 KB, and a longer title (a server can send 64 KB) ends the connection.
@@ -31,8 +31,8 @@ pub fn title(s: &str) -> String {
 pub fn clean(s: &str, multiline: bool) -> String {
     s.chars()
         .map(|c| {
-            let bidi = matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if (c == '\n' && multiline) || !(c.is_control() || bidi) {
+            let reorders_or_breaks = matches!(c, '\u{2028}' | '\u{2029}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if (c == '\n' && multiline) || !(c.is_control() || reorders_or_breaks) {
                 c
             } else {
                 '?'
@@ -483,6 +483,7 @@ mod tests {
         assert_eq!(clean("a\u{202E}b\tc", false), "a?b?c");
         assert_eq!(clean("l1\nl2\r", true), "l1\nl2?");
         assert_eq!(clean("l1\nl2", false), "l1?l2");
+        assert_eq!(clean("a\u{2028}b\u{2029}c", true), "a?b?c");
         assert_eq!(clean("héllo 日本", false), "héllo 日本");
         // Titles are cut on a character, under the compositor's message size.
         let long = "é".repeat(super::MAX_TITLE);

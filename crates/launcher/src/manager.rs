@@ -1617,7 +1617,7 @@ impl Manager {
                     trusted.push((f.clone(), file.to_text(), trust));
                     continue;
                 }
-                let wanted = rdpfile::trust::assess(&file).redirections;
+                let wanted = rdpfile::trust::requested(&file);
                 if wanted.is_empty() {
                     answers.push((f.clone(), wanted));
                 } else {

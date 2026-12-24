@@ -14,21 +14,13 @@ use std::path::{Path, PathBuf};
 
 /// The folder for all of it; `None` without a home folder.
 pub fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc"))
+    Some(rdpfile::folders::xdg("XDG_CONFIG_HOME", ".config")?.join("rustytsc"))
 }
 
 /// Where the sessions' logs go: `$XDG_STATE_HOME/rustytsc/logs` (else
 /// `~/.local/state/rustytsc/logs`).
 pub fn log_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("rustytsc").join("logs"))
+    Some(rdpfile::folders::xdg("XDG_STATE_HOME", ".local/state")?.join("rustytsc").join("logs"))
 }
 
 /// `$XDG_RUNTIME_DIR/rustytsc`, if that is set.

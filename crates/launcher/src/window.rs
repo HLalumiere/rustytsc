@@ -1698,7 +1698,7 @@ Only when {}", why.join(" and "));
             self.computer.grab_focus();
             return;
         }
-        let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::assess(&file).redirections };
+        let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::requested(&file) };
         if wanted.is_empty() {
             return l.add_to_directory(for_directory(&file, trust, &[]));
         }
@@ -1740,7 +1740,7 @@ Only when {}", why.join(" and "));
         if trust.trusted() {
             return;
         }
-        let wanted = rdpfile::trust::assess(&file).redirections;
+        let wanted = rdpfile::trust::requested(&file);
         let d = if wanted.is_empty() {
             let d = adw::AlertDialog::new(
                 Some("Trust these settings?"),
@@ -1942,7 +1942,7 @@ mod entry_tests {
         // without the question the manager's Import asks.
         use rdpfile::trust::Redirection;
         let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\n");
-        let wanted = rdpfile::trust::assess(&file).redirections;
+        let wanted = rdpfile::trust::requested(&file);
         assert!(wanted.contains(&Redirection::Drives) && wanted.contains(&Redirection::Clipboard));
         let kept = |k: directory::import::Kept| match k {
             directory::import::Kept::Own(f) | directory::import::Kept::Foreign(f) => f,

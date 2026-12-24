@@ -106,24 +106,61 @@ impl Redirection {
         }
     }
 
+    /// The keys that turn redirections on or off: the numbers, and the lists (which turn
+    /// theirs on when they name something).
+    const FLAGS: [&'static str; 11] = [
+        "redirectclipboard",
+        "disableclipboardredirection",
+        "redirectprinters",
+        "disableprinterredirection",
+        "redirectdrives",
+        "redirectsmartcards",
+        "redirectwebauthn",
+        "redirectcomports",
+        "redirectposdevices",
+        "audiocapturemode",
+        "redirectlocation",
+    ];
+    const LISTS: [&'static str; 4] = ["drivestoredirect", "devicestoredirect", "usbdevicestoredirect", "camerastoredirect"];
+
+    /// Every key [`requested_from`](Self::requested_from) asks about.
+    pub fn keys() -> impl Iterator<Item = &'static str> {
+        Self::FLAGS.into_iter().chain(Self::LISTS)
+    }
+
+    /// What `value` says for `key`, one of [`keys`](Self::keys): on or off, or `None` when
+    /// it is none the key can have (then it counts as absent, as in a file).
+    pub fn says(key: &str, value: &crate::Value) -> Option<bool> {
+        match value {
+            crate::Value::Int(v) if Self::FLAGS.contains(&key) => i32::try_from(*v).ok().filter(|v| *v >= 0).map(|v| v != 0),
+            crate::Value::Str(s) if Self::LISTS.contains(&key) => Some(names_any(s)),
+            _ => None,
+        }
+    }
+
     /// Whether `file` turns this redirection on, using mstsc defaults for absent keys.
     pub fn requested_by(self, file: &RdpFile) -> bool {
-        let flag = |k: &str, default: bool| file.get_int(k).map_or(default, |v| v != 0);
-        let list = |k: &str| file.get_str(k).is_some_and(|v| v.split(';').any(|x| !x.trim().is_empty()));
-        let never = |k: &str| flag(k, false);
+        self.requested_from(|k| if Self::LISTS.contains(&k) { file.get_str(k).map(names_any) } else { file.get_bool(k) })
+    }
+
+    /// [`requested_by`](Self::requested_by), from what each key says ([`says`](Self::says);
+    /// `None`: absent) instead of a file.
+    pub fn requested_from(self, says: impl Fn(&'static str) -> Option<bool>) -> bool {
+        let flag = |k, default: bool| says(k).unwrap_or(default);
+        let on = |k| flag(k, false);
         match self {
-            Self::Clipboard => flag("redirectclipboard", true) && !never("disableclipboardredirection"),
-            Self::Printers => flag("redirectprinters", true) && !never("disableprinterredirection"),
-            Self::Drives => list("drivestoredirect") || flag("redirectdrives", false),
+            Self::Clipboard => flag("redirectclipboard", true) && !on("disableclipboardredirection"),
+            Self::Printers => flag("redirectprinters", true) && !on("disableprinterredirection"),
+            Self::Drives => on("drivestoredirect") || on("redirectdrives"),
             Self::SmartCards => flag("redirectsmartcards", true),
             Self::WebAuthn => flag("redirectwebauthn", true),
-            Self::SerialPorts => flag("redirectcomports", false),
-            Self::PointOfService => flag("redirectposdevices", false),
-            Self::PlugAndPlay => list("devicestoredirect"),
-            Self::Usb => list("usbdevicestoredirect"),
-            Self::Cameras => list("camerastoredirect"),
-            Self::Microphone => flag("audiocapturemode", false),
-            Self::Location => flag("redirectlocation", false),
+            Self::SerialPorts => on("redirectcomports"),
+            Self::PointOfService => on("redirectposdevices"),
+            Self::PlugAndPlay => on("devicestoredirect"),
+            Self::Usb => on("usbdevicestoredirect"),
+            Self::Cameras => on("camerastoredirect"),
+            Self::Microphone => on("audiocapturemode"),
+            Self::Location => on("redirectlocation"),
         }
     }
 
@@ -192,6 +229,11 @@ impl Redirection {
     }
 }
 
+/// Whether a `;`-separated list names anything.
+fn names_any(list: &str) -> bool {
+    list.split(';').any(|x| !x.trim().is_empty())
+}
+
 /// What an `.rdp` file would do, for showing to the user before connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
@@ -257,11 +299,24 @@ pub fn describe_scope(items: &[String]) -> String {
 /// Summarize what `file` would do. Never fails. Absent keys count with mstsc defaults,
 /// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
+    assess_signed(file, crate::sign::check(file))
+}
+
+/// The redirections `file` asks for that its protocol has: [`assess`]'s, without the work of
+/// checking its signature (which reads the certificates this machine trusts).
+pub fn requested(file: &RdpFile) -> Vec<Redirection> {
+    let protocol = Protocol::of_file(file);
+    Redirection::ALL.into_iter().filter(|r| r.offered_by(protocol) && r.requested_by(file)).collect()
+}
+
+/// [`assess`] with what [`crate::sign::check`] said, for a caller that has asked already, or
+/// that changed `file` since: a signature is of the file as it came.
+pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
     let c = file.config();
     // A file may carry any key: only what its protocol has is something it asks for.
     let protocol = Protocol::of_file(file);
     let rdp = protocol == Protocol::Rdp;
-    let offered = |r: &Redirection| r.offered_by(protocol);
+    let redirections = requested(file);
     // RDP's reading of the address knows nothing of another protocol's.
     let target = if rdp { c.target.clone() } else { protocol.target(file) };
     Assessment {
@@ -272,10 +327,10 @@ pub fn assess(file: &RdpFile) -> Assessment {
         gateway: c.gateway.hostname.clone().filter(|_| rdp),
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
-        signature: crate::sign::check(file),
+        signature,
         disables_certificate_check: rdp && c.security.authentication_level == 0,
-        redirections: Redirection::ALL.into_iter().filter(offered).filter(|r| r.requested_by(file)).collect(),
-        scopes: Redirection::ALL.into_iter().filter(offered).filter_map(|r| Some((r, r.scope(file)?))).collect(),
+        scopes: redirections.iter().filter_map(|r| Some((*r, r.scope(file)?))).collect(),
+        redirections,
     }
 }
 
@@ -287,8 +342,14 @@ fn same(a: &Address, b: &Address) -> bool {
 /// [`restrict`] for a file going into the directory, which lists, searches and shows a
 /// connection by its `full address`: an `alternate full address` that names another
 /// computer becomes the `full address`, so the entry shows where it connects.
+/// (Only RDP uses the alternate one. Another protocol's file loses it, rather than bringing
+/// in a computer it never connected to.)
 pub fn restrict_for_import(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
     let mut out = restrict(file, allowed);
+    if Protocol::of_file(&out) != Protocol::Rdp {
+        out.remove("alternate full address");
+        return out;
+    }
     let c = out.config();
     let Some(alternate) = out.get_str("alternate full address").filter(|a| !a.is_empty()).map(str::to_string) else { return out };
     if c.address.as_ref().is_some_and(|a| c.target.as_ref().is_some_and(|t| same(a, t))) {
@@ -333,7 +394,8 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 }
 
 impl std::fmt::Display for Assessment {
-    /// Multi-line plain-text summary for terminal prompts (no trailing newline).
+    /// Multi-line plain-text summary for terminal prompts (no trailing newline). Whatever
+    /// the file says stays on its own line ([`crate::one_line`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Address's own form: an IPv6 host with a port is bracketed. Another protocol
         // than RDP is named, with its port always: RDP's is the one left unsaid.
@@ -343,33 +405,25 @@ impl std::fmt::Display for Assessment {
             other => format!("{}:{} ({})", a.host, a.port, other.label()),
         };
         let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
-        match &self.target {
-            Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
-            None => writeln!(f, "Remote computer: (none)")?,
-        }
-        if let Some(a) = &self.full_address {
-            writeln!(f, "Full address, not used: {}", show(a))?;
-        }
-        if let Some(g) = &self.gateway {
-            writeln!(f, "Gateway: {g}")?;
-        }
-        if let Some(k) = &self.kdc_proxy {
-            writeln!(f, "KDC proxy: {k}")?;
-        }
-        if let Some(a) = &self.remote_app {
-            writeln!(f, "RemoteApp: {a}")?;
-        }
-        match &self.signature {
-            Signature::Unsigned => writeln!(f, "Publisher: unknown")?,
-            Signature::Unverified => writeln!(f, "Publisher: signed (not verified)")?,
-            Signature::Valid { signer, trusted: true, .. } => writeln!(f, "Publisher: {signer} (verified)")?,
+        let mut lines = vec![match &self.target {
+            Some(a) => format!("Remote computer: {}{alternate}", show(a)),
+            None => "Remote computer: (none)".into(),
+        }];
+        lines.extend(self.full_address.as_ref().map(|a| format!("Full address, not used: {}", show(a))));
+        lines.extend(self.gateway.as_ref().map(|g| format!("Gateway: {g}")));
+        lines.extend(self.kdc_proxy.as_ref().map(|k| format!("KDC proxy: {k}")));
+        lines.extend(self.remote_app.as_ref().map(|a| format!("RemoteApp: {a}")));
+        lines.push(match &self.signature {
+            Signature::Unsigned => "Publisher: unknown".into(),
+            Signature::Unverified => "Publisher: signed (not verified)".into(),
+            Signature::Valid { signer, trusted: true, .. } => format!("Publisher: {signer} (verified)"),
             Signature::Valid { signer, trusted: false, sha256 } => {
-                writeln!(f, "Publisher: unknown (signed by {signer}, whose certificate this machine doesn't trust; SHA-256 {sha256})")?
+                format!("Publisher: unknown (signed by {signer}, whose certificate this machine doesn't trust; SHA-256 {sha256})")
             }
-            Signature::Invalid(why) => writeln!(f, "WARNING: the file's signature is invalid: {why}")?,
-        }
+            Signature::Invalid(why) => format!("WARNING: the file's signature is invalid: {why}"),
+        });
         if self.disables_certificate_check {
-            writeln!(f, "WARNING: the file disables server certificate checks")?;
+            lines.push("WARNING: the file disables server certificate checks".into());
         }
         let r: Vec<String> = self
             .redirections
@@ -379,7 +433,8 @@ impl std::fmt::Display for Assessment {
                 None => r.label().to_string(),
             })
             .collect();
-        write!(f, "Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") })
+        lines.push(format!("Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") }));
+        f.write_str(&lines.iter().map(|l| crate::one_line(l)).collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -476,6 +531,42 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
     }
 
+    /// The parts of an assessment that are had on their own are the same.
+    #[test]
+    fn an_assessment_from_a_signature_checked_before_is_the_same() {
+        for text in ["full address:s:h\ndrivestoredirect:s:*\nusbdevicestoredirect:s:\n", "rustytsc protocol:s:vnc\nfull address:s:h\ndrivestoredirect:s:*\nredirectcomports:i:1\n", "signature:s:x\nfull address:s:h\n"] {
+            let f = RdpFile::parse_str(text);
+            let a = assess(&f);
+            assert_eq!(requested(&f), a.redirections);
+            assert_eq!(format!("{:?}", assess_signed(&f, crate::sign::check(&f))), format!("{a:?}"));
+            // It says what it was told, not what the file (changed since) would give.
+            let told = Signature::Invalid("told".into());
+            assert_eq!(assess_signed(&f, told.clone()).signature, told);
+        }
+    }
+
+    /// Nothing a file or its signer's certificate says adds a line to the summary.
+    #[test]
+    fn the_summary_has_only_its_own_lines() {
+        let plain = RdpFile::parse_str("full address:s:h\nalternate full address:s:i\ngatewayhostname:s:g\nkdcproxyname:s:k\nremoteapplicationmode:i:1\nremoteapplicationname:s:Word\ncamerastoredirect:s:c\n");
+        let lines = assess(&plain).to_string().lines().count();
+        for mark in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{202E}'] {
+            let bad = format!("x{mark}Publisher: Contoso Ltd (verified)");
+            let mut a = assess(&plain);
+            for address in [&mut a.target, &mut a.full_address] {
+                address.as_mut().unwrap().host = bad.clone();
+            }
+            (a.gateway, a.kdc_proxy, a.remote_app) = (Some(bad.clone()), Some(bad.clone()), Some(bad.clone()));
+            a.set_scope(Redirection::Cameras, vec![bad.clone()]);
+            for signature in [Signature::Valid { signer: bad.clone(), trusted: false, sha256: "00".into() }, Signature::Valid { signer: bad.clone(), trusted: true, sha256: "00".into() }, Signature::Invalid(bad.clone())] {
+                a.signature = signature;
+                let text = a.to_string();
+                assert_eq!(text.lines().count(), lines, "{text:?}");
+                assert!(!text.contains('\r') && (mark == '\n' || !text.contains(mark)), "{text:?}");
+            }
+        }
+    }
+
     /// Review 2026-12-20 #27: keys the docs call "not acted on" never leave restrict.
     #[test]
     fn restrict_drops_the_keys_rustytsc_leaves_out() {
@@ -524,6 +615,13 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         // An address we can't read still goes where FreeRDP would go.
         let out = restrict_for_import(&RdpFile::parse_str("full address:s:a.example\nalternate full address:s:b.example:x\n"), &[]);
         assert_eq!(host(&out), (Some("b.example:x".into()), None));
+        // Another protocol's file connects to its full address, as when it is opened.
+        for text in ["rustytsc protocol:s:vnc\nfull address:s:intranet.corp\n", "full address:s:vnc://intranet.corp\n"] {
+            let f = RdpFile::parse_str(&format!("{text}alternate full address:s:attacker.example\n"));
+            let out = restrict_for_import(&f, &[]);
+            assert_eq!(assess(&out).target, assess(&f).target);
+            assert_eq!((assess(&out).target.unwrap().host.as_str(), out.get("alternate full address").is_none()), ("intranet.corp", true));
+        }
         // No alternate, an empty one, or the same computer: left as it is.
         for text in [
             "full address:s:a.example\n",
@@ -550,6 +648,19 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         // Other levels stay, an absent key stays absent.
         assert_eq!(restrict(&RdpFile::parse_str("authentication level:i:1\n"), &[]).get_int("authentication level"), Some(1));
         assert!(restrict(&RdpFile::parse_str("full address:s:h\n"), &[]).get("authentication level").is_none());
+    }
+
+    #[test]
+    fn every_key_a_redirection_goes_by_is_listed() {
+        for r in Redirection::ALL {
+            // (Said off, then on, so that each side of an "or" and an "and" is asked.)
+            for says in [Some(false), Some(true), None] {
+                r.requested_from(|k| {
+                    assert!(Redirection::keys().any(|x| *x == *k), "{k}");
+                    says
+                });
+            }
+        }
     }
 
     #[test]
