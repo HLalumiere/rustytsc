@@ -176,6 +176,30 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// An error naming what `--only` and `--force` list that is no case: left out in silence,
+/// a mistyped id would pass for a case that ran.
+fn known_ids(catalogue: &Catalogue, opts: &Opts) -> Result<(), String> {
+    for (option, ids) in [("--only", &opts.only), ("--force", &opts.force)] {
+        let unknown: Vec<&str> = ids.iter().filter(|id| !catalogue.cases.iter().any(|c| c.id.eq_ignore_ascii_case(id))).map(String::as_str).collect();
+        if !unknown.is_empty() {
+            return Err(format!("{option}: no case named {}", unknown.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// An error naming what the cases require that no capability is called: skipped for it, a
+/// case with a mistyped `requires` would never run and nothing would say so. (A `vnc-`
+/// kind's name is checked with the catalogue.)
+fn known_requirements<'a>(cases: impl IntoIterator<Item = &'a Case>, caps: &[(String, bool, String)]) -> Result<(), String> {
+    for case in cases {
+        if let Some(r) = case.requires.iter().find(|r| !r.starts_with("vnc-") && !caps.iter().any(|(n, _, _)| n == *r)) {
+            return Err(format!("case {} requires {r:?}, which no capability is named (rustytsc-session --capabilities, or the runner's own)", case.id));
+        }
+    }
+    Ok(())
+}
+
 /// Set once, by `run --unattended`: say() prints, ask() refuses.
 static UNATTENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1146,6 +1170,7 @@ fn run(args: &[String]) -> Result<usize, String> {
     catalogue.fill_test_server_logs(&testserver::TestServer::host(), &testserver::Xvnc::host());
     catalogue.fill_steps(&std::env::current_dir().map_err(|e| e.to_string())?);
     let catalogue = catalogue;
+    known_ids(&catalogue, &opts)?;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
     let state = work.join("state.json");
@@ -1284,6 +1309,7 @@ fn run(args: &[String]) -> Result<usize, String> {
 
     let usb = usb_device();
     let mut caps = capabilities(monitors.len(), gateway.is_some(), usb.as_deref())?;
+    known_requirements(picked.iter().copied(), &caps)?;
     say("\nThis machine:");
     for (n, ok, why) in &caps {
         say(&format!("  {n:<17} {} ({why})", if *ok { "yes" } else { "no " }));
@@ -2186,6 +2212,22 @@ mod tests {
         let mut typed = run.clone();
         typed.results[0].title = "hunter2!".into();
         assert!(super::published(&typed, &secrets).unwrap_err().contains("password"));
+    }
+
+    #[test]
+    fn mistyped_ids_and_requirements_are_refused() {
+        let text = "[[case]]\nid=\"A3\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nrequires=[\"gpu\"]\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"A4\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nrequires=[\"lancher\"]\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let opts = |a: &[&str]| super::parse_opts(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(super::known_ids(&c, &opts(&["--only", "a3,A4", "--force", "a4"])), Ok(()));
+        assert_eq!(super::known_ids(&c, &opts(&["--only", "A3,A44,x"])).unwrap_err(), "--only: no case named A44, X");
+        assert!(super::known_ids(&c, &opts(&["--force", "A5"])).unwrap_err().contains("--force"));
+        // A capability this machine lacks is known all the same.
+        let caps = [("gpu".to_string(), false, "none".to_string()), ("launcher".into(), true, "built".into())];
+        assert_eq!(super::known_requirements([&c.cases[0]], &caps), Ok(()));
+        let e = super::known_requirements(&c.cases, &caps).unwrap_err();
+        assert!(e.contains("A4") && e.contains("lancher"), "{e}");
     }
 
     /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless
