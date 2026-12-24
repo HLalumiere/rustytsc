@@ -116,7 +116,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc gateway http", "On: reach the gateway over HTTPS, as almost all gateways expect."),
     ("rustytsc gateway websocket", "On: reach the gateway through a WebSocket, which some gateways and proxies prefer."),
     ("rustytsc gateway rpc", "On: reach very old gateways (Windows Server 2008 era) their way.\nOff: don't; newer gateways don't need it."),
-    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one.\nOff: everything goes over the regular connection."),
+    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one. This is new and hasn't been tried with a real gateway yet.\nOff: everything goes over the regular connection."),
     ("gatewaybrokeringtype", "On: the gateway's broker picks which computer you land on.\nOff: you connect to the computer named on the General page. Leave it as your connection file has it."),
     // RemoteApp.
     ("remoteapplicationmode", "On: only one program runs, in its own windows on your desktop, as if it were installed here.\nOff: the whole remote desktop is shown."),
