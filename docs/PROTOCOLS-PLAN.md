@@ -2145,7 +2145,7 @@ what builds on what: the measured link first, the figures last):
     two full runs alike); 932 unit tests and clippy (no Rust changed); the branch's
     CI, and CodeQL with no open alert.
 
-### After V6: a still picture made exact (branch `vnc-repair`, 2026-12-23, not merged)
+### After V6: a still picture made exact (2026-12-23; merged 2026-12-24 as 1.3.0)
 
 Asked for after the comparison: what could we do against JPEG's marks that the others
 don't, and is it worth it. Three things were weighed, and each was measured before
