@@ -76,6 +76,8 @@ pub enum Step {
     UntilOff,
     /// Nothing, until the client has sent this many SetEncodings.
     UntilEncodings(usize),
+    /// Nothing, until the client has sent this many messages of the pointer and of keys.
+    UntilInput(usize),
     /// Nothing, for this long.
     Pause(Duration),
     /// Nothing, until the script's clock says this time. The clock starts at the first
@@ -1381,6 +1383,11 @@ impl Server {
                 }
                 Step::UntilEncodings(count) => {
                     while report.messages.iter().filter(|m| matches!(m, Message::SetEncodings(_))).count() < *count {
+                        self.message(io, report, s)?;
+                    }
+                }
+                Step::UntilInput(count) => {
+                    while report.messages.iter().filter(|m| matches!(m, Message::Pointer { .. } | Message::Key { .. })).count() < *count {
                         self.message(io, report, s)?;
                     }
                 }

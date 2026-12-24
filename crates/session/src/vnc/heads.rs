@@ -904,8 +904,12 @@ mod tests {
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
             let copy = |x, y| Step::Update(vec![Draw::Copy { x, y, width: 20, height: 10, from: (3, 2) }]);
-            let (left, served_left) = Server { script: vec![update(7), copy(30, 20)], seed: 1, ..Server::default() }.spawn();
-            let (right, served_right) = Server { width: 40, height: 60, script: vec![update(9), copy(12, 45)], seed: 2, ..Server::default() }.spawn();
+            // The servers draw once they have the input meant for them, and last one pixel:
+            // when both are here, everything is.
+            let (to_left, to_right) = if own_tablets { (1, 3) } else { (4, 0) };
+            let last = || Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 1, height: 1, seed: 3 }]);
+            let (left, served_left) = Server { script: vec![Step::UntilInput(to_left), update(7), copy(30, 20), last()], seed: 1, ..Server::default() }.spawn();
+            let (right, served_right) = Server { width: 40, height: 60, script: vec![Step::UntilInput(to_right), update(9), copy(12, 45), last()], seed: 2, ..Server::default() }.spawn();
             let (tx, rx) = channel::channel();
             let shared = shared();
             let joint = Joint::new(shared.clone(), tx.clone(), 2, own_tablets);
@@ -917,20 +921,26 @@ mod tests {
             let first = glue(0);
             joint.first(Box::new(move || rfb::Session::start(left, options, first))).unwrap();
 
-            // What the window would be told, until nothing has come for a while.
+            // What the window would be told, until the servers have drawn it all.
             let mut canvas = Canvas::default();
             let (mut connected, mut screens, mut frames) = (None, Vec::new(), 0);
-            let mut quiet = Instant::now();
+            let mut lasts = vec![rect(0, 0, 1, 1), rect(64, 0, 1, 1)];
             let begun = Instant::now();
-            while quiet.elapsed() < Duration::from_millis(400) {
-                assert!(begun.elapsed() < Duration::from_secs(20), "the session never came to rest");
+            while !lasts.is_empty() {
+                assert!(begun.elapsed() < Duration::from_secs(20), "the servers' last pixels never came: {lasts:?}");
                 let Ok(event) = rx.try_recv() else {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                quiet = Instant::now();
                 match event {
-                    Event::Connected(width, height) => connected = Some((width, height)),
+                    Event::Connected(width, height) => {
+                        connected = Some((width, height));
+                        // The pointer on the second screen, a key there, and the pointer back.
+                        assert!(all.send(InputEvent::MouseMove { x: 64 + 5, y: 7 }));
+                        assert!(all.send(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0x61 }));
+                        assert!(all.send(InputEvent::Key { scancode: 0x1e, down: false, repeat: false, keysym: 0x61 }));
+                        assert!(all.send(InputEvent::MouseMove { x: 3, y: 4 }));
+                    }
                     Event::Screens(s) => screens = s,
                     Event::Gfx(frame) => {
                         assert!(connected.is_some(), "a frame before the session was connected");
@@ -938,6 +948,7 @@ mod tests {
                         shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
                         canvas.apply(&frame).unwrap();
                         frames += 1;
+                        lasts.retain(|last| !frame.ops.iter().any(|op| matches!(op, GfxOp::Upload { rect, .. } if rect == last)));
                         if let Some(id) = frame.frame_id {
                             assert!(all.ack_frame(id));
                         }
@@ -951,12 +962,6 @@ mod tests {
             assert!(frames >= 7, "the surface, and three pictures of each screen: {frames} frames");
             assert_eq!(all.capabilities(), Capabilities::NONE);
 
-            // The pointer on the second screen, a key there, and the pointer back.
-            assert!(all.send(InputEvent::MouseMove { x: 64 + 5, y: 7 }));
-            assert!(all.send(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0x61 }));
-            assert!(all.send(InputEvent::Key { scancode: 0x1e, down: false, repeat: false, keysym: 0x61 }));
-            assert!(all.send(InputEvent::MouseMove { x: 3, y: 4 }));
-            std::thread::sleep(Duration::from_millis(300));
             all.disconnect();
             Box::new(all).join();
             let (left, right) = (served_left.join().unwrap().strict(), served_right.join().unwrap().strict());
