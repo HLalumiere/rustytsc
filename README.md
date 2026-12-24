@@ -126,12 +126,14 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.4.0**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.5.0** ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.5.0)); the first release, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory;
 - connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+
+New in 1.5.0: the fixes of a complete review of the code, over 230 of them. Saved passwords go to a VNC server that isn't encrypted, or doesn't show who it is, only once you accept that for the server; a redirected connection's sign-in names both computers; pictures paste to VNC servers that have the Extended Clipboard; and many smaller faults in tabs, RemoteApp, sound and the connections directory are gone. [SECURITY.md](SECURITY.md) says what is protected and how.
 
 New in 1.4.0: "Sharper colour in H.264 video" (Codecs, with the advanced settings; off by default). Where H.264 carries one colour for every four pixels (RDP's AVC420, a VNC server's H.264), each pixel takes its colour from the neighbours that are as bright as it is, so coloured text keeps less of a fringe. Measured on a made picture; not yet looked at on Windows' own video.
 
@@ -139,7 +141,7 @@ New in 1.3.0: a VNC picture that stands still is made exact. What came as JPEG i
 
 New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the list left of "Computer" or type `vnc://host` in it; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (the clipboard beyond text; its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 

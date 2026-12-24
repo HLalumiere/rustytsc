@@ -1,9 +1,9 @@
-# Status (2026-12-22)
+# Status (2026-12-24)
 - Plan: [PLAN.md](PLAN.md); after 1.0, VNC and SPICE: [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md). Live tests: [LIVE-TESTS.md](LIVE-TESTS.md), results in [live-results](live-results).
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.4.0; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.5.0, the third release, after 1.0.0 and 1.0.2 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -22,7 +22,7 @@ Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tun
 
 Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02)):
 - **"Verified" publishers.** A file counts as verified when its certificate chains to a trusted authority under OpenSSL's S/MIME-signing purpose. That only changes the name shown: redirections still need `/allow:`.
-- **Server redirection** is followed, as mstsc follows it. The new host's certificate is checked, and the credentials prompt now names that host.
+- **Server redirection** is followed, as mstsc follows it. The new host's certificate is checked, and when it asks for a sign-in in a running session, the question names both computers and nothing saved is filled in (1.5.0). While the connection is being made, FreeRDP passes on the credentials the first computer was given, which farms need.
 - **Shared folders:** FreeRDP's drive channel follows symlinks inside a shared folder out of it, as Windows follows junctions.
 - **UDP, upstream FreeRDP.** Out-of-order chunks are buffered whatever the datagram size: up to 32767 slots of up to 64 KB, about 2 GB, for up to 16 s.
   - Who can trigger it: the server, or someone on the path who spoofs the server's address and guesses our port. The injected data then fails TLS, which ends the tunnel anyway.
@@ -56,6 +56,18 @@ Stages 1 to 3 are an afternoon and test code that is already there; 5 and 6 are 
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
+
+## Full code review (2026-12-24, merged as 1.5.0)
+A third review from scratch, of the code at 1.4.0: 302 reports, of which 247 distinct findings stood after a second reviewer tried to refute each (1 high, 49 medium, 197 low). 237 are fixed, three of them in part, and 10 are left as they are. The branches' combined changes were then read by four reviewers who had not made them; what they found (two medium, the rest low) is fixed too.
+- **Passwords and trust:** a saved, held or directory password goes to a VNC server without encryption, or that doesn't show who it is, only once the user accepts that for the server, in one place whichever question asks (`session/src/pins.rs`); a server known by its certificate or key that shows neither is asked about; a sign-in for a computer a server redirected to names both computers (`promptproto` 3); "don't ask again" for a file from elsewhere holds for the program it starts.
+- **Against a hostile server:** bounds on the drawing one frame may ask for, on redirections in a row (5), on silence during VNC's handshake; clipboard data nobody asked for is dropped.
+- **Clipboard, tabs and RemoteApp:** a tab behind another is offered a local copy only once shown; one unanswered paste no longer blocks the next; pictures paste to a VNC server with the Extended Clipboard; RemoteApp's sizes, menus, borders, scale changes and reconnects.
+- **VNC decoding:** the recorded ZRLE streams take 0.17 ms instead of 1.00 (Xvnc) and 0.43 instead of 0.94 (x11vnc), with the same pixels.
+- **Fixed in part:** R134 (classic drawing after the graphics pipeline has run is logged, still not shown), R19 (the Flatpak's library licences: CI warns if one is missing), R23 (checksums, no build provenance: it needs two more permissions in CI).
+- **Left as they are:** R10, R113, R137, R280, R283, R284 (no gain measured, or a risk larger than it), R50 and R80 (the cost is next to nothing), R52 (cached bitmaps on the GPU only: decided before, item 73 below), R32 (Wayland can't tell which of two copies is newer).
+- **Checked:** @@TESTS@@
+- **Not checked:** many of the window, tab and RemoteApp fixes have no test of their own and haven't met a real compositor, GPU or Windows server: live cases K2 to K9, K12, K13 and the new K14, U17, B1 to B3; mirrored screens with "Use all my monitors"; a desktop wider than 8192 pixels; redirection on a farm with a broker; a PulseAudio server that hangs; `/g:` with a port; the saved-password question by eye.
+- **FreeRDP 3.35.0 is out** (we build 3.33.1): the weekly check fails until the submodule is raised.
 
 ## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7, step 4 as 1.2.8, step 5 as 1.2.9, step 6 as 1.2.10, step 7 as 1.2.11, step 8 as 1.2.12: V6 is done)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.

@@ -50,6 +50,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.5.0" date="2026-12-24" type="stable">
+      <description>
+        <p>The fixes of a complete review of the code: over 230 of them, in security, the clipboard, tabs, RemoteApp, VNC, sound and the connections directory.</p>
+        <ul>
+          <li>A saved password goes to a VNC server that isn't encrypted, or doesn't show who it is, only once you accept that for this server. Passwords saved before are asked about once.</li>
+          <li>A VNC server known by its certificate or key that later shows neither is asked about, with a warning.</li>
+          <li>If a server sends the connection on to another computer that asks you to sign in, the question names both computers.</li>
+          <li>Pictures can be pasted to VNC servers that have the Extended Clipboard.</li>
+          <li>A session in a tab behind another one is offered what you copy here once you show it.</li>
+          <li>VNC's ZRLE pictures are decoded two to six times faster.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-24" type="stable">
       <description>
         <p>A new setting, "Sharper colour in H.264 video", under Codecs with the advanced settings: coloured text and thin coloured lines keep less of a fringe where the video carries one colour for every four pixels. It is off unless you turn it on.</p>
