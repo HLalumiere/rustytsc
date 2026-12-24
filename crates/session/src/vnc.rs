@@ -305,6 +305,15 @@ struct Lead {
     port: u16,
 }
 
+/// Why the user is asked whether to go on without some protection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The server showed more of who it is before.
+    LessThanBefore,
+    /// A password nobody typed now is sent if they do.
+    SendsPassword,
+}
+
 /// The sign-in's questions, answered: by the runner's pipe, the keyring, the servers
 /// the user said to remember, and at last the user (the app's dialogs, or the
 /// terminal). RFB signs in once a connection, so a password the server turns down is
@@ -431,7 +440,7 @@ impl SignIn {
         if self.goes_on(open, known) || !(known || had_more) {
             return true;
         }
-        self.ask_to_go_on(open, true, false)
+        self.ask_to_go_on(open, Why::LessThanBefore)
     }
 
     /// Where the list of servers keeps `what` for this one; `None` with `/public`.
@@ -464,15 +473,14 @@ impl SignIn {
     /// the user is asked, unless they go on with what it lacks already.
     fn may_send(&mut self) -> bool {
         match self.open {
-            Some(open) => self.goes_on(open, false) || self.ask_to_go_on(open, false, true),
+            Some(open) => self.goes_on(open, false) || self.ask_to_go_on(open, Why::SendsPassword),
             None => true,
         }
     }
 
-    /// Ask the user whether to go on. `before`: more was seen of this server before.
-    /// `password`: one nobody typed now is sent if they do.
-    fn ask_to_go_on(&mut self, open: Open, before: bool, password: bool) -> bool {
-        let question = prompt::Unprotected { host: self.host.clone(), port: self.port, privacy: self.privacy(), before, password };
+    /// Ask the user whether to go on, and say why it's asked.
+    fn ask_to_go_on(&mut self, open: Open, why: Why) -> bool {
+        let question = prompt::Unprotected { host: self.host.clone(), port: self.port, privacy: self.privacy(), before: why == Why::LessThanBefore, password: why == Why::SendsPassword };
         let decision = prompt::unprotected(&question, self.pin(What::Unprotected).is_some());
         if decision == CertificateDecision::Reject {
             return self.refuse(format!("the connection to {} isn't protected, and wasn't accepted", prompt::clean(&self.place(), false)));

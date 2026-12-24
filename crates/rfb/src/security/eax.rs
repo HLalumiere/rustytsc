@@ -31,6 +31,8 @@ fn run(cipher: &mut CipherCtx, iv: &[u8; 16], data: &[u8], out: &mut Vec<u8>) {
 
 /// AES-EAX with one key: what follows from the key is worked out once.
 pub(crate) struct Eax {
+    /// AES itself, a block at a time.
+    aes: CipherCtx,
     ctr: CipherCtx,
     cbc: CipherCtx,
     /// CMAC's subkeys, for a last block that is whole and for one that is padded.
@@ -47,12 +49,14 @@ impl Eax {
     pub(crate) fn new(key: &[u8; 16]) -> Self {
         let cipher = |kind| {
             let mut c = CipherCtx::new().expect("OpenSSL's cipher context");
-            c.encrypt_init(Some(kind), Some(key), Some(&[0; 16])).expect("OpenSSL has AES");
+            // (`run` sets where each message starts from.)
+            c.encrypt_init(Some(kind), Some(key), None).expect("OpenSSL has AES");
             c.set_padding(false);
             c
         };
         let nothing = || Zeroizing::new([0; 16]);
         let mut eax = Self {
+            aes: cipher(Cipher::aes_128_ecb()),
             ctr: cipher(Cipher::aes_128_ctr()),
             cbc: cipher(Cipher::aes_128_cbc()),
             whole: nothing(),
@@ -60,15 +64,23 @@ impl Eax {
             begun: [nothing(), nothing(), nothing()],
             chain: Vec::new(),
         };
-        // (One block of CBC from zero is AES itself.)
-        eax.whole = double(&Zeroizing::new(eax.block(&[0; 16], &[0; 16])));
+        eax.whole = double(&eax.aes(&[0; 16]));
         eax.padded = double(&eax.whole);
         for t in 0..3 {
             let mut first = [0; 16];
             first[15] = t;
-            eax.begun[usize::from(t)] = Zeroizing::new(eax.block(&[0; 16], &first));
+            eax.begun[usize::from(t)] = eax.aes(&first);
         }
         eax
+    }
+
+    /// AES of one block.
+    fn aes(&mut self, block: &[u8; 16]) -> Key {
+        // (A block more than it needs: OpenSSL asks for the room.)
+        let mut out = Zeroizing::new([0; 32]);
+        let n = self.aes.cipher_update(block, Some(&mut out[..])).expect("AES");
+        assert_eq!(n, 16, "AES gives a block for a block");
+        Zeroizing::new(*out.first_chunk().expect("a block"))
     }
 
     /// The last block of `data` (whole blocks, one at the least) in CBC from `iv` on.
@@ -98,9 +110,9 @@ impl Eax {
     fn omac(&mut self, t: u8, data: &[u8]) -> [u8; 16] {
         if data.is_empty() {
             // The block that holds `t` is the last, and whole.
-            let mut first = [0; 16];
-            first[15] = t;
-            return self.cmac(&[0; 16], &first);
+            let mut only = self.whole.clone();
+            only[15] ^= t;
+            return *self.aes(&only);
         }
         let state = self.begun[usize::from(t)].clone();
         self.cmac(&state, data)
