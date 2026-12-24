@@ -383,6 +383,9 @@ const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 /// logged off; and how long the server then has to end the connection.
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+/// How many times more LOGOFF_AFTER passes, at most, while a window waits for its first
+/// frame: one the server never draws doesn't keep the session.
+const FIRST_FRAME_ROUNDS: u32 = 4;
 /// The program and arguments that log the session off: `logoff.exe` in a console host
 /// that shows no window.
 const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
@@ -1725,8 +1728,13 @@ impl App {
                         }
                         r.drawn_size = Some(l.size);
                     }
-                    l.mapped = true;
+                    let first = !std::mem::replace(&mut l.mapped, true);
                     if matches!(l.role, Role::Toplevel(_)) {
+                        // Made before the logoff began, drawn only now: as one that shows
+                        // during it (see `rail_sync`).
+                        if first && std::mem::take(&mut rail.logging_off) {
+                            eprintln!("remoteapp: a window showed during the logoff; waiting for it");
+                        }
                         committed.push(*id);
                         r.was_shown = true;
                     }
@@ -2047,18 +2055,23 @@ impl App {
     /// The last window we showed is gone. A RemoteApp session would stay behind with
     /// whatever the server or the program leaves running (hidden windows, updaters), and
     /// the next start would add a window to it; so, unless a window shows again within
-    /// LOGOFF_AFTER (a program swapping its splash for its main window, say), the session
-    /// is logged off, by starting `logoff.exe` in it, without a console window
+    /// LOGOFF_AFTER (a program swapping its splash for its main window, say; a little longer
+    /// while one waits for its first frame: FIRST_FRAME_ROUNDS), the session is logged off, by starting `logoff.exe` in it, without a console window
     /// (`conhost.exe --headless`; Windows 11 would show one). The server then ends the
     /// connection, which ends this client. If it doesn't (the program isn't allowed, say),
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
     /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
         let timer = Timer::from_duration(LOGOFF_AFTER);
-        let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+        let mut rounds = 0;
+        let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
             if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
+            }
+            if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
+                rounds += 1;
+                return TimeoutAction::ToDuration(LOGOFF_AFTER);
             }
             rail.logging_off = true;
             rail.logoff_round = rail.logoff_round.wrapping_add(1);
