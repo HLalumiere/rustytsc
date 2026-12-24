@@ -174,6 +174,8 @@ pub struct Connection<S> {
     video: Option<decode::h264::Contexts>,
     /// Pictures that have planes go to the GPU as those ([`Options::planes`]).
     planes: bool,
+    /// H.264's colours made here are guided by the brightness ([`Options::guided`]).
+    guided: bool,
     /// The sound wanted of a server that has it ([`Options::audio`]).
     audio: Option<audio::Format>,
     /// The encodings asked for, in their order.
@@ -249,6 +251,7 @@ impl<S: Read + Write> Connection<S> {
             tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes),
             video: opts.video.map(decode::h264::Contexts::new),
             planes: opts.planes,
+            guided: opts.guided,
             audio,
             asked,
             extras,
@@ -935,7 +938,13 @@ impl<S: Read + Write> Connection<S> {
                         let planes = decode::h264::planes(frame.colours);
                         let (fw, fh) = (frame.width as usize, frame.height as usize);
                         // (Without a GPU the colours are made here, by the same sums.)
-                        let decoded = if self.planes { Some(Decoded::Planes { yuv: frame.yuv, planes }) } else { planes.to_bgra(fw, fh, &frame.yuv).map(Decoded::Pixels) };
+                        let decoded = if self.planes {
+                            Some(Decoded::Planes { yuv: frame.yuv, planes })
+                        } else if self.guided {
+                            planes.to_bgra_guided(fw, fh, &frame.yuv).map(Decoded::Pixels)
+                        } else {
+                            planes.to_bgra(fw, fh, &frame.yuv).map(Decoded::Pixels)
+                        };
                         if let Some(decoded) = decoded {
                             u.draw(x, y, fw as i32, fh as i32, decoded);
                         }

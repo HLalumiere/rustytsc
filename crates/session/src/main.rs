@@ -673,7 +673,7 @@ fn unreadable_address(f: &RdpFile) -> Option<String> {
 
 /// The connection file's switch for colours guided by the brightness
 /// ([`render::Gpu::set_guided`]).
-const GUIDED_KEY: &str = "rustytsc guided colour";
+pub(crate) const GUIDED_KEY: &str = "rustytsc guided colour";
 
 /// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
 /// takes the place of both of the file's addresses.
