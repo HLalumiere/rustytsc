@@ -320,6 +320,22 @@ fn fail(e: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Print `text` (whole lines), as the last thing a command does. What reads it may stop
+/// before the end (`rustytsc --list | head`): that is no failure.
+pub fn print(text: &str) -> ExitCode {
+    match write_to(std::io::stdout().lock(), text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(format!("couldn't write the output: {e}")),
+    }
+}
+
+fn write_to(mut out: impl Write, text: &str) -> std::io::Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
+}
+
 /// `--list`: the tree, one entry a line, groups ending in `/`, connections with their
 /// computer.
 pub fn list() -> ExitCode {
@@ -330,10 +346,9 @@ pub fn list() -> ExitCode {
     let mut out = String::new();
     print_tree(&s.dir, s.dir.root, 0, &mut out);
     if out.is_empty() {
-        println!("(the directory is empty)");
+        out.push_str("(the directory is empty)\n");
     }
-    print!("{out}");
-    ExitCode::SUCCESS
+    print(&out)
 }
 
 fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
@@ -420,11 +435,9 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
     if let Err(e) = save(&mut s) {
         return fail(format!("{e} (nothing was imported)"));
     }
-    for l in lines {
-        println!("{l}");
-    }
-    println!("{total} connection{} added.", if total == 1 { "" } else { "s" });
-    ExitCode::SUCCESS
+    let mut out: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    out.push_str(&format!("{total} connection{} added.\n", if total == 1 { "" } else { "s" }));
+    print(&out)
 }
 
 /// Each of `paths` into `dir` by `one`: the line to print for each, and how many
@@ -541,8 +554,7 @@ pub fn set_password() -> ExitCode {
     if let Err(e) = r.map_err(|e| e.to_string()).and_then(|_| save(&mut s)) {
         return fail(e);
     }
-    println!("{}", if pw.is_empty() { "The directory's password is removed; the keyring opens it." } else { "The directory's password is set." });
-    ExitCode::SUCCESS
+    print(if pw.is_empty() { "The directory's password is removed; the keyring opens it.\n" } else { "The directory's password is set.\n" })
 }
 
 #[cfg(test)]
@@ -598,6 +610,16 @@ mod tests {
         assert_eq!(super::answer(&b""[..]), None);
         assert_eq!(super::answer(&b"\n"[..]).as_deref(), Some("\n"));
         assert_eq!(super::answer(&b"t\nm\n"[..]).as_deref(), Some("t\n"));
+    }
+
+    #[test]
+    fn a_reader_that_stops_early_is_no_failure() {
+        // Review 2026-12-24 R100: `rustytsc --list | head -n 1` ended in a panic.
+        let (r, w) = std::io::pipe().unwrap();
+        drop(r);
+        assert!(super::write_to(w, "a\n").is_ok());
+        // Another error is one. (Nobody can write to a descriptor open for reading.)
+        assert!(super::write_to(std::fs::File::open("/dev/null").unwrap(), "a\n").is_err());
     }
 
     #[test]

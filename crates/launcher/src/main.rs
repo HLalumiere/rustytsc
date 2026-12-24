@@ -62,14 +62,8 @@ fn main() -> ExitCode {
         }
     };
     match a.action {
-        Action::Help => {
-            println!("{}", args::USAGE);
-            return ExitCode::SUCCESS;
-        }
-        Action::Version => {
-            println!("rustytsc {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
+        Action::Help => return dircli::print(&format!("{}\n", args::USAGE)),
+        Action::Version => return dircli::print(concat!("rustytsc ", env!("CARGO_PKG_VERSION"), "\n")),
         // The directory from the terminal, in this process.
         Action::List => return dircli::list(),
         Action::Import { paths, into } => {
