@@ -562,12 +562,12 @@ impl Running {
         None
     }
 
-    /// Ask the session to disconnect (as closing its window does) and wait up to 15 s;
+    /// Ask the session to disconnect (as closing its window does) and wait up to `limit`;
     /// stop it if it doesn't go. Returns how it ended, unless it had to be stopped.
-    fn close(&mut self) -> Option<std::process::ExitStatus> {
+    fn close(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
         self.tell(&ToSession::Close);
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(15) {
+        while t0.elapsed() < limit {
             if let Some(s) = self.ended() {
                 return Some(s);
             }
@@ -638,20 +638,86 @@ impl Running {
         status
     }
 
-    /// End the session (Ctrl+C, then a kill if it doesn't go within 5 s).
+    /// Whether our child still runs. (Once it has been waited for, its pid may be
+    /// another process's.)
+    fn runs(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// End the session (Ctrl+C, then a kill if it doesn't go within 5 s), and what it
+    /// started: a launcher that ends by a signal leaves its sessions running, with our
+    /// pipes open, and join() would wait for them.
     fn stop(&mut self) {
-        let pid = self.child.id() as i32;
-        unsafe { libc::kill(pid, libc::SIGINT) };
+        let mut started = Vec::new();
+        if self.runs() {
+            let pid = self.child.id() as i32;
+            started = descendants(pid);
+            for p in std::iter::once(pid).chain(started.iter().filter(|p| p.runs()).map(|p| p.pid)) {
+                // SAFETY: a signal to processes of this case.
+                unsafe { libc::kill(p, libc::SIGINT) };
+            }
+        }
         let t0 = Instant::now();
-        while matches!(self.child.try_wait(), Ok(None)) && t0.elapsed() < Duration::from_secs(5) {
+        while (self.runs() || started.iter().any(Process::runs)) && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if matches!(self.child.try_wait(), Ok(None)) {
+        self.kill(started);
+    }
+
+    /// SIGKILL to what still runs of the child, what it started and `more`; then the
+    /// output's end.
+    fn kill(&mut self, more: Vec<Process>) {
+        let mut started = more;
+        if self.runs() {
+            started.extend(descendants(self.child.id() as i32));
             let _ = self.child.kill();
+        }
+        for p in started.iter().filter(|p| p.runs()) {
+            // SAFETY: a signal to a process of this case.
+            unsafe { libc::kill(p.pid, libc::SIGKILL) };
         }
         let _ = self.child.wait();
         self.join();
     }
+}
+
+/// A process that isn't our child, told from a later one with its pid by when it started.
+struct Process {
+    pid: i32,
+    started: u64,
+}
+
+impl Process {
+    fn runs(&self) -> bool {
+        parent_and_start(self.pid).is_some_and(|(_, started)| started == self.started) && alive(self.pid)
+    }
+}
+
+/// A process's parent and start time (`/proc/PID/stat`).
+fn parent_and_start(pid: i32) -> Option<(i32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+/// What `pid` started and still runs, and what those did.
+fn descendants(pid: i32) -> Vec<Process> {
+    let all: Vec<(i32, i32, u64)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|p| parent_and_start(p).map(|(parent, started)| (p, parent, started)))
+        .collect();
+    let mut out: Vec<Process> = Vec::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for &(p, _, started) in all.iter().filter(|(_, of, _)| *of == parent) {
+            out.push(Process { pid: p, started });
+            parents.push(p);
+        }
+    }
+    out
 }
 
 /// The first session's pid, from the app's `session 1: started … (pid N)`.
@@ -731,11 +797,7 @@ impl Drop for Running {
             // SAFETY: as in kill_part.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        self.join();
+        self.kill(Vec::new());
     }
 }
 
@@ -1029,6 +1091,11 @@ fn exit_check(case: &Case, exit: Option<i32>) -> Check {
     Check { name: format!("exit {}", case.exit), ok, detail: exit.map_or_else(|| "killed by a signal".into(), |c| format!("exit {c}")) }
 }
 
+/// The failed check of a session that had to be stopped: it didn't end when asked to close.
+fn not_closed(limit: Duration) -> Check {
+    Check { name: "the session closes when asked".into(), ok: false, detail: format!("it was still there after {} s and was stopped", limit.as_secs()) }
+}
+
 /// The automatic checks on a case. `log` is the session's whole log so far (for the
 /// required and forbidden lines), `window` the part written during this case (for panics
 /// and errors). `exit` is the session's exit code if it has ended; `last` says whether
@@ -1269,6 +1336,7 @@ fn run(args: &[String]) -> Result<usize, String> {
         state: &state,
         total,
         launch,
+        limits: Limits { lines: Duration::from_secs(120), close: Duration::from_secs(15) },
     };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
@@ -1448,6 +1516,15 @@ struct Ctx<'a> {
     total: usize,
     /// How a group's session starts: [`launch`] (the tests give one that fails).
     launch: Launcher,
+    limits: Limits,
+}
+
+/// How long the runner waits (the tests don't want to).
+struct Limits {
+    /// For an automatic case's lines.
+    lines: Duration,
+    /// For a session to end once asked to close.
+    close: Duration,
 }
 
 impl Ctx<'_> {
@@ -1604,9 +1681,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let mut cpu = None;
         let mut stopped = false;
         let mut survived = None;
+        // The session was asked to close and didn't.
+        let mut stuck = false;
         let mut status = if case.auto && case.kill.is_some() {
             // The other part must still run once the lines came (and the 3 s after).
-            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            let ended = wait_for_lines(r, case, &log, ctx.limits.lines);
             survived = Some(if case.kill.as_deref() == Some("app") {
                 ("the session outlived the app", r.orphan.is_some_and(alive))
             } else {
@@ -1614,25 +1693,22 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             });
             r.end_orphan();
             match ended {
-                // The app, after its session was killed: Ctrl+C now.
-                None if case.kill.as_deref() == Some("session") => {
-                    r.stop();
-                    stopped = true;
-                    None
-                }
-                // A killed app's own end isn't judged.
+                // The app, after its session was killed: Ctrl+C now. So too the app that was
+                // to be killed, when the session never connected and nothing was: it stays
+                // open. (A killed app's own end isn't judged.)
                 None => {
-                    let _ = r.wait();
+                    r.stop();
                     stopped = true;
                     None
                 }
                 s => s,
             }
         } else if case.auto {
-            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            let ended = wait_for_lines(r, case, &log, ctx.limits.lines);
             if ended.is_none() && last {
-                let s = r.close();
+                let s = r.close(ctx.limits.close);
                 stopped = s.is_none();
+                stuck = stopped;
                 s
             } else {
                 ended
@@ -1675,9 +1751,12 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         };
         let (text, window) = read(start);
         report(&status, &window);
-        let mut checks = checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
+        let mut checks = self::checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
         if let Some((name, ok)) = survived {
             checks.push(Check { name: name.into(), ok, detail: if ok { String::new() } else { "it had ended".into() } });
+        }
+        if stuck {
+            checks.push(not_closed(ctx.limits.close));
         }
         let show = |checks: &[Check]| {
             let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
@@ -1717,7 +1796,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                         },
                         Input::Panel(ToRunner::Done) => {}
                         Input::Ended(s) => {
-                            report(&Some(s), &read(start).1);
+                            // Checked again: the session's end is part of the case.
+                            let (text, window) = read(start);
+                            report(&Some(s), &window);
+                            checks = self::checks(case, &text, &window, Some(s.code()), stopped, last, cpu);
+                            show(&checks);
                             status = Some(s);
                             break;
                         }
@@ -1752,7 +1835,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         }
         // A panel case that was the group's last: close the session now, and judge its exit.
         if panel && last && status.is_none() {
-            match r.close() {
+            match r.close(ctx.limits.close) {
                 Some(s) => {
                     checks.retain(|c| !c.name.starts_with("exit "));
                     checks.push(exit_check(case, s.code()));
@@ -1760,7 +1843,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                         report(&Some(s), &read(start).1);
                     }
                 }
-                None => say("  (The session didn't close by itself within 15 s and was stopped.)"),
+                None => {
+                    let check = not_closed(ctx.limits.close);
+                    say(&format!("  ({}: {}.)", check.name, check.detail));
+                    checks.push(check);
+                }
             }
             status = Some(std::process::ExitStatus::default());
         }
@@ -1966,7 +2053,7 @@ mod tests {
         let kinds = super::cases::Catalogue::parse(kinds).unwrap();
         let at = |host: &str| super::cases::Target { host: host.into(), ..Default::default() };
         let (sample, mac, xvnc) = (at("127.0.0.1:33890"), at("mac.invalid:5901"), at("127.0.0.1:5975"));
-        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing };
+        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
         let ends = |ctx: &super::Ctx| kinds.cases.iter().map(|c| ctx.endpoint(c).map(|(t, user, password)| format!("{} {user} {password}", t.host))).collect::<Vec<_>>();
         // A VNC server asked for with no name gets the pipe's stand-in for one.
         assert_eq!(
@@ -1980,7 +2067,7 @@ mod tests {
         (ctx.vnc, ctx.xvnc) = (None, None);
         assert!(ends(&ctx)[2].is_err() && ends(&ctx)[3].is_err() && ends(&ctx)[0].is_ok());
 
-        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing };
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
         let mut done = Vec::new();
         for unit in catalogue.units() {
             let todo: Vec<(usize, &super::Case)> = unit.cases.iter().enumerate().map(|(i, c)| (i + 1, *c)).collect();
@@ -1994,6 +2081,68 @@ mod tests {
         assert_eq!(saved.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
         // The shared session's cases have their own logs, as when they run.
         assert!(work.join("logs/A.log").exists() && work.join("logs/B.log").exists());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// `script` in bash, once it has written `up`.
+    fn running(script: &str) -> super::Running {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("bash").args(["-c", script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line, "up\n");
+        let pump = std::thread::spawn(move || while out.read_line(&mut line).unwrap_or(0) > 0 {});
+        super::Running { child, pumps: vec![pump], panel_out: None, panel_in: None, panel_buf: Vec::new(), orphan: None }
+    }
+
+    /// A launcher stopped or dropped takes its session with it: the session has the
+    /// runner's pipes, whose end the runner waits for.
+    #[test]
+    fn what_a_launcher_started_ends_with_it() {
+        for stop in [true, false] {
+            let t0 = std::time::Instant::now();
+            // (Bash has what it puts in the background ignore Ctrl+C.)
+            let mut r = running("(trap - INT; exec sleep 60) & echo up; wait");
+            let started = super::descendants(r.child.id() as i32);
+            assert_eq!(started.len(), 1);
+            assert!(started[0].runs());
+            if stop {
+                r.stop();
+            }
+            drop(r);
+            assert!(!started[0].runs());
+            assert!(t0.elapsed().as_secs() < 30, "it waited for the session's own end");
+        }
+    }
+
+    /// An automatic case fails, and the run goes on, when the session doesn't close, and
+    /// when the app it was to kill never connects.
+    #[test]
+    fn an_automatic_case_that_hangs_fails() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nauto=true\nexit=\"any\"\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nauto=true\nlauncher=true\nkill=\"app\"\nexpect=[\"p\"]\n";
+        let catalogue = super::cases::Catalogue::parse(text).unwrap();
+        let work = std::env::temp_dir().join(format!("livetest-hangs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("logs")).unwrap();
+        let state = work.join("state.json");
+        let target = super::cases::Target { host: "pc.invalid".into(), ..Default::default() };
+        fn hanging(_: &super::Case, _: &super::Target, _: &std::path::Path, _: &std::path::Path, _: &str, _: &str) -> Result<super::Running, String> {
+            Ok(running("echo up; sleep 60"))
+        }
+        let limit = std::time::Duration::from_millis(1);
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 2, launch: hanging, limits: super::Limits { lines: limit, close: limit } };
+        let t0 = std::time::Instant::now();
+        let mut done = Vec::new();
+        for unit in catalogue.units() {
+            super::run_group(&ctx, &unit, &[(1, unit.cases[0])], &mut done).unwrap();
+        }
+        assert!(t0.elapsed().as_secs() < 30, "it waited for the app's own end");
+        let failed = |r: &super::CaseResult| r.checks.iter().filter(|c| !c.ok).map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(done.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), [("A", "fail"), ("B", "fail")]);
+        assert_eq!(failed(&done[0]), ["the session closes when asked"]);
+        assert_eq!(failed(&done[1]), ["the session outlived the app"]);
         let _ = std::fs::remove_dir_all(&work);
     }
 
