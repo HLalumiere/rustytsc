@@ -1517,10 +1517,13 @@ fn ending(stopped: bool, socket: bool) -> Ending {
     }
 }
 
-/// "Always ask for credentials": the file's `prompt for credentials:i:1`, or `/prompt` among the
-/// switches.
+/// "Always ask for credentials": the file's `prompt for credentials:i:1`, unless a `--set=`
+/// among the switches says otherwise, or `/prompt` (or `-prompt`) there, as the session
+/// takes them.
 fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
-    file.get_int("prompt for credentials") == Some(1) || switches.iter().any(|a| a.eq_ignore_ascii_case("/prompt"))
+    let asked = |f: &rdpfile::RdpFile| f.get_int("prompt for credentials");
+    let set = switches.iter().rev().filter_map(|a| a.strip_prefix("--set=")).find_map(|v| asked(&rdpfile::RdpFile::parse_str(v)));
+    set.or_else(|| asked(file)) == Some(1) || switches.iter().any(|a| a.strip_prefix(['/', '-']).is_some_and(|k| k.eq_ignore_ascii_case("prompt")))
 }
 
 /// Whether a dialog showing `open` (opened with `open_switches`) is the one a start for
@@ -1667,6 +1670,23 @@ mod tests {
         assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
         // A PIN is nobody's account.
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
+
+    #[test]
+    fn every_way_to_ask_for_credentials_is_heeded() {
+        // Review 2026-12-24 R84: the session took these, and the directory's password
+        // answered its question all the same.
+        let file = |t: &str| rdpfile::RdpFile::parse_str(t);
+        let asks = |f: &str, s: &[&str]| always_asks(&file(f), &s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let on = "prompt for credentials:i:1\n";
+        assert!(asks("", &["-prompt"]) && asks("", &["/f", "-Prompt"]) && asks("", &["/PROMPT"]));
+        assert!(asks("", &["--set=prompt for credentials:i:1"]));
+        assert!(!asks("", &["--set=prompt for credentials:i:0"]) && !asks("", &["--set=audiomode:i:1", "/f"]));
+        // The last --set wins, over the file too; not over /prompt.
+        assert!(!asks("", &["--set=prompt for credentials:i:1", "--set=prompt for credentials:i:0"]));
+        assert!(!asks(on, &["--set=prompt for credentials:i:0"]));
+        assert!(asks(on, &["--set=audiomode:i:1"]));
+        assert!(asks("", &["/prompt", "--set=prompt for credentials:i:0"]));
     }
 
     #[test]
