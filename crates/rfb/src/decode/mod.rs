@@ -52,6 +52,12 @@ impl Painter {
         Self { width, height, bgra: colour.repeat(width * height) }
     }
 
+    /// `width`×`height` pixels for a decoder that paints every one of them. (Memory the
+    /// system has as zeros, for large ones: nothing is written twice.)
+    pub fn blank(width: usize, height: usize) -> Self {
+        Self { width, height, bgra: vec![0; width * height * 4] }
+    }
+
     /// Fill `w`×`h` at (`x`, `y`). `false`, and nothing drawn, if it isn't inside.
     #[must_use]
     pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, colour: Colour) -> bool {

@@ -13,7 +13,8 @@ const SUBRECTS_COLOURED: u8 = 16;
 
 /// One rectangle of `width`×`height`.
 pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -> Result<Decoded> {
-    let mut painter = Painter::new(width, height, [0, 0, 0, 0xff]);
+    let mut painter = Painter::blank(width, height);
+    let mut raw = [0; 16 * 16 * 4];
     // "The same as the last tile": of this rectangle. A first tile that says so has none.
     let (mut background, mut foreground): (Option<Colour>, Option<Colour>) = (None, None);
     for ty in (0..height).step_by(16) {
@@ -21,10 +22,10 @@ pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -
             let (tw, th) = ((width - tx).min(16), (height - ty).min(16));
             let mask = wire.u8("a Hextile tile")?;
             if mask & RAW != 0 {
-                let mut raw = vec![0; tw * th * 4];
-                wire.fill(&mut raw, "a Hextile tile")?;
+                let raw = &mut raw[..tw * th * 4];
+                wire.fill(raw, "a Hextile tile")?;
                 raw.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
-                painter.put(tx, ty, tw, th, &raw);
+                painter.put(tx, ty, tw, th, raw);
                 continue;
             }
             if mask & BACKGROUND_SPECIFIED != 0 {
