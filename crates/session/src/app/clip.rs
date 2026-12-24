@@ -547,7 +547,14 @@ impl App {
                 }
             }
             Target::App => {
-                let Some(d) = data else {
+                let d = data.filter(|d| {
+                    let room = queue_takes(self.host_queued(), d.len());
+                    if !room {
+                        debug(|| "the app has too much clipboard data to read already".to_string());
+                    }
+                    room
+                });
+                let Some(d) = d else {
                     self.host_send(ToApp::ClipFailed { mime: mime.to_string() });
                     return;
                 };
@@ -716,6 +723,14 @@ fn debug(msg: impl FnOnce() -> String) {
 /// GNOME's file list, which [`for_mime`] builds from the remote data.
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 
+/// Whether clipboard data of `len` bytes goes to the app behind the `queued` ones it
+/// hasn't read. Several large answers at once (pastes that waited for one fetch) don't
+/// make it an app that has stopped reading ([`hostproto::MAX_QUEUED`]): the rest of the
+/// room is for everything else that is sent.
+fn queue_takes(queued: usize, len: usize) -> bool {
+    queued + len <= hostproto::MAX_QUEUED - MAX_DATA
+}
+
 /// Cached remote data in the shape `mime` wants (GNOME's file list differs from a
 /// uri-list): borrowed, unless it is that list.
 fn for_mime<'a>(mime: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
@@ -831,6 +846,20 @@ mod tests {
         assert!(!c.owes_reply(t0 + FETCH_TIMEOUT));
         c.sent(Kind::Text, t0);
         assert_eq!(c.reply(), Some(Kind::Text));
+    }
+
+    #[test]
+    fn clipboard_data_alone_never_fills_the_apps_queue() {
+        let mut queued = 0;
+        let mut taken = 0;
+        while queue_takes(queued, MAX_DATA) {
+            queued += MAX_DATA;
+            taken += 1;
+        }
+        assert!(taken >= 2, "a healthy app gets several at once");
+        // With each chunk's own bytes, and the largest message there is after it.
+        assert!(queued + queued / CLIP_CHUNK * 8192 + hostproto::MAX_MESSAGE < hostproto::MAX_QUEUED);
+        assert!(queue_takes(0, MAX_DATA + 4096) && !queue_takes(queued, 1));
     }
 
     /// Another local copy ends the read of the last one: each request is answered once, and

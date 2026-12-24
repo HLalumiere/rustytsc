@@ -1004,6 +1004,11 @@ impl App {
         }
     }
 
+    /// How much of what was sent to the app waits for it to read.
+    pub(super) fn host_queued(&self) -> usize {
+        self.hosted.as_ref().map_or(0, |h| h.chan.queued())
+    }
+
     /// Write the rest of what was sent to the app as its socket takes it.
     fn host_flush_later(&self) {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.flushing.get()) else { return };
