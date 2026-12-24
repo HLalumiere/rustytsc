@@ -329,8 +329,14 @@ fn same(a: &Address, b: &Address) -> bool {
 /// [`restrict`] for a file going into the directory, which lists, searches and shows a
 /// connection by its `full address`: an `alternate full address` that names another
 /// computer becomes the `full address`, so the entry shows where it connects.
+/// (Only RDP uses the alternate one. Another protocol's file loses it, rather than bringing
+/// in a computer it never connected to.)
 pub fn restrict_for_import(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
     let mut out = restrict(file, allowed);
+    if Protocol::of_file(&out) != Protocol::Rdp {
+        out.remove("alternate full address");
+        return out;
+    }
     let c = out.config();
     let Some(alternate) = out.get_str("alternate full address").filter(|a| !a.is_empty()).map(str::to_string) else { return out };
     if c.address.as_ref().is_some_and(|a| c.target.as_ref().is_some_and(|t| same(a, t))) {
@@ -566,6 +572,13 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         // An address we can't read still goes where FreeRDP would go.
         let out = restrict_for_import(&RdpFile::parse_str("full address:s:a.example\nalternate full address:s:b.example:x\n"), &[]);
         assert_eq!(host(&out), (Some("b.example:x".into()), None));
+        // Another protocol's file connects to its full address, as when it is opened.
+        for text in ["rustytsc protocol:s:vnc\nfull address:s:intranet.corp\n", "full address:s:vnc://intranet.corp\n"] {
+            let f = RdpFile::parse_str(&format!("{text}alternate full address:s:attacker.example\n"));
+            let out = restrict_for_import(&f, &[]);
+            assert_eq!(assess(&out).target, assess(&f).target);
+            assert_eq!((assess(&out).target.unwrap().host.as_str(), out.get("alternate full address").is_none()), ("intranet.corp", true));
+        }
         // No alternate, an empty one, or the same computer: left as it is.
         for text in [
             "full address:s:a.example\n",
