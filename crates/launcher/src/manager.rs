@@ -1386,6 +1386,16 @@ impl Manager {
     /// each file rustytsc didn't save wants to reach here.
     /// Import files or a folder: at the top of the directory, or (`here`, from a group's
     /// right-click menu) into the selected group.
+    /// Whether an import has to stop, the directory locked while its dialogs were up (its
+    /// passwords have gone with it): said, as nothing of it came in.
+    fn import_locked_out(&self) -> bool {
+        let locked = self.launcher().is_none_or(|l| l.store().is_none());
+        if locked {
+            self.toast("The directory was locked meanwhile: nothing was imported.");
+        }
+        locked
+    }
+
     fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
@@ -1420,6 +1430,9 @@ impl Manager {
                     Err(_) => return,
                 }
             };
+            if m.import_locked_out() {
+                return;
+            }
             // Exported directories: opened with their password, each becomes a group.
             let (exported, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_rtd(p));
             let mut opened = Vec::new();
@@ -1460,6 +1473,9 @@ impl Manager {
                     let answer = d.choose_future(Some(&m.win)).await;
                     let pw = crate::prompts::secret_text(&row);
                     row.set_text("");
+                    if m.import_locked_out() {
+                        return;
+                    }
                     if answer != "ok" {
                         break;
                     }
@@ -1502,7 +1518,11 @@ impl Manager {
                         d.set_body_use_markup(false);
                         d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
                         d.set_close_response("cancel");
-                        match d.choose_future(Some(&m.win)).await.as_str() {
+                        let answer = d.choose_future(Some(&m.win)).await;
+                        if m.import_locked_out() {
+                            return;
+                        }
+                        match answer.as_str() {
                             "allow" => allowed = wanted,
                             "deny" => {}
                             _ => continue 'files,
@@ -1525,7 +1545,11 @@ impl Manager {
                     d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
                     d.set_default_response(Some("mine"));
                     d.set_close_response("cancel");
-                    match d.choose_future(Some(&m.win)).await.as_str() {
+                    let answer = d.choose_future(Some(&m.win)).await;
+                    if m.import_locked_out() {
+                        return;
+                    }
+                    match answer.as_str() {
                         "mine" => directory::import::GroupSettings::Mine,
                         "theirs" => directory::import::GroupSettings::Theirs,
                         _ => continue 'files,
@@ -1554,7 +1578,11 @@ impl Manager {
                 d.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
                 d.set_default_response(Some("keep"));
                 d.set_close_response("cancel");
-                let on = match d.choose_future(Some(&m.win)).await.as_str() {
+                let answer = d.choose_future(Some(&m.win)).await;
+                if m.import_locked_out() {
+                    return;
+                }
+                let on = match answer.as_str() {
                     "replace" => directory::import::OnConflict::Replace,
                     "keep" => directory::import::OnConflict::KeepBoth,
                     _ => continue,
@@ -1562,7 +1590,7 @@ impl Manager {
                 merging.push((p, other, on, groups));
             }
             // Every file that will come in, then a question for each untrusted one that
-            // asks for something.
+            // asks for something, or one answer for all that are left.
             let mut files = Vec::new();
             for p in &paths {
                 if p.is_dir() {
@@ -1575,6 +1603,7 @@ impl Manager {
             // The trusted ones, as read here: a file still reading the same at import
             // comes in as its trust says, without a second look at the disk.
             let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
+            let mut asking = Vec::new();
             for f in &files {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
@@ -1588,19 +1617,40 @@ impl Manager {
                 }
                 let wanted = rdpfile::trust::assess(&file).redirections;
                 if wanted.is_empty() {
-                    answers.push((f.clone(), Vec::new()));
-                    continue;
+                    answers.push((f.clone(), wanted));
+                } else {
+                    asking.push((f.clone(), wanted));
                 }
+            }
+            let mut asking = std::collections::VecDeque::from(asking);
+            while let Some((f, wanted)) = asking.pop_front() {
                 let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
                 let d = adw::AlertDialog::new(
                     Some("Allow what this file asks for?"),
                     Some(&format!("{}\nasks for access to: {}.\n\nThis file wasn't saved by rustytsc. What you allow is kept with the connection.", f.display(), names.join(", "))),
                 );
                 d.set_body_use_markup(false);
-                d.add_responses(&[("deny", "_Don't Allow"), ("allow", "_Allow")]);
-                d.set_close_response("deny");
-                let r = d.choose_future(Some(&m.win)).await;
-                answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
+                d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+                d.set_close_response("cancel");
+                let all = gtk::CheckButton::new();
+                if !asking.is_empty() {
+                    let l = gtk::Label::builder().label(same_for_the_rest(asking.iter().map(|(_, w)| w.as_slice()))).wrap(true).xalign(0.0).build();
+                    all.set_child(Some(&l));
+                    d.set_extra_child(Some(&all));
+                }
+                let answer = d.choose_future(Some(&m.win)).await;
+                if m.import_locked_out() {
+                    return;
+                }
+                let allow = match answer.as_str() {
+                    "allow" => true,
+                    "deny" => false,
+                    _ => return m.toast("The import was cancelled: nothing was imported."),
+                };
+                let rest = if all.is_active() { std::mem::take(&mut asking) } else { Default::default() };
+                for (f, wanted) in std::iter::once((f, wanted)).chain(rest) {
+                    answers.push((f, if allow { wanted } else { Vec::new() }));
+                }
             }
             // Fails closed: a file nobody answered for (one that came in after the
             // questions, or was unreadable then) comes in as it is only if it reads as
@@ -1619,13 +1669,20 @@ impl Manager {
             let parent = match l.store().as_ref() {
                 Some(s) if s.dir.get(into).is_some() => into,
                 Some(s) => s.dir.root,
-                None => return,
+                None => {
+                    m.import_locked_out();
+                    return;
+                }
             };
             let mut count = 0;
+            let mut changed = false;
             let mut errors = Vec::new();
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
             if let Some(s) = l.store_mut().as_mut() {
+                // (A merge may join groups without adding one.)
+                changed = !merging.is_empty();
+                let before = s.dir.nodes().count();
                 for (p, other, on, groups) in &merging {
                     match directory::import::merge(&mut s.dir, parent, other, *on, *groups) {
                         Ok(r) => {
@@ -1647,11 +1704,16 @@ impl Manager {
                         Err(e) => errors.push(e.to_string()),
                     }
                 }
+                changed |= s.dir.nodes().count() != before;
             }
             for e in &errors {
                 eprintln!("import: {e}");
             }
             let skipped = errors.len();
+            if !changed {
+                // Not saved: it would only push a version out of the backups.
+                return m.toast(&if skipped > 0 { format!("Nothing was imported ({skipped} skipped)") } else { "Nothing was imported".to_string() });
+            }
             let me2 = m.me.clone();
             l.save_directory(Some(&m.window()), move |_| {
                 if let Some(m) = me2.upgrade() {
@@ -1749,6 +1811,23 @@ impl Manager {
         });
         d.present(Some(&self.win));
     }
+}
+
+/// The check button that answers for the other files of an import too, `rest` being what
+/// each of them asks for: how many, and all they would get.
+fn same_for_the_rest<'a>(rest: impl Iterator<Item = &'a [rdpfile::trust::Redirection]>) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let mut n = 0;
+    for wanted in rest {
+        n += 1;
+        for r in wanted {
+            if !names.contains(&r.label()) {
+                names.push(r.label());
+            }
+        }
+    }
+    let files = if n == 1 { "the other file that asks".to_string() } else { format!("the other {n} files that ask") };
+    format!("Do the same for {files} (for access to: {})", names.join(", "))
 }
 
 /// What an export of entry `id` holds, with what it inherits (`None`: the whole directory).
@@ -1938,6 +2017,14 @@ mod tests {
         assert!(is_rtd(std::path::Path::new("/x/WORK.RTD")));
         assert!(!is_rtd(std::path::Path::new("/x/web01.rdp")));
         assert!(!is_rtd(std::path::Path::new("/x/rtd")));
+    }
+
+    #[test]
+    fn one_answer_for_the_rest_says_all_it_allows() {
+        use rdpfile::trust::Redirection::{Clipboard, Drives};
+        let (c, d) = (Clipboard.label(), Drives.label());
+        assert_eq!(super::same_for_the_rest([&[Clipboard][..]].into_iter()), format!("Do the same for the other file that asks (for access to: {c})"));
+        assert_eq!(super::same_for_the_rest([&[Clipboard][..], &[Drives, Clipboard]].into_iter()), format!("Do the same for the other 2 files that ask (for access to: {c}, {d})"));
     }
 
     #[test]
