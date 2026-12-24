@@ -270,7 +270,8 @@ The whole live test in run order: 114 groups, one connection each. Each group li
   7. **K7** A menu past its window's edge *(terminal)*
   8. **K8** Keyboard focus to a local window and back *(terminal)*
   9. **K12** Two windows of the program *(terminal)*
-  10. **K1** Closing the last window logs off *(terminal)*
+  10. **K14** Menus without a flash, and sizes the program refuses *(terminal)*
+  11. **K1** Closing the last window logs off *(terminal)*
 
 ## 42. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
 - Setup: `--app=notepad`; set the largest screen to 200 % before (Skip if you can't), back after. Judged in the terminal.

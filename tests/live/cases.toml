@@ -1341,7 +1341,7 @@ forbid_log = ["signed in to the remote computer"]
 [[session]]
 id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
-cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K1"]
+cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K14", "K1"]
 args = ["--app=notepad"]
 
 [[case]]
@@ -1432,6 +1432,20 @@ expect = [
     { see = "Ctrl still counts in the window clicked: all its text is selected.", do = ["Hold Ctrl, click the other Notepad, press A, let go."] },
     { see = "On another screen, menus open in place and maximizing fills that screen (if any).", do = ["Drag one to the other screen; open File; Esc; maximize, restore."] },
     { see = "Only that window goes; the other still takes typing.", do = ["Close the second Notepad; Don't save."] },
+]
+
+# Review 2026-12-24: menus without a black flash, sizes the program refuses, and an edge
+# clicked without a drag. No test server of ours has RemoteApp.
+[[case]]
+id = "K14"
+area = "remoteapp"
+title = "Menus without a flash, and sizes the program refuses"
+terminal = true
+expect = [
+    { see = "No menu shows black first, not even for a moment.", do = ["Open File, Edit and View in turn, a few times each; Esc."] },
+    { see = "Notepad comes back to the smallest size it allows within about a second, and its picture fits its window.", do = ["Drag the bottom-right corner as far up and left as it goes; let go."] },
+    { see = "It fills the screen, then comes back whole.", do = ["Click an edge quickly, without dragging it.", "Then Alt+Space, x (maximize), and Alt+Space, r (restore)."] },
+    "Dragging an edge slowly still resizes it.",
 ]
 
 [[case]]
@@ -1982,6 +1996,7 @@ expect = [
     { see = "Text copied on the remote pastes locally and in the manager's search field.", do = ["Copy a remote line; wl-paste (or Ctrl+V in an app), then the search field."] },
     "Optional: a picture from remote Paint pastes in a local image app.",
     { see = "Both ways work in a window too.", do = ["Move to its own window (the tab bar's first button)."] },
+    { see = "Letters come as typed after each switch: no Ctrl or Alt is left held.", do = ["Ctrl+Alt+Enter; type in Notepad; Ctrl+Alt+Enter; type again."] },
     { see = "A remote line copied in full screen pastes locally after.", do = ["Ctrl+Alt+Enter; copy; Ctrl+Alt+Enter; paste locally."], then = ["Close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
