@@ -497,9 +497,13 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
+          # To check a download against: `sha256sum --ignore-missing -c SHA256SUMS`.
+          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" THIRD-PARTY-NOTICES.md > SHA256SUMS)
+          cat dist/SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file notes.md \
-            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
+            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md \
+            dist/SHA256SUMS
 
       # The Flatpak repository holds one build, the newest release's: publishing an older
       # tag again (to put its files right, say) must not put that build in its place.
