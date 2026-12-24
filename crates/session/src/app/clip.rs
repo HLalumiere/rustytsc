@@ -148,11 +148,15 @@ impl Clip {
     }
 
     /// The server sent data: the kind of the request it answers, or `None` when no
-    /// request wants it (a late reply for a remote clipboard that's gone is dropped).
+    /// request wants it (a late reply for a remote clipboard that's gone is dropped, as
+    /// is data that answers no request).
     fn reply(&mut self) -> Option<Kind> {
-        let owed = self.awaiting.take().is_some();
+        // Data nobody asked for (or a second answer to one request) is nobody's: taken
+        // for the kind whose first answer still converts, it would end that fetch and
+        // drop what the conversion gives, files copied by it included.
+        self.awaiting.take()?;
         self.gave_up = false;
-        if owed && self.fetching.is_none() {
+        if self.fetching.is_none() {
             debug(|| "dropped a late reply for an older remote clipboard".to_string());
         }
         self.fetching
@@ -800,6 +804,20 @@ mod tests {
         // A change after the reply came (its data converting) owes nothing.
         c.drop_request();
         assert!(!c.owes_reply(t0 + FETCH_TIMEOUT));
+    }
+
+    /// Review 2026-12-24 R29: a second answer to one request, while the first converts
+    /// (files being copied, say), isn't taken for that request's.
+    #[test]
+    fn a_reply_nothing_is_owed_for_is_dropped() {
+        let t0 = Instant::now();
+        let mut c = Clip::default();
+        assert_eq!(c.reply(), None, "nothing was asked");
+        c.sent(Kind::Files, t0);
+        assert_eq!(c.reply(), Some(Kind::Files));
+        assert_eq!(c.fetching, Some(Kind::Files), "its data converts now");
+        assert_eq!(c.reply(), None);
+        assert_eq!(c.fetching, Some(Kind::Files), "and is still waited for");
     }
 
     #[test]
