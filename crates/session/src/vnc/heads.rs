@@ -857,7 +857,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-
+        // (A session tells the launcher how it goes: not another test's.)
+        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
             let copy = |x, y| Step::Update(vec![Draw::Copy { x, y, width: 20, height: 10, from: (3, 2) }]);
