@@ -185,16 +185,19 @@ impl TestServer {
         format!("127.0.0.1:{}", port())
     }
 
-    /// Build it if needed, make its certificate in `work` and start it, its output in
+    /// Build it if needed (one built from another FreeRDP is refused), make its certificate in `work` and start it, its output in
     /// `work/test-server.log`. Waits until it accepts connections.
     pub fn start(work: &Path) -> Result<Self, String> {
         let bin = binary().ok_or("no HOME")?;
         if !bin.exists() {
             crate::say("Building the test server (FreeRDP's Sample server), once: a few minutes…");
-            let ok = Command::new("bash").args(["scripts/test-server.sh", "--build-only"]).status().map_err(|e| format!("scripts/test-server.sh: {e}"))?.success();
-            if !ok || !bin.exists() {
-                return Err("building it failed (scripts/test-server.sh --build-only)".into());
-            }
+        }
+        // Also when it is there: the script sees that it was built from this checkout's
+        // FreeRDP (at once), and says what to do when it wasn't.
+        let build = Command::new("bash").args(["scripts/test-server.sh", "--build-only"]).stdin(Stdio::null()).output().map_err(|e| format!("scripts/test-server.sh: {e}"))?;
+        if !build.status.success() || !bin.exists() {
+            let said = String::from_utf8_lossy(&build.stdout);
+            return Err(format!("building it failed (scripts/test-server.sh --build-only): {}", said.lines().last().unwrap_or_default()));
         }
         let port = port();
         if TcpListener::bind(("127.0.0.1", port)).is_err() {
