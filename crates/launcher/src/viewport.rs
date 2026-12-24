@@ -1002,6 +1002,11 @@ impl Viewport {
                     return glib::Propagation::Stop;
                 }
             }
+            if code == ENTER_KEYCODE {
+                // This one goes to the session, and so must its release: the one swallowed
+                // before may have gone elsewhere (its window hid, or lost the keyboard).
+                me.inner.swallowed_enter.set(false);
+            }
             if let Some(evdev) = code.checked_sub(8) {
                 // What the key types in our layout, as its X keysym (GDK's values are those).
                 me.send(&ToSession::Key { code: evdev, pressed: true, keysym: glib::translate::IntoGlib::into_glib(key) });
@@ -1036,6 +1041,8 @@ impl Viewport {
             if let Some(me) = me.upgrade() {
                 me.send(&ToSession::Focus { focused: false, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(false);
+                // An Enter still held is let go elsewhere.
+                me.inner.swallowed_enter.set(false);
                 me.update_shortcuts();
             }
         });
