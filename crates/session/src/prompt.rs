@@ -7,17 +7,20 @@ use std::io::{BufRead, Read, Write};
 use remote::{CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
 
-/// Make text from the server or an untrusted file safe to print on a terminal. Control
-/// characters (which start escape sequences that could repaint a prompt) and Unicode
-/// bidi controls (which reorder what is shown) become `?`. Newlines survive only with
-/// `multiline`.
 /// The longest window title we pass on, in bytes: the compositor's messages are at most
 /// 4 KB, and a longer title (a server can send 64 KB) ends the connection.
 pub const MAX_TITLE: usize = 1024;
 
-/// [`clean`] for a window title: one line, cut at [`MAX_TITLE`] bytes on a character.
+/// [`clean`] for a window title: one line, cut at [`MAX_TITLE`] bytes on a character. The
+/// joiners stay (U+200C, U+200D), which the writing of some languages needs, and emoji:
+/// a title stands alone, with nothing beside it to be taken for something else.
 pub fn title(s: &str) -> String {
-    let mut t = clean(s, false);
+    let mut t = s.split_inclusive(['\u{200C}', '\u{200D}']).fold(String::with_capacity(s.len()), |mut out, part| {
+        let joiner = part.chars().next_back().filter(|c| matches!(c, '\u{200C}' | '\u{200D}'));
+        out += &clean(&part[..part.len() - joiner.map_or(0, char::len_utf8)], false);
+        out.extend(joiner);
+        out
+    });
     if t.len() > MAX_TITLE {
         let mut end = MAX_TITLE;
         while !t.is_char_boundary(end) {
@@ -28,17 +31,25 @@ pub fn title(s: &str) -> String {
     t
 }
 
+/// Make text from the server or an untrusted file safe to show, on a terminal or in a
+/// dialog. Control characters (which start escape sequences that could repaint a prompt),
+/// the other characters that break a line (which could add a line of the text's own to a
+/// question), Unicode's bidi controls (which reorder what is shown) and characters that
+/// show as nothing (which can make two names look alike) become `?`. Newlines survive
+/// only with `multiline`.
 pub fn clean(s: &str, multiline: bool) -> String {
-    s.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if (c == '\n' && multiline) || !(c.is_control() || bidi) {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
+    s.chars().map(|c| if (c == '\n' && multiline) || !(c.is_control() || deceives(c)) { c } else { '?' }).collect()
+}
+
+/// A character that breaks a line, reorders the text around it, or doesn't show.
+fn deceives(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}' | '\u{2029}' // line and paragraph separators
+            | '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' // bidi
+            | '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
@@ -484,6 +495,11 @@ mod tests {
         assert_eq!(clean("l1\nl2\r", true), "l1\nl2?");
         assert_eq!(clean("l1\nl2", false), "l1?l2");
         assert_eq!(clean("héllo 日本", false), "héllo 日本");
+        // What breaks a line in a dialog, and what doesn't show, even where newlines may.
+        assert_eq!(clean("Word\u{2028}Publisher: Contoso\u{2029}x", true), "Word?Publisher: Contoso?x");
+        assert_eq!(clean("a\u{200B}b\u{200D}c\u{2060}d\u{FEFF}e\u{AD}f\u{E0041}g", true), "a?b?c?d?e?f?g");
+        // A title keeps the joiners, and nothing else of those.
+        assert_eq!(super::title("👩\u{200D}💻\u{200B}\u{2028}می\u{200C}خواهم"), "👩\u{200D}💻??می\u{200C}خواهم");
         // Titles are cut on a character, under the compositor's message size.
         let long = "é".repeat(super::MAX_TITLE);
         let t = super::title(&long);
