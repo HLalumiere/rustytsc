@@ -26,89 +26,107 @@ fn run_length<S: Read>(data: &mut Wire<S>) -> Result<usize> {
     }
 }
 
-/// One tile of `w`×`h`, as its pixels.
-fn tile<S: Read>(data: &mut Wire<S>, w: usize, h: usize) -> Result<Vec<Colour>> {
+/// The first `size` places of `room`, filled with a tile's palette.
+fn palette<'a, S: Read>(data: &mut Wire<S>, room: &'a mut [Colour; 128], size: u8) -> Result<&'a [Colour]> {
+    let palette = &mut room[..usize::from(size)];
+    for colour in palette.iter_mut() {
+        *colour = cpixel(data)?;
+    }
+    Ok(palette)
+}
+
+/// One tile of `w` pixels across, into `pixels` (all of them).
+fn tile<S: Read>(data: &mut Wire<S>, w: usize, pixels: &mut [Colour]) -> Result<()> {
     let kind = data.u8("a ZRLE tile")?;
-    let mut pixels = Vec::with_capacity(w * h);
-    let palette = |data: &mut Wire<S>, size: u8| (0..size).map(|_| cpixel(data)).collect::<Result<Vec<_>>>();
+    let mut room = [[0; 4]; 128];
+    let run = |pixels: &mut [Colour], at: &mut usize, length: usize, colour: Colour| {
+        let Some(run) = pixels.get_mut(*at..*at + length) else {
+            return protocol(format!("a ZRLE run of {length} pixels past the end of its tile"));
+        };
+        run.fill(colour);
+        *at += length;
+        Ok(())
+    };
     match kind {
         // Raw.
         0 => {
-            for _ in 0..w * h {
-                pixels.push(cpixel(data)?);
+            let mut raw = [0u8; 64 * 64 * 3];
+            let raw = &mut raw[..pixels.len() * 3];
+            data.fill(raw, "a ZRLE tile")?;
+            for (p, bgr) in pixels.iter_mut().zip(raw.chunks_exact(3)) {
+                *p = [bgr[0], bgr[1], bgr[2], 0xff];
             }
         }
         // One colour.
-        1 => pixels.resize(w * h, cpixel(data)?),
+        1 => pixels.fill(cpixel(data)?),
         // A palette, and each pixel's place in it in 1, 2 or 4 bits, the row's first
         // pixel in the byte's highest bits, every row from a new byte.
         2..=16 => {
-            let palette = palette(data, kind)?;
+            let palette = palette(data, &mut room, kind)?;
             let bits = match kind {
                 2 => 1,
                 3..=4 => 2,
                 _ => 4,
             };
-            let mut row = vec![0u8; (w * bits).div_ceil(8)];
-            for _ in 0..h {
-                data.fill(&mut row, "a ZRLE tile")?;
-                for x in 0..w {
-                    let index = usize::from(row[x * bits / 8] >> (8 - bits - x * bits % 8) & ((1 << bits) - 1));
-                    let Some(colour) = palette.get(index) else {
-                        return protocol(format!("a ZRLE tile with colour {index} of a palette of {kind}"));
-                    };
-                    pixels.push(*colour);
+            let mut row = [0u8; 32];
+            let row = &mut row[..(w * bits).div_ceil(8)];
+            for line in pixels.chunks_exact_mut(w) {
+                data.fill(row, "a ZRLE tile")?;
+                for (byte, eight) in row.iter().zip(line.chunks_mut(8 / bits)) {
+                    let mut byte = *byte;
+                    for p in eight {
+                        let index = usize::from(byte >> (8 - bits));
+                        byte <<= bits;
+                        let Some(colour) = palette.get(index) else {
+                            return protocol(format!("a ZRLE tile with colour {index} of a palette of {kind}"));
+                        };
+                        *p = *colour;
+                    }
                 }
             }
         }
         // Runs of a colour.
         128 => {
-            while pixels.len() < w * h {
+            let mut at = 0;
+            while at < pixels.len() {
                 let colour = cpixel(data)?;
                 let length = run_length(data)?;
-                if pixels.len() + length > w * h {
-                    return protocol(format!("a ZRLE run of {length} pixels past the end of its tile"));
-                }
-                pixels.resize(pixels.len() + length, colour);
+                run(pixels, &mut at, length, colour)?;
             }
         }
         // A palette, and runs of its colours: a byte below 128 is one pixel of that
         // colour, one above is the colour (less 128) of a run, whose length follows.
         130..=255 => {
-            let palette = palette(data, kind - 128)?;
-            while pixels.len() < w * h {
+            let palette = palette(data, &mut room, kind - 128)?;
+            let mut at = 0;
+            while at < pixels.len() {
                 let byte = data.u8("a ZRLE tile")?;
                 let length = if byte & 128 != 0 { run_length(data)? } else { 1 };
                 let Some(colour) = palette.get(usize::from(byte & 127)) else {
                     return protocol(format!("a ZRLE tile with colour {} of a palette of {}", byte & 127, kind - 128));
                 };
-                if pixels.len() + length > w * h {
-                    return protocol(format!("a ZRLE run of {length} pixels past the end of its tile"));
-                }
-                pixels.resize(pixels.len() + length, *colour);
+                run(pixels, &mut at, length, *colour)?;
             }
         }
         other => return protocol(format!("a ZRLE tile of kind {other}, which there isn't")),
     }
-    Ok(pixels)
+    Ok(())
 }
 
 /// One rectangle of `width`×`height`, from its inflated bytes.
 pub(crate) fn decode<S: Read>(data: &mut Wire<S>, width: usize, height: usize) -> Result<Decoded> {
-    let mut painter = Painter::new(width, height, [0, 0, 0, 0xff]);
+    let mut painter = Painter::blank(width, height);
+    let mut pixels = [[0; 4]; 64 * 64];
     for ty in (0..height).step_by(64) {
         for tx in (0..width).step_by(64) {
             let (tw, th) = ((width - tx).min(64), (height - ty).min(64));
-            let pixels = tile(data, tw, th)?;
+            let pixels = &mut pixels[..tw * th];
+            tile(data, tw, pixels)?;
             painter.put(tx, ty, tw, th, pixels.as_flattened());
         }
     }
     // One colour all over is worth saying so.
-    let first: Option<Colour> = painter.bgra.first_chunk().copied();
-    match first {
-        Some(first) if painter.bgra.chunks_exact(4).all(|p| p == first) => Ok(Decoded::Solid(first)),
-        _ => Ok(Decoded::Pixels(painter.bgra)),
-    }
+    Ok(painter.one_colour().map_or_else(|| painter.done(), Decoded::Solid))
 }
 
 /// The most compressed bytes a rectangle of `width`×`height` may bring: what its pixels
@@ -134,8 +152,8 @@ mod tests {
         let mut data = Wire::new(bytes);
         let out = match decode(&mut data, width, height)? {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
-            Decoded::Planes { .. } => panic!("planes, which only a JPEG picture has"),
             Decoded::Solid(c) => vec![c; width * height],
+            other => panic!("{other:?}"),
         };
         assert_eq!(data.first_u8().unwrap(), None, "bytes left over");
         Ok(out)

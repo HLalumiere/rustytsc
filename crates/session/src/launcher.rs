@@ -3,7 +3,8 @@
 //! the connection goes (crate `promptproto`). Without the socket every function here
 //! does nothing and [`ask`] returns `None`, so callers fall back to the terminal.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
@@ -13,14 +14,37 @@ use promptproto::{LineReader, Status, ToLauncher, ToSession};
 /// questions from two threads take turns), and lines are written under `writer` (held
 /// only for one write, so a status line never waits for a question to be answered).
 struct Link {
-    reader: Mutex<LineReader<UnixStream>>,
+    reader: Mutex<LineReader<Answers>>,
     writer: Mutex<UnixStream>,
     next_id: std::sync::atomic::AtomicU32,
+}
+
+/// The launcher's answers, waited for until a signal asks the session to end: a dialog
+/// left open mustn't hold up its end.
+struct Answers {
+    stream: UnixStream,
+    cancel: fn() -> Option<RawFd>,
+}
+
+impl Read for Answers {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if !crate::signals::readable_unless(self.stream.as_raw_fd(), (self.cancel)())? {
+            // (Not `Interrupted`, which asks for another try.)
+            return Err(std::io::Error::other("the session is asked to end"));
+        }
+        self.stream.read(out)
+    }
 }
 
 static LINK: Mutex<Option<std::sync::Arc<Link>>> = Mutex::new(None);
 
 fn link() -> Option<std::sync::Arc<Link>> {
+    // One link for all the tests, side by side in one process: a test that gets here
+    // (from any of its threads) without the lock talks to another test's launcher.
+    #[cfg(test)]
+    if tests::LOCK.try_lock().is_ok() {
+        panic!("a test uses the launcher's link without its lock (launcher::tests::alone)");
+    }
     LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
@@ -33,7 +57,7 @@ pub fn attach(stream: UnixStream) {
     // The version first: a launcher that speaks another closes the socket, and our
     // questions then count as cancelled.
     let _ = writer.write_all(promptproto::hello().as_bytes());
-    let l = Link { reader: Mutex::new(LineReader::new(stream)), writer: Mutex::new(writer), next_id: 1.into() };
+    let l = Link { reader: Mutex::new(LineReader::new(Answers { stream, cancel: crate::signals::cancel_fd })), writer: Mutex::new(writer), next_id: 1.into() };
     *LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(l));
 }
 
@@ -83,8 +107,12 @@ pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
                     return None;
                 }
             },
-            Ok(None) | Err(_) => {
+            Ok(None) => {
                 eprintln!("launcher: gone; the question counts as cancelled");
+                return None;
+            }
+            Err(e) => {
+                eprintln!("launcher: no answer ({e}); the question counts as cancelled");
                 return None;
             }
         }
@@ -96,8 +124,14 @@ pub(crate) mod tests {
     use super::*;
     use promptproto::CertDecision;
 
-    /// Serialize tests that use the process-wide link.
+    /// Held by every test that uses the process-wide link, or only gets to it: a session
+    /// that connects says so to the launcher ([`link`] checks).
     pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Have the link to oneself, to the end of the test (declared before what uses it).
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A fake launcher on a thread: answers each request with `answer(request)`, and
     /// returns every line it got when the session side drops its link.
@@ -128,7 +162,7 @@ pub(crate) mod tests {
 
     #[test]
     fn questions_get_their_answers_and_status_goes_through() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let t = fake_launcher(|m| match m {
             // An answer to some other question first: skipped.
             ToLauncher::Certificate { id, .. } => Some(ToSession::Certificate { id: *id, decision: CertDecision::Once }),
@@ -158,12 +192,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_question_is_given_up_when_the_session_is_asked_to_end() {
+        use std::sync::OnceLock;
+        static SIGNAL: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
+        let (signal, _) = SIGNAL.get_or_init(|| UnixStream::pair().unwrap());
+        let (stream, mut theirs) = UnixStream::pair().unwrap();
+        let mut answers = LineReader::new(Answers { stream, cancel: || SIGNAL.get().map(|(_, watched)| watched.as_raw_fd()) });
+        // Nothing asked the session to end: the answer is read.
+        theirs.write_all(b"certificate\t1\tonce\n").unwrap();
+        assert_eq!(answers.read_line().unwrap().unwrap().as_str(), "certificate\t1\tonce");
+        // The dialog is still up, and no answer comes: without the signal this waits.
+        let mut signal: &UnixStream = signal;
+        signal.write_all(b"\x0f").unwrap();
+        assert!(answers.read_line().is_err());
+    }
+
+    #[test]
     fn a_launcher_that_goes_away_cancels() {
-        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = alone();
         let (ours, theirs) = UnixStream::pair().unwrap();
         attach(ours);
         drop(theirs);
-        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private });
+        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false });
         assert_eq!(a, None);
         detach();
         assert_eq!(ask(|_| ToLauncher::Status(Status::Connected)), None);

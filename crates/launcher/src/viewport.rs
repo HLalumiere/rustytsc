@@ -89,6 +89,8 @@ struct Gl {
     texture: glow::Texture,
     /// The texture's size, once it has one.
     size: (u32, u32),
+    /// The largest side a texture can have here.
+    max_side: u32,
     panel_loc: Option<glow::UniformLocation>,
     /// The statistics panel's texture and size, once one came.
     panel: Option<(glow::Texture, (u32, u32))>,
@@ -115,8 +117,30 @@ struct Buf {
 /// A paste of the remote clipboard waiting for the session's data.
 struct ClipWait {
     mime: String,
-    data: Vec<u8>,
+    /// What came so far; `None`: too much, and the rest is dropped.
+    data: Option<Vec<u8>>,
     done: async_channel::Sender<Option<Vec<u8>>>,
+}
+
+impl ClipWait {
+    /// The most taken for one paste. The session takes [`MAX_DATA`](crate::clipboard::MAX_DATA)
+    /// from the server, and text can double as it becomes UTF-8.
+    const MAX: usize = 2 * crate::clipboard::MAX_DATA;
+
+    /// The next part of the answer (`None`: it failed), with `more` to come. True once
+    /// it is whole. One that is too large still waits for its last part: the parts carry
+    /// no name but the type, and the rest would go to the next paste of the same type.
+    fn part(&mut self, data: Option<Vec<u8>>, more: bool, max: usize) -> bool {
+        let Some(part) = data else {
+            self.data = None;
+            return true;
+        };
+        match &mut self.data {
+            Some(d) if d.len() + part.len() <= max => d.extend_from_slice(&part),
+            d => *d = None,
+        }
+        !more
+    }
 }
 
 struct Inner {
@@ -155,6 +179,8 @@ struct Inner {
     moving: Cell<bool>,
     /// The connection's name, for the tab or window title.
     name: RefCell<String>,
+    /// A finger holds the left button down.
+    touching: Cell<bool>,
     /// Ctrl+Alt+Enter went to us, not the session: its release too.
     swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
@@ -183,16 +209,20 @@ struct Inner {
     focused: Cell<bool>,
     /// The window whose shortcuts we hold, to give them back.
     inhibited: RefCell<Option<gdk::Toplevel>>,
-    /// The area got no GLES 3 context (or couldn't set it up): the session is asked to
-    /// show itself in a window of its own instead.
+    /// The session's picture can't be shown here (see [`Viewport::cannot_draw`]): it is
+    /// asked to show itself in a window of its own instead.
     gl_failed: Cell<bool>,
     /// The keyboard whose lock keys the session follows, and our watches on them.
     lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
 }
 
 impl Drop for Inner {
-    /// The shortcuts held for this session go back to the compositor.
+    /// The shortcuts held for this session go back to the compositor, and the window it
+    /// was in and the keyboard, which outlive it, no longer call it.
     fn drop(&mut self) {
+        if let Some((s, id)) = self.scale_watch.get_mut().take() {
+            s.disconnect(id);
+        }
         if let Some(t) = self.inhibited.get_mut().take() {
             t.restore_system_shortcuts();
         }
@@ -254,6 +284,7 @@ impl Viewport {
             held: Cell::new(None),
             moving: Cell::new(false),
             name: RefCell::new(String::new()),
+            touching: Cell::new(false),
             swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
             on_hello: RefCell::new(None),
@@ -480,7 +511,7 @@ impl Viewport {
     pub fn request_clip(&self, mime: &str) -> async_channel::Receiver<Option<Vec<u8>>> {
         let (done, rx) = async_channel::bounded(1);
         if !self.is_closed() {
-            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Vec::new(), done });
+            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Some(Vec::new()), done });
             self.send(&ToSession::ClipRequest { mime: mime.to_string() });
         }
         rx
@@ -490,18 +521,10 @@ impl Viewport {
     fn clip_data(&self, mime: &str, data: Option<Vec<u8>>, more: bool) {
         let mut waits = self.inner.clip_waits.borrow_mut();
         let Some(i) = waits.iter().position(|w| w.mime == mime) else { return };
-        let ok = data.is_some_and(|d| {
-            let w = &mut waits[i];
-            w.data.len() + d.len() <= crate::clipboard::MAX_DATA && {
-                w.data.extend_from_slice(&d);
-                true
-            }
-        });
-        if ok && more {
-            return;
+        if waits[i].part(data, more, ClipWait::MAX) {
+            let w = waits.remove(i);
+            let _ = w.done.try_send(w.data);
         }
-        let w = waits.remove(i);
-        let _ = w.done.try_send(ok.then_some(w.data));
     }
 
     /// Send `m` without ever blocking the main loop: what the socket can't take now is
@@ -623,15 +646,12 @@ impl Viewport {
                     match shm::Mapping::new(fd.as_fd(), len, false) {
                         Ok(map) => bufs.push(Buf { map, size: (b.width, b.height), stride: b.stride as usize }),
                         Err(e) => {
-                            eprintln!("tab: a shared buffer: {e}");
-                            return;
+                            self.set_pool(serial, Vec::new());
+                            return self.cannot_draw(&format!("a shared buffer: {e}"));
                         }
                     }
                 }
-                inner.pool.set(serial);
-                *inner.bufs.borrow_mut() = bufs;
-                inner.pending.borrow_mut().take();
-                inner.held.set(None);
+                self.set_pool(serial, bufs);
             }
             ToApp::Frame { pool, buffer, damage } => {
                 if pool != inner.pool.get() || buffer as usize >= inner.bufs.borrow().len() {
@@ -785,20 +805,14 @@ impl Viewport {
                 None => match unsafe { setup() } {
                     Ok(gl) => {
                         *inner.gl.borrow_mut() = Some(gl);
+                        inner.gl_failed.set(false);
                         None
                     }
                     Err(e) => Some(e),
                 },
             };
             if let Some(e) = failed {
-                // Nothing could be drawn here: the session shows itself in a window of
-                // its own, which falls back to shared memory by itself.
-                eprintln!("tab: {e}; the session moves to a window of its own");
-                inner.gl_failed.set(true);
-                let me = Viewport { inner };
-                if !me.inner.detached.get() {
-                    me.send(&ToSession::Detach(hostproto::Detach::Window));
-                }
+                Viewport { inner }.cannot_draw(&e);
                 return;
             }
             // A new texture (the widget moved to another window): draw the picture on
@@ -846,6 +860,25 @@ impl Viewport {
         });
     }
 
+    /// The session's picture can't be shown here, for `why`: the session shows itself in a
+    /// window of its own, which falls back to shared memory by itself, and this place goes
+    /// once it has.
+    fn cannot_draw(&self, why: &str) {
+        eprintln!("tab: {why}; the session moves to a window of its own");
+        self.inner.gl_failed.set(true);
+        if !self.inner.detached.get() {
+            self.send(&ToSession::Detach(hostproto::Detach::Window));
+        }
+    }
+
+    /// The session's pool is `serial` with buffers `bufs` (none: its frames go back unshown).
+    fn set_pool(&self, serial: u32, bufs: Vec<Buf>) {
+        self.inner.pool.set(serial);
+        *self.inner.bufs.borrow_mut() = bufs;
+        self.inner.pending.borrow_mut().take();
+        self.inner.held.set(None);
+    }
+
     /// The area's size in device pixels at its surface's scale, which may be fractional,
     /// and a size for the session once the resizing stops.
     fn measure(&self, a: &gtk::GLArea) {
@@ -862,9 +895,9 @@ impl Viewport {
             }
             if let Some(s) = surface {
                 let weak = Rc::downgrade(inner);
-                let area = a.clone();
                 let id = s.connect_scale_notify(move |_| {
                     if let Some(inner) = weak.upgrade() {
+                        let area = inner.area.clone();
                         Viewport { inner }.measure(&area);
                     }
                 });
@@ -893,6 +926,12 @@ impl Viewport {
         let mut gl_ref = inner.gl.borrow_mut();
         let Some(g) = gl_ref.as_mut() else { return };
         let pending = inner.pending.borrow_mut().take();
+        let too_large = pending.as_ref().and_then(|(b, _)| inner.bufs.borrow().get(*b as usize).map(|b| b.size)).filter(|&s| !fits(s, g.max_side));
+        if let Some((w, h)) = too_large {
+            // GL would refuse the texture without a word, and the area stay black.
+            self.set_pool(inner.pool.get(), Vec::new());
+            return self.cannot_draw(&format!("a {w}x{h} picture is over the {} pixels a side OpenGL has here", g.max_side));
+        }
         if let Some((buffer, damage)) = pending {
             if let Some(b) = inner.bufs.borrow().get(buffer as usize) {
                 let started = std::time::Instant::now();
@@ -1002,6 +1041,11 @@ impl Viewport {
                     return glib::Propagation::Stop;
                 }
             }
+            if code == ENTER_KEYCODE {
+                // This one goes to the session, and so must its release: the one swallowed
+                // before may have gone elsewhere (its window hid, or lost the keyboard).
+                me.inner.swallowed_enter.set(false);
+            }
             if let Some(evdev) = code.checked_sub(8) {
                 // What the key types in our layout, as its X keysym (GDK's values are those).
                 me.send(&ToSession::Key { code: evdev, pressed: true, keysym: glib::translate::IntoGlib::into_glib(key) });
@@ -1036,6 +1080,8 @@ impl Viewport {
             if let Some(me) = me.upgrade() {
                 me.send(&ToSession::Focus { focused: false, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(false);
+                // An Enter still held is let go elsewhere.
+                me.inner.swallowed_enter.set(false);
                 me.update_shortcuts();
             }
         });
@@ -1081,25 +1127,35 @@ impl Viewport {
         });
         area.add_controller(buttons);
 
-        // A touchscreen tap: the left button.
+        // A finger on a touchscreen: the left button, held while it moves.
         let click = gtk::GestureClick::new();
         click.set_button(0);
         click.set_touch_only(true);
         let me = self.downgrade();
-        click.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |_, _, x, y| {
             let Some(me) = me.upgrade() else { return };
             me.inner.area.grab_focus();
             me.pointer(x, y);
-            if let Some(b) = evdev_button(g.current_button()) {
-                me.send(&ToSession::Button { button: b, pressed: true });
+            me.touch(true);
+        });
+        let me = self.downgrade();
+        click.connect_update(move |g, seq| {
+            let Some(me) = me.upgrade().filter(|me| me.inner.touching.get()) else { return };
+            if let Some((x, y)) = g.point(seq) {
+                me.pointer(x, y);
             }
         });
         let me = self.downgrade();
-        click.connect_released(move |g, _, x, y| {
+        click.connect_released(move |_, _, x, y| {
             let Some(me) = me.upgrade() else { return };
             me.pointer(x, y);
-            if let Some(b) = evdev_button(g.current_button()) {
-                me.send(&ToSession::Button { button: b, pressed: false });
+            me.touch(false);
+        });
+        // Taken away (the compositor's own gesture, a palm): no release comes.
+        let me = self.downgrade();
+        click.connect_cancel(move |_, _| {
+            if let Some(me) = me.upgrade() {
+                me.touch(false);
             }
         });
         area.add_controller(click);
@@ -1118,6 +1174,13 @@ impl Viewport {
             glib::Propagation::Stop
         });
         area.add_controller(scroll);
+    }
+
+    /// A finger came down on the picture, or left it: the left button.
+    fn touch(&self, down: bool) {
+        if self.inner.touching.replace(down) != down {
+            self.send(&ToSession::Button { button: BTN_LEFT, pressed: down });
+        }
     }
 
     /// The seat's keyboard, whose lock keys the session follows.
@@ -1188,10 +1251,13 @@ fn widget_point(w: &gtk::Widget, ev: &gdk::Event) -> Option<(f64, f64)> {
     Some((f64::from(p.x()), f64::from(p.y())))
 }
 
+/// The left button's evdev code.
+const BTN_LEFT: u32 = 0x110;
+
 /// The evdev code of a GDK button (1 left, 2 middle, 3 right, 8 back, 9 forward).
 fn evdev_button(b: u32) -> Option<u32> {
     Some(match b {
-        1 => 0x110,
+        1 => BTN_LEFT,
         2 => 0x112,
         3 => 0x111,
         8 => 0x113,
@@ -1242,7 +1308,8 @@ unsafe fn setup() -> Result<Gl, String> {
     ] {
         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
     }
-    Ok(Gl { gl, program, vao, texture, size: (0, 0), panel_loc, panel: None, test_panel: None })
+    let max_side = u32::try_from(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)).unwrap_or(0);
+    Ok(Gl { gl, program, vao, texture, size: (0, 0), max_side, panel_loc, panel: None, test_panel: None })
 }
 
 /// Draw the statistics panel (or `test`: the test runner's) 1:1 over the picture
@@ -1357,6 +1424,11 @@ fn cap_damage(all: &mut Vec<Rect>) {
     if all.len() > MAX_DAMAGE || (all.len() > 1 && area >= u64::from(boxed.width) * u64::from(boxed.height)) {
         *all = vec![boxed];
     }
+}
+
+/// Whether a texture can hold `size`, with sides of at most `max` pixels (0: not known).
+fn fits(size: (u32, u32), max: u32) -> bool {
+    max == 0 || size.0.max(size.1) <= max
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
@@ -1487,6 +1559,42 @@ mod tests {
         assert_eq!(evdev_button(2), Some(0x112));
         assert_eq!(evdev_button(9), Some(0x114));
         assert_eq!(evdev_button(4), None);
+    }
+
+    #[test]
+    fn a_paste_that_is_too_large_leaves_nothing_for_the_next() {
+        // Review 2026-12-24 R35: the paste went at the part that was one too many, and the
+        // parts after it were taken for the next paste of the same type.
+        let wait = || {
+            let (done, _) = async_channel::bounded(1);
+            ClipWait { mime: "text/plain".into(), data: Some(Vec::new()), done }
+        };
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 6]), true, 10));
+        assert!(!w.part(Some(vec![2; 6]), true, 10), "too much, but its parts still come");
+        assert!(!w.part(Some(vec![3; 1]), true, 10));
+        assert!(w.part(Some(vec![4; 1]), false, 10));
+        assert_eq!(w.data, None);
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 5]), true, 10));
+        assert!(w.part(Some(vec![2; 5]), false, 10));
+        assert_eq!(w.data, Some([[1; 5], [2; 5]].concat()));
+        // An empty copy, and one that failed on the way.
+        let mut w = wait();
+        assert!(w.part(Some(Vec::new()), false, 10));
+        assert_eq!(w.data, Some(Vec::new()));
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 5]), true, 10));
+        assert!(w.part(None, false, 10));
+        assert_eq!(w.data, None);
+    }
+
+    #[test]
+    fn a_picture_over_the_texture_limit_is_noticed() {
+        assert!(fits((8192, 4320), 8192));
+        assert!(!fits((8193, 1), 8192));
+        assert!(!fits((1, 8193), 8192));
+        assert!(fits((16384, 16384), 0), "a limit GL doesn't give stops nothing");
     }
 
     #[test]

@@ -30,7 +30,8 @@
 #   V4   a VNC server on this machine (TigerVNC's Xvnc; skipped without it) from the
 #        app: its password asked for in the app, the desktop in a tab, the tab's sign
 #        for a connection that isn't encrypted; with the password saved in the
-#        directory nobody is asked, and its own window's title says "Not encrypted";
+#        directory it is only used once the user agrees to a connection that isn't
+#        encrypted, and its own window's title says "Not encrypted";
 #   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
 #        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -90,7 +91,7 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 # V4's VNC server (TigerVNC's Xvnc on a display of its own), if it runs.
 LVNC_DISPLAY=${LVNC_DISPLAY:-76}
-stop_vnc() { [ -n "${LVNC_PID:-}" ] && kill "$LVNC_PID" 2> /dev/null; LVNC_PID=; }
+stop_vnc() { smoke_end "${LVNC_PID:-}"; LVNC_PID=; }
 for f in "$BIN/rustytsc" "$BIN/rustytsc-session" "$FAKE"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples -p rustytsc-session"; exit 2; }
 done
@@ -231,8 +232,10 @@ case_dirs() {
     : > "$LOG"
     [ "${2:-}" = no-certificate ] || smoke_trust_server "$W/$ID/config"
 }
-# in_case CMD...: a command with the case's folders. Through env, so that one started in
-# the background is $! itself.
+# in_case CMD...: a command with the case's folders, waited for (in the background $! would
+# be a shell's, not the command's: start_app calls env itself). One that may ask the
+# keyring goes through timeout: while the script waits on a command, the watchdog can't
+# end it.
 in_case() { env XDG_CONFIG_HOME="$W/$ID/config" XDG_DATA_HOME="$W/$ID/data" GDK_BACKEND=wayland "$@"; }
 # start_app ARGS...: the app for the current case (the real session, or SESSION), its
 # sessions' output in its log. With CREDENTIALS set, the account goes to the session on
@@ -791,7 +794,7 @@ case_V2() {
     printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/V2/pc.rdp"
     local f rc
     for f in wall.rustytsc pc.rdp; do
-        in_case "$BIN/rustytsc" --import="$W/V2/$f" < /dev/null > "$W/V2/import-$f.log" 2>&1
+        in_case timeout 20 "$BIN/rustytsc" --import="$W/V2/$f" < /dev/null > "$W/V2/import-$f.log" 2>&1
         rc=$?
         [ $rc = 0 ] && grep -aq "1 connection added." "$W/V2/import-$f.log" && pass "V2: --import adds $f" || { fail "V2: the import of $f (exit $rc):"; cat "$W/V2/import-$f.log"; }
     done
@@ -804,11 +807,11 @@ case_V2() {
     printf 'TigerVNC Configuration file Version 1.0\n\nServerName=epsilon.invalid:3\nViewOnly=1\n' > "$W/V2/tiger.vnc"
     printf '[remmina]\nname=Shop\ngroup=Work\nprotocol=RDP\nserver=zeta.invalid:3390\npassword=.\n' > "$W/V2/shop.remmina"
     printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=eta.invalid\n' > "$W/V2/shell.remmina"
-    in_case "$BIN/rustytsc" --import="$W/V2/tiger.vnc" --import="$W/V2/shop.remmina" < /dev/null > "$W/V2/import-foreign.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/V2/tiger.vnc" --import="$W/V2/shop.remmina" < /dev/null > "$W/V2/import-foreign.log" 2>&1
     rc=$?
     [ $rc = 0 ] && grep -aq "2 connections added." "$W/V2/import-foreign.log" && pass "V2: --import adds a TigerVNC file and a Remmina profile" \
         || { fail "V2: the import of other programs' files (exit $rc):"; cat "$W/V2/import-foreign.log"; }
-    in_case "$BIN/rustytsc" --import="$W/V2/shell.remmina" < /dev/null > "$W/V2/import-ssh.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/V2/shell.remmina" < /dev/null > "$W/V2/import-ssh.log" 2>&1
     rc=$?
     [ $rc != 0 ] && grep -aq "for SSH, which rustytsc doesn't have" "$W/V2/import-ssh.log" && pass "V2: a Remmina profile for SSH is refused, saying why" \
         || { fail "V2: the SSH profile (exit $rc):"; cat "$W/V2/import-ssh.log"; }
@@ -863,8 +866,13 @@ case_V2() {
 }
 
 # V3: connections of another protocol started from the command line (the fake session).
-# v3_run LABEL LINE TITLE ARG: the app started with ARG logs LINE and shows TITLE.
+# v3_run LABEL LINE TITLE ARG: the app started with ARG logs LINE and shows TITLE. A log
+# of its own each time: two runs have the same lines to log.
+V3_RUNS=0
 v3_run() {
+    V3_RUNS=$(( V3_RUNS + 1 ))
+    LOG=$W/V3/run-$V3_RUNS.log
+    : > "$LOG"
     SESSION=$FAKE start_app "$4"
     if wait_line "$2: connected" 15; then
         pass "V3: $1 starts its session"
@@ -932,8 +940,16 @@ case_V4() {
     env -u WAYLAND_DISPLAY Xtigervnc ":$LVNC_DISPLAY" -rfbport "$port" -localhost=1 -geometry 800x600 -depth 24 -desktop "smoke desktop" -noreset \
         -SecurityTypes VncAuth -PasswordFile "$W/V4/passwd" > "$W/V4/xvnc.log" 2>&1 &
     LVNC_PID=$!
-    for i in $(seq 50); do env -u WAYLAND_DISPLAY DISPLAY=":$LVNC_DISPLAY" xsetroot -solid '#205080' 2> /dev/null && break; sleep 0.1; done
-    if kill -0 "$LVNC_PID" 2> /dev/null; then
+    # By its own word, then its desktop painted; each try with its end (vnc-smoke.sh's
+    # server_up says why).
+    local up=
+    for i in $(seq 100); do
+        kill -0 "$LVNC_PID" 2> /dev/null || break
+        grep -aq "Listening for VNC connections" "$W/V4/xvnc.log" \
+            && timeout 2 env -u WAYLAND_DISPLAY DISPLAY=":$LVNC_DISPLAY" xsetroot -solid '#205080' 2> /dev/null && { up=1; break; }
+        sleep 0.1
+    done
+    if [ -n "$up" ]; then
         v4_from_the_app "$port"
     else
         fail "V4: Xvnc didn't start: $(tail -2 "$W/V4/xvnc.log" | tr '\n' ';')"
@@ -943,7 +959,7 @@ case_V4() {
 v4_from_the_app() {
     local m
     printf 'rustytsc protocol:s:vnc\r\nfull address:s:127.0.0.1:%s\r\nscreen mode id:i:1\r\n' "$1" > "$W/V4/wall.rustytsc"
-    in_case "$BIN/rustytsc" --import="$W/V4/wall.rustytsc" < /dev/null > "$W/V4/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/V4/wall.rustytsc" < /dev/null > "$W/V4/import.log" 2>&1
     grep -aq "1 connection added." "$W/V4/import.log" || { fail "V4: the import:"; cat "$W/V4/import.log"; return; }
     start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V4: no manager"; return; fi
@@ -973,8 +989,16 @@ v4_from_the_app() {
     alt 31                              # _Save
     wait_gone '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't close on Save"; picture 5-not-saved; return; }
     sleep 1
-    # In a window of its own: nobody is asked, and the title says what the tab's sign did.
+    # In a window of its own: the saved password isn't asked for, but it isn't sent
+    # either until the user agrees; and the title says what the tab's sign did.
     act "$m" connect-window
+    if wait_line "session 2: asks before the directory's account is used (not encrypted)" 30; then
+        sleep 1; picture 5-saved-asked
+        never "session 2: signs in with the directory's account"
+        alt 31                          # _Sign In
+    else
+        fail "V4: session 2 used the saved password without a word"
+    fi
     if wait_line "session 2: connected" 30; then
         want "session 2: signs in with the directory's account"
         never "session 2: asks for credentials"
@@ -1000,7 +1024,7 @@ case_R16() {
     printf 'full address:s:alpha.invalid\r\nrustytsc title:s:My Server\r\nscreen mode id:i:1\r\n' > "$c/Default.rdp"
     printf 'alpha.invalid\t\n' > "$c/recent"
     printf 'full address:s:bravo.invalid\r\nscreen mode id:i:1\r\n' > "$W/R16/Bravo.rdp"
-    in_case "$BIN/rustytsc" --import="$W/R16/Bravo.rdp" < /dev/null > "$W/R16/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/R16/Bravo.rdp" < /dev/null > "$W/R16/import.log" 2>&1
     grep -aq "1 connection added." "$W/R16/import.log" || { fail "R16: the import:"; cat "$W/R16/import.log"; return; }
     ( cd "$c" && sha256sum Default.rdp recent saved-files 2>&1 ) > "$W/R16/before"
     SESSION=$FAKE start_app --manager
@@ -1085,7 +1109,7 @@ U24_REMOVE_DX=94 U24_REMOVE_DY=68
 case_U24() {
     case_dirs U24
     printf 'full address:s:%s\r\n' "$SAMPLE_HOST" > "$W/U24/U24.rdp"
-    in_case "$BIN/rustytsc" --import="$W/U24/U24.rdp" < /dev/null > "$W/U24/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U24/U24.rdp" < /dev/null > "$W/U24/import.log" 2>&1
     grep -aq "1 connection added." "$W/U24/import.log" || { fail "U24: the import:"; cat "$W/U24/import.log"; return; }
     start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "U24: no manager"; return; fi
@@ -1222,7 +1246,9 @@ case_U3() {
 
 # U1: the dialog, Save As, Connect; the file's clipboard (Save As keeps a file from
 # elsewhere untrusted), the certificate and the account asked in the window.
-U1_BOX_DX=-232 U1_BOX_DY=72
+# The box's place from the question's middle (no line on a name that doesn't match: the
+# certificate names 127.0.0.1).
+U1_BOX_DX=-232 U1_BOX_DY=54
 # banner_above NAME: the banner of U1's dialog ends above its rows, in a full-size
 # picture NAME of the output. The banner's band is looked for in the dialog's left edge,
 # which nothing else of it reaches (its content keeps 18 px off, the header's icon 10):
@@ -1358,7 +1384,7 @@ case_U1() {
 case_U9() {
     case_dirs U9
     printf 'full address:s:%s\r\nscreen mode id:i:1\r\n' "$SAMPLE_HOST" > "$W/U9/U9.rdp"
-    in_case "$BIN/rustytsc" --import="$W/U9/U9.rdp" < /dev/null > "$W/U9/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U9/U9.rdp" < /dev/null > "$W/U9/import.log" 2>&1
     local rc=$?
     [ $rc = 0 ] && grep -aq "1 connection added." "$W/U9/import.log" && grep -aq "opened by your desktop keyring" "$W/U9/import.log" \
         && pass "U9: --import makes the directory (the keyring opens it) and adds U9" || { fail "U9: the import (exit $rc):"; cat "$W/U9/import.log"; }
@@ -1396,7 +1422,7 @@ case_U18() {
     # Windowed: in full screen the session takes windows of its own once connected, so
     # until then its questions can only show in the manager.
     printf 'full address:s:%s\r\nprompt for credentials:i:1\r\nscreen mode id:i:1\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$W/U18/U18.rdp"
-    in_case "$BIN/rustytsc" --import="$W/U18/U18.rdp" < /dev/null > "$W/U18/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U18/U18.rdp" < /dev/null > "$W/U18/import.log" 2>&1
     grep -aq "1 connection added." "$W/U18/import.log" || { fail "U18: the import:"; cat "$W/U18/import.log"; return; }
     start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "U18: no manager"; return; fi
@@ -1461,7 +1487,7 @@ case_U18() {
 case_U20() {
     case_dirs U20
     printf 'full address:s:%s\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$W/U20/U20.rdp"
-    in_case "$BIN/rustytsc" --import="$W/U20/U20.rdp" --import="$W/U20/U20.rdp" < /dev/null > "$W/U20/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U20/U20.rdp" --import="$W/U20/U20.rdp" < /dev/null > "$W/U20/import.log" 2>&1
     grep -aq "2 connections added." "$W/U20/import.log" || { fail "U20: the import:"; cat "$W/U20/import.log"; return; }
     start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "U20: no manager"; return; fi
@@ -1561,7 +1587,7 @@ case_R7() {
     server_debug_on || { fail "R7: the server didn't start again"; return; }
     case_dirs R7
     printf 'full address:s:%s\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$W/R7/R7.rdp"
-    in_case "$BIN/rustytsc" --import="$W/R7/R7.rdp" < /dev/null > "$W/R7/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/R7/R7.rdp" < /dev/null > "$W/R7/import.log" 2>&1
     grep -aq "1 connection added." "$W/R7/import.log" || { fail "R7: the import:"; cat "$W/R7/import.log"; return; }
     start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "R7: no manager"; return; fi
@@ -1630,8 +1656,8 @@ case_U10() {
     # elsewhere gets an account of its own, asked when connecting (review 2026-12-20 #41).
     mkdir -p "$W/U10/config/rustytsc"
     printf '%s\t%s\n' "$(sha256sum < "$W/U10/U10.rdp" | cut -d' ' -f1)" "$(realpath "$W/U10/U10.rdp")" >> "$W/U10/config/rustytsc/saved-files"
-    in_case "$BIN/rustytsc" --import="$W/U10/Lab" --import="$W/U10/U10.rdp" < /dev/null > "$W/U10/import.log" 2>&1
-    in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list1" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U10/Lab" --import="$W/U10/U10.rdp" < /dev/null > "$W/U10/import.log" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --list < /dev/null > "$W/U10/list1" 2>&1
     printf 'Lab/\nU10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want1"
     diff -q "$W/U10/want1" "$W/U10/list1" > /dev/null || { fail "U10: the directory to start with: $(tr '\n' ';' < "$W/U10/list1")"; return; }
     start_app
@@ -1660,7 +1686,7 @@ case_U10() {
     # U10 (the second row) dragged up onto Lab (the first): past GTK's threshold first.
     timeout 30 "$W/vp" 1600 1000 @100,152 s300 d272 s150 ~100,140,4,30 s400 ~100,116,8,30 s400 u272 s1000
     picture 1-dropped
-    in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list2" 2>&1
+    in_case timeout 20 "$BIN/rustytsc" --list < /dev/null > "$W/U10/list2" 2>&1
     printf 'Lab/\n  U10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want2"
     diff -q "$W/U10/want2" "$W/U10/list2" > /dev/null && pass "U10: dragged onto Lab, U10 is in Lab (--list)" \
         || { fail "U10: after the drag: $(tr '\n' ';' < "$W/U10/list2")"; return; }

@@ -77,7 +77,8 @@ pub struct Lossy {
     rows: usize,
     lossy: Vec<bool>,
     /// The pixels of each square that exact rectangles of the update being read have
-    /// covered, and the squares that have any.
+    /// covered since JPEG last came for it, and one; 0 for a square they haven't
+    /// touched. And the squares they have.
     covered: Vec<u16>,
     touched: Vec<usize>,
     count: usize,
@@ -124,13 +125,17 @@ impl Lossy {
         let Some((c0, c1, r0, r1)) = self.squares(place) else { return };
         for row in r0..r1 {
             for col in c0..c1 {
-                self.set(row * self.cols + col, true);
+                let at = row * self.cols + col;
+                self.set(at, true);
+                // (What came exact before it lies under it now.)
+                self.covered[at] = self.covered[at].min(1);
             }
         }
     }
 
     /// A rectangle came exact: a square is exact once such rectangles of this update
-    /// have covered all of it.
+    /// have covered all of it. (Counted by pixels: some that lie over each other may
+    /// say so too soon.)
     pub fn exact(&mut self, place: Place) {
         let Some((c0, c1, r0, r1)) = self.squares(place) else { return };
         let (x0, y0) = (u32::from(place.0), u32::from(place.1));
@@ -147,9 +152,10 @@ impl Lossy {
                 let down = (ty + u32::from(th)).min(y1).saturating_sub(ty.max(y0));
                 if self.covered[at] == 0 {
                     self.touched.push(at);
+                    self.covered[at] = 1;
                 }
-                self.covered[at] += (across * down) as u16;
-                if self.covered[at] >= tw * th {
+                self.covered[at] = self.covered[at].saturating_add((across * down) as u16);
+                if self.covered[at] > tw * th {
                     self.set(at, false);
                 }
             }
@@ -270,6 +276,25 @@ mod tests {
         map.exact((0, 24, 32, 8));
         assert_eq!(map.squares_left(), 2);
         map.exact((0, 16, 32, 8));
+        assert!(!map.any());
+    }
+
+    #[test]
+    fn jpeg_over_an_exact_square_begins_its_count_anew() {
+        let mut map = Lossy::new(64, 64);
+        // However often in one update: a whole square exact, JPEG over it, one pixel
+        // exact over that. The rest of it is JPEG.
+        for _ in 0..300 {
+            map.jpeg((0, 0, 16, 16));
+            map.exact((0, 0, 16, 16));
+            assert!(!map.any());
+            map.jpeg((0, 0, 16, 16));
+            map.exact((3, 3, 1, 1));
+            assert_eq!(map.squares_left(), 1);
+        }
+        assert_eq!(map.touched.len(), 1);
+        map.end_update();
+        map.exact((0, 0, 16, 16));
         assert!(!map.any());
     }
 

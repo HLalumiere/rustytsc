@@ -93,7 +93,8 @@ const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't 
 
 /// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `privacy`:
 /// the session won't be encrypted, or will be with a server nobody checked, which is
-/// said above the fields.
+/// said above the fields. `redirected`: they are for a computer a server redirected to,
+/// which is said too.
 #[allow(clippy::too_many_arguments)]
 pub fn credentials(
     id: u32,
@@ -103,9 +104,11 @@ pub fn credentials(
     retry: bool,
     remember: bool,
     privacy: promptproto::Privacy,
+    redirected: Option<&promptproto::Redirected>,
     reply: impl Fn(ToSession) + 'static,
 ) -> adw::AlertDialog {
     let (title, body) = credentials_text(kind, host, retry);
+    let body = redirected.map_or_else(|| body.clone(), |r| format!("{body}\n\n{}", r.text()));
     let d = adw::AlertDialog::new(Some(title), Some(&body));
     d.set_body_use_markup(false);
     d.add_responses(&[("cancel", "_Cancel"), ("ok", "_OK")]);
@@ -134,9 +137,26 @@ pub fn credentials(
         bx.append(&keep);
     }
     d.set_extra_child(Some(&bx));
-    // Enter answers OK; focus starts in the password field when a user is known.
+    // Enter answers OK; focus starts in the password field when a user is known. With no
+    // password there is nothing to answer (the session takes it for a cancel): OK waits
+    // for one, and Enter in the user name goes on to it.
     pass_row.set_activates_default(true);
     user_row.set_activates_default(true);
+    d.set_response_enabled("ok", false);
+    {
+        let d = d.downgrade();
+        pass_row.connect_changed(move |p| {
+            if let Some(d) = d.upgrade() {
+                d.set_response_enabled("ok", with_text(p, |t| !t.is_empty()));
+            }
+        });
+        let p = pass_row.downgrade();
+        user_row.connect_entry_activated(move |_| {
+            if let Some(p) = p.upgrade().filter(|p| with_text(p, str::is_empty)) {
+                p.grab_focus();
+            }
+        });
+    }
     if !kind.has_user() || !user.is_empty() {
         d.set_focus(Some(&pass_row));
     } else {
@@ -147,11 +167,57 @@ pub fn credentials(
             user: if kind.has_user() { user_row.text().trim().to_string() } else { String::new() },
             password: Secret(secret_text(&pass_row)),
             remember: remember && keep.is_active(),
+            always: false,
         });
         pass_row.set_text("");
         reply(ToSession::Credentials { id, answer });
     });
     d
+}
+
+/// What the question before the directory's account is used says: its body, and its warning.
+fn saved_account_text(kind: AuthKind, host: &str, privacy: promptproto::Privacy) -> (String, &'static str) {
+    let target = match kind {
+        AuthKind::Gateway => format!("the RD Gateway {host}"),
+        _ if host.is_empty() => "the remote computer".to_string(),
+        _ => host.to_string(),
+    };
+    let warning = if privacy == promptproto::Privacy::Plain { NOT_ENCRYPTED } else { NOT_CHECKED };
+    (format!("The password saved in your connections directory will be used to connect to {target}."), warning)
+}
+
+/// The question before the directory's account is used where others on the network could
+/// read the session, or take the server's place: what that means, and Cancel (the
+/// default) or Sign In, with "Don't ask me again" when the answer may be remembered, as
+/// in the session's own question ([`unprotected`]).
+pub fn saved_account(kind: AuthKind, host: &str, privacy: promptproto::Privacy, allow_always: bool, answer: impl Fn(CertDecision) + 'static) -> adw::AlertDialog {
+    let (body, text) = saved_account_text(kind, host, privacy);
+    let d = adw::AlertDialog::new(Some("Sign in with the saved password?"), Some(&body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Sign In")]);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    bx.append(&warning(text));
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
+    if allow_always {
+        bx.append(&keep);
+    }
+    d.set_extra_child(Some(&bx));
+    d.connect_response(None, move |_, resp| answer(decision(resp == "ok", allow_always && keep.is_active())));
+    d
+}
+
+/// What the questions about a remote computer offer where the answer may be remembered.
+const DONT_ASK_AGAIN: &str = "Don't ask me again for connections to this computer";
+
+/// The answer to such a question: "don't ask again" counts only with a yes.
+fn decision(yes: bool, keep: bool) -> CertDecision {
+    match (yes, keep) {
+        (false, _) => CertDecision::Reject,
+        (true, true) => CertDecision::Always,
+        (true, false) => CertDecision::Once,
+    }
 }
 
 /// The certificate dialog, as mstsc's: what is wrong, the certificate, and "Don't ask me
@@ -223,6 +289,37 @@ pub fn key(
     identity(id, "Unverified key", &body, &details, changed, allow_always, reply)
 }
 
+/// What the dialog says of a connection that isn't protected.
+fn unprotected_text(host: &str, port: u16, privacy: promptproto::Privacy, before: bool, password: bool) -> String {
+    let lacks = if privacy == promptproto::Privacy::Unchecked { NOT_CHECKED } else { NOT_ENCRYPTED };
+    let mut body = format!("The connection to the remote computer {host}:{port} isn't protected. Do you want to connect anyway?\n\n{lacks}");
+    if before {
+        body.push_str("\n\nWARNING: connections to this computer were better protected before. Someone may be pretending to be this computer.");
+    }
+    if password {
+        body.push_str("\n\nIf you go on, your password is sent without asking for it.");
+    } else {
+        body.push_str("\n\nIf you go on, a password saved for this computer may be sent without asking for it.");
+    }
+    body
+}
+
+/// The dialog for a connection that isn't protected, before it goes on: answered as the
+/// certificate dialog is.
+#[allow(clippy::too_many_arguments)]
+pub fn unprotected(
+    id: u32,
+    host: &str,
+    port: u16,
+    privacy: promptproto::Privacy,
+    before: bool,
+    password: bool,
+    allow_always: bool,
+    reply: impl Fn(ToSession) + 'static,
+) -> adw::AlertDialog {
+    identity(id, "Connection not protected", &unprotected_text(host, port, privacy, before, password), "", before, allow_always, reply)
+}
+
 /// A question about a remote computer's identity: No (the default) or Yes, the details
 /// to compare, and "Don't ask me again" when it may be remembered.
 fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allow_always: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
@@ -236,18 +333,16 @@ fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allo
     let l = label(details);
     l.add_css_class("monospace");
     l.add_css_class("caption");
-    bx.append(&l);
-    let keep = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    if !details.is_empty() {
+        bx.append(&l);
+    }
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
     if allow_always {
         bx.append(&keep);
     }
     d.set_extra_child(Some(&bx));
     d.connect_response(None, move |_, resp| {
-        let decision = match resp {
-            "yes" if allow_always && keep.is_active() => CertDecision::Always,
-            "yes" => CertDecision::Once,
-            _ => CertDecision::Reject,
-        };
+        let decision = decision(resp == "yes", allow_always && keep.is_active());
         reply(ToSession::Certificate { id, decision });
     });
     d
@@ -293,7 +388,7 @@ pub fn consent(
         }
         bx.append(&group);
     }
-    let keep = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    let keep = gtk::CheckButton::with_label(DONT_ASK_AGAIN);
     if remember {
         bx.append(&keep);
     }
@@ -497,6 +592,18 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_password_is_used_only_after_saying_what_is_unsafe() {
+        use promptproto::Privacy;
+        assert_eq!(saved_account_text(AuthKind::Password, "h:5901", Privacy::Plain), ("The password saved in your connections directory will be used to connect to h:5901.".into(), NOT_ENCRYPTED));
+        assert_eq!(saved_account_text(AuthKind::Server, "", Privacy::Unchecked), ("The password saved in your connections directory will be used to connect to the remote computer.".into(), NOT_CHECKED));
+    }
+
+    #[test]
+    fn a_no_is_never_remembered() {
+        assert_eq!([decision(false, true), decision(false, false), decision(true, false), decision(true, true)], [CertDecision::Reject, CertDecision::Reject, CertDecision::Once, CertDecision::Always]);
+    }
+
+    #[test]
     fn the_key_dialog_shows_what_to_compare() {
         let (body, details) = key_text("h", 5901, 2048, "aa:bb", "cc:dd", "", false);
         assert!(body.starts_with("The identity of the remote computer h:5901 cannot be verified: nothing vouches for its key.") && !body.contains("WARNING"));
@@ -504,5 +611,15 @@ mod tests {
         let (body, details) = key_text("h", 5901, 2048, "aa:bb", "cc:dd", "ee:ff", true);
         assert!(body.ends_with("WARNING: its key changed since the last connection. Someone may be pretending to be this computer."));
         assert!(details.ends_with("\nPrevious SHA-256: ee:ff"));
+    }
+
+    #[test]
+    fn the_unprotected_dialog_says_what_is_missing_and_what_is_sent() {
+        use promptproto::Privacy;
+        let body = unprotected_text("h", 5901, Privacy::Plain, false, true);
+        assert!(body.starts_with("The connection to the remote computer h:5901 isn't protected.") && body.contains(NOT_ENCRYPTED) && !body.contains("WARNING"));
+        assert!(body.ends_with("your password is sent without asking for it."));
+        let body = unprotected_text("h", 5901, Privacy::Unchecked, true, false);
+        assert!(body.contains(NOT_CHECKED) && body.contains("Someone may be pretending to be this computer.") && body.ends_with("a password saved for this computer may be sent without asking for it."));
     }
 }

@@ -72,9 +72,18 @@ impl<T: Copy> Producer<T> {
         }
         let i = &self.inner;
         let head = i.head.load(Ordering::Relaxed);
-        for (k, &item) in items.iter().enumerate() {
-            // SAFETY: the slot is free (checked above), so the consumer doesn't read it.
-            unsafe { *i.slot(head + k as u64) = item };
+        let cap = i.slots.len();
+        let at = (head % cap as u64) as usize;
+        let first = items.len().min(cap - at);
+        // The two pieces they lie in, as `pop_slices` has them (the second is empty unless
+        // they wrap around the end).
+        // SAFETY: these slots are free (checked above), so the consumer doesn't read them
+        // until head moves past them, below; UnsafeCell<T> is laid out as T, and may be
+        // written through a shared reference.
+        unsafe {
+            let base = UnsafeCell::raw_get(i.slots.as_ptr());
+            std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(at), first);
+            std::ptr::copy_nonoverlapping(items.as_ptr().add(first), base, items.len() - first);
         }
         i.head.store(head + items.len() as u64, Ordering::Release);
         true

@@ -20,17 +20,22 @@ and before and after are the blocks without it ahead of the first and past the l
     steady   the tone is there from the first block to the last (after --skip-ms), with
              no gap, and nothing before or after it, longer than --tolerance-ms (0:
              none): a tone that starts late or stops early isn't steady
-    none     no block has it
+    none     no block has it, of the 10 or more there are (half a second: a recorder
+             that failed leaves a file with fewer, which says nothing)
     gap      it has a gap of at least --gap-ms (200)
-Exit 2: the file can't be read. --self-test checks each verdict on made-up recordings
+Exit 2: the file can't be read, or is too short for "none". --self-test checks each verdict on made-up recordings
 (a steady tone, one with a 300 ms hole, one that stops, one that starts late, silence,
-noise, a click): that each check can fail.
+noise, a click, nothing recorded): that each check can fail.
 """
 
 import math
 import random
 import struct
 import sys
+
+
+# The least "none" is said of.
+NONE_BLOCKS = 10
 
 
 def read_wav(path):
@@ -116,11 +121,12 @@ def analyse(samples, rate, hz=440.0, block_ms=50, skip_ms=0, level=1000.0):
 
 
 def verdict(r, want, gap_ms, tolerance_ms=0):
+    """Whether it holds; None: too little was recorded to say so."""
     if want == "steady":
         return (r["tone"] > 0 and r["longest_ms"] <= tolerance_ms and r["lead_ms"] <= tolerance_ms
                 and r["tail_ms"] <= tolerance_ms)
     if want == "none":
-        return r["tone"] == 0
+        return None if r["tone"] == 0 and r["blocks"] < NONE_BLOCKS else r["tone"] == 0
     if want == "gap":
         return r["tone"] > 0 and r["longest_ms"] >= gap_ms
     return True
@@ -167,13 +173,17 @@ def self_test():
         ("a tone that stops isn't steady", stops, "steady 50", False),
         ("a tone that starts late isn't steady", late, "steady 50", False),
         ("silence before the tone is no gap in it", late, "gap", False),
+        ("nothing recorded isn't silence", [], "none", None),
+        ("nor is less than half a second", silence[:rate * 450 // 1000], "none", None),
+        ("half a second is", silence[:rate // 2], "none", True),
+        ("a short tone isn't silence", sine(200), "none", False),
     ]
     bad = 0
     for what, x, want, expected in cases:
         r = analyse(x, rate, hz)
         want, _, tol = want.partition(" ")
         got = verdict(r, want, 200, int(tol or 0))
-        ok = got == expected
+        ok = got is expected
         bad += not ok
         print("%s: %s (%s)" % ("ok" if ok else "WRONG", what, line(r)))
     return 1 if bad else 0
@@ -204,7 +214,11 @@ def main(argv):
     r = analyse(samples, rate, float(opts["--hz"]), int(opts["--block-ms"]),
                 int(opts["--skip-ms"]), float(opts["--level"]))
     print(line(r))
-    return 0 if verdict(r, opts["--want"], int(opts["--gap-ms"]), int(opts["--tolerance-ms"])) else 1
+    holds = verdict(r, opts["--want"], int(opts["--gap-ms"]), int(opts["--tolerance-ms"]))
+    if holds is None:
+        print("too short to say there is no tone: %d blocks, at least %d wanted" % (r["blocks"], NONE_BLOCKS))
+        return 2
+    return 0 if holds else 1
 
 
 if __name__ == "__main__":

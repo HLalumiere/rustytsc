@@ -188,7 +188,8 @@ fn set_option<T>(socket: BorrowedFd<'_>, level: libc::c_int, option: libc::c_int
 
 /// How long a read or a write of `socket` waits for the other side before it fails (as
 /// "would block"): a message that stops in its middle isn't waited for without end.
-/// Every copy of the socket has it. A wait with [`Wake`] isn't touched by it.
+/// Every copy of the socket has it. A wait with [`Wake`] isn't touched by it. Zero: no
+/// limit, as at first.
 pub(crate) fn patience(socket: BorrowedFd<'_>, limit: Duration) -> io::Result<()> {
     let time = libc::timeval { tv_sec: limit.as_secs() as libc::time_t, tv_usec: limit.subsec_micros() as libc::suseconds_t };
     set_option(socket, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &time)?;

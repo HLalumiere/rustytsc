@@ -30,7 +30,8 @@
  * the desktop is smaller), drawn again whole, as a video plays, FPS times a second, from
  * a thread of its own that wakes the connection's loop (rt_wake) when a frame is due:
  * the pattern, with over it a frame counter in its top 32 rows (16 cells of 32x32, the
- * frame number's bits from the highest: white for 1, black for 0) and a magenta bar
+ * frame number's bits from the highest: white for 1, black for 0; the pattern beside them
+ * in a wider box) and a magenta bar
  * (255, 0, 255) 16 pixels wide under it, 16 pixels further right each frame. In planar
  * (also when drawing surface bits), else interleaved. It goes on whatever the client
  * says with Suppress Output (rt-server only logs that), as a server that ignores it does.
@@ -202,6 +203,9 @@ static BOOL animated(BYTE* p, UINT32 x, UINT32 y, UINT32 frame, UINT32 bw, UINT3
 	const UINT32 bx = x - BOX_X, by = y - BOX_Y;
 	if (by < CELL)
 	{
+		/* 16 cells, however wide the box: beside them the pattern. */
+		if (bx >= 16 * CELL)
+			return FALSE;
 		const BYTE v = ((frame >> (15 - bx / CELL)) & 1) ? 0xFF : 0x00;
 		put(p, v, v, v);
 		return TRUE;

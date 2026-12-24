@@ -35,6 +35,8 @@ pub struct Hosted {
     bufs: Vec<Buf>,
     /// Changed since the last frame sent (the app's damage), in the tab's pixels.
     unsent: Vec<Rect>,
+    /// What the tab was last drawn from and how (see [`Shown`]).
+    drawn_as: Option<Shown>,
     /// The pointer's last place on the desktop (buttons go there).
     at: (i32, i32),
     /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
@@ -62,6 +64,8 @@ pub struct Hosted {
     reading: std::collections::VecDeque<Reading>,
     /// A timer checks on those reads.
     polling: bool,
+    /// Messages the socket hasn't taken yet go once it does (a source waits for that).
+    flushing: std::cell::Cell<bool>,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
     /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
@@ -88,6 +92,15 @@ struct Reading {
     started: Instant,
     /// Time the session spent on it so far (not the GPU's).
     spent_ns: u64,
+}
+
+/// How the tab shows the desktop: its part `view`, scaled into `place` of the tab, by the
+/// GPU or the CPU. With another of these all of the tab is drawn anew.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    view: Rect,
+    place: Rect,
+    gpu: bool,
 }
 
 /// How often a read-back in flight is checked on.
@@ -146,9 +159,20 @@ impl Hosted {
         self.size.map(|(w, h)| Rect { x: 0, y: 0, width: w as i32, height: h as i32 })
     }
 
+    /// Every buffer lacks the whole picture.
+    fn damage_all(&mut self) {
+        let Some(full) = self.full() else { return };
+        add_damage(&mut self.unsent, full);
+        for b in &mut self.bufs {
+            add_damage(&mut b.stale, full);
+        }
+    }
+
     /// `damage` (desktop pixels) changed, the tab showing the desktop's `view`: every
-    /// buffer lacks it. Shown scaled, any change in the view redraws the whole tab.
-    fn add(&mut self, damage: &[Rect], view: Rect) {
+    /// buffer lacks it. Shown scaled, that is the pixels sampled from it, or with the GPU
+    /// (whose filter reaches further) the whole tab.
+    fn add(&mut self, damage: &[Rect], shown: Shown) {
+        let view = shown.view;
         if self.detached {
             return;
         }
@@ -159,8 +183,10 @@ impl Hosted {
             inside.iter().map(|r| Rect { x: r.x - view.x, y: r.y - view.y, ..*r }).collect()
         } else if inside.is_empty() {
             Vec::new()
-        } else {
+        } else if shown.gpu {
             vec![full]
+        } else {
+            inside.iter().filter_map(|r| sampled(*r, view, shown.place)).collect()
         };
         for r in rects {
             add_damage(&mut self.unsent, r);
@@ -211,6 +237,16 @@ fn fit(view: (u32, u32), out: (u32, u32), keep: bool) -> Rect {
     Rect { x: (out.0 as i32 - w) / 2, y: (out.1 as i32 - h) / 2, width: w, height: h }
 }
 
+/// The pixels of `place`, showing `view` scaled by the nearest pixel (as [`copy_scaled`]
+/// does), that come from `r` inside `view`; None if it falls between them all.
+fn sampled(r: Rect, view: Rect, place: Rect) -> Option<Rect> {
+    // Pixel `t` of `to` shows pixel floor(t * from / to), at least `v` from ceil(v * to / from) on.
+    let first = |v: i32, from: i32, to: i32| (v as u64 * to as u64).div_ceil(from as u64) as i32;
+    let (x0, x1) = (first(r.x - view.x, view.width, place.width), first(r.x + r.width - view.x, view.width, place.width));
+    let (y0, y1) = (first(r.y - view.y, view.height, place.height), first(r.y + r.height - view.y, view.height, place.height));
+    (x1 > x0 && y1 > y0).then_some(Rect { x: place.x + x0, y: place.y + y0, width: x1 - x0, height: y1 - y0 })
+}
+
 /// A desktop point for a point in the tab (device pixels), the tab showing the
 /// desktop's `view` scaled into `place` (outside it: the nearest edge).
 fn to_desktop(p: (f64, f64), place: Rect, view: Rect) -> (i32, i32) {
@@ -234,8 +270,8 @@ fn button(code: u32) -> Option<MouseButton> {
 }
 
 /// Copy the desktop's `view` (the desktop BGRX, `desk` big) into `place` of `dst`
-/// (`out` big, `stride` a row), black around it: the `rects` (in `dst`) only at 1:1,
-/// else all of it, nearest pixel (without a GPU).
+/// (`out` big, `stride` a row), black around it, the nearest pixel where it is scaled
+/// (without a GPU): the `rects` of `dst` only.
 #[allow(clippy::too_many_arguments)]
 fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u32, u32), stride: usize, place: Rect, rects: &[Rect]) {
     let (dw, dh) = (desk.0 as usize, desk.1 as usize);
@@ -263,18 +299,26 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u
     // Each placed column's source column, worked out once rather than per pixel.
     let (x0, x1) = (px.min(ow), (px + pw).min(ow));
     let columns: Vec<usize> = (x0..x1).map(|x| vx + ((x - px) * vw / pw).min(vw - 1)).collect();
-    for y in 0..oh {
-        let row = &mut dst[y * stride..y * stride + ow * 4];
-        if y < py || y >= py + ph {
-            row.fill(0);
-            continue;
-        }
-        let sy = vy + ((y - py) * vh / ph).min(vh - 1);
-        let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
-        row[..x0 * 4].fill(0);
-        row[x1 * 4..].fill(0);
-        for (px, &sx) in row[x0 * 4..x1 * 4].chunks_exact_mut(4).zip(&columns) {
-            px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
+    for r in rects {
+        let r = crate::render::clip_rect(*r, out.0, out.1);
+        let (left, right) = (r.x as usize, (r.x + r.width) as usize);
+        // The columns of it with the picture, and black at both sides of them.
+        let from = x0.clamp(left, right);
+        let to = x1.clamp(from, right);
+        let columns = if to > from { &columns[from - x0..to - x0] } else { &[] };
+        for y in r.y as usize..(r.y + r.height) as usize {
+            let row = &mut dst[y * stride + left * 4..y * stride + right * 4];
+            if y < py || y >= py + ph {
+                row.fill(0);
+                continue;
+            }
+            let sy = vy + ((y - py) * vh / ph).min(vh - 1);
+            let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
+            row[..(from - left) * 4].fill(0);
+            row[(to - left) * 4..].fill(0);
+            for (px, &sx) in row[(from - left) * 4..(to - left) * 4].chunks_exact_mut(4).zip(columns) {
+                px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
+            }
         }
     }
 }
@@ -295,7 +339,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -326,9 +370,7 @@ impl App {
         }
         // Its size first, for the window the app opens.
         self.host_send_monitor();
-        let Some(h) = self.hosted.as_mut() else { return false };
-        if let Err(e) = h.chan.send(&ToApp::WantAttach) {
-            eprintln!("host: {e}");
+        if !self.host_send(ToApp::WantAttach) {
             return false;
         }
         eprintln!("host: leaving full screen, back to the app");
@@ -350,25 +392,28 @@ impl App {
     /// Send the statistics overlay to the app (`None` hides it).
     pub(super) fn host_overlay(&self, img: Option<&crate::ui::Image>, margin: u32) {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        // The app is behind with its reading: the next figures will do.
+        if img.is_some() && h.chan.queued() > 0 {
+            return;
+        }
         let m = match img {
             Some(i) => ToApp::Overlay { x: margin, y: margin, width: i.width, height: i.height, pixels: i.pixels.clone() },
             None => ToApp::Overlay { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
-        if let Err(e) = h.chan.send(&m) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(m);
     }
 
     /// Send the test runner's panel to the app at `at` (device pixels; `None` hides it).
-    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) {
-        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+    /// True if it goes.
+    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) -> bool {
+        if !self.shown_by_app() {
+            return false;
+        }
         let m = match img {
             Some((i, (x, y))) => ToApp::TestPanel { x, y, width: i.width, height: i.height, pixels: i.pixels.clone() },
             None => ToApp::TestPanel { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
-        if let Err(e) = h.chan.send(&m) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(m)
     }
 
     /// The plain arrow over our own controls in the app's view (the test panel); the
@@ -376,9 +421,7 @@ impl App {
     pub(super) fn host_cursor_default(&mut self) {
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         h.cursor = Some(CursorShape::Default);
-        if let Err(e) = h.chan.send(&ToApp::CursorNamed("default".into())) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(ToApp::CursorNamed("default".into()));
     }
 
     /// The app shows our desktop (we have no window of our own for it).
@@ -423,18 +466,35 @@ impl App {
     /// or quit without ending its sessions): the session moves to a window of its own
     /// and keeps running (PLAN.md "The app" §1).
     fn host_gone(&mut self) -> bool {
-        let Some(h) = self.hosted.take() else { return false };
+        let shown = self.hosted.as_ref().is_some_and(|h| !h.detached && !h.bye);
+        if shown {
+            // The app's keys and buttons end here, as when it is moved to a window.
+            self.host_keys_left();
+            self.release_buttons();
+        }
+        self.hosted = None;
         if let Some(g) = self.gpu.as_mut() {
             g.drop_host();
         }
-        if h.detached || h.bye {
+        if !shown {
             return false;
         }
         eprintln!("host: the app went away; the session moves to a window of its own");
+        // The statistics come along, and sizes and scaling are the settings' again.
+        let stats = self.overlay.is_some();
+        if stats {
+            self.toggle_overlay();
+        }
+        self.test_panel_detached();
+        self.settle_resizing();
+        self.relayout();
         // Not connected yet: the window comes when it connects, as without a tab.
         if self.shared.desktop().width > 0 {
             let qh = self.qh();
             self.create_window(&qh);
+        }
+        if stats {
+            self.toggle_overlay();
         }
         false
     }
@@ -451,11 +511,10 @@ impl App {
         h.size = None;
         h.bufs.clear();
         h.unsent.clear();
+        h.undrawn_since = None;
         h.cursor = None;
-        if let Err(e) = h.chan.send(&ToApp::Attached) {
-            eprintln!("host: {e}");
-        }
         let scaling = h.scaling;
+        self.host_send(ToApp::Attached);
         self.host_send_monitor();
         self.host_send(ToApp::Scaling(scaling));
         eprintln!("host: back in the app");
@@ -468,15 +527,10 @@ impl App {
         self.update_bar();
         // Our window's keyboard set the modifiers until now; from here the app's keys do,
         // starting with none held (Ctrl and Alt of Ctrl+Alt+Enter may have been let go
-        // where neither saw it).
-        self.host_modifiers(None);
-        if let Some(h) = self.hosted.as_mut() {
-            h.held_keys.clear();
-            // The lock keys too start over: our window set them; the view's next focus-in does.
-            h.locks = None;
-            h.locks_sent = None;
-            h.focus_in = false;
-        }
+        // where neither saw it). The lock keys too start over: our window set them; the
+        // view's next focus-in does.
+        self.release_held_on_leave();
+        self.host_keys_left();
         self.shortcuts.release();
         if self.rel.active() {
             self.release_pointer();
@@ -506,11 +560,20 @@ impl App {
         if stats {
             self.toggle_overlay();
         }
-        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        if !self.shown_by_app() {
+            return;
+        }
+        // The app's keys and buttons end here: it isn't heard when they are let go (Ctrl
+        // and Alt of Ctrl+Alt+Enter, most often).
+        self.host_keys_left();
+        self.release_buttons();
+        let Some(h) = self.hosted.as_mut() else { return };
         h.detached = true;
         h.returns = fullscreen;
         h.bufs.clear();
         h.unsent.clear();
+        // The app draws none of the pictures sent any more.
+        h.undrawn_since = None;
         // Full screen comes back to the tab when it ends: the tab's drawing stays for it.
         // Otherwise the reads in flight go with it, and so do their Readings (their
         // buffers went above): the two lists start again empty together.
@@ -520,9 +583,7 @@ impl App {
             }
             h.reading.clear();
         }
-        if let Err(e) = h.chan.send(&ToApp::Detached) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(ToApp::Detached);
         eprintln!("host: moved to a {} of its own", if fullscreen { "full screen" } else { "window" });
         // The monitors' own sizes again (one followed the app's view).
         self.relayout();
@@ -535,6 +596,23 @@ impl App {
         }
         if stats {
             self.toggle_overlay();
+        }
+    }
+
+    /// The app's keys count no longer (its view lost the keyboard, or the session moves
+    /// to a window of its own or back): the keys down on the server go up there, and the
+    /// lock keys wait for the next focus-in.
+    fn host_keys_left(&mut self) {
+        for sc in std::mem::take(&mut self.pressed) {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
+        }
+        self.swallowed.clear();
+        self.host_modifiers(None);
+        if let Some(h) = self.hosted.as_mut() {
+            h.held_keys.clear();
+            h.locks = None;
+            h.locks_sent = None;
+            h.focus_in = false;
         }
     }
 
@@ -567,19 +645,7 @@ impl App {
                 }
                 self.host_present();
             }
-            ToSession::Focus { focused: false, .. } => {
-                for sc in std::mem::take(&mut self.pressed) {
-                    self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
-                }
-                self.swallowed.clear();
-                self.host_modifiers(None);
-                if let Some(h) = self.hosted.as_mut() {
-                    h.held_keys.clear();
-                    h.locks = None;
-                    h.locks_sent = None;
-                    h.focus_in = false;
-                }
-            }
+            ToSession::Focus { focused: false, .. } => self.host_keys_left(),
             ToSession::Focus { focused: true, locks, .. } => {
                 // Our shortcuts read the modifiers the app's keys left held (our own
                 // window's keyboard may have set others meanwhile).
@@ -615,6 +681,7 @@ impl App {
                 if let Some(h) = self.hosted.as_mut() {
                     h.at = (x, y);
                 }
+                self.pointer_at = (x, y);
                 self.send(InputEvent::MouseMove { x, y });
             }
             ToSession::Button { button: code, pressed } => {
@@ -623,6 +690,8 @@ impl App {
                 }
                 let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
                 let (x, y) = h.at;
+                self.pointer_at = (x, y);
+                super::note_button(&mut self.buttons_down, b, pressed, false);
                 self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
             }
             ToSession::Axis { horizontal, value120 } => {
@@ -707,11 +776,15 @@ impl App {
         h.size = Some(size);
         h.bufs = bufs;
         h.unsent.clear();
+        // What the app says of the old pool's pictures no longer counts.
+        h.undrawn_since = None;
         let full = Rect { x: 0, y: 0, width: size.0 as i32, height: size.1 as i32 };
         for b in &mut h.bufs {
             b.stale.push(full);
         }
         h.unsent.push(full);
+        // Its descriptors can't be queued: this waits for the app, which has just sent
+        // the size.
         if let Err(e) = h.chan.send(&ToApp::Buffers { serial: h.pool, kind: BufferKind::Shm, buffers: vec![info; POOL], fds }) {
             eprintln!("host: {e}");
         }
@@ -719,9 +792,25 @@ impl App {
 
     /// The desktop changed (`damage`, desktop pixels): note it for the tab.
     pub(super) fn host_damage(&mut self, damage: &[Rect]) {
-        let view = self.host_view();
+        let shown = self.host_shows();
         if let Some(h) = self.hosted.as_mut() {
-            h.add(damage, view);
+            h.add(damage, shown);
+        }
+    }
+
+    /// How the tab shows the desktop now.
+    fn host_shows(&self) -> Shown {
+        let view = self.host_view();
+        // Several monitors keep their sizes: one shown keeps its shape, black around.
+        let keep = self.host_scaling() == Some(Scaling::Fit);
+        let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), self.host_size().unwrap_or_default(), keep);
+        Shown { view, place, gpu: self.gpu.is_some() }
+    }
+
+    /// The tab shows another part of the desktop from now on: all of it is drawn again.
+    pub(super) fn host_damage_all(&mut self) {
+        if let Some(h) = self.hosted.as_mut() {
+            h.damage_all();
         }
     }
 
@@ -831,12 +920,7 @@ impl App {
         let s = allowed_scaling(h.wanted, caps);
         let changed = h.scaling != s;
         h.scaling = s;
-        if let Some(full) = h.full() {
-            add_damage(&mut h.unsent, full);
-            for b in &mut h.bufs {
-                add_damage(&mut b.stale, full);
-            }
-        }
+        h.damage_all();
         let size = h.size;
         if changed {
             eprintln!("host: scaling {s:?}");
@@ -896,29 +980,69 @@ impl App {
         self.host_send(ToApp::Marks(hostproto::Marks { view_only: self.view_only, unencrypted: self.unencrypted }));
     }
 
-    /// Send `m` to the app, if there is one.
-    pub(super) fn host_send(&self, m: ToApp) {
-        self.host_send_any(&m);
+    /// Send `m` to the app, if there is one. True if it goes.
+    pub(super) fn host_send(&self, m: ToApp) -> bool {
+        self.host_send_any(&m)
     }
 
     /// [`host_send`](Self::host_send) for any message, a borrowed clipboard chunk
-    /// (`ToApp::clip_chunk`) among them.
-    pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) {
-        if let Some(h) = self.hosted.as_ref() {
-            if let Err(e) = h.chan.send(m) {
+    /// (`ToApp::clip_chunk`) among them. Never waits for the app: what its socket doesn't
+    /// take now goes once it does, and an app that has stopped reading for good counts as
+    /// gone.
+    pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) -> bool {
+        let Some(h) = self.hosted.as_ref() else { return false };
+        match h.chan.queue(m) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.host_flush_later();
+                true
+            }
+            Err(e) => {
+                eprintln!("host: {e}");
+                if matches!(e, hostproto::Error::Stalled(_)) {
+                    // Read as the app's end closed (see `host_readable`).
+                    let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
+                }
+                false
+            }
+        }
+    }
+
+    /// How much of what was sent to the app waits for it to read.
+    pub(super) fn host_queued(&self) -> usize {
+        self.hosted.as_ref().map_or(0, |h| h.chan.queued())
+    }
+
+    /// Write the rest of what was sent to the app as its socket takes it.
+    fn host_flush_later(&self) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.flushing.get()) else { return };
+        let watch = match h.chan.socket().try_clone() {
+            Ok(s) => s,
+            // The next message tries again.
+            Err(e) => return eprintln!("host socket: {e}"),
+        };
+        let added = self.loop_handle.insert_source(Generic::new(watch, Interest::WRITE, Mode::Level), |_, _, app: &mut App| {
+            let Some(h) = app.hosted.as_ref() else { return Ok(PostAction::Remove) };
+            let left = h.chan.flush();
+            if let Ok(false) = left {
+                return Ok(PostAction::Continue);
+            }
+            if let Err(e) = left {
                 eprintln!("host: {e}");
             }
+            h.flushing.set(false);
+            Ok(PostAction::Remove)
+        });
+        match added {
+            Ok(_) => h.flushing.set(true),
+            Err(e) => eprintln!("event loop: {e}"),
         }
     }
 
     /// Tell the app which remote monitor it shows, if there is a choice.
     pub(super) fn host_send_monitor(&mut self) {
         let Some((index, count, width, height)) = self.host_monitors() else { return };
-        if let Some(h) = self.hosted.as_ref() {
-            if let Err(e) = h.chan.send(&ToApp::Monitor { index, count, width, height }) {
-                eprintln!("host: {e}");
-            }
-        }
+        self.host_send(ToApp::Monitor { index, count, width, height });
     }
 
     /// Show the next (`step` 1) or previous (-1) remote monitor in the app. False when
@@ -934,14 +1058,7 @@ impl App {
         self.shown_monitor = Some(ids[(at + step).rem_euclid(ids.len() as i32) as usize]);
         // It takes the view's size, the one before its own again.
         self.relayout();
-        if let Some(h) = self.hosted.as_mut() {
-            if let Some(full) = h.full() {
-                add_damage(&mut h.unsent, full);
-                for b in &mut h.bufs {
-                    add_damage(&mut b.stale, full);
-                }
-            }
-        }
+        self.host_damage_all();
         self.host_send_monitor();
         self.host_present();
         true
@@ -955,13 +1072,14 @@ impl App {
         if !self.host_finish_read(false) {
             return;
         }
-        let view = self.host_view();
-        let keep = self.host_scaling() == Some(Scaling::Fit);
+        let shown = self.host_shows();
+        let Shown { view, place, .. } = shown;
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
-        // Several monitors keep their sizes: one shown keeps its shape, black around.
-        let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), size, keep);
+        if h.drawn_as.replace(shown) != Some(shown) {
+            h.damage_all();
+        }
         if h.unsent.is_empty() {
             return;
         }
@@ -1028,9 +1146,8 @@ impl App {
         h.perf.sent += 1;
         h.undrawn_since.get_or_insert_with(Instant::now);
         let damage = damage.into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
-        if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {
-            eprintln!("host: {e}");
-        }
+        let frame = ToApp::Frame { pool: h.pool, buffer: i as u8, damage };
+        self.host_send(frame);
         self.shown_once = true;
         // Sent is as good as shown, unless the app has stopped drawing them (the tab
         // isn't shown): then the timer acknowledges them one at a time (HIDDEN_AFTER).
@@ -1140,20 +1257,40 @@ impl App {
         if self.test_over() {
             return;
         }
-        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;
         }
-        h.cursor = Some(self.cursor.clone());
         let m = match &self.cursor {
             CursorShape::Default => ToApp::CursorNamed("default".into()),
             CursorShape::Hidden => ToApp::CursorHidden,
             CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
+            // Too large for a message: an arrow is better than the shape before it.
+            CursorShape::Image(img) if !hostproto::image_fits(img.width, img.height) => ToApp::CursorNamed("default".into()),
             CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
         };
-        if let Err(e) = h.chan.send(&m) {
-            eprintln!("host: {e}");
+        if self.host_send(m) {
+            if let Some(h) = self.hosted.as_mut() {
+                h.cursor = Some(self.cursor.clone());
+            }
         }
+    }
+}
+
+/// What `draw` makes at `scale`, or lower by `step` at a time (to 1) until its image, of
+/// `size`, goes in one message to the app; and the scale that was.
+pub(super) fn drawn_to_fit<T>(scale: f64, step: f64, draw: impl Fn(f64) -> Option<T>, size: impl Fn(&T) -> (u32, u32)) -> Option<(T, f64)> {
+    let mut s = scale.max(1.0);
+    loop {
+        let drawn = draw(s)?;
+        let (w, h) = size(&drawn);
+        if hostproto::image_fits(w, h) {
+            return Some((drawn, s));
+        }
+        if s <= 1.0 {
+            return None;
+        }
+        s = (s - step).max(1.0);
     }
 }
 
@@ -1183,6 +1320,20 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_too_large_for_a_message_is_drawn_smaller() {
+        // The statistics' panel, about 713x200 at scale 1.
+        let draw = |s: f64| Some(((713.0 * s) as u32, (200.0 * s) as u32));
+        let at = |scale: f64| drawn_to_fit(scale, 0.5, draw, |&d| d).unwrap();
+        assert_eq!(at(1.0), ((713, 200), 1.0));
+        assert_eq!(at(2.0), ((1426, 400), 2.0));
+        assert!(!hostproto::image_fits(2139, 600));
+        assert_eq!(at(3.0), ((1782, 500), 2.5));
+        // One that never fits isn't sent, and nothing drawn is nothing.
+        assert!(drawn_to_fit(2.0, 0.5, |_| Some(()), |_| (5000, 5000)).is_none());
+        assert!(drawn_to_fit(2.0, 0.5, |_| None::<()>, |_| (1, 1)).is_none());
+    }
+
+    #[test]
     fn fits_keep_the_shape() {
         let r = |x, y, width, height| Rect { x, y, width, height };
         assert_eq!(fit((1920, 1080), (1000, 1000), false), r(0, 0, 1000, 1000));
@@ -1193,7 +1344,7 @@ mod tests {
         let src = vec![9u8; 2 * 2 * 4];
         let mut dst = vec![1u8; 4 * 2 * 4];
         let all = r(0, 0, 2, 2);
-        copy_scaled(&src, (2, 2), all, &mut dst, (4, 2), 16, fit((2, 2), (4, 2), true), &[]);
+        copy_scaled(&src, (2, 2), all, &mut dst, (4, 2), 16, fit((2, 2), (4, 2), true), &[r(0, 0, 4, 2)]);
         assert_eq!(&dst[..4], &[0, 0, 0, 0]);
         assert_eq!(&dst[4..8], &[9, 9, 9, 9]);
         assert_eq!(&dst[12..16], &[0, 0, 0, 0]);
@@ -1242,10 +1393,52 @@ mod tests {
         assert_eq!(dst[12..16], [4; 4]);
         assert_eq!(dst[..12], [0; 12], "only the damage");
         let mut big = vec![0u8; 4 * 4 * 4];
-        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, Rect { x: 0, y: 0, width: 4, height: 4 }, &[]);
+        let whole = Rect { x: 0, y: 0, width: 4, height: 4 };
+        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, whole, &[whole]);
         assert_eq!(big[0], 1);
         assert_eq!(big[3 * 4], 2);
         assert_eq!(big[3 * 16 + 3 * 4], 4);
+    }
+
+    /// Drawing only what a change touches leaves the tab as drawing all of it does.
+    #[test]
+    fn a_change_shown_scaled_redraws_the_pixels_it_shows_in() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let desk = (23u32, 17u32);
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let views = [r(0, 0, 23, 17), r(4, 3, 12, 9)];
+        // Smaller, larger, and stretched unevenly; all of the tab, or with bars.
+        for (view, out, keep) in views.iter().flat_map(|&v| [(9, 7), (50, 41), (31, 8), (12, 40)].into_iter().flat_map(move |o| [(v, o, false), (v, o, true)])) {
+            let place = fit((view.width as u32, view.height as u32), out, keep);
+            let stride = out.0 as usize * 4;
+            let whole = r(0, 0, out.0 as i32, out.1 as i32);
+            let mut src = vec![0u8; (desk.0 * desk.1 * 4) as usize];
+            let mut part = vec![0u8; stride * out.1 as usize];
+            for _ in 0..60 {
+                let (x, y) = (next(desk.0), next(desk.1));
+                let damage = r(x as i32, y as i32, 1 + next(desk.0 - x) as i32, 1 + next(desk.1 - y) as i32);
+                for y in damage.y..damage.y + damage.height {
+                    for x in damage.x..damage.x + damage.width {
+                        src[((y * desk.0 as i32 + x) * 4) as usize..][..4].fill(next(256) as u8);
+                    }
+                }
+                let rects: Vec<Rect> = intersect(damage, view).and_then(|d| sampled(d, view, place)).into_iter().collect();
+                copy_scaled(&src, desk, view, &mut part, out, stride, place, &rects);
+                let mut all = vec![1u8; part.len()];
+                copy_scaled(&src, desk, view, &mut all, out, stride, place, &[whole]);
+                assert!(part == all, "{damage:?} of {view:?} in {place:?} of {out:?}");
+            }
+        }
+        // A rectangle over a bar and the picture is black in the bar.
+        let (src, place) = (vec![9u8; 2 * 2 * 4], r(2, 0, 2, 2));
+        let mut dst = vec![1u8; 6 * 2 * 4];
+        copy_scaled(&src, (2, 2), r(0, 0, 2, 2), &mut dst, (6, 2), 24, place, &[r(1, 0, 2, 1), r(5, 1, 1, 1), r(0, 1, 1, 1)]);
+        let px: Vec<u8> = dst.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(px, [1, 0, 9, 1, 1, 1, 0, 1, 1, 1, 1, 0]);
     }
 
     #[test]
@@ -1259,7 +1452,7 @@ mod tests {
         let place = Rect { x: 2, y: 1, width: 6, height: 5 };
         let (ow, oh, stride) = (9usize, 8usize, 9 * 4 + 8);
         let mut dst = vec![0xAA; stride * oh];
-        copy_scaled(&src, (dw as u32, dh as u32), view, &mut dst, (ow as u32, oh as u32), stride, place, &[]);
+        copy_scaled(&src, (dw as u32, dh as u32), view, &mut dst, (ow as u32, oh as u32), stride, place, &[Rect { x: 0, y: 0, width: ow as i32, height: oh as i32 }]);
         let (vx, vy, vw, vh, px, py, pw, ph) = (1, 1, 5, 4, 2, 1, 6, 5);
         for y in 0..oh {
             for x in 0..ow {

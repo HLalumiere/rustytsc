@@ -164,6 +164,7 @@ session() {
     CASE=$1
     LOG=$W/$1.log
     shift
+    CONN=
     rt_rdp "$W/$CASE.rdp" "$@"
     SERVER_MARK=$(mark "$W/rt-server.log")
     WIN_T0=
@@ -172,10 +173,15 @@ session() {
         --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
     SPID=$!
 }
+# stop_session: a case's session that didn't come up, ended (one that signs in late would
+# stand beside the next case's window). Its case has failed already.
+stop_session() { smoke_end "$SPID"; CONN=; }
 # connected [WINDOWS]: the session signs in (40 s at most) and shows its windows (1); the
 # server names its connection (CONN), and has the first layout answered (a session on
-# several monitors sends none at first: its layout is the one it connected with).
-connected() {
+# several monitors sends none at first: its layout is the one it connected with). One
+# that doesn't is stopped.
+connected() { came_up "$@" || { stop_session; return 1; }; }
+came_up() {
     if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
         fail "$CASE: no sign-in"; tail -5 "$LOG"; return 1
     fi
@@ -474,7 +480,7 @@ case_dirs() {
     : > "$LOG"
     printf 'full address:s:%s\r\nusername:s:%s\r\nscreen mode id:i:1\r\n' "$RT_HOST" "$RT_USER" > "$W/$1/$1.rdp"
     [ $# -gt 1 ] && printf '%s\r\n' "${@:2}" >> "$W/$1/$1.rdp"
-    env XDG_CONFIG_HOME="$W/$1/config" XDG_DATA_HOME="$W/$1/data" "$BIN/rustytsc" --import="$W/$1/$1.rdp" < /dev/null > "$W/$1/import.log" 2>&1
+    env XDG_CONFIG_HOME="$W/$1/config" XDG_DATA_HOME="$W/$1/data" timeout 20 "$BIN/rustytsc" --import="$W/$1/$1.rdp" < /dev/null > "$W/$1/import.log" 2>&1
     grep -aq "1 connection added." "$W/$1/import.log" || { fail "$1: the import:"; cat "$W/$1/import.log"; return 1; }
 }
 start_app() {
@@ -565,12 +571,13 @@ if want B2; then
         end_session
     else
         fail "B2b (control): no session"; tail -3 "$LOG"
+        stop_session
     fi
 fi
 
 # --- E7: cursor shapes, and the mouse cursor channel ------------------------------------
 if want E7; then
-    CONN= ARROW_REF=
+    ARROW_REF=
     session E7 "screen mode id:i:1"
     if connected; then
         srv_wait "^mouse cursor channel: version 1 confirmed$" 5 \
@@ -616,7 +623,6 @@ fi
 
 # --- D7: the server hides the pointer -----------------------------------------------------
 if want D7; then
-    CONN=
     session D7 "screen mode id:i:1"
     if connected && sharp "D7: the desktop, before the pointer" start window; then
         keep_pointer
@@ -763,7 +769,6 @@ if want C6; then
         required C6 "no EGL here ($(grep -a 'capability gpu' "$W/capabilities.txt")): one window per output needs it"
     elif smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0; then
         # No connection bar: its strip at the top would cover the desktop's frame.
-        CONN=
         session C6 "screen mode id:i:2" "use multimon:i:1" "displayconnectionbar:i:0"
         if connected 2; then
             mine | grep -aq "post-connect .* desktop=3200x1000 monitors=2 " && pass "C6: two monitors at the start, 3200x1000" || fail "C6: $(mine | grep -a post-connect)"

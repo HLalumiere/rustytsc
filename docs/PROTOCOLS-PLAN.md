@@ -682,7 +682,8 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     Where the server takes "notify", ours is announced and each format it then wants
     is asked of the session; where it doesn't, the text is given as it is copied (a
     "provide" nobody asked for, up to the length the server says it takes; longer
-    text, or a server without the extension, gets ClientCutText in Latin-1). A plain
+    text, or a server without the extension, gets ClientCutText in Latin-1, up to a
+    megabyte: libvncserver closes the connection of a client that sends more). A plain
     ServerCutText is "the clipboard holds text", kept for whoever asks.
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent
@@ -1019,7 +1020,22 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     host and port, certificate or key, SHA-256; mode 0600; not with `/public`): the
     same one isn't asked about again, another one at that place is asked about with
     a warning and the fingerprint that was remembered. `--cert-fingerprint` names the
-    only ones to take, certificates and keys alike, and then nobody is asked.
+    only ones to take, certificates and keys alike, and then nobody is asked; a
+    server that shows neither is refused with it. A server known by a certificate
+    that shows a key, or the other way round, has changed too, and one that shows
+    neither any more is asked about before anything goes on.
+  - **A password nobody typed for this connection** (saved, held for the session, the
+    first screen's) goes out where the connection isn't encrypted, or the server
+    doesn't show who it is, only once the user goes on with that for this server:
+    by typing a password there (for that session only: having it remembered accepts
+    nothing for the next one, which asks before it sends it), or by a yes to a question of
+    its own ("Connection not protected"), whose "always" is kept in
+    `rustytsc/servers` (`unprotected`, with what is lacking). A server that lacks
+    more than was accepted is asked about again, and so is one that this session
+    reached with more. The app asks before it gives a password from its directory
+    over such a connection, unless the session says that the user goes on with it
+    already; its "don't ask me again" is kept by the session in the same list, so
+    each server is accepted once, in whichever question came first.
   - **A session that isn't encrypted says so.** The crate tells its caller as soon as
     the security type is settled, before any password is asked for
     (`Ask::unencrypted`: None, VNC authentication, RA2ne, Diffie-Hellman
@@ -1029,7 +1045,9 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
   - **The prompt protocol is version 2** (`promptproto`): the password kind, the
     "not encrypted" flag on the credentials' question, and the key's question,
     answered as a certificate's is. The app and the session are built together; one
-    of the old version is refused at its first line, as before.
+    of the old version is refused at its first line, as before. (Version 3 adds the
+    question about a connection that isn't protected, and to the credentials'
+    whether the user goes on with one already.)
   - **Checked by:** 13 more tests (807 in all): the crate's two (what is said to
     leave a session unencrypted, before any password, and a refusal of it; a sign-in
     turned down tried again on new connections, not tried again where nobody says
@@ -1606,8 +1624,8 @@ what builds on what: the measured link first, the figures last):
   - **Up** when every update of a window would have come within 30 ms on a better
     rung, three windows on end, going by all of an update's time. Where it is our own
     work that takes the time and only the wait allows it, one rung is tried after four
-    times as many windows. A step up that had to be taken back doubles the count, to
-    48. With a step up the whole picture is asked for again, so a rung is gone up to
+    times as many windows. A step up that had to be taken back soon doubles the count,
+    to 48. With a step up the whole picture is asked for again, so a rung is gone up to
     only where that picture would come within half a second.
   - **The link's speed** (the statistics' "link"): that of the updates we mostly waited
     for; raised by an update that came whole after the socket was found empty, which
@@ -1624,7 +1642,9 @@ what builds on what: the measured link first, the figures last):
       (a minute of exact pictures at four a second through 4 Mbit/s), and then took
       the quality from JPEG 4 to JPEG 0, which makes none of them lighter. A trial is
       judged on all the updates for their pixels, and on a JPEG rung an update as heavy
-      for its pixels as the exact ones were says nothing of the link.
+      for its pixels as the exact ones were says nothing of the link, unless such
+      updates have JPEG in them and bring most of the pixels two windows on end (a film
+      after a page of text).
     - TigerVNC's pings before each update hid that the socket had been empty before
       it: the link's speed stayed at the slow link's after it had become a fast one.
   - **Checked:** 875 unit tests (the crate's 151: the rules a window at a time, the
@@ -1647,15 +1667,17 @@ what builds on what: the measured link first, the figures last):
     and the connection is given up (`Error::Silent`). Nine seconds, as RDP's TCP
     timeout. Any byte is a sign of life, so a busy link is never asked. A read or a
     write that stops in the middle of a message has the same nine seconds (the
-    socket's own timeouts, set once the session runs: a server may wait for its local
-    user during the sign-in), and so has the rest of an update from a server without
+    socket's own timeouts, set once the session runs; the handshake has longer ones,
+    `rfb::Patience`: thirty seconds for the server's first word, then three minutes for
+    each thing it says, since a server may wait for its local user during the
+    sign-in), and so has the rest of an update from a server without
     fences. Between updates such a server can only be watched by TCP's own keepalive
     (probes after three seconds of nothing, the connection dropped after nine
     without an answer), which every connection we make has.
   - **Brought back** (`rfb::Reconnect`): a session whose connection broke or went
     silent connects again and signs in again: at once, then every three seconds (as
     RDP), 20 times unless the file says otherwise. The count begins anew once it is
-    back. A server reached again has ten seconds for its first word, so a machine
+    back with a picture and has stayed for three seconds. A server reached again has ten seconds for its first word, so a machine
     that takes connections and says nothing doesn't hold an attempt for ever.
   - **Not a session the server closed.** RFB has no word for why a server ends: an
     orderly close is a logout, a server stopped, a viewer who asked to be alone, an
@@ -1720,7 +1742,8 @@ what builds on what: the measured link first, the figures last):
       one: two sandboxes count their processes alike), so no other session finds
       it and no search for a saved password does. It is removed when the session
       has ended, and when the server turns it down. A session that is killed
-      leaves it in the keyring's memory until the user logs out.
+      leaves it in the keyring's memory: its name says which process it is of, and
+      the next session that holds one removes those whose process is gone.
     - **A reconnect** signs in with what is held, else with the saved password
       read again, and asks only where neither can be: `/public` (which keeps off
       the keyring), no keyring, or one without such a collection (the log says so

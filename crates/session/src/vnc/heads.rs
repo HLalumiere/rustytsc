@@ -77,6 +77,15 @@ pub struct Desk {
     next: u32,
 }
 
+/// Whether a desktop of this size can be shown: the limit each connection holds its
+/// server to, for all of them together (each screen may fit, and the row of them not).
+fn fits(width: u32, height: u32) -> Result<(), String> {
+    if width <= rfb::MAX_SIDE && height <= rfb::MAX_SIDE && u64::from(width) * u64::from(height) <= rfb::MAX_PIXELS {
+        return Ok(());
+    }
+    Err(format!("the computer's screens side by side make a desktop of {width}x{height}, which is too large to show (at most {} on a side, and {} pixels)", rfb::MAX_SIDE, rfb::MAX_PIXELS))
+}
+
 impl Desk {
     pub fn new(screens: usize, own_tablets: bool) -> Self {
         Self { places: vec![Place::default(); screens], own_tablets, live: false, pointer: 0, buttons: Vec::new(), keys: HashMap::new(), waiting: VecDeque::new(), next: 1 }
@@ -442,6 +451,10 @@ impl Head {
             return;
         }
         let (width, height) = s.desk.size();
+        if let Err(why) = fits(width, height) {
+            drop(s);
+            return j.end(EndReason::Error(why));
+        }
         eprintln!("vnc: {} screens of one computer as one desktop of {width}x{height}", s.sessions.len());
         crate::launcher::status(promptproto::Status::Connected);
         let _ = j.tx.send(Event::Connected(width, height));
@@ -478,6 +491,10 @@ impl Head {
             let (frame, anew) = s.desk.frame(self.index, frame);
             if anew {
                 let (width, height) = s.desk.size();
+                if let Err(why) = fits(width, height) {
+                    drop(s);
+                    return j.end(EndReason::Error(why));
+                }
                 eprintln!("vnc: screen {} has a new size: the desktop is now {width}x{height}", self.number());
                 let _ = j.tx.send(Event::Screens(s.desk.screens()));
                 for (i, session) in s.sessions.iter().enumerate() {
@@ -716,6 +733,32 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_too_large_to_show_ends_the_session() {
+        let _g = crate::launcher::tests::alone();
+        assert!(fits(16384, 4096).is_ok() && fits(8192, 8192).is_ok());
+        assert!(fits(5 * 3840, 2160).unwrap_err().contains("19200x2160"));
+        assert!(fits(8193, 8192).is_err() && fits(100, 16385).is_err());
+        // Each screen fits, the two together don't: at the sign-in, and when one grows.
+        for grows in [false, true] {
+            let (tx, rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+            let joint = Joint::new(Shared::for_tests(), tx, 2, true);
+            let (first, second) = (joint.head(0), joint.head(1));
+            first.connected(16000, 100);
+            second.connected(if grows { 100 } else { 16000 }, 100);
+            if grows {
+                second.frame(frame(surface(16000, 100), None));
+            }
+            let mut told = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                told.push(event);
+            }
+            assert!(matches!(told.last(), Some(Event::Ended(EndReason::Error(why))) if why.contains("32000x100")), "{grows}");
+            // No surface of that size was asked for.
+            assert!(!told.iter().any(|e| matches!(e, Event::Gfx(f) if f.ops.iter().any(|op| matches!(op, GfxOp::Create { width, .. } if *width > 16100)))));
+        }
+    }
+
+    #[test]
     fn nothing_is_drawn_before_every_screen_has_signed_in() {
         let mut d = Desk::new(2, true);
         d.signed_in(0, 720, 400);
@@ -829,22 +872,6 @@ mod tests {
         assert_eq!(to(&mut d, key(false)).to, [(1, key(false))]);
     }
 
-    /// The session's shared state, as the start makes it.
-    fn shared() -> Arc<Shared> {
-        use std::sync::atomic::AtomicBool;
-        Arc::new(Shared {
-            desktop: Mutex::new(Default::default()),
-            paint_queued: AtomicBool::new(false),
-            frames: Default::default(),
-            gfx_queued: Default::default(),
-            gfx_bytes: Default::default(),
-            closing: AtomicBool::new(false),
-            audio: Default::default(),
-            times: Default::default(),
-            gpu_pipeline: AtomicBool::new(false),
-        })
-    }
-
     /// Two test servers, each one screen's, as one session: the desktop is theirs side
     /// by side to the pixel, drawn by steps that stay inside its one surface, and what
     /// the mouse and the keyboard do reaches the server it is for.
@@ -856,13 +883,19 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
+        // (Connected, it tells the launcher, which may be another test's.)
+        let _g = crate::launcher::tests::alone();
         for own_tablets in [true, false] {
             let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
             let copy = |x, y| Step::Update(vec![Draw::Copy { x, y, width: 20, height: 10, from: (3, 2) }]);
-            let (left, served_left) = Server { script: vec![update(7), copy(30, 20)], seed: 1, ..Server::default() }.spawn();
-            let (right, served_right) = Server { width: 40, height: 60, script: vec![update(9), copy(12, 45)], seed: 2, ..Server::default() }.spawn();
+            // The servers draw once they have the input meant for them, and last one pixel:
+            // when both are here, everything is.
+            let (to_left, to_right) = if own_tablets { (1, 3) } else { (4, 0) };
+            let last = || Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 1, height: 1, seed: 3 }]);
+            let (left, served_left) = Server { script: vec![Step::UntilInput(to_left), update(7), copy(30, 20), last()], seed: 1, ..Server::default() }.spawn();
+            let (right, served_right) = Server { width: 40, height: 60, script: vec![Step::UntilInput(to_right), update(9), copy(12, 45), last()], seed: 2, ..Server::default() }.spawn();
             let (tx, rx) = channel::channel();
-            let shared = shared();
+            let shared = Shared::for_tests();
             let joint = Joint::new(shared.clone(), tx.clone(), 2, own_tablets);
             let all = Heads::new(joint.clone());
             let glue = |i| super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in: Default::default(), sound: None, head: Some(joint.head(i)) };
@@ -872,27 +905,35 @@ mod tests {
             let first = glue(0);
             joint.first(Box::new(move || rfb::Session::start(left, options, first))).unwrap();
 
-            // What the window would be told, until nothing has come for a while.
+            // What the window would be told, until the servers have drawn it all.
             let mut canvas = Canvas::default();
             let (mut connected, mut screens, mut frames) = (None, Vec::new(), 0);
-            let mut quiet = Instant::now();
+            let mut lasts = vec![rect(0, 0, 1, 1), rect(64, 0, 1, 1)];
             let begun = Instant::now();
-            while quiet.elapsed() < Duration::from_millis(400) {
-                assert!(begun.elapsed() < Duration::from_secs(20), "the session never came to rest");
+            while !lasts.is_empty() {
+                assert!(begun.elapsed() < Duration::from_secs(20), "the servers' last pixels never came: {lasts:?}");
                 let Ok(event) = rx.try_recv() else {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                quiet = Instant::now();
                 match event {
-                    Event::Connected(width, height) => connected = Some((width, height)),
+                    Event::Connected(width, height) => {
+                        connected = Some((width, height));
+                        // The pointer on the second screen, a key there, and the pointer back.
+                        assert!(all.send(InputEvent::MouseMove { x: 64 + 5, y: 7 }));
+                        assert!(all.send(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0x61 }));
+                        assert!(all.send(InputEvent::Key { scancode: 0x1e, down: false, repeat: false, keysym: 0x61 }));
+                        assert!(all.send(InputEvent::MouseMove { x: 3, y: 4 }));
+                    }
                     Event::Screens(s) => screens = s,
                     Event::Gfx(frame) => {
                         assert!(connected.is_some(), "a frame before the session was connected");
                         shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
                         shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
+                        shared.gfx_cover.fetch_sub(frame.cover(), Ordering::AcqRel);
                         canvas.apply(&frame).unwrap();
                         frames += 1;
+                        lasts.retain(|last| !frame.ops.iter().any(|op| matches!(op, GfxOp::Upload { rect, .. } if rect == last)));
                         if let Some(id) = frame.frame_id {
                             assert!(all.ack_frame(id));
                         }
@@ -906,12 +947,6 @@ mod tests {
             assert!(frames >= 7, "the surface, and three pictures of each screen: {frames} frames");
             assert_eq!(all.capabilities(), Capabilities::NONE);
 
-            // The pointer on the second screen, a key there, and the pointer back.
-            assert!(all.send(InputEvent::MouseMove { x: 64 + 5, y: 7 }));
-            assert!(all.send(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0x61 }));
-            assert!(all.send(InputEvent::Key { scancode: 0x1e, down: false, repeat: false, keysym: 0x61 }));
-            assert!(all.send(InputEvent::MouseMove { x: 3, y: 4 }));
-            std::thread::sleep(Duration::from_millis(300));
             all.disconnect();
             Box::new(all).join();
             let (left, right) = (served_left.join().unwrap().strict(), served_right.join().unwrap().strict());

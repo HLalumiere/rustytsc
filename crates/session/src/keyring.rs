@@ -8,7 +8,8 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
 
@@ -99,6 +100,10 @@ pub enum Found {
 /// Look up the saved credentials for `target`. With `user`, only that account's
 /// (compared as typed, ignoring case); else whichever account was saved for the host.
 pub fn lookup(target: &Target, user: Option<&str>) -> Found {
+    #[cfg(test)]
+    if let Some((_, user, password)) = SAVED.lock().unwrap().iter().find(|(t, ..)| t == target) {
+        return Found::Yes(Saved { user: user.clone(), password: password.clone() });
+    }
     let lib = match lib() {
         Ok(l) => l,
         Err(e) => return Found::Unavailable(e.clone()),
@@ -124,6 +129,12 @@ pub fn lookup(target: &Target, user: Option<&str>) -> Found {
 
 /// Save `user` and `password` for `target`, replacing what was saved for it before.
 pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
+    // (The tests' stand-in takes a password where it has one.)
+    #[cfg(test)]
+    if let Some(saved) = SAVED.lock().unwrap().iter_mut().find(|(t, ..)| t == target) {
+        (saved.1, saved.2) = (user.into(), password.into());
+        return Ok(());
+    }
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
     let account = CString::new(user).map_err(|_| "the user name holds a NUL".to_string())?;
@@ -137,12 +148,70 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     // A password alone has no account to name.
     let label = if user.is_empty() { format!("Remote Desktop: {}", target.host) } else { format!("Remote Desktop: {user} on {}", target.host) };
     let label = CString::new(label).unwrap_or_default();
-    // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
-    lib.unlock(target.kind.attr(), &host)?;
-    lib.clear(target.kind.attr(), &host)?;
-    let res = lib.store(target.kind.attr(), None, &host, &account, &label, &secret);
+    let kind = target.kind.attr();
+    let store = || -> Result<(), String> {
+        // The accounts saved before (unlocked first, so the search sees them: see
+        // SEARCH_SCHEMA).
+        let before = lib.accounts(kind, &host)?;
+        // The new one first: were it to fail, what was saved before is still there. It
+        // takes the place of the same account's.
+        lib.store(kind, None, &host, &account, &label, &secret)?;
+        for other in others(before, user) {
+            let removed = CString::new(other.as_str()).map_err(|e| e.to_string()).and_then(|other| lib.clear(kind, &host, Some(&other)));
+            if let Err(e) = removed {
+                eprintln!("keyring: another account's credentials for {} couldn't be removed: {}", target.describe(), crate::prompt::clean(&e, false));
+            }
+        }
+        // An entry of the same account in another keyring than the default one isn't
+        // replaced, and may be the one found: then all of them go, and it is saved anew.
+        let found = lib.password(kind, &host, &account)?.map(zeroize::Zeroizing::new);
+        if found.as_ref().is_some_and(|found| found.as_str() != password) {
+            lib.clear(kind, &host, None)?;
+            lib.store(kind, None, &host, &account, &label, &secret)?;
+        }
+        Ok(())
+    };
+    let res = store();
     secret.zeroize();
     res
+}
+
+/// The accounts to remove once `user`'s credentials are saved: every other one, each
+/// once. (Compared as the keyring does, to the letter: another spelling of the same
+/// account is an entry of its own.)
+fn others(mut accounts: Vec<String>, user: &str) -> Vec<String> {
+    accounts.retain(|a| a != user);
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
+/// The saves under way: what each saves, and a channel that closes when it is done.
+static SAVING: Mutex<Vec<(String, mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
+
+/// Do `save`, which saves `what`, on a thread of its own: the keyring may ask to be
+/// unlocked. The process waits for it at its end ([`finish`]).
+pub fn saving(what: String, save: impl FnOnce() + Send + 'static) {
+    let (done, under_way) = mpsc::channel::<()>();
+    SAVING.lock().unwrap_or_else(PoisonError::into_inner).push((what, under_way));
+    std::thread::spawn(move || {
+        let _done = done;
+        save();
+    });
+}
+
+/// Wait up to `limit` for the saves under way; what wasn't saved by then is said, and
+/// returned.
+pub fn finish(limit: Duration) -> Vec<String> {
+    let until = Instant::now() + limit;
+    let mut left = Vec::new();
+    for (what, under_way) in std::mem::take(&mut *SAVING.lock().unwrap_or_else(PoisonError::into_inner)) {
+        if under_way.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("keyring: {what} may not be saved: the session has ended, and the keyring hasn't answered (is it waiting to be unlocked?)");
+            left.push(what);
+        }
+    }
+    left
 }
 
 /// Remove what was saved for `target`. True if there was something.
@@ -150,7 +219,7 @@ pub fn forget(target: &Target) -> Result<bool, String> {
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
     lib.unlock(target.kind.attr(), &host)?;
-    lib.clear(target.kind.attr(), &host)
+    lib.clear(target.kind.attr(), &host, None)
 }
 
 // ---- A password held for one running session -------------------------------------------
@@ -160,8 +229,8 @@ pub fn forget(target: &Target) -> Result<bool, String> {
 /// It is in the keyring's "session" collection, which the keyring service keeps in
 /// memory and never writes to disk, under a name of this session's own, so no other
 /// session finds it and no search for a saved password does. Removed when dropped:
-/// when the session has ended. (A session that is killed leaves it in the keyring's
-/// memory until the user logs out.)
+/// when the session has ended. What a session that was killed left there is removed when
+/// the next one holds a password ([`sweep`]), or when the user logs out.
 pub struct Held {
     name: CString,
 }
@@ -179,14 +248,74 @@ pub fn hold(place: &Target, user: &str, password: &str) -> Result<Held, String> 
     if user.as_bytes().contains(&0) || password.as_bytes().contains(&0) {
         return Err("the name or the password holds a NUL".into());
     }
-    // A name no other running session has (not our process id: two sandboxes count
-    // theirs alike).
-    let mut random = [0u8; 8];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random)).map_err(|e| format!("no name of its own for it ({e})"))?;
-    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let name = CString::new(format!("{}:{}#{random}", place.kind.attr().to_string_lossy(), place.host)).map_err(|_| "the host name holds a NUL".to_string())?;
+    sweep();
+    // A name no other running session has, and whose it is.
+    let random = crate::kept::random_name().map_err(|e| format!("no name of its own for it ({e})"))?;
+    let owner = Owner::me().map_or(String::new(), |o| format!("@{o}"));
+    let name = CString::new(format!("{}:{}#{random}{owner}", place.kind.attr().to_string_lossy(), place.host)).map_err(|_| "the host name holds a NUL".to_string())?;
     held::put(&name, place, user, password)?;
     Ok(Held { name })
+}
+
+/// The process a held password belongs to. A process id is used again, and two sandboxes
+/// count theirs alike: with when it started, and in which numbering, it is one process.
+#[derive(Debug, PartialEq, Eq)]
+struct Owner {
+    /// The process id namespace, by its number.
+    space: u64,
+    pid: u32,
+    /// When it started, in clock ticks since the machine did.
+    started: u64,
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}-{}", self.space, self.pid, self.started)
+    }
+}
+
+impl Owner {
+    fn me() -> Option<Self> {
+        let pid = std::process::id();
+        let space = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata("/proc/self/ns/pid").ok()?);
+        Some(Self { space, pid, started: started(pid).ok()?? })
+    }
+
+    /// Whose a held password's name says it is; `None` from a build that didn't say.
+    fn of(name: &str) -> Option<Self> {
+        let mut parts = name.rsplit_once('@')?.1.split('-');
+        let owner = Self { space: parts.next()?.parse().ok()?, pid: parts.next()?.parse().ok()?, started: parts.next()?.parse().ok()? };
+        parts.next().is_none().then_some(owner)
+    }
+
+    /// Whether the process is known to have ended. Not for one of another sandbox, whose
+    /// processes can't be seen from here.
+    fn gone(&self, space: u64) -> bool {
+        self.space == space && matches!(started(self.pid), Ok(now) if now != Some(self.started))
+    }
+}
+
+/// When process `pid` started; `Ok(None)` when there is none.
+fn started(pid: u32) -> std::io::Result<Option<u64>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::path::Path::new("/proc/self/stat").exists() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The 22nd field; the second, the program's name in brackets, may hold anything.
+    let field = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok());
+    field.map(Some).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+/// Remove what sessions that no longer run (killed, or ended before they could) left held.
+fn sweep() {
+    let Some(me) = Owner::me() else { return };
+    for name in held::names() {
+        if Owner::of(&name.to_string_lossy()).is_some_and(|o| o.gone(me.space)) {
+            eprintln!("keyring: removing a password held for a session that no longer runs");
+            held::remove(&name);
+        }
+    }
 }
 
 impl Held {
@@ -221,15 +350,21 @@ mod held {
 
     pub fn get(name: &CStr) -> Option<Saved> {
         let lib = lib().ok()?;
-        let user = lib.list(&SCHEMA, 0, HELD, name, true).ok()?.into_iter().next()?;
+        let user = lib.list(&SCHEMA, 0, HELD, Some(name), Some(c"user")).ok()?.into_iter().next()?;
         let account = CString::new(user.as_str()).ok()?;
         let password = lib.password(HELD, name, &account).ok()??;
         Some(Saved { user, password })
     }
 
+    /// The names of all that is held, by any session.
+    pub fn names() -> Vec<CString> {
+        let names = lib().ok().and_then(|lib| lib.list(&SCHEMA, 0, HELD, None, Some(c"host")).ok());
+        names.into_iter().flatten().filter_map(|n| CString::new(n).ok()).collect()
+    }
+
     pub fn remove(name: &CStr) {
         if let Ok(lib) = lib() {
-            let _ = lib.clear(HELD, name);
+            let _ = lib.clear(HELD, name, None);
         }
     }
 }
@@ -258,10 +393,26 @@ mod held {
         held().retain(|(n, ..)| n.as_c_str() != name);
     }
 
+    pub fn names() -> Vec<CString> {
+        held().iter().map(|(n, ..)| n.clone()).collect()
+    }
+
     /// The passwords held for `host` (as [`Target`] has it), by any session.
     pub fn count(host: &str) -> usize {
         held().iter().filter(|(n, ..)| n.to_string_lossy().contains(&format!(":{host}#"))).count()
     }
+}
+
+/// The tests' stand-in for what is saved in the keyring.
+#[cfg(test)]
+static SAVED: std::sync::Mutex<Vec<(Target, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Have [`lookup`] find this, in the tests.
+#[cfg(test)]
+pub fn save_in_tests(target: &Target, user: &str, password: &str) {
+    let mut saved = SAVED.lock().unwrap();
+    saved.retain(|(t, ..)| t != target);
+    saved.push((target.clone(), user.into(), password.into()));
 }
 
 /// The passwords held for `host` now, in the tests' stand-in for the keyring.
@@ -419,22 +570,25 @@ impl Lib {
     /// The accounts saved for this host and kind, the keyring unlocked first.
     fn accounts(&self, kind: &CStr, host: &CStr) -> Result<Vec<String>, String> {
         self.unlock(kind, host)?;
-        self.list(&SCHEMA, 0, kind, host, true)
+        self.list(&SCHEMA, 0, kind, Some(host), Some(c"user"))
     }
 
     /// Unlock what is saved for this host and kind (which may ask for the keyring's
     /// password). A locked entry shows only hashed attributes and a placeholder schema,
     /// so this finds it by kind and host, ignoring the schema (see SEARCH_SCHEMA).
     fn unlock(&self, kind: &CStr, host: &CStr) -> Result<(), String> {
-        self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, host, false).map(drop)
+        self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, Some(host), None).map(drop)
     }
 
-    /// Search by kind and host; with `users`, the `user` of every entry found.
-    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: &CStr, host: &CStr, users: bool) -> Result<Vec<String>, String> {
+    /// Search by kind, and host unless it is `None`; the attribute `wanted` of every
+    /// entry found (nothing without one).
+    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: &CStr, host: Option<&CStr>, wanted: Option<&CStr>) -> Result<Vec<String>, String> {
         let mut err: *mut GError = null_mut();
-        // Safety: NULL-terminated name/value pairs of C strings, as the schema declares.
+        // Safety: NULL-terminated name/value pairs of C strings, as the schema declares
+        // (without a host, its name is the NULL that ends them).
         let list = unsafe {
-            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
+            let (name, value) = host.map_or((null(), null()), |h| (c"host".as_ptr(), h.as_ptr()));
+            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), name, value, null::<c_char>())
         };
         if !err.is_null() {
             return Err(self.take_error(err));
@@ -447,9 +601,9 @@ impl Lib {
             while !node.is_null() {
                 let item = (*node).data;
                 if !item.is_null() {
-                    let attrs = if users { (self.get_attributes)(item) } else { null_mut() };
-                    if !attrs.is_null() {
-                        let v = (self.hash_lookup)(attrs, c"user".as_ptr().cast());
+                    let attrs = if wanted.is_some() { (self.get_attributes)(item) } else { null_mut() };
+                    if let (false, Some(wanted)) = (attrs.is_null(), wanted) {
+                        let v = (self.hash_lookup)(attrs, wanted.as_ptr().cast());
                         if !v.is_null() {
                             out.push(CStr::from_ptr(v.cast()).to_string_lossy().into_owned());
                         }
@@ -500,11 +654,15 @@ impl Lib {
         Ok(())
     }
 
-    /// Remove every entry for this host and kind. True if one was removed.
-    fn clear(&self, kind: &CStr, host: &CStr) -> Result<bool, String> {
+    /// Remove every entry for this host and kind, or only `user`'s. True if one was
+    /// removed.
+    fn clear(&self, kind: &CStr, host: &CStr, user: Option<&CStr>) -> Result<bool, String> {
         let mut err: *mut GError = null_mut();
-        // Safety: as in `accounts`.
-        let removed = unsafe { (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>()) };
+        // Safety: as in `list`: without a user, its name is the NULL that ends the pairs.
+        let removed = unsafe {
+            let (name, value) = user.map_or((null(), null()), |u| (c"user".as_ptr(), u.as_ptr()));
+            (self.clear)(&SCHEMA.0, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), name, value, null::<c_char>())
+        };
         if !err.is_null() {
             return Err(self.take_error(err));
         }
@@ -533,6 +691,58 @@ mod tests {
         drop(second);
         assert_eq!(super::held_for("held.example:5901"), 0);
         assert!(super::hold(&place, "a\0b", "x").is_err() && super::hold(&place, "a", "x\0").is_err());
+    }
+
+    #[test]
+    fn what_a_killed_session_held_is_removed_by_the_next() {
+        use super::{held, started, Owner};
+        let place = Target::at(Kind::Vnc, "swept.example", 5901).unwrap();
+        let me = Owner::me().unwrap();
+        assert_eq!((Owner::of(&format!("vnc:a@b:1#00@{me}")), started(me.pid).unwrap()), (Some(Owner { ..me }), Some(me.started)));
+        let me = Owner::me().unwrap();
+        // One of ours, still running; one whose number another process has now; one of a
+        // process that is gone (no number is that high); one of another sandbox, and one
+        // from a build that didn't say, neither of which can be told.
+        let owners = [
+            format!("@{me}"),
+            format!("@{}", Owner { started: me.started + 1, ..Owner::me().unwrap() }),
+            format!("@{}", Owner { pid: u32::MAX / 2, ..Owner::me().unwrap() }),
+            format!("@{}", Owner { space: me.space + 1, pid: u32::MAX / 2, started: 1 }),
+            String::new(),
+        ];
+        for (i, owner) in owners.iter().enumerate() {
+            held::put(&std::ffi::CString::new(format!("vnc:swept.example:5901#{i}{owner}")).unwrap(), &place, "", "x").unwrap();
+        }
+        let own = super::hold(&place, "", "mine").unwrap();
+        let left = |i: usize| held::names().iter().any(|n| n.to_string_lossy() == format!("vnc:swept.example:5901#{i}{}", owners[i]));
+        assert_eq!([left(0), left(1), left(2), left(3), left(4)], [true, false, false, true, true]);
+        assert_eq!(own.read().unwrap().password, "mine");
+    }
+
+    #[test]
+    fn the_end_waits_for_what_is_being_saved_but_not_for_ever() {
+        // (The saves of the tests of the sign-ins, which have the launcher to themselves,
+        // are waited for there.)
+        let _g = crate::launcher::tests::alone();
+        use std::time::Duration;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (said, saved) = std::sync::mpsc::channel();
+        super::saving("the quick one".into(), move || said.send(()).unwrap());
+        super::saving("the stuck one".into(), move || assert!(wait.recv().is_err()));
+        // (The other tests' saves fail at once, there being no keyring.)
+        assert_eq!(super::finish(Duration::from_secs(1)), ["the stuck one"]);
+        assert!(saved.try_recv().is_ok());
+        drop(go);
+        assert!(super::finish(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn only_the_other_accounts_go_once_one_is_saved() {
+        let accounts = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::others(accounts(&["bob", "CORP\\ada", "ada", "bob"]), "CORP\\ada"), ["ada", "bob"]);
+        // Another spelling is another entry.
+        assert_eq!(super::others(accounts(&["Ada", "ada"]), "ada"), ["Ada"]);
+        assert!(super::others(accounts(&["ada"]), "ada").is_empty() && super::others(vec![], "").is_empty());
     }
 
     #[test]

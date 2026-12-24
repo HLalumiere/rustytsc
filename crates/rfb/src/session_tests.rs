@@ -1,11 +1,11 @@
 //! The connection's thread behind [`remote::Backend`], against the strict server: what
 //! the session is told, in order, and what the server saw of what the session asked.
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::session::{Handler, Keepalive, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
+use crate::session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ enum Seen {
     Bell,
     Sound(crate::Audio),
     Paced(bool),
+    TextTooLong(usize),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
     /// A step of a still picture's repair.
@@ -127,6 +128,9 @@ impl Handler for Recorder {
     }
     fn audio(&mut self, audio: crate::Audio) {
         self.tx.send(Seen::Sound(audio)).unwrap();
+    }
+    fn text_too_long(&mut self, bytes: usize) {
+        self.tx.send(Seen::TextTooLong(bytes)).unwrap();
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
@@ -222,7 +226,8 @@ impl Running {
         self.ended()
     }
     fn ended(self) -> (Report, Canvas) {
-        assert!(!self.handle.send(InputEvent::MouseMove { x: 1, y: 1 }) || !self.handle.is_finished(), "a command taken after the end");
+        // (Its end was said: from then on it takes nothing.)
+        assert!(!self.handle.send(InputEvent::MouseMove { x: 1, y: 1 }), "a command taken after the end");
         Box::new(self.handle).join();
         let canvas = std::mem::take(&mut *self.canvas.lock().unwrap());
         (self.served.join().unwrap().strict(), canvas)
@@ -302,16 +307,13 @@ fn all_of_the_picture_is_asked_for_again_when_told_to_redraw() {
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
-/// The frames that come in the next fifth of a second, by their ids.
-fn frames_now(s: &Running) -> Vec<u32> {
-    let mut ids = Vec::new();
-    while let Ok(seen) = s.seen.recv_timeout(Duration::from_millis(200)) {
-        match seen {
-            Seen::Frame(Some(id)) => ids.push(id),
-            other => panic!("only frames were due, and this came: {other:?}"),
-        }
+/// These frames come, however long they take, and then nothing more.
+#[track_caller]
+fn frames(s: &Running, due: &[u32]) {
+    for id in due {
+        assert_eq!(s.next(), Seen::Frame(Some(*id)));
     }
-    ids
+    s.quiet();
 }
 
 fn paced(report: &Report) -> Vec<String> {
@@ -327,32 +329,33 @@ fn paced(report: &Report) -> Vec<String> {
 fn updates_come_unasked_from_a_server_that_has_them_and_are_held_to_what_is_shown() {
     let update = |seed| Step::Update(vec![Draw::Raw { x: seed as u16, y: 2, width: 20, height: 10, seed }]);
     let script = (1..=6).map(update).chain([Step::UntilOff]).chain((7..=8).map(update)).collect();
+    let began = Instant::now();
     let s = start(Server { fence: true, continuous: true, script, ..Server::default() });
     s.begun();
     // The server said it has them before it sent its first picture. Then its updates
     // with no request: as many as may wait to be shown, and no more until one is.
     assert_eq!(s.next(), Seen::Paced(true));
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(frames_now(&s), [2, 3]);
+    frames(&s, &[2, 3]);
     assert!(s.handle.ack_frame(1));
-    assert_eq!(frames_now(&s), [4]);
+    frames(&s, &[4]);
     // Two shown at once (the later one says so for both): two more.
     assert!(s.handle.ack_frame(3));
-    assert_eq!(frames_now(&s), [5, 6]);
+    frames(&s, &[5, 6]);
     assert!(s.handle.ack_frame(6));
-    assert_eq!(frames_now(&s), [7]);
+    frames(&s, &[7]);
     // Off screen: the updates are switched off, and nothing comes.
     assert!(s.handle.show_output(false));
     assert!(s.handle.ack_frame(7));
-    assert_eq!(frames_now(&s), []);
+    frames(&s, &[]);
     // On screen again: on again, and the rest comes.
     assert!(s.handle.show_output(true));
-    assert_eq!(frames_now(&s), [8, 9]);
+    frames(&s, &[8, 9]);
     assert!(s.handle.ack_frame(9));
     s.quiet();
     // The trip there and back was measured, by a fence of ours.
     let stats = s.handle.stats();
-    assert!((1..1000).contains(&stats.rtt_ms), "{stats:?}");
+    assert!(stats.rtt_ms >= 1 && u128::from(stats.rtt_ms) <= began.elapsed().as_millis(), "{stats:?}");
     let (report, canvas) = s.end();
     assert!(report.played);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
@@ -763,6 +766,133 @@ fn the_extended_clipboard_goes_both_ways_in_its_formats() {
     );
 }
 
+/// A server with the Extended Clipboard, whose clipboard holds text and HTML from its
+/// second update on; then `script`.
+fn with_clipboard(script: Vec<Step>) -> Server {
+    let takes = Caps { formats: Formats::of(&[Format::Text, Format::Html]), request: true, peek: true, notify: true, provide: true, sizes: [0; 4] };
+    let first = [Step::Update(vec![]), Step::Sent(clipboard::notify(3, takes.formats)), Step::Update(vec![])];
+    Server { clipboard: Some(takes), script: first.into_iter().chain(script).collect(), ..Server::default() }
+}
+
+#[test]
+fn a_clipboard_request_the_server_never_answers_fails_and_blocks_no_other() {
+    let formats = Formats::of(&[Format::Text, Format::Html]);
+    let html = |data: &[u8]| Step::Sent(clipboard::provide(3, &Clip { html: Some(data.to_vec()), ..Clip::default() }));
+    let text = Step::Sent(clipboard::provide(3, &Clip { text: Some("late".into()), ..Clip::default() }));
+    let script = vec![Step::Sent(clipboard::notify(3, formats)), Step::Update(vec![]), text, html(b"<p>"), Step::Update(vec![])];
+    let s = start(with_clipboard(script));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    // Asked for, and the server's clipboard changes before it answers: that request has
+    // failed, said before the new list is.
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 1));
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    // The next one goes out, and the late answer to the first isn't taken for its own.
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.after(3), []);
+    assert_eq!(s.next(), Seen::Data(HTML_ID, Some(b"<p>".to_vec()), 2));
+    assert_eq!(s.after(4), []);
+    // Never answered, and nothing changes: failed after its time. And asked for again.
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.next(), Seen::Data(HTML_ID, None, 2));
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 2));
+    let (report, _) = s.end();
+    let asked = sent(&report).iter().filter(|m| matches!(m, Message::Clipboard { flags, .. } if flags >> 24 == 2)).count();
+    assert_eq!(asked, 4);
+}
+
+/// A session that asked for the text of a clipboard which then changed, and was told that
+/// the request failed; the new list is there, and the script goes on with `then`.
+fn asked_of_an_old_list(then: Vec<Step>) -> Running {
+    let list = Step::Sent(clipboard::notify(3, Formats::of(&[Format::Text, Format::Html])));
+    let s = start(with_clipboard([vec![Step::UntilClipboardRequests(1), list], then].concat()));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 1));
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    s
+}
+
+fn text_of(text: &str) -> Step {
+    Step::Sent(clipboard::provide(3, &Clip { text: Some(text.into()), ..Clip::default() }))
+}
+
+#[test]
+fn an_old_clipboards_late_text_isnt_given_as_the_new_ones() {
+    // It comes before the text is asked for again, which then waits for nothing.
+    let s = asked_of_an_old_list(vec![text_of("old"), Step::Update(vec![]), Step::UntilClipboardRequests(2), text_of("new")]);
+    assert_eq!(s.after(3), []);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+
+    // It comes after: the server is asked again only then.
+    let s = asked_of_an_old_list(vec![Step::Update(vec![]), text_of("old"), Step::UntilClipboardRequests(2), text_of("new")]);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(3), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+
+    // It never comes: the server is asked again after a moment all the same.
+    let s = asked_of_an_old_list(vec![Step::UntilClipboardRequests(2), text_of("new")]);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+}
+
+#[test]
+fn a_server_that_answers_without_what_was_asked_for_has_failed_the_request_at_once() {
+    let s = start(with_clipboard(vec![Step::UntilClipboardRequests(1), text_of("not that"), Step::Update(vec![])]));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.after(2), []);
+    // Said before the frame that follows the answer: not when the request's time is up.
+    assert_eq!(s.after(3), [Seen::Data(HTML_ID, None, 1)]);
+    s.end();
+}
+
+#[test]
+fn an_answer_to_an_earlier_question_isnt_given_as_what_is_wanted_now() {
+    let (both, html) = (Formats::of(&[Format::Text, Format::Html]), Formats::of(&[Format::Html]));
+    let script = vec![Step::Sent(clipboard::request(3, both)), Step::Update(vec![]), Step::Sent(clipboard::request(3, html)), Step::Update(vec![]), Step::Update(vec![])];
+    let s = start(with_clipboard(script));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let ours = vec![ClipFormat { id: CF_UNICODETEXT, name: None }, ClipFormat { id: HTML_ID, name: Some(HTML_NAME.into()) }];
+    assert!(s.handle.clipboard_offer(ours));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert_eq!(s.after(2), []);
+    // Asked for the text; before the answer the server wants the HTML alone. The text
+    // that comes now is nobody's, and only then is the HTML asked for.
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert_eq!(s.after(3), []);
+    s.quiet();
+    assert!(s.handle.clipboard_respond(Some(windows("text"))));
+    assert_eq!(s.next(), Seen::DataRequest(HTML_ID));
+    assert!(s.handle.clipboard_respond(Some(b"<b>".to_vec())));
+    assert_eq!(s.after(4), []);
+    let (report, _) = s.end();
+    let given: Vec<Message> = sent(&report).into_iter().filter(|m| matches!(m, Message::Clipboard { flags, .. } if flags >> 24 == 0x10)).collect();
+    assert_eq!(given, [Message::Clipboard { flags: 0x1000_0004, content: b"\0\0\0\x03<b>".to_vec() }]);
+}
+
 #[test]
 fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
     // The Extended Clipboard without "notify" (libvncserver's): text up to the length
@@ -778,6 +908,11 @@ fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
     assert!(s.handle.clipboard_offer(text()));
     assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
     assert!(s.handle.clipboard_respond(Some(windows("longer than it takes: €"))));
+    // Longer than such a server takes without closing the connection: said, not sent.
+    assert!(s.handle.clipboard_offer(text()));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows(&"x".repeat(crate::MAX_OUR_CUT_TEXT + 1)))));
+    assert_eq!(s.next(), Seen::TextTooLong(crate::MAX_OUR_CUT_TEXT + 1));
     // Copied, and gone before it could be read: nothing to give.
     assert!(s.handle.clipboard_offer(text()));
     assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
@@ -892,6 +1027,22 @@ fn the_desktop_takes_our_size_and_our_monitors_where_the_server_has_screens() {
     );
     assert_eq!(requests(&report), [(false, 64, 48), (false, 100, 40), (false, 140, 50)]);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn a_desktop_larger_than_we_draw_isnt_asked_for() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let s = start(Server { screens: Some(vec![one]), script: vec![Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert!(matches!([s.next(), s.next()], [Seen::Screens(_), Seen::Caps(_)]));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Each side is one we take, and the pixels are too many: as a window's size, and as
+    // two monitors side by side. The server would grant it, and the session end.
+    assert!(s.handle.resize_desktop(16384, 4320));
+    let monitors = layout::Layout { monitors: vec![monitor(1, 0, 8192, 4320), monitor(2, 8192, 8192, 4320)], outputs: vec![], desktop_left: 0, desktop_top: 0, desktop_width: 16384, desktop_height: 4320 };
+    assert!(s.handle.send_layout(&monitors));
+    assert_eq!(s.after(1), []);
+    assert_eq!(sent(&s.end().0), []);
 }
 
 #[test]
@@ -1034,6 +1185,52 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
 }
 
 #[test]
+fn a_server_that_stands_still_in_the_handshake_is_given_up() {
+    use std::io::{Read, Write};
+    let patience = Patience { greeting: Duration::from_millis(200), sign_in: Duration::from_millis(300) };
+    let ended = |says: &'static [u8], security: Vec<&'static [u8]>| {
+        let (ours, mut theirs) = Server::pair();
+        let (tx, seen) = mpsc::channel();
+        let opts = Options { patience, host: "there".into(), ..options() };
+        let handle = Session::start(ours, opts, Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
+        theirs.write_all(says).unwrap();
+        for more in security {
+            // (Our version, then our choice.)
+            theirs.read_exact(&mut [0; 12]).unwrap();
+            theirs.write_all(more).unwrap();
+        }
+        let said = seen.recv_timeout(Duration::from_secs(5)).expect("the session waits for ever");
+        Box::new(handle).join();
+        let Seen::Ended(EndReason::Error(said)) = said else { panic!("{said:?}") };
+        said
+    };
+    // Nothing at all: a port where something else waits for us to speak.
+    assert_eq!(ended(b"", vec![]), "the server took the connection and then sent nothing for 1 seconds");
+    // Its version and no more, and half a list of security types; and VeNCrypt up to
+    // the TLS handshake, which nobody answers.
+    let still = "the server stopped answering during the sign-in: nothing came from it for 1 seconds";
+    assert_eq!(ended(b"RFB 003.008\n", vec![]), still);
+    assert_eq!(ended(b"RFB 003.008\n", vec![&[3, 1]]), still);
+    let vencrypt: &[u8] = &[1, 19, 0, 2, 0, 1, 0, 0, 1, 4, 1];
+    assert_eq!(ended(b"RFB 003.008\n", vec![vencrypt]), still);
+}
+
+#[test]
+fn the_sign_ins_limit_is_not_the_sessions() {
+    // A session that looks for no dead link waits for as long as it takes, though its
+    // sign-in had a limit: here a picture that comes a piece at a time, the pauses
+    // longer than that limit.
+    let script = vec![Step::Update(vec![]), Step::Link(Some((4096, Duration::from_millis(400)))), picture(5)];
+    let opts = Options { patience: Patience { sign_in: Duration::from_millis(200), ..Patience::USUAL }, ..options() };
+    let s = start_with(Server { script, ..Server::default() }, opts, None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert_eq!(s.after(2), []);
+    s.end();
+}
+
+#[test]
 fn the_session_runs_inside_tls_and_says_so() {
     use crate::security::vencrypt::X509_NONE;
     use crate::testserver::Identity;
@@ -1054,7 +1251,16 @@ fn the_session_runs_inside_tls_and_says_so() {
 fn listening(server: Server) -> (u16, JoinHandle<Report>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, std::thread::spawn(move || server.run(listener.accept().unwrap().0)))
+    (port, std::thread::spawn(move || server.run(accepted(&listener))))
+}
+
+/// The next connection to `listener`, which gives up after ten seconds of silence, as
+/// [`Server::pair`]'s do: a test that would hang fails instead.
+fn accepted(listener: &TcpListener) -> TcpStream {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
 }
 
 /// A session that makes its own connection, and what it tells.
@@ -1094,8 +1300,11 @@ fn a_server_that_cant_be_reached_is_said_in_words() {
         assert!(seen.try_recv().is_err());
         reason
     };
-    // A port nobody listens on: one that was free a moment ago.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // A port nobody listens on, and which no other test is given meanwhile: our own end
+    // of a connection has it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     assert_eq!(ended("127.0.0.1", port), format!("no connection to 127.0.0.1, port {port}: nothing listens there"));
     // A name that is none: a label too long for any (no resolver is asked).
     let name = format!("{}.invalid", "a".repeat(64));
@@ -1164,7 +1373,7 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     let locked = || Server { security: vec![2], password: Some(b"sesame12".to_vec()), ..Server::default() };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(accepted(&listener))).collect::<Vec<Report>>());
     let (tx, seen) = mpsc::channel();
     let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec!["wrong too", "sesame12"] };
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
@@ -1186,15 +1395,16 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     let (tx, seen) = mpsc::channel();
     let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] };
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
-    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Reached(port), Seen::Asked(2, false)]);
-    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    assert_eq!([next(), next()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().signed_in, Some(false));
 
     // A session given up at the question of a later try ends as the user's own.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(accepted(&listener))).collect::<Vec<Report>>());
     let (tx, seen) = mpsc::channel();
     struct GivesUp(Recorder);
     impl Ask for GivesUp {
@@ -1221,8 +1431,9 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     }
     let recorder = GivesUp(Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] });
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
-    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
-    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Local));
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    assert_eq!([next(), next()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Ended(EndReason::Local));
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), None]);
 }
@@ -1475,11 +1686,12 @@ fn a_server_that_goes_silent_is_asked_and_then_given_up() {
     let s = start_with(Server { fence: true, script: then_silent(1), ..Server::default() }, watchful(), None);
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(s.after(1), []);
+    // (Before its last bytes are asked for: what delays this thread only makes it longer.)
     let since = Instant::now();
+    assert_eq!(s.after(1), []);
     assert_eq!(s.next(), Seen::Ended(EndReason::Error(SILENT.into())));
     // Asked after a tenth of a second, given up two tenths later: not before.
-    assert!(since.elapsed() >= Duration::from_millis(250), "{:?}", since.elapsed());
+    assert!(since.elapsed() >= Duration::from_millis(300), "{:?}", since.elapsed());
     let (report, _) = s.ended();
     // Asked once, with a fence that waits for nothing.
     assert_eq!(alive(&report), 1);
@@ -1489,13 +1701,15 @@ fn a_server_that_goes_silent_is_asked_and_then_given_up() {
 fn a_quiet_server_that_answers_is_left_alone() {
     // Quiet, but there: each of our fences is answered, and nothing ends.
     let s = start_with(Server { fence: true, script: vec![picture(5)], ..Server::default() }, watchful(), None);
+    let since = Instant::now();
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
     std::thread::sleep(Duration::from_millis(700));
     assert!(s.seen.try_recv().is_err() && !s.handle.is_finished());
     let (report, _) = s.end();
     // One for each tenth of a second of nothing, about: several, and no flood.
-    assert!((2..=8).contains(&alive(&report)), "{} fences in 700 ms", alive(&report));
+    let most = since.elapsed().as_millis() as usize / 100;
+    assert!((2..=most).contains(&alive(&report)), "{} fences in {most} tenths of a second", alive(&report));
 
     // A server in the middle of an update reads no fence of ours, and is alive by the
     // update's bytes: a piece every 150 ms, for longer than a silent one is given.
@@ -1560,7 +1774,7 @@ fn listening_each(servers: Vec<Server>) -> (u16, JoinHandle<Vec<Report>>) {
         let running: Vec<JoinHandle<Report>> = servers
             .into_iter()
             .map(|server| {
-                let (stream, _) = listener.accept().unwrap();
+                let stream = accepted(&listener);
                 std::thread::spawn(move || server.run(stream))
             })
             .collect();
@@ -1661,6 +1875,54 @@ fn attempts_that_fail_are_counted_and_the_last_ends_the_session() {
     assert_eq!(said, [Seen::Reached(port), Seen::Reconnecting(1, 2, SILENT.into()), Seen::Reached(port), Seen::Reconnecting(2, 2, mute.into()), Seen::Reached(port)]);
     Box::new(handle).join();
     drop(listener);
+}
+
+#[test]
+fn a_connection_that_didnt_last_or_had_no_picture_counts_as_an_attempt_that_failed() {
+    use std::io::{Read, Write};
+    // The attempts a session with `reconnect` says it makes at `port` before it ends.
+    let attempts = |port: u16, reconnect: Reconnect| {
+        let (handle, seen, _) = returning_to(port, Options { reconnect: Some(reconnect), ..watchful() }, None, vec![]);
+        let mut attempts = Vec::new();
+        loop {
+            match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+                Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+                Seen::Reconnecting(attempt, ..) => attempts.push(attempt),
+                Seen::Ended(reason) => {
+                    assert_eq!(reason, EndReason::Error(SILENT.into()));
+                    break attempts;
+                }
+                _ => {}
+            }
+        }
+    };
+    // Signed in, a picture, and silence, each time: gone long before the pause was over.
+    let silent = || Server { fence: true, script: then_silent(1), ..Server::default() };
+    let (port, served) = listening_each(vec![silent(), silent()]);
+    assert_eq!(attempts(port, Reconnect { attempts: 1, pause: Duration::from_secs(30), greeting: Duration::from_secs(5) }), [1]);
+    served.join().unwrap();
+
+    // A server, by hand, that signs us in, sends a fence (so it can be asked for a sign
+    // of life) and nothing more, each time.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let mut theirs = accepted(&listener);
+            let mut twelve = [0; 12];
+            theirs.write_all(b"RFB 003.008\n").unwrap();
+            theirs.read_exact(&mut twelve).unwrap();
+            theirs.write_all(&[1, 1]).unwrap();
+            theirs.read_exact(&mut twelve[..1]).unwrap();
+            theirs.write_all(&[0, 0, 0, 0]).unwrap();
+            theirs.read_exact(&mut twelve[..1]).unwrap();
+            theirs.write_all(&[&[0u8, 64, 0, 48][..], &crate::PixelFormat::BGRX.bytes(), &[0, 0, 0, 1, b'x']].concat()).unwrap();
+            theirs.write_all(&[248, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+            let _ = theirs.read_to_end(&mut Vec::new());
+        }
+    });
+    assert_eq!(attempts(port, Reconnect { attempts: 2, pause: Duration::from_millis(1), greeting: Duration::from_secs(5) }), [1, 2]);
+    served.join().unwrap();
 }
 
 #[test]

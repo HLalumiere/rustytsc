@@ -24,13 +24,13 @@ const AUDIBLE: i16 = 64;
 
 /// Interleaved 16-bit samples collected for one WAV file.
 pub struct Capture {
-    path: PathBuf,
     rate: u32,
     channels: u16,
     max: usize,
     data: Vec<i16>,
     /// Before the first audible sample: the last [`PRE_MS`], then `None` once started.
     pre: Option<VecDeque<i16>>,
+    /// Handed to the writer, or never to be (its thread didn't start).
     written: bool,
     /// The thread that writes the file, and how the samples get to it.
     writer: Option<(SyncSender<Vec<i16>>, JoinHandle<()>)>,
@@ -60,24 +60,27 @@ impl Capture {
         // One file's samples at most: the channel holds them without allocating.
         let (tx, rx) = sync_channel::<Vec<i16>>(1);
         let target = Target { path: path.clone(), rate, channels };
-        let writer = std::thread::Builder::new()
-            .name("audio-capture".into())
-            .spawn(move || {
-                if let Ok(data) = rx.recv() {
-                    target.write(&data);
-                }
-            })
-            .ok()
-            .map(|h| (tx, h));
+        let writer = std::thread::Builder::new().name("audio-capture".into()).spawn(move || {
+            if let Ok(data) = rx.recv() {
+                target.write(&data);
+            }
+        });
+        let writer = match writer {
+            Ok(h) => Some((tx, h)),
+            // Nothing may be written from the callback instead: there is no capture.
+            Err(e) => {
+                eprintln!("audio: no capture to {}: its thread didn't start ({e})", path.display());
+                None
+            }
+        };
         Self {
-            path,
             rate,
             channels,
             max,
             data: Vec::with_capacity(max),
-            // Room for what is kept, and for a callback's block on top before it's cut.
-            pre: Some(VecDeque::with_capacity(keep + 16_384)),
-            written: false,
+            // Exactly what is kept: a block's surplus is cut before the block goes in.
+            pre: Some(VecDeque::with_capacity(keep)),
+            written: writer.is_none(),
             writer,
         }
     }
@@ -92,17 +95,17 @@ impl Capture {
             let keep = (self.rate * PRE_MS / 1000) as usize * usize::from(self.channels);
             match samples.iter().position(|s| s.unsigned_abs() > AUDIBLE as u16) {
                 None => {
-                    pre.extend(samples);
-                    let over = pre.len().saturating_sub(keep);
+                    let new = &samples[samples.len().saturating_sub(keep)..];
+                    let over = (pre.len() + new.len()).saturating_sub(keep);
                     pre.drain(..over);
+                    pre.extend(new);
                     return;
                 }
                 Some(at) => {
                     // Start at a whole frame.
                     let at = at - at % usize::from(self.channels);
-                    pre.extend(&samples[..at]);
-                    let over = pre.len().saturating_sub(keep);
-                    self.data.extend(pre.iter().skip(over));
+                    let over = (pre.len() + at).saturating_sub(keep);
+                    self.data.extend(pre.iter().chain(&samples[..at]).skip(over));
                     self.pre = None;
                     samples = &samples[at..];
                 }
@@ -115,16 +118,11 @@ impl Capture {
         }
     }
 
-    /// Hand the samples to the writer thread (without waiting), or write them here if
-    /// there is none.
+    /// Hand the samples to the writer thread (without waiting).
     fn write(&mut self) {
         self.written = true;
-        let data = std::mem::take(&mut self.data);
-        match &self.writer {
-            Some((tx, _)) => {
-                let _ = tx.try_send(data);
-            }
-            None => Target { path: self.path.clone(), rate: self.rate, channels: self.channels }.write(&data),
+        if let Some((tx, _)) = &self.writer {
+            let _ = tx.try_send(std::mem::take(&mut self.data));
         }
     }
 }
@@ -210,6 +208,41 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes.len(), 44 + 2 * 20_000);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Blocks of any length: a graph's quantum may be longer than what is kept from
+    /// before the first sound (many channels, or a rate far above the graph's).
+    #[test]
+    fn blocks_longer_than_what_is_kept_allocate_nothing_either() {
+        let path = std::env::temp_dir().join(format!("rustytsc-capture-test-{}-long.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // 500 frames of 8 channels are kept: 4000 samples.
+        let mut c = Capture::new(path.clone(), 1000, 8);
+        let silence: Vec<i16> = (0..40_000).map(|k| (k % 50) as i16).collect();
+        let mut last = silence.clone();
+        last[39_992..].fill(700);
+        let made = crate::alloc_count::allocations(|| {
+            c.add(&silence);
+            c.add(&silence[..1600]);
+            c.add(&last);
+        });
+        assert_eq!(made, 0, "allocations while adding");
+        drop(c);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let samples: Vec<i16> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        // The 500 frames before the first loud one, and that one.
+        assert_eq!(samples, last[40_000 - 8 - 4000..]);
+        // Silence in long and short blocks: the last of it is what is kept.
+        let mut c = Capture::new(path.clone(), 1000, 8);
+        c.add(&silence);
+        c.add(&silence[..1600]);
+        c.add(&[900; 8]);
+        drop(c);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let samples: Vec<i16> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(samples, [&silence[40_000 - 2400..], &silence[..1600], &[900; 8]].concat());
     }
 
     #[test]

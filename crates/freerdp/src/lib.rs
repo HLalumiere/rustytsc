@@ -27,6 +27,7 @@ macro_rules! eprintln {
 
 mod addins;
 mod audio;
+mod certstore;
 pub mod devices;
 mod clipboard;
 mod clipcopy;
@@ -59,7 +60,7 @@ pub use rail::{exec_error, RailCommand, RailEvent, RailIcon, RailWindow};
 
 pub use freerdp_sys as sys;
 
-/// FreeRDP library version string, e.g. "3.33.1".
+/// FreeRDP library version string, e.g. "3.35.0".
 pub fn version() -> &'static str {
     unsafe { ffi_util::cstr_static(sys::freerdp_get_version_string()) }
 }

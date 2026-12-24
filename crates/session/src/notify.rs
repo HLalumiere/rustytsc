@@ -26,11 +26,11 @@ fn bus() -> Option<&'static gio::DBusConnection> {
     BUS.get_or_init(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()).as_ref()
 }
 
-/// Show a notice, replacing `replaces` (0: a new one); its id, 0 if it couldn't.
+/// Show a notice, replacing `replaces` (0: a new one); its id, `None` if it couldn't.
 /// `percent` is a progress hint some desktops draw as a bar. With `banner` it is of
 /// normal urgency (it pops up), else low (GNOME shows it only in its list).
-fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<i32>) -> u32 {
-    let Some(bus) = bus() else { return 0 };
+fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<i32>) -> Option<u32> {
+    let bus = bus()?;
     let (summary, body) = (crate::prompt::clean(summary, false), body_text(body, markup(bus)));
     let args = notify_args(replaces, banner, &summary, &body, percent);
     let reply = bus.call_sync(
@@ -45,10 +45,10 @@ fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<
         gio::Cancellable::NONE,
     );
     match reply {
-        Ok(r) => r.child_value(0).get::<u32>().unwrap_or(0),
+        Ok(r) => r.child_value(0).get::<u32>().filter(|id| *id != 0),
         Err(e) => {
             eprintln!("notify: {e}");
-            0
+            None
         }
     }
 }
@@ -140,6 +140,9 @@ pub struct Paste {
     /// When it was first shown, and last updated.
     first_at: Option<Instant>,
     shown_at: Option<Instant>,
+    /// It couldn't be shown: how the copy goes isn't tried again. (Each try can take two
+    /// seconds of the copy's thread, and none is likely to do better.)
+    failed: bool,
 }
 
 impl Paste {
@@ -152,8 +155,7 @@ impl Paste {
             }
             Copying::Progress { done } => {
                 let now = Instant::now();
-                let late = self.started.is_some_and(|t| now - t >= QUIET);
-                if late && due(now, self.first_at, self.shown_at) {
+                if self.wanted(now) {
                     let (summary, body, percent) = progress_text(self.files, &self.first, done, self.bytes);
                     // A banner first. GNOME pops a notice up again at its first update
                     // even when that makes it low urgency, so updates go to a quiet
@@ -163,9 +165,8 @@ impl Paste {
                         self.id = 0;
                         self.quiet = true;
                     }
-                    self.id = show(self.id, !self.quiet, &summary, &body, percent);
-                    self.first_at.get_or_insert(now);
-                    self.shown_at = Some(now);
+                    let shown = show(self.id, !self.quiet, &summary, &body, percent);
+                    self.shown(shown, Instant::now());
                 }
             }
             Copying::Done | Copying::Stopped => {
@@ -180,9 +181,22 @@ impl Paste {
                     close(self.id);
                 }
                 self.quiet = false;
-                self.id = show(0, true, "Files from the remote computer weren't pasted", &format!("Copying them failed: {why}"), None);
+                self.id = show(0, true, "Files from the remote computer weren't pasted", &format!("Copying them failed: {why}"), None).unwrap_or(0);
             }
         }
+    }
+
+    /// Whether to show how the copy goes, `now`.
+    fn wanted(&self, now: Instant) -> bool {
+        !self.failed && self.started.is_some_and(|t| now - t >= QUIET) && due(now, self.first_at, self.shown_at)
+    }
+
+    /// How the copy goes was shown as the notice `id`, or couldn't be.
+    fn shown(&mut self, id: Option<u32>, now: Instant) {
+        self.id = id.unwrap_or(0);
+        self.failed = id.is_none();
+        self.first_at.get_or_insert(now);
+        self.shown_at = Some(now);
     }
 }
 
@@ -231,6 +245,22 @@ fn mb(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_that_cant_be_shown_isnt_tried_again() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut p = Paste { started: Some(start), ..Paste::default() };
+        assert!(!p.wanted(start) && p.wanted(at(2)));
+        // Shown: updated once its banner has gone, and not at every step.
+        p.shown(Some(7), at(2));
+        assert!(p.id == 7 && !p.wanted(at(3)) && p.wanted(at(9)));
+        p.shown(Some(7), at(9));
+        assert!(!p.wanted(at(10)) && p.wanted(at(11)));
+        // No answer: that was the last try, however long the copy takes.
+        p.shown(None, at(11));
+        assert!(p.id == 0 && !p.wanted(at(600)));
+    }
 
     #[test]
     fn progress_reads_well() {

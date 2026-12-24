@@ -7,17 +7,20 @@ use std::io::{BufRead, Read, Write};
 use remote::{CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
 
-/// Make text from the server or an untrusted file safe to print on a terminal. Control
-/// characters (which start escape sequences that could repaint a prompt) and Unicode
-/// bidi controls (which reorder what is shown) become `?`. Newlines survive only with
-/// `multiline`.
 /// The longest window title we pass on, in bytes: the compositor's messages are at most
 /// 4 KB, and a longer title (a server can send 64 KB) ends the connection.
 pub const MAX_TITLE: usize = 1024;
 
-/// [`clean`] for a window title: one line, cut at [`MAX_TITLE`] bytes on a character.
+/// [`clean`] for a window title: one line, cut at [`MAX_TITLE`] bytes on a character. The
+/// joiners stay (U+200C, U+200D), which the writing of some languages needs, and emoji:
+/// a title stands alone, with nothing beside it to be taken for something else.
 pub fn title(s: &str) -> String {
-    let mut t = clean(s, false);
+    let mut t = s.split_inclusive(['\u{200C}', '\u{200D}']).fold(String::with_capacity(s.len()), |mut out, part| {
+        let joiner = part.chars().next_back().filter(|c| matches!(c, '\u{200C}' | '\u{200D}'));
+        out += &clean(&part[..part.len() - joiner.map_or(0, char::len_utf8)], false);
+        out.extend(joiner);
+        out
+    });
     if t.len() > MAX_TITLE {
         let mut end = MAX_TITLE;
         while !t.is_char_boundary(end) {
@@ -28,17 +31,25 @@ pub fn title(s: &str) -> String {
     t
 }
 
+/// Make text from the server or an untrusted file safe to show, on a terminal or in a
+/// dialog. Control characters (which start escape sequences that could repaint a prompt),
+/// the other characters that break a line (which could add a line of the text's own to a
+/// question), Unicode's bidi controls (which reorder what is shown) and characters that
+/// show as nothing (which can make two names look alike) become `?`. Newlines survive
+/// only with `multiline`.
 pub fn clean(s: &str, multiline: bool) -> String {
-    s.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if (c == '\n' && multiline) || !(c.is_control() || bidi) {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
+    s.chars().map(|c| if (c == '\n' && multiline) || !(c.is_control() || deceives(c)) { c } else { '?' }).collect()
+}
+
+/// A character that breaks a line, reorders the text around it, or doesn't show.
+fn deceives(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}' | '\u{2029}' // line and paragraph separators
+            | '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' // bidi
+            | '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
@@ -88,22 +99,10 @@ fn read_line(mut tty: &std::fs::File, out: &mut Vec<u8>, cancel: Option<std::os:
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
     let res = loop {
-        if let Some(c) = cancel {
-            let mut fds = [
-                libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: c, events: libc::POLLIN, revents: 0 },
-            ];
-            // Safety: two valid pollfd entries.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break Err(e);
-            }
-            if fds[1].revents != 0 {
-                break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled: the session is ending"));
-            }
+        match crate::signals::readable_unless(tty.as_raw_fd(), cancel) {
+            Ok(true) => {}
+            Ok(false) => break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled: the session is ending")),
+            Err(e) => break Err(e),
         }
         match tty.read(&mut chunk) {
             Ok(0) => break Ok(out.len()),
@@ -174,6 +173,22 @@ pub struct Request {
     /// The session won't be encrypted, or will be with a server nobody checked: the
     /// question says so, before anything is typed.
     pub privacy: promptproto::Privacy,
+    /// They sign in to a remote computer a server redirected to, which the question says.
+    pub redirected: Option<promptproto::Redirected>,
+    /// The user goes on with what `privacy` says is missing: the app may answer with a
+    /// password from its directory without asking about that.
+    pub accepted: bool,
+    /// They don't yet, and the app's question about it may offer not to ask again.
+    pub allow_always: bool,
+}
+
+/// What a question for credentials was answered with.
+pub struct Answer {
+    pub credentials: Credentials,
+    /// Save them in the keyring, once they are accepted.
+    pub remember: bool,
+    /// Don't ask again about what the connection lacks, for this server.
+    pub always: bool,
 }
 
 /// What the terminal says of a session that won't be encrypted (the app's dialog has
@@ -198,25 +213,25 @@ pub(crate) fn tell(text: &str) {
 /// started us, else on the terminal. `DOMAIN\user` splits into domain and user;
 /// `user@realm` is passed whole. `None` if the user gives no password. With
 /// `remember_for` (what a keyring entry would be for: "the remote computer host"), also
-/// asks whether to remember them, which the flag answers.
-pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<(Credentials, bool)> {
+/// asks whether to remember them.
+pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<Answer> {
     if crate::launcher::present() {
         return from_launcher(req, remember_for.is_some());
     }
-    let c = terminal_credentials(req)?;
+    let credentials = terminal_credentials(req)?;
     let what = if req.kind == promptproto::AuthKind::Password { "this password" } else { "these credentials" };
     let remember = remember_for.is_some_and(|t| yes(&format!("Remember {what} for {t} in the keyring? [y/N]: ")));
-    Some((c, remember))
+    Some(Answer { credentials, remember, always: false })
 }
 
 /// Ask the launcher (see [`credentials`]). The host and account it shows are cleaned:
 /// they come from the file or the server.
-fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
+fn from_launcher(req: &Request, remember: bool) -> Option<Answer> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
-    let (retry, privacy) = (req.retry, req.privacy);
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy });
+    let (retry, privacy, redirected, accepted, allow_always) = (req.retry, req.privacy, req.redirected.clone(), req.accepted, req.allow_always);
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -230,7 +245,7 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     } else {
         split_account(&a.user)
     };
-    Some((Credentials { username, domain, password: Some(password) }, a.remember && remember))
+    Some(Answer { credentials: Credentials { username, domain, password: Some(password) }, remember: a.remember && remember, always: a.always && allow_always })
 }
 
 /// Ask on the terminal (see [`credentials`]).
@@ -249,11 +264,10 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     if let (false, Some(h)) = (pin, &req.host) {
         tell(&format!("Signing in to the {what} {}", clean(h, false)));
     }
-    match req.privacy {
-        promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),
-        promptproto::Privacy::Unchecked => tell(NOT_CHECKED),
-        promptproto::Privacy::Private => {}
+    if let Some(r) = &req.redirected {
+        tell(&r.text());
     }
+    tell_privacy(req.privacy);
     if req.retry {
         tell(if req.kind == AuthKind::Password { "The password was not accepted. Try again." } else { "The credentials were not accepted. Try again." });
     }
@@ -375,6 +389,50 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
     connect_anyway(allow_store)
 }
 
+/// A remote computer whose connection isn't protected, before it goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unprotected {
+    pub host: String,
+    pub port: u16,
+    /// What the connection lacks.
+    pub privacy: promptproto::Privacy,
+    /// Connections to it were protected before, or its certificate or key is remembered.
+    pub before: bool,
+    /// A password the user didn't type now is sent if the connection goes on.
+    pub password: bool,
+}
+
+/// Ask whether to go on with a connection that isn't protected. "Always" is offered only
+/// when `allow_store`. Anything but a clear yes rejects.
+pub fn unprotected(q: &Unprotected, allow_store: bool) -> CertificateDecision {
+    let host = clean(&q.host, false);
+    let Unprotected { port, privacy, before, password, .. } = *q;
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Unprotected { id, host, port, privacy, before, password, allow_always: allow_store });
+        return decided(answer, allow_store);
+    }
+    tell(&format!("\nThe connection to the remote computer {host}:{port} isn't protected."));
+    tell_privacy(privacy);
+    if before {
+        tell("WARNING: connections to this computer were better protected before. Someone may be pretending to be this computer.");
+    }
+    if password {
+        tell("If you go on, your password is sent without asking for it.");
+    } else {
+        tell("If you go on, a password saved for this computer may be sent without asking for it.");
+    }
+    connect_anyway(allow_store)
+}
+
+/// Say on the terminal what a connection lacks.
+fn tell_privacy(privacy: promptproto::Privacy) {
+    match privacy {
+        promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),
+        promptproto::Privacy::Unchecked => tell(NOT_CHECKED),
+        promptproto::Privacy::Private => {}
+    }
+}
+
 /// The launcher's answer about a remote computer's identity. Anything but a clear yes
 /// rejects, and "always" counts only where it was offered.
 fn decided(answer: Option<promptproto::ToSession>, allow_store: bool) -> CertificateDecision {
@@ -405,7 +463,8 @@ pub struct KeyInfo {
     /// Its fingerprints, as `aa:bb:…`.
     pub sha1: String,
     pub sha256: String,
-    /// The SHA-256 of the key remembered for this place, when this one isn't it.
+    /// The SHA-256 of the key (or certificate, which it then says) remembered for this
+    /// place, when this one isn't it.
     pub previous: Option<String>,
 }
 
@@ -483,7 +542,13 @@ mod tests {
         assert_eq!(clean("a\u{202E}b\tc", false), "a?b?c");
         assert_eq!(clean("l1\nl2\r", true), "l1\nl2?");
         assert_eq!(clean("l1\nl2", false), "l1?l2");
+        assert_eq!(clean("a\u{2028}b\u{2029}c", true), "a?b?c");
         assert_eq!(clean("héllo 日本", false), "héllo 日本");
+        // What breaks a line in a dialog, and what doesn't show, even where newlines may.
+        assert_eq!(clean("Word\u{2028}Publisher: Contoso\u{2029}x", true), "Word?Publisher: Contoso?x");
+        assert_eq!(clean("a\u{200B}b\u{200D}c\u{2060}d\u{FEFF}e\u{AD}f\u{E0041}g", true), "a?b?c?d?e?f?g");
+        // A title keeps the joiners, and nothing else of those.
+        assert_eq!(super::title("👩\u{200D}💻\u{200B}\u{2028}می\u{200C}خواهم"), "👩\u{200D}💻??می\u{200C}خواهم");
         // Titles are cut on a character, under the compositor's message size.
         let long = "é".repeat(super::MAX_TITLE);
         let t = super::title(&long);

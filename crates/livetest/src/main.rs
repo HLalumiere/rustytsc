@@ -176,6 +176,30 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// An error naming what `--only` and `--force` list that is no case: left out in silence,
+/// a mistyped id would pass for a case that ran.
+fn known_ids(catalogue: &Catalogue, opts: &Opts) -> Result<(), String> {
+    for (option, ids) in [("--only", &opts.only), ("--force", &opts.force)] {
+        let unknown: Vec<&str> = ids.iter().filter(|id| !catalogue.cases.iter().any(|c| c.id.eq_ignore_ascii_case(id))).map(String::as_str).collect();
+        if !unknown.is_empty() {
+            return Err(format!("{option}: no case named {}", unknown.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// An error naming what the cases require that no capability is called: skipped for it, a
+/// case with a mistyped `requires` would never run and nothing would say so. (A `vnc-`
+/// kind's name is checked with the catalogue.)
+fn known_requirements<'a>(cases: impl IntoIterator<Item = &'a Case>, caps: &[(String, bool, String)]) -> Result<(), String> {
+    for case in cases {
+        if let Some(r) = case.requires.iter().find(|r| !r.starts_with("vnc-") && !caps.iter().any(|(n, _, _)| n == *r)) {
+            return Err(format!("case {} requires {r:?}, which no capability is named (rustytsc-session --capabilities, or the runner's own)", case.id));
+        }
+    }
+    Ok(())
+}
+
 /// Set once, by `run --unattended`: say() prints, ask() refuses.
 static UNATTENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -337,7 +361,7 @@ fn older_than_sources(bin: &Path, dirs: &[&str]) -> Option<String> {
 }
 
 /// `--capabilities` from the session, plus the runner's own.
-fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, String)>, String> {
+fn capabilities(monitors: usize, gateway: bool, usb: Option<&str>) -> Result<Vec<(String, bool, String)>, String> {
     let out = Command::new(binary("debug")).arg("--capabilities").stderr(Stdio::null()).output().map_err(|e| format!("rustytsc-session --capabilities: {e} (build it first)"))?;
     let mut caps: Vec<(String, bool, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -384,12 +408,12 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     // A camera (Video4Linux), and a USB device that isn't a hub (only whether: no names).
     let camera = std::fs::read_dir("/dev").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video"))).unwrap_or(false);
     caps.push(("camera".into(), camera, if camera { "a /dev/video device".into() } else { "no /dev/video device (on WSL: usbipd attach --wsl)".into() }));
-    let usb = usb_device();
     caps.push((
         "usb-device".into(),
         usb.is_some(),
         match usb {
-            Some(id) => format!("L3 shares {id}"),
+            // Not which one: this text is published.
+            Some(_) => "a USB device for L3 to share".into(),
             None => "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)".into(),
         },
     ));
@@ -562,12 +586,12 @@ impl Running {
         None
     }
 
-    /// Ask the session to disconnect (as closing its window does) and wait up to 15 s;
+    /// Ask the session to disconnect (as closing its window does) and wait up to `limit`;
     /// stop it if it doesn't go. Returns how it ended, unless it had to be stopped.
-    fn close(&mut self) -> Option<std::process::ExitStatus> {
+    fn close(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
         self.tell(&ToSession::Close);
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(15) {
+        while t0.elapsed() < limit {
             if let Some(s) = self.ended() {
                 return Some(s);
             }
@@ -638,20 +662,91 @@ impl Running {
         status
     }
 
-    /// End the session (Ctrl+C, then a kill if it doesn't go within 5 s).
+    /// Whether our child still runs. (Once it has been waited for, its pid may be
+    /// another process's.)
+    fn runs(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// End the session (Ctrl+C, then a kill if it doesn't go within 5 s), and what it
+    /// started: a launcher that ends by a signal leaves its sessions running, with our
+    /// pipes open, and join() would wait for them.
     fn stop(&mut self) {
-        let pid = self.child.id() as i32;
-        unsafe { libc::kill(pid, libc::SIGINT) };
+        let mut started = Vec::new();
+        if self.runs() {
+            let pid = self.child.id() as i32;
+            started = descendants(pid);
+            for p in std::iter::once(pid).chain(started.iter().filter(|p| p.runs()).map(|p| p.pid)) {
+                // SAFETY: a signal to processes of this case.
+                unsafe { libc::kill(p, libc::SIGINT) };
+            }
+        }
         let t0 = Instant::now();
-        while matches!(self.child.try_wait(), Ok(None)) && t0.elapsed() < Duration::from_secs(5) {
+        while (self.runs() || started.iter().any(Process::runs)) && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if matches!(self.child.try_wait(), Ok(None)) {
+        self.kill(started);
+    }
+
+    /// SIGKILL to what still runs of the child, what it started and `more`; then the
+    /// output's end.
+    fn kill(&mut self, more: Vec<Process>) {
+        let mut started = more;
+        if self.runs() {
+            started.extend(descendants(self.child.id() as i32));
             let _ = self.child.kill();
+        }
+        for p in started.iter().filter(|p| p.runs()) {
+            // SAFETY: a signal to a process of this case.
+            unsafe { libc::kill(p.pid, libc::SIGKILL) };
         }
         let _ = self.child.wait();
         self.join();
+        // Its pipes close a moment before a killed process is gone.
+        let t0 = Instant::now();
+        while started.iter().any(Process::runs) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
+}
+
+/// A process that isn't our child, told from a later one with its pid by when it started.
+struct Process {
+    pid: i32,
+    started: u64,
+}
+
+impl Process {
+    fn runs(&self) -> bool {
+        parent_and_start(self.pid).is_some_and(|(_, started)| started == self.started) && alive(self.pid)
+    }
+}
+
+/// A process's parent and start time (`/proc/PID/stat`).
+fn parent_and_start(pid: i32) -> Option<(i32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+/// What `pid` started and still runs, and what those did.
+fn descendants(pid: i32) -> Vec<Process> {
+    let all: Vec<(i32, i32, u64)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|p| parent_and_start(p).map(|(parent, started)| (p, parent, started)))
+        .collect();
+    let mut out: Vec<Process> = Vec::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for &(p, _, started) in all.iter().filter(|(_, of, _)| *of == parent) {
+            out.push(Process { pid: p, started });
+            parents.push(p);
+        }
+    }
+    out
 }
 
 /// The first session's pid, from the app's `session 1: started … (pid N)`.
@@ -731,11 +826,7 @@ impl Drop for Running {
             // SAFETY: as in kill_part.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        self.join();
+        self.kill(Vec::new());
     }
 }
 
@@ -1029,6 +1120,11 @@ fn exit_check(case: &Case, exit: Option<i32>) -> Check {
     Check { name: format!("exit {}", case.exit), ok, detail: exit.map_or_else(|| "killed by a signal".into(), |c| format!("exit {c}")) }
 }
 
+/// The failed check of a session that had to be stopped: it didn't end when asked to close.
+fn not_closed(limit: Duration) -> Check {
+    Check { name: "the session closes when asked".into(), ok: false, detail: format!("it was still there after {} s and was stopped", limit.as_secs()) }
+}
+
 /// The automatic checks on a case. `log` is the session's whole log so far (for the
 /// required and forbidden lines), `window` the part written during this case (for panics
 /// and errors). `exit` is the session's exit code if it has ended; `last` says whether
@@ -1079,6 +1175,7 @@ fn run(args: &[String]) -> Result<usize, String> {
     catalogue.fill_test_server_logs(&testserver::TestServer::host(), &testserver::Xvnc::host());
     catalogue.fill_steps(&std::env::current_dir().map_err(|e| e.to_string())?);
     let catalogue = catalogue;
+    known_ids(&catalogue, &opts)?;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
     let state = work.join("state.json");
@@ -1142,6 +1239,26 @@ fn run(args: &[String]) -> Result<usize, String> {
     };
     // The VNC cases' server, apart from the RDP computer. None is fine: they are skipped.
     let vnc_server = if vnc { ask_vnc_server()? } else { None };
+    // The names to keep out of the published results, with the addresses they have now: by
+    // the run's end a name may have moved, or a VPN that resolves it be down.
+    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_local();
+    let secrets = match &vnc_server {
+        Some(s) => secrets.with_vnc(&s.host, &s.user),
+        None => secrets,
+    };
+    let with_addresses = |mut secrets: sanitize::Secrets| {
+        if !host.is_empty() {
+            secrets = secrets.with_addresses(&host);
+        }
+        if let Some(s) = &vnc_server {
+            secrets = secrets.with_vnc_addresses(&s.host);
+        }
+        if let Some(g) = gateway.as_deref() {
+            secrets = secrets.with_gateway_addresses(g);
+        }
+        secrets
+    };
+    let secrets = with_addresses(secrets);
     // The test server, for the cases marked so; if it can't start, they're skipped.
     let server = if local {
         match testserver::TestServer::start(&work) {
@@ -1195,10 +1312,15 @@ fn run(args: &[String]) -> Result<usize, String> {
     let monitors: Vec<u32> = if pick.trim().is_empty() { ids.clone() } else { pick.split(',').filter_map(|s| s.trim().parse().ok()).filter(|i| ids.contains(i)).collect() };
     let chosen_lines: Vec<String> = list.iter().filter(|l| l.split(':').next().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|i| monitors.contains(&i))).cloned().collect();
 
-    let mut caps = capabilities(monitors.len(), gateway.is_some())?;
+    let usb = usb_device();
+    let mut caps = capabilities(monitors.len(), gateway.is_some(), usb.as_deref())?;
+    known_requirements(picked.iter().copied(), &caps)?;
     say("\nThis machine:");
     for (n, ok, why) in &caps {
         say(&format!("  {n:<17} {} ({why})", if *ok { "yes" } else { "no " }));
+    }
+    if let Some(id) = usb.as_ref().filter(|_| picked.iter().any(|c| c.args.iter().chain(c.rdp.values()).any(|v| v.contains("{usb_device}")))) {
+        say(&format!("  (The USB device L3 shares is {id}.)"));
     }
     // What the VNC server was said to be, for the cases that are one kind's.
     if vnc {
@@ -1214,7 +1336,7 @@ fn run(args: &[String]) -> Result<usize, String> {
     }
     // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
     let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
-    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb_device(), signer, server_certificate: None };
+    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb.clone(), signer, server_certificate: None };
     let local_target = Target {
         host: testserver::TestServer::host(),
         gateway: None,
@@ -1245,6 +1367,7 @@ fn run(args: &[String]) -> Result<usize, String> {
         state: &state,
         total,
         launch,
+        limits: Limits { lines: Duration::from_secs(120), close: Duration::from_secs(15) },
     };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
@@ -1321,19 +1444,16 @@ fn run(args: &[String]) -> Result<usize, String> {
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
     // The committed copy, without host, gateway, account or this machine's names, and
     // never with the password.
-    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_password(&password).with_local();
-    let secrets = if host.is_empty() { secrets } else { secrets.with_addresses(&host) };
+    let secrets = with_addresses(secrets).with_password(&password);
     let secrets = match &vnc_server {
-        Some(s) => secrets.with_vnc(&s.host, &s.user).with_vnc_addresses(&s.host).with_password(&s.password),
+        Some(s) => secrets.with_password(&s.password),
         None => secrets,
     };
-    let secrets = match gateway.as_deref() {
-        Some(g) => secrets.with_gateway_addresses(g),
+    let secrets = match &usb {
+        Some(id) => secrets.with_usb_device(id),
         None => secrets,
     };
-    let unpublished = |e: String| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp);
-    let json = secrets.scrub(&full).map_err(unpublished)?;
-    let md = secrets.scrub(&markdown(&run)).map_err(unpublished)?;
+    let (json, md) = published(&run, &secrets).map_err(|e| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp))?;
     std::fs::create_dir_all(PUBLISHED).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.json", run.stamp)), json).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.md", run.stamp)), md).map_err(|e| e.to_string())?;
@@ -1347,6 +1467,54 @@ fn run(args: &[String]) -> Result<usize, String> {
         run.stamp
     ));
     Ok(count("fail"))
+}
+
+/// The run as it is committed, as JSON and Markdown, without what `secrets` holds.
+fn published(run: &Run, secrets: &sanitize::Secrets) -> Result<(String, String), String> {
+    let run = scrubbed(run, secrets)?;
+    let json = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+    let md = markdown(&run);
+    secrets.refuse_password(&json)?;
+    secrets.refuse_password(&md)?;
+    Ok((json, md))
+}
+
+/// `run` with every text that can name a computer or a person scrubbed: what the session,
+/// the machine or you wrote. What the catalogue or the runner wrote (ids, titles, the
+/// verdicts) stays, or an account named "test" would take that word out of each. Every
+/// field is named here, so a new one can't be left out without a thought.
+fn scrubbed(run: &Run, secrets: &sanitize::Secrets) -> Result<Run, String> {
+    let some = |text: &Option<String>| text.as_deref().map(|t| secrets.scrub(t)).transpose();
+    let Run { stamp, utc_offset, commit, capabilities, monitors, results } = run;
+    Ok(Run {
+        stamp: stamp.clone(),
+        utc_offset: utc_offset.clone(),
+        commit: commit.clone(),
+        capabilities: capabilities.iter().map(|(name, ok, why)| Ok((name.clone(), *ok, secrets.scrub(why)?))).collect::<Result<_, String>>()?,
+        monitors: monitors.iter().map(|m| secrets.scrub(m)).collect::<Result<_, _>>()?,
+        results: results
+            .iter()
+            .map(|r| {
+                let CaseResult { id, area, title, session, test_server, status, reason, note, checks, seconds, cpu_percent } = r;
+                Ok(CaseResult {
+                    id: id.clone(),
+                    area: area.clone(),
+                    title: title.clone(),
+                    session: session.clone(),
+                    test_server: *test_server,
+                    status: status.clone(),
+                    reason: some(reason)?,
+                    note: some(note)?,
+                    checks: checks
+                        .iter()
+                        .map(|Check { name, ok, detail }| Ok(Check { name: secrets.scrub(name)?, ok: *ok, detail: secrets.scrub(detail)? }))
+                        .collect::<Result<_, String>>()?,
+                    seconds: *seconds,
+                    cpu_percent: *cpu_percent,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    })
 }
 
 /// What `case` runs after that didn't pass (in this run, or the one resumed), as a
@@ -1379,6 +1547,15 @@ struct Ctx<'a> {
     total: usize,
     /// How a group's session starts: [`launch`] (the tests give one that fails).
     launch: Launcher,
+    limits: Limits,
+}
+
+/// How long the runner waits (the tests don't want to).
+struct Limits {
+    /// For an automatic case's lines.
+    lines: Duration,
+    /// For a session to end once asked to close.
+    close: Duration,
 }
 
 impl Ctx<'_> {
@@ -1535,9 +1712,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let mut cpu = None;
         let mut stopped = false;
         let mut survived = None;
+        // The session was asked to close and didn't.
+        let mut stuck = false;
         let mut status = if case.auto && case.kill.is_some() {
             // The other part must still run once the lines came (and the 3 s after).
-            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            let ended = wait_for_lines(r, case, &log, ctx.limits.lines);
             survived = Some(if case.kill.as_deref() == Some("app") {
                 ("the session outlived the app", r.orphan.is_some_and(alive))
             } else {
@@ -1545,25 +1724,22 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             });
             r.end_orphan();
             match ended {
-                // The app, after its session was killed: Ctrl+C now.
-                None if case.kill.as_deref() == Some("session") => {
-                    r.stop();
-                    stopped = true;
-                    None
-                }
-                // A killed app's own end isn't judged.
+                // The app, after its session was killed: Ctrl+C now. So too the app that was
+                // to be killed, when the session never connected and nothing was: it stays
+                // open. (A killed app's own end isn't judged.)
                 None => {
-                    let _ = r.wait();
+                    r.stop();
                     stopped = true;
                     None
                 }
                 s => s,
             }
         } else if case.auto {
-            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            let ended = wait_for_lines(r, case, &log, ctx.limits.lines);
             if ended.is_none() && last {
-                let s = r.close();
+                let s = r.close(ctx.limits.close);
                 stopped = s.is_none();
+                stuck = stopped;
                 s
             } else {
                 ended
@@ -1606,9 +1782,12 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         };
         let (text, window) = read(start);
         report(&status, &window);
-        let mut checks = checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
+        let mut checks = self::checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
         if let Some((name, ok)) = survived {
             checks.push(Check { name: name.into(), ok, detail: if ok { String::new() } else { "it had ended".into() } });
+        }
+        if stuck {
+            checks.push(not_closed(ctx.limits.close));
         }
         let show = |checks: &[Check]| {
             let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
@@ -1648,7 +1827,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                         },
                         Input::Panel(ToRunner::Done) => {}
                         Input::Ended(s) => {
-                            report(&Some(s), &read(start).1);
+                            // Checked again: the session's end is part of the case.
+                            let (text, window) = read(start);
+                            report(&Some(s), &window);
+                            checks = self::checks(case, &text, &window, Some(s.code()), stopped, last, cpu);
+                            show(&checks);
                             status = Some(s);
                             break;
                         }
@@ -1683,7 +1866,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         }
         // A panel case that was the group's last: close the session now, and judge its exit.
         if panel && last && status.is_none() {
-            match r.close() {
+            match r.close(ctx.limits.close) {
                 Some(s) => {
                     checks.retain(|c| !c.name.starts_with("exit "));
                     checks.push(exit_check(case, s.code()));
@@ -1691,7 +1874,11 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                         report(&Some(s), &read(start).1);
                     }
                 }
-                None => say("  (The session didn't close by itself within 15 s and was stopped.)"),
+                None => {
+                    let check = not_closed(ctx.limits.close);
+                    say(&format!("  ({}: {}.)", check.name, check.detail));
+                    checks.push(check);
+                }
             }
             status = Some(std::process::ExitStatus::default());
         }
@@ -1897,7 +2084,7 @@ mod tests {
         let kinds = super::cases::Catalogue::parse(kinds).unwrap();
         let at = |host: &str| super::cases::Target { host: host.into(), ..Default::default() };
         let (sample, mac, xvnc) = (at("127.0.0.1:33890"), at("mac.invalid:5901"), at("127.0.0.1:5975"));
-        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing };
+        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
         let ends = |ctx: &super::Ctx| kinds.cases.iter().map(|c| ctx.endpoint(c).map(|(t, user, password)| format!("{} {user} {password}", t.host))).collect::<Vec<_>>();
         // A VNC server asked for with no name gets the pipe's stand-in for one.
         assert_eq!(
@@ -1911,7 +2098,7 @@ mod tests {
         (ctx.vnc, ctx.xvnc) = (None, None);
         assert!(ends(&ctx)[2].is_err() && ends(&ctx)[3].is_err() && ends(&ctx)[0].is_ok());
 
-        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing };
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
         let mut done = Vec::new();
         for unit in catalogue.units() {
             let todo: Vec<(usize, &super::Case)> = unit.cases.iter().enumerate().map(|(i, c)| (i + 1, *c)).collect();
@@ -1926,6 +2113,126 @@ mod tests {
         // The shared session's cases have their own logs, as when they run.
         assert!(work.join("logs/A.log").exists() && work.join("logs/B.log").exists());
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// `script` in bash, once it has written `up`.
+    fn running(script: &str) -> super::Running {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("bash").args(["-c", script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line, "up\n");
+        let pump = std::thread::spawn(move || while out.read_line(&mut line).unwrap_or(0) > 0 {});
+        super::Running { child, pumps: vec![pump], panel_out: None, panel_in: None, panel_buf: Vec::new(), orphan: None }
+    }
+
+    /// A launcher stopped or dropped takes its session with it: the session has the
+    /// runner's pipes, whose end the runner waits for.
+    #[test]
+    fn what_a_launcher_started_ends_with_it() {
+        for stop in [true, false] {
+            let t0 = std::time::Instant::now();
+            // (Bash has what it puts in the background ignore Ctrl+C.)
+            let mut r = running("(trap - INT; exec sleep 60) & echo up; wait");
+            let started = super::descendants(r.child.id() as i32);
+            assert_eq!(started.len(), 1);
+            assert!(started[0].runs());
+            if stop {
+                r.stop();
+            }
+            drop(r);
+            assert!(!started[0].runs());
+            assert!(t0.elapsed().as_secs() < 30, "it waited for the session's own end");
+        }
+    }
+
+    /// An automatic case fails, and the run goes on, when the session doesn't close, and
+    /// when the app it was to kill never connects.
+    #[test]
+    fn an_automatic_case_that_hangs_fails() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nauto=true\nexit=\"any\"\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nauto=true\nlauncher=true\nkill=\"app\"\nexpect=[\"p\"]\n";
+        let catalogue = super::cases::Catalogue::parse(text).unwrap();
+        let work = std::env::temp_dir().join(format!("livetest-hangs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("logs")).unwrap();
+        let state = work.join("state.json");
+        let target = super::cases::Target { host: "pc.invalid".into(), ..Default::default() };
+        fn hanging(_: &super::Case, _: &super::Target, _: &std::path::Path, _: &std::path::Path, _: &str, _: &str) -> Result<super::Running, String> {
+            Ok(running("echo up; sleep 60"))
+        }
+        let limit = std::time::Duration::from_millis(1);
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 2, launch: hanging, limits: super::Limits { lines: limit, close: limit } };
+        let t0 = std::time::Instant::now();
+        let mut done = Vec::new();
+        for unit in catalogue.units() {
+            super::run_group(&ctx, &unit, &[(1, unit.cases[0])], &mut done).unwrap();
+        }
+        assert!(t0.elapsed().as_secs() < 30, "it waited for the app's own end");
+        let failed = |r: &super::CaseResult| r.checks.iter().filter(|c| !c.ok).map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(done.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), [("A", "fail"), ("B", "fail")]);
+        assert_eq!(failed(&done[0]), ["the session closes when asked"]);
+        assert_eq!(failed(&done[1]), ["the session outlived the app"]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The published results lose the names, never their shape: an account named as a key
+    /// or a verdict takes neither away.
+    #[test]
+    fn published_results_keep_their_shape() {
+        let run = super::Run {
+            stamp: "2026-12-24_101112".into(),
+            utc_offset: "-05:00".into(),
+            commit: "abc1234".into(),
+            capabilities: vec![("gpu".into(), true, "on pass.example".into())],
+            monitors: vec!["0: 1920x1080".into()],
+            results: vec![super::CaseResult {
+                id: "A1".into(),
+                area: "sign-in".into(),
+                title: "A test".into(),
+                session: None,
+                test_server: true,
+                status: "pass".into(),
+                reason: None,
+                note: Some("TEST at 203.0.113.9".into()),
+                checks: vec![super::Check { name: "no panic".into(), ok: false, detail: "pass.example refused test".into() }],
+                seconds: 1,
+                cpu_percent: None,
+            }],
+        };
+        let secrets = super::sanitize::Secrets::new("pass.example", None, "NOTE\\test").with_password("hunter2!");
+        let (json, md) = super::published(&run, &secrets).unwrap();
+        let back: super::Run = serde_json::from_str(&json).unwrap();
+        let r = &back.results[0];
+        assert!(r.test_server && r.status == "pass" && r.title == "A test");
+        assert_eq!(r.note.as_deref(), Some("<user> at <address>"));
+        assert_eq!(r.checks[0].detail, "<host> refused <user>");
+        assert_eq!(back.capabilities[0].2, "on <host>");
+        assert!(!md.contains("pass.example") && !md.contains("203.0.113.9"), "{md}");
+        // The password, in whatever field.
+        let mut typed = run.clone();
+        typed.results[0].reason = Some("typed hunter2! here".into());
+        assert!(super::published(&typed, &secrets).unwrap_err().contains("password"));
+        let mut typed = run.clone();
+        typed.results[0].title = "hunter2!".into();
+        assert!(super::published(&typed, &secrets).unwrap_err().contains("password"));
+    }
+
+    #[test]
+    fn mistyped_ids_and_requirements_are_refused() {
+        let text = "[[case]]\nid=\"A3\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nrequires=[\"gpu\"]\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"A4\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nrequires=[\"lancher\"]\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let opts = |a: &[&str]| super::parse_opts(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(super::known_ids(&c, &opts(&["--only", "a3,A4", "--force", "a4"])), Ok(()));
+        assert_eq!(super::known_ids(&c, &opts(&["--only", "A3,A44,x"])).unwrap_err(), "--only: no case named A44, X");
+        assert!(super::known_ids(&c, &opts(&["--force", "A5"])).unwrap_err().contains("--force"));
+        // A capability this machine lacks is known all the same.
+        let caps = [("gpu".to_string(), false, "none".to_string()), ("launcher".into(), true, "built".into())];
+        assert_eq!(super::known_requirements([&c.cases[0]], &caps), Ok(()));
+        let e = super::known_requirements(&c.cases, &caps).unwrap_err();
+        assert!(e.contains("A4") && e.contains("lancher"), "{e}");
     }
 
     /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless

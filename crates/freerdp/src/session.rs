@@ -6,7 +6,7 @@
 //! can be cast to `*mut Ctx`.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -347,6 +347,10 @@ pub(crate) struct State {
     auth_gave_up: AtomicBool,
     /// The connection got as far as post-connect at least once.
     connected_once: AtomicBool,
+    /// The remote computer the settings named at the start: what a sign-in is told of a
+    /// server redirection to another ([`AuthRequest::redirected`]).
+    chosen_host: Option<String>,
+    redirections: Redirections,
     /// The server's Close of a sound stream, noted as channel data comes in (see
     /// [`crate::sndclose`]).
     pub(crate) sound_close: crate::sndclose::Watch,
@@ -431,6 +435,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         logon_retry: AtomicBool::new(false),
         auth_gave_up: AtomicBool::new(false),
         connected_once: AtomicBool::new(false),
+        chosen_host: settings.server_hostname(),
+        redirections: Default::default(),
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
@@ -444,6 +450,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     let mut settings = settings;
     let mut attempt = 1;
     let reason = loop {
+        unsafe { &*state }.redirections.begin();
         let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
         let reason = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
@@ -496,7 +503,7 @@ unsafe fn run_inner(
     install_callbacks(ctx, instance);
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
-    let reason = session_loop(ctx, instance, rx, shared);
+    let reason = caught(|| session_loop(ctx, instance, rx, shared));
 
     *shared.ctx.lock().unwrap() = None;
     sys::freerdp_disconnect(instance);
@@ -507,6 +514,13 @@ unsafe fn run_inner(
     }
     sys::freerdp_client_context_free(ctx);
     reason
+}
+
+/// What `session` ended with. A panic in it (in the handler, or in our own code between
+/// FreeRDP's callbacks) ends the session as an error: the connection is still taken down
+/// after it, and the handler still told.
+fn caught(session: impl FnOnce() -> DisconnectReason) -> DisconnectReason {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(session)).unwrap_or_else(|_| DisconnectReason::Error(Error::Thread("it panicked".into())))
 }
 
 /// Make `next` the settings for another sign-in attempt after `attempt`'s: the account
@@ -531,7 +545,9 @@ fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef) -> Result<(), E
     }
     if !attempt.get_bool(B::FreeRDP_GatewayUseSameCredentials) {
         for key in [S::FreeRDP_GatewayUsername, S::FreeRDP_GatewayDomain, S::FreeRDP_GatewayPassword] {
-            next.set_string(key, attempt.get_string(key).as_deref())?;
+            // (One is a password: our copy is wiped.)
+            let value = attempt.get_string(key).map(zeroize::Zeroizing::new);
+            next.set_string(key, value.as_ref().map(|v| v.as_str()))?;
         }
     }
     for (cert, len) in [
@@ -570,13 +586,7 @@ unsafe fn session_loop(
     shared: &Shared,
 ) -> DisconnectReason {
     if sys::freerdp_connect(instance) == 0 {
-        return if state(ctx).disconnect_requested() {
-            DisconnectReason::Local
-        } else if state(ctx).auth_gave_up.load(Ordering::SeqCst) {
-            DisconnectReason::Error(Error::TooManyAttempts)
-        } else {
-            DisconnectReason::Error(last_error(ctx))
-        };
+        return ended_here(state(ctx)).unwrap_or_else(|| DisconnectReason::Error(last_error(ctx)));
     }
     forget_passwords(ctx);
 
@@ -629,11 +639,11 @@ unsafe fn session_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        // While hidden, the picture is redrawn when display updates are allowed again.
-        if state(ctx).refresh.swap(false, Ordering::SeqCst) && !hidden {
+        if state(ctx).refresh.swap(false, Ordering::SeqCst) && !redrawn_when_shown(hidden, suppresses_output(ctx)) {
             refresh(ctx);
         }
 
+        state(ctx).redirections.begin();
         if sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
@@ -643,14 +653,14 @@ unsafe fn session_loop(
                     eprintln!("reconnect: keeping the old monitor layout ({e})");
                 }
             }
-            if state(ctx).disconnect_requested() || sys::client_auto_reconnect(instance) == 0 {
+            if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
             eprintln!("reconnected");
             forget_passwords(ctx);
             match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
                 Some(reason) => return reason,
-                None => state(ctx).handler().reconnected(),
+                None => guard((), || state(ctx).handler().reconnected()),
             }
             // A new connection starts with display updates on.
             if hidden {
@@ -658,12 +668,18 @@ unsafe fn session_loop(
             }
             continue;
         }
+        if state(ctx).redirections.any() {
+            // The server sent the running session to another computer, and that connection
+            // is up: as after the first, FreeRDP keeps no password.
+            forget_passwords(ctx);
+            guard((), || state(ctx).handler().redirected());
+        }
         state(ctx).stats.sample(ctx);
         state(ctx).display.flush();
     }
 
-    if state(ctx).disconnect_requested() {
-        return DisconnectReason::Local;
+    if let Some(reason) = ended_here(state(ctx)) {
+        return reason;
     }
     let code = sys::freerdp_get_last_error(ctx);
     let info = sys::freerdp_error_info(instance);
@@ -672,6 +688,68 @@ unsafe fn session_loop(
     } else {
         DisconnectReason::Error(last_error(ctx))
     }
+}
+
+/// Why the session ended, if we ended it, whatever FreeRDP's last error says (it takes
+/// some of these for the user cancelling).
+fn ended_here(st: &State) -> Option<DisconnectReason> {
+    if st.disconnect_requested() {
+        Some(DisconnectReason::Local)
+    } else if st.auth_gave_up.load(Ordering::SeqCst) {
+        Some(DisconnectReason::Error(Error::TooManyAttempts))
+    } else if st.redirections.too_many() {
+        Some(DisconnectReason::Error(Error::TooManyRedirections))
+    } else {
+        None
+    }
+}
+
+/// How often the server (or the one it redirected to, and so on) may redirect one
+/// connection before it is up. A farm does so once, through a broker perhaps twice;
+/// FreeRDP follows any number, each a call deeper than the last.
+const MAX_REDIRECTIONS: u32 = 5;
+
+/// The server redirections of the connection being made.
+#[derive(Default)]
+struct Redirections {
+    count: AtomicU32,
+    /// One more came than [`MAX_REDIRECTIONS`]: the session ends.
+    too_many: AtomicBool,
+}
+
+impl Redirections {
+    /// Another connection is about to be made (or the running one carries on).
+    fn begin(&self) {
+        self.count.store(0, Ordering::SeqCst);
+    }
+
+    /// The server redirects: whether to follow.
+    fn follow(&self) -> bool {
+        if self.count.fetch_add(1, Ordering::SeqCst) >= MAX_REDIRECTIONS {
+            self.too_many.store(true, Ordering::SeqCst);
+        }
+        !self.too_many()
+    }
+
+    /// Whether there was a redirection since [`begin`](Self::begin).
+    fn any(&self) -> bool {
+        self.count.load(Ordering::SeqCst) > 0
+    }
+
+    fn too_many(&self) -> bool {
+        self.too_many.load(Ordering::SeqCst)
+    }
+}
+
+/// FreeRDP's `Redirect` (session thread), called with the settings already changed and
+/// before it connects to where the server sent us: 0 ends the connection there. A
+/// disconnect asked for meanwhile counts too, since FreeRDP has just reset its own sign
+/// of it.
+unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
+    guard(0, || {
+        let st = state_of(instance);
+        i32::from(!st.disconnect_requested() && st.redirections.follow())
+    })
 }
 
 /// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
@@ -759,6 +837,20 @@ unsafe fn suppress_output(ctx: *mut sys::rdpContext, hidden: bool) {
     }
 }
 
+/// Whether FreeRDP sends Suppress Output: the setting is on and the server takes it.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread.
+unsafe fn suppresses_output(ctx: *mut sys::rdpContext) -> bool {
+    SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_SuppressOutput)
+}
+
+/// Whether the desktop needs no drawing afresh now, for it is drawn when the picture is
+/// shown again: only while `hidden`, and only if the server was told so (`suppresses`).
+fn redrawn_when_shown(hidden: bool, suppresses: bool) -> bool {
+    hidden && suppresses
+}
+
 /// The whole desktop, as an inclusive rectangle.
 ///
 /// # Safety
@@ -779,7 +871,7 @@ unsafe fn desktop_area(ctx: *mut sys::rdpContext) -> sys::RECTANGLE_16 {
 /// As for [`suppress_output`].
 unsafe fn refresh(ctx: *mut sys::rdpContext) {
     eprintln!("graphics: asking the server to draw the desktop afresh");
-    if SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_SuppressOutput) {
+    if suppresses_output(ctx) {
         suppress_output(ctx, true);
         suppress_output(ctx, false);
         return;
@@ -819,9 +911,10 @@ unsafe extern "C" fn retry_dialog(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        if st.disconnect_requested() {
+        if ended_here(st).is_some() {
             return -1;
         }
+        st.redirections.begin();
         let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
         // The live tests look for this line.
         // One write, so FreeRDP's output can't split the line (stderr writes each piece).
@@ -997,6 +1090,7 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
     i.ChooseSmartcard = Some(choose_smartcard);
     i.LogonErrorInfo = Some(logon_error_info);
     i.RetryDialog = Some(retry_dialog);
+    i.Redirect = Some(redirect);
     // The token callback is variadic, which stable Rust can't define, and both of
     // FreeRDP's versions fall back to a stdin prompt. Leaving it unset makes Entra ID
     // (AAD) sign-in fail cleanly until the browser flow exists (milestone M5).
@@ -1094,6 +1188,20 @@ unsafe fn is_channel(e: *const sys::ChannelConnectedEventArgs, name: &[u8]) -> b
     !e.name.is_null() && !e.pInterface.is_null() && std::ffi::CStr::from_ptr(e.name).to_bytes_with_nul() == name
 }
 
+/// Certificates accepted under FreeRDP's old file names, for the computer and the gateway.
+fn carry_over_certificates(s: &SettingsRef) {
+    use sys::FreeRDP_Settings_Keys_String as S;
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    let Some(config) = s.get_string(S::FreeRDP_ConfigPath) else { return };
+    // FreeRDP looks the computer up under the certificate's name, if one is set.
+    let computer = s.get_string(S::FreeRDP_CertificateName).or_else(|| s.server_hostname());
+    for (host, port) in [(computer, U::FreeRDP_ServerPort), (s.get_string(S::FreeRDP_GatewayHostname), U::FreeRDP_GatewayPort)] {
+        if let Some(host) = host {
+            crate::certstore::carry_over(config.as_ref(), &host, s.get_u32(port));
+        }
+    }
+}
+
 /// Before connecting (session thread): subscribe to channel events and adjust settings.
 /// Returning 0 (also after a panic) aborts the connection.
 unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
@@ -1121,6 +1229,7 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         if s.no_avc444_without_h264().is_err() {
             return 0;
         }
+        carry_over_certificates(&s);
         // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP
         // literal Negotiate goes straight to NTLM. Otherwise every attempt waits out KDC
         // discovery (around 30 s) before falling back.
@@ -1452,6 +1561,13 @@ fn auth_reason(r: sys::rdp_auth_reason::Type) -> AuthReason {
     }
 }
 
+/// The server redirection that led from the host the user `chose` to the one connected
+/// to `now`, if they differ (a farm may also send the client back to the same name).
+fn redirection(chose: Option<&str>, now: Option<&str>) -> Option<Redirection> {
+    let (from, to) = (chose?, now?);
+    (!from.eq_ignore_ascii_case(to)).then(|| Redirection { from: from.into(), to: to.into() })
+}
+
 /// Credentials request (session thread). Replaces FreeRDP's malloc'ed strings with the
 /// handler's answer (the old password is wiped first) and returns 1. Returns 0 to cancel
 /// when the handler says no or panics.
@@ -1475,8 +1591,10 @@ unsafe extern "C" fn authenticate_ex(
         // gateway uses the computer's credentials (then it is the only request).
         let for_server = reason != AuthReason::Gateway
             || settings.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GatewayUseSameCredentials);
+        let redirected = redirection(state_of(instance).chosen_host.as_deref(), settings.server_hostname().as_deref()).filter(|_| for_server);
         let req = AuthRequest {
             reason,
+            redirected,
             host,
             username: read(username),
             domain: read(domain),
@@ -1521,6 +1639,16 @@ fn decision_code(d: CertificateDecision) -> u32 {
     }
 }
 
+/// The `VERIFY_CERT_FLAG_*` of the certificate callbacks. Named here, since the header has
+/// them as an enum from 3.34 on and as macros before, which bindgen gives different names.
+mod cert_flag {
+    pub const REDIRECT: u32 = 0x10;
+    pub const GATEWAY: u32 = 0x20;
+    pub const CHANGED: u32 = 0x40;
+    pub const MISMATCH: u32 = 0x80;
+    pub const FP_IS_PEM: u32 = 0x200;
+}
+
 /// Collect certificate callback arguments into a [`CertificateInfo`]; null strings become "".
 ///
 /// # Safety
@@ -1543,14 +1671,14 @@ unsafe fn cert_info(
         subject: s(subject),
         issuer: s(issuer),
         fingerprint: s(fingerprint),
-        fingerprint_is_pem: flags & sys::VERIFY_CERT_FLAG_FP_IS_PEM != 0,
-        changed: flags & sys::VERIFY_CERT_FLAG_CHANGED != 0,
+        fingerprint_is_pem: flags & cert_flag::FP_IS_PEM != 0,
+        changed: flags & cert_flag::CHANGED != 0,
         old_subject: None,
         old_issuer: None,
         old_fingerprint: None,
-        mismatch: flags & sys::VERIFY_CERT_FLAG_MISMATCH != 0,
-        gateway: flags & sys::VERIFY_CERT_FLAG_GATEWAY != 0,
-        redirect: flags & sys::VERIFY_CERT_FLAG_REDIRECT != 0,
+        mismatch: flags & cert_flag::MISMATCH != 0,
+        gateway: flags & cert_flag::GATEWAY != 0,
+        redirect: flags & cert_flag::REDIRECT != 0,
     }
 }
 
@@ -1684,6 +1812,44 @@ mod tests {
         assert!(!stop.load(Ordering::SeqCst));
         assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
         assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
+    }
+
+    #[test]
+    fn redirections_are_followed_a_few_times_for_each_connection() {
+        let r = Redirections::default();
+        for _ in 0..3 {
+            r.begin();
+            assert!(!r.any());
+            assert!((0..MAX_REDIRECTIONS).all(|_| r.follow()));
+            assert!(r.any() && !r.too_many());
+        }
+        // One too many ends the session for good, not only this attempt.
+        assert!(!r.follow() && r.too_many());
+        r.begin();
+        assert!(!r.follow() && r.too_many());
+    }
+
+    #[test]
+    fn a_redirection_is_to_a_host_other_than_the_one_chosen() {
+        let to = |now| redirection(Some("farm.example"), Some(now));
+        assert_eq!(to("host7.example"), Some(Redirection { from: "farm.example".into(), to: "host7.example".into() }));
+        assert_eq!(to("FARM.example"), None);
+        assert_eq!(redirection(None, Some("x")), None);
+    }
+
+    #[test]
+    fn a_panic_ends_the_session_as_an_error() {
+        assert_eq!(caught(|| DisconnectReason::Local), DisconnectReason::Local);
+        let quiet = || std::panic::resume_unwind(Box::new(()));
+        assert!(matches!(caught(quiet), DisconnectReason::Error(Error::Thread(_))));
+    }
+
+    /// Hidden, a server that wasn't told so (Suppress Output off) draws nothing afresh
+    /// when the picture comes back: it is asked at once.
+    #[test]
+    fn a_hidden_picture_waits_only_if_the_server_draws_it_when_shown() {
+        assert!(redrawn_when_shown(true, true));
+        assert!(!redrawn_when_shown(true, false) && !redrawn_when_shown(false, true));
     }
 
     #[test]

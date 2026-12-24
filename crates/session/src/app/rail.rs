@@ -266,6 +266,9 @@ enum Role {
     Popup { surface: WlSurface, sub: WlSubsurface, parent: u32 },
 }
 
+/// A popup's parts cut off: left, top, right, bottom ([`Local::crop`]).
+type Crop = (u32, u32, u32, u32);
+
 /// A remote window's Wayland window.
 pub(crate) struct Local {
     /// Its EGL surface; dropped before the role's surface.
@@ -276,6 +279,7 @@ pub(crate) struct Local {
     size: (u32, u32),
     configured: bool,
     frame_pending: bool,
+    drawn_at: Option<std::time::Instant>,
     /// Its surface changed since it was last drawn.
     dirty: bool,
     /// The compositor is resizing it (the server asked, from the remote frame).
@@ -322,9 +326,15 @@ pub(crate) struct Local {
     /// shown before would show at the parent's corner, over its title bar, and take
     /// the pointer there).
     placed: bool,
+    /// Popups: the position last given to its subsurface, and the crop it was for.
+    position: Option<((i32, i32), Crop)>,
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
+    /// Popups: since when it is black and held back (see POPUP_BLACK_MAX), and whether it
+    /// had its own picture since it opened (it isn't looked at for black any more).
+    black_since: Option<std::time::Instant>,
+    painted: bool,
     /// The buffers of the icons given to its Wayland window (`icons::ToplevelIcons`).
     icon_buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
     /// Maximized as the compositor last said, and at what size (remote pixels), if it
@@ -341,6 +351,8 @@ pub(crate) struct Local {
 struct Resize {
     /// The compositor has sent a resizing configure.
     started: bool,
+    /// When it was asked for.
+    asked_at: std::time::Instant,
     /// The size limits (some compositors don't keep to them).
     min: (u32, u32),
     max: (u32, u32),
@@ -381,6 +393,9 @@ const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 /// logged off; and how long the server then has to end the connection.
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+/// How many times more LOGOFF_AFTER passes, at most, while a window waits for its first
+/// frame: one the server never draws doesn't keep the session.
+const FIRST_FRAME_ROUNDS: u32 = 4;
 /// The program and arguments that log the session off: `logoff.exe` in a console host
 /// that shows no window.
 const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
@@ -563,6 +578,40 @@ fn awaiting(awaiting_size: bool, sent_at: Option<std::time::Instant>, now: std::
     awaiting_size && sent_at.is_none_or(|t| now.saturating_duration_since(t) < AWAIT_SIZE_MAX)
 }
 
+/// Most remote windows known at a time, well past what a session has: a server that
+/// names more has the rest ignored.
+const MAX_WINDOWS: usize = 1024;
+
+/// How long a compositor has to start a resize asked of it. The pointer on the window
+/// after that shows it didn't: resizing, it keeps the pointer to itself.
+const RESIZE_START_MAX: Duration = Duration::from_millis(500);
+
+/// Whether a resize asked for at `asked_at` (`started`: the compositor said so) never
+/// began, now that the pointer is on its window.
+fn never_started(started: bool, asked_at: std::time::Instant, now: std::time::Instant) -> bool {
+    !started && now.saturating_duration_since(asked_at) >= RESIZE_START_MAX
+}
+
+/// How long a popup that came black is held back for its picture: one still black then
+/// is black.
+const POPUP_BLACK_MAX: Duration = Duration::from_millis(150);
+
+/// Whether the difference between a rectangle sent and the one that came back (left, top,
+/// right, bottom) is a window's invisible borders: a few pixels, the same (to a pixel's
+/// rounding) at the left, the right and the bottom, and at the top the same or none.
+/// Anything else is the server's own choice (a program's size limits, a console's whole
+/// characters).
+fn are_borders(m: (i32, i32, i32, i32)) -> bool {
+    let near = |v: i32| (v - m.0).abs() <= 1;
+    (1..=32).contains(&m.0) && m.2 > 0 && m.3 > 0 && near(m.2) && near(m.3) && (m.1 == 0 || near(m.1))
+}
+
+/// Whether a window can draw now or soon: not one waiting for a frame callback that is
+/// [`super::ACK_AFTER`] late (on another workspace, say), as for the desktop's windows.
+fn draws_soon(frame_pending: bool, drawn_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !frame_pending || drawn_at.is_some_and(|t| now.saturating_duration_since(t) < super::ACK_AFTER)
+}
+
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
 
@@ -614,13 +663,14 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// [`MAX_WINDOWS`] was reached, and said (once).
+    full_said: bool,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
 #[derive(Clone, Copy)]
 struct Held {
     id: u32,
-    kind: u16,
     /// Where the button went down, in window-order coordinates.
     at: (i32, i32),
 }
@@ -676,9 +726,30 @@ impl Rail {
 
     /// The server named window `id` (an order for it): it is still there.
     fn heard(&mut self, id: u32) {
-        if let Some(seen) = self.resync.as_mut() {
+        if let Some(seen) = self.resync.as_mut().filter(|_| self.windows.contains_key(&id)) {
             seen.insert(id);
         }
+    }
+
+    /// Window `id`, new if the server hasn't named it before; None past [`MAX_WINDOWS`].
+    fn entry(&mut self, id: u32) -> Option<&mut Remote> {
+        if self.windows.len() >= MAX_WINDOWS && !self.windows.contains_key(&id) {
+            if !std::mem::replace(&mut self.full_said, true) {
+                eprintln!("remoteapp: the server has more than {MAX_WINDOWS} windows; the rest are not shown");
+            }
+            return None;
+        }
+        self.windows.entry(id).or_default();
+        self.heard(id);
+        self.windows.get_mut(&id)
+    }
+
+    /// Window `id` is gone.
+    fn forget(&mut self, id: u32) -> Option<Remote> {
+        if let Some(seen) = self.resync.as_mut() {
+            seen.remove(&id);
+        }
+        self.windows.remove(&id)
     }
 
     /// The server finished sending every window again: those it didn't send, which
@@ -808,6 +879,7 @@ impl App {
                         }
                     }
                     l.shown = (0, 0);
+                    l.position = None;
                     l.dirty = true;
                     rescaled.push(*id);
                 }
@@ -886,15 +958,14 @@ impl App {
     fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
-            RailEvent::Window { window, .. } => rail.heard(window.id),
-            RailEvent::Cloak { id, .. } | RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
             RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
             _ => {}
         }
         match ev {
             RailEvent::Window { window, .. } => {
                 let id = window.id;
-                let r = rail.windows.entry(id).or_default();
+                let Some(r) = rail.entry(id) else { return };
                 let was_maximized = r.show == SW_MAXIMIZE;
                 r.merge(&window);
                 // Dragged out of maximized: Windows restores it under the pointer, partly
@@ -949,7 +1020,7 @@ impl App {
                     rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
                 }
                 // It may come before the window does.
-                let r = rail.windows.entry(id).or_default();
+                let Some(r) = rail.entry(id) else { return };
                 if r.cloaked != cloaked {
                     r.cloaked = cloaked;
                     self.rail_sync(id, qh);
@@ -980,7 +1051,7 @@ impl App {
         let Some(rail) = self.rail.as_mut() else { return };
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
-        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| r.was_shown);
+        let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             self.rail_last_closed();
         }
@@ -1043,7 +1114,7 @@ impl App {
         // 11's Snap Layouts bar, which shows as a drag starts, over the screen).
         let at = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
         if let Some(rail) = self.rail.as_mut() {
-            rail.held = Some(Held { id, kind, at });
+            rail.held = Some(Held { id, at });
             // The compositor takes the pointer for the move: the leave that follows
             // mustn't end Windows' loop, `rail_end_held` does.
             self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
@@ -1092,7 +1163,7 @@ impl App {
         w.set_max_size(Some(to_local(max_size, scale)));
         w.commit();
         w.resize(&seat, serial, edge);
-        l.resize = Some(Resize { started: false, min: min_size, max: max_size });
+        l.resize = Some(Resize { started: false, asked_at: std::time::Instant::now(), min: min_size, max: max_size });
         l.anchor = (drags_left(kind), drags_top(kind));
         true
     }
@@ -1101,20 +1172,23 @@ impl App {
     /// own border shows a resize cursor and starts a resize on a left click. True if the
     /// event was used here.
     pub(super) fn rail_pointer(&mut self, e: &PointerEvent) -> bool {
+        // A resize ends with its configure, unless the compositor never started it (the
+        // button was up again by then, say): the window follows the server again.
+        if !matches!(e.kind, PointerEventKind::Leave { .. }) {
+            let now = std::time::Instant::now();
+            let stuck = self.rail.as_ref().and_then(|rail| {
+                rail.windows.iter().find_map(|(&id, r)| r.local.as_ref().filter(|l| l.surface() == &e.surface && l.resize.as_ref().is_some_and(|rs| never_started(rs.started, rs.asked_at, now))).map(|_| id))
+            });
+            if let Some(id) = stuck {
+                self.rail_cancel_resize(id);
+                let qh = self.qh();
+                self.rail_sync(id, &qh);
+            }
+        }
         // A held server loop: the compositor's move is over when the pointer comes back
-        // (or a button shows it never grabbed it). A resize ends with its configure,
-        // unless the compositor never started it.
+        // (or a button shows it never grabbed it).
         if let Some(h) = self.rail.as_ref().and_then(|r| r.held) {
-            let resize_started = self.rail.as_ref().and_then(|r| r.windows.get(&h.id)).and_then(|r| r.local.as_ref()).and_then(|l| l.resize.as_ref()).is_some_and(|rs| rs.started);
-            let ends = match e.kind {
-                PointerEventKind::Enter { .. } => h.kind == RAIL_WMSZ_MOVE,
-                PointerEventKind::Press { .. } | PointerEventKind::Release { .. } => h.kind == RAIL_WMSZ_MOVE || !resize_started,
-                _ => false,
-            };
-            if ends {
-                if h.kind != RAIL_WMSZ_MOVE {
-                    self.rail_cancel_resize(h.id);
-                }
+            if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Press { .. } | PointerEventKind::Release { .. }) {
                 self.rail_end_held();
                 // Moved onto another screen: to that one's monitor now.
                 self.rail_place(h.id);
@@ -1166,9 +1240,7 @@ impl App {
         }
         let got = (r.offset.0, r.offset.1, r.offset.0 + r.size.0 as i32, r.offset.1 + r.size.1 as i32);
         let m = (got.0 - i32::from(sent.0), got.1 - i32::from(sent.1), i32::from(sent.2) - got.2, i32::from(sent.3) - got.3);
-        // Borders are a few pixels; anything else is the server's own choice (limits).
-        let plausible = |v: i32| (0..=32).contains(&v);
-        if !(plausible(m.0) && plausible(m.1) && plausible(m.2) && plausible(m.3)) || m == (0, 0, 0, 0) {
+        if !are_borders(m) {
             return false;
         }
         let m = (m.0 as i16, m.1 as i16, m.2 as i16, m.3 as i16);
@@ -1183,7 +1255,30 @@ impl App {
             rail_log!("window {id} has invisible borders {m:?}");
         }
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
         true
+    }
+
+    /// A size or place was just sent for window `id`: a server that changes nothing (a
+    /// window at its smallest already, say) may not answer. After [`AWAIT_SIZE_MAX`] the
+    /// window shows as the server has it.
+    fn rail_await_answer(&mut self, id: u32) {
+        let sent_at = move |app: &App| app.rail.as_ref()?.windows.get(&id)?.local.as_ref().filter(|l| l.awaiting_size)?.sent_at;
+        let Some(at) = sent_at(self) else { return };
+        let timer = Timer::from_deadline(at + AWAIT_SIZE_MAX);
+        let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
+            // Answered, or something else was sent since (with a timer of its own).
+            if sent_at(app) != Some(at) {
+                return TimeoutAction::Drop;
+            }
+            if let Some(l) = app.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.local.as_mut()) {
+                l.awaiting_size = false;
+                l.sent = None;
+            }
+            let qh = app.qh();
+            app.rail_sync(id, &qh);
+            TimeoutAction::Drop
+        });
     }
 
     /// Send toplevel `id` to its place (`Rail::place`) if it isn't there: shown normally,
@@ -1216,6 +1311,7 @@ impl App {
         l.sent_at = Some(std::time::Instant::now());
         l.awaiting_size = true;
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
     }
 
     /// A resize the compositor never started: back to the window's own size.
@@ -1397,6 +1493,8 @@ impl App {
                     });
                     let configured = matches!(role, Role::Popup { .. });
                     let placed = configured;
+                    // Before the timer, which must find the time over.
+                    let opened_at = std::time::Instant::now();
                     if configured {
                         // Drawn by then even if the server draws nothing new into it.
                         let timer = Timer::from_duration(POPUP_FIRST_WAIT);
@@ -1406,7 +1504,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1468,9 +1566,13 @@ impl App {
                     let at = (offset.0 - poff.0, offset.1 - poff.1);
                     l.crop = popup_cut(at, size, scale);
                     let pos = offset_to_local((at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32), scale);
-                    sub.set_position(pos.0, pos.1);
-                    l.dirty = true;
-                    l.placed = true;
+                    // Only where that changes: its window is drawn again for it.
+                    if l.position != Some((pos, l.crop)) {
+                        sub.set_position(pos.0, pos.1);
+                        l.position = Some((pos, l.crop));
+                        l.dirty = true;
+                        l.placed = true;
+                    }
                 }
             }
             // Shown (again): its popups still up come back on it.
@@ -1491,6 +1593,7 @@ impl App {
     /// changed (their next swap gives the compositor only that), then draw.
     pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
         let mut waiting = false;
+        let now = std::time::Instant::now();
         if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
             for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
@@ -1505,7 +1608,7 @@ impl App {
                             }
                         }
                     }
-                    waiting |= l.dirty;
+                    waiting |= l.dirty && l.configured && g.has_window(window) && draws_soon(l.frame_pending, l.drawn_at, now);
                 }
             }
         }
@@ -1519,7 +1622,7 @@ impl App {
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-        let Self { rail, gpu, user, host, compositor, .. } = self;
+        let Self { rail, gpu, user, host, compositor, loop_handle, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
         let extent = rail.extent(desk);
@@ -1573,12 +1676,30 @@ impl App {
                 continue;
             }
             // Each time a menu opens, Windows paints it black for a frame before its
-            // picture: those frames are skipped (the last picture stays).
-            if matches!(l.role, Role::Popup { .. }) && g.window_black(u64::from(*id), r.size) {
-                if crate::flags::debug("rail") {
-                    rail_log!("popup {id} still black, held");
+            // picture: those frames are skipped (the last picture stays), for a while.
+            if matches!(l.role, Role::Popup { .. }) && !l.painted {
+                if g.window_black(u64::from(*id), r.size) {
+                    let since = l.black_since.unwrap_or_else(|| {
+                        // Never before the time is over: nothing else would show it.
+                        let now = std::time::Instant::now();
+                        let timer = Timer::from_deadline(now + POPUP_BLACK_MAX);
+                        let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+                            app.rail_present(&app.qh.clone());
+                            TimeoutAction::Drop
+                        });
+                        now
+                    });
+                    l.black_since = Some(since);
+                    if since.elapsed() < POPUP_BLACK_MAX {
+                        if crate::flags::debug("rail") {
+                            rail_log!("popup {id} still black, held");
+                        }
+                        continue;
+                    }
+                    l.painted = true;
+                } else {
+                    l.painted = g.painted_since(u64::from(*id), l.opened_in);
                 }
-                continue;
             }
 
             if crate::flags::debug("rail") {
@@ -1647,6 +1768,7 @@ impl App {
             match drawn {
                 Ok(()) => {
                     l.frame_pending = true;
+                    l.drawn_at = Some(std::time::Instant::now());
                     l.dirty = false;
                     drew = true;
                     // Minimizing an unmapped window does nothing: again once it shows.
@@ -1661,8 +1783,13 @@ impl App {
                         }
                         r.drawn_size = Some(l.size);
                     }
-                    l.mapped = true;
+                    let first = !std::mem::replace(&mut l.mapped, true);
                     if matches!(l.role, Role::Toplevel(_)) {
+                        // Made before the logoff began, drawn only now: as one that shows
+                        // during it (see `rail_sync`).
+                        if first && std::mem::take(&mut rail.logging_off) {
+                            eprintln!("remoteapp: a window showed during the logoff; waiting for it");
+                        }
                         committed.push(*id);
                         r.was_shown = true;
                     }
@@ -1960,6 +2087,7 @@ impl App {
         l.sent_size = Some(l.size);
         let resizing = l.resize.is_some();
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_await_answer(id);
         // Without an answer in time, the latest size goes anyway.
         if resizing {
             let timer = Timer::from_duration(LIVE_RESIZE_WAIT);
@@ -1982,18 +2110,23 @@ impl App {
     /// The last window we showed is gone. A RemoteApp session would stay behind with
     /// whatever the server or the program leaves running (hidden windows, updaters), and
     /// the next start would add a window to it; so, unless a window shows again within
-    /// LOGOFF_AFTER (a program swapping its splash for its main window, say), the session
-    /// is logged off, by starting `logoff.exe` in it, without a console window
+    /// LOGOFF_AFTER (a program swapping its splash for its main window, say; a little longer
+    /// while one waits for its first frame: FIRST_FRAME_ROUNDS), the session is logged off, by starting `logoff.exe` in it, without a console window
     /// (`conhost.exe --headless`; Windows 11 would show one). The server then ends the
     /// connection, which ends this client. If it doesn't (the program isn't allowed, say),
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
     /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
         let timer = Timer::from_duration(LOGOFF_AFTER);
-        let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+        let mut rounds = 0;
+        let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
             if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
+            }
+            if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
+                rounds += 1;
+                return TimeoutAction::ToDuration(LOGOFF_AFTER);
             }
             rail.logging_off = true;
             rail.logoff_round = rail.logoff_round.wrapping_add(1);
@@ -2223,6 +2356,52 @@ mod tests {
         rail.heard(9); // a new one
         assert_eq!(rail.resync_end(), [2, 4]);
         assert!(rail.resync.is_none() && rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn the_windows_a_server_names_are_bounded() {
+        let mut rail = Rail { resync: Some(HashSet::new()), ..Rail::default() };
+        for id in 0..2 * MAX_WINDOWS as u32 {
+            assert_eq!(rail.entry(id).is_some(), (id as usize) < MAX_WINDOWS);
+            rail.heard(id);
+        }
+        assert_eq!(rail.windows.len(), MAX_WINDOWS);
+        assert_eq!(rail.resync.as_ref().map(HashSet::len), Some(MAX_WINDOWS));
+        // Those known go on, and one that goes makes room for another.
+        assert!(rail.entry(3).is_some());
+        assert!(rail.forget(3).is_some());
+        assert!(rail.entry(5000).is_some() && rail.entry(5001).is_none());
+        // New ones came with the server's windows: they are there.
+        assert!(rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn a_resize_the_compositor_never_starts_is_over() {
+        let at = std::time::Instant::now();
+        // Events under way as it was asked say nothing yet.
+        assert!(!never_started(false, at, at + RESIZE_START_MAX / 2));
+        assert!(never_started(false, at, at + RESIZE_START_MAX));
+        assert!(!never_started(true, at, at + RESIZE_START_MAX * 10));
+    }
+
+    #[test]
+    fn only_a_frame_is_taken_for_borders() {
+        for m in [(7, 0, 7, 7), (5, 0, 5, 5), (8, 8, 8, 8), (11, 0, 10, 11)] {
+            assert!(are_borders(m), "{m:?}");
+        }
+        // Nothing, a console's whole characters, a size limit, a window moved, too much.
+        for m in [(0, 0, 0, 0), (0, 0, 5, 9), (0, 0, 7, 0), (7, 0, -7, 7), (7, 0, 7, 20), (40, 0, 40, 40)] {
+            assert!(!are_borders(m), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn frames_dont_wait_for_a_window_that_has_stopped_drawing() {
+        use super::super::ACK_AFTER;
+        let at = std::time::Instant::now();
+        assert!(draws_soon(false, None, at) && draws_soon(false, Some(at), at + ACK_AFTER * 9));
+        assert!(draws_soon(true, Some(at), at + ACK_AFTER / 2));
+        assert!(!draws_soon(true, Some(at), at + ACK_AFTER));
     }
 
     #[test]

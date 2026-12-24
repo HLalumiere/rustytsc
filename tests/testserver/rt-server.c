@@ -40,7 +40,10 @@
  *                                                  answered "control: NAME is on|off"
  *   logoff | disconnect | errinfo HEX | drop       for the next (or current) signed-in
  *                                                  connection; answered "control: queued
- *                                                  ...", then that connection's line
+ *                                                  ...", then that connection's line, or
+ *                                                  "control: busy: "COMMAND" isn't taken
+ *                                                  yet" (one waits at a time: cancel it,
+ *                                                  or send this again)
  *   cancel                                         drops a queued command no connection
  *                                                  took; answered "control: cancelled
  *                                                  "COMMAND"" or "control: nothing queued"
@@ -700,11 +703,20 @@ static DWORD WINAPI control_main(LPVOID arg)
 				say("control: no signed-in connection %u", target);
 			continue;
 		}
+		/* One waits at a time: it was answered "queued", so it isn't written over. */
+		char waiting[sizeof(rt.pending)] = { 0 };
 		EnterCriticalSection(&rt.lock);
-		strncpy(rt.pending, line, sizeof(rt.pending) - 1);
-		(void)SetEvent(rt.command);
+		strncpy(waiting, rt.pending, sizeof(waiting) - 1);
+		if (!waiting[0])
+		{
+			strncpy(rt.pending, line, sizeof(rt.pending) - 1);
+			(void)SetEvent(rt.command);
+		}
 		LeaveCriticalSection(&rt.lock);
-		say("control: queued \"%s\"", line);
+		if (waiting[0])
+			say("control: busy: \"%s\" isn't taken yet", waiting);
+		else
+			say("control: queued \"%s\"", line);
 	}
 	return 0;
 }

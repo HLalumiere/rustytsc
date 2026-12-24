@@ -459,6 +459,7 @@ impl Catalogue {
             if s.cases.is_empty() {
                 return Err(format!("session {} has no cases", s.id));
             }
+            let mut first = None;
             for id in &s.cases {
                 let case = self.cases.iter_mut().find(|c| &c.id == id).ok_or_else(|| format!("session {}: no case {id}", s.id))?;
                 if let Some(other) = &case.session {
@@ -487,6 +488,16 @@ impl Catalogue {
                         "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, protocol, no_connect, sign, test_server, certificate_question, answers or config)",
                         s.id
                     ));
+                }
+                // Which member starts the session isn't fixed (a run of some cases, a
+                // reconnect), so how it starts must not depend on it.
+                let start = (case.launcher, case.shared_instance, case.consent, case.before.clone());
+                match &first {
+                    None => first = Some((id, start)),
+                    Some((other, same)) if *same != start => {
+                        return Err(format!("cases {other} and {id} of session {} don't start it the same way (launcher, shared_instance, consent and before)", s.id));
+                    }
+                    Some(_) => {}
                 }
                 case.session = Some(s.id.clone());
                 case.rdp = s.rdp.clone();
@@ -759,6 +770,12 @@ mod tests {
         assert!(Catalogue::parse(&format!("{session}{one}")).is_err(), "member with its own group");
         assert!(Catalogue::parse(&format!("{}{member}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "args=[\"/h:1\"]\nexpect"))).is_err(), "member with its own setup");
+        // Members that would start the shared session differently: every one says so, or none.
+        let two = |a: &str, b: &str| Catalogue::parse(&format!("{}{}{}", session.replace("[\"X\"]", "[\"X\",\"Y\"]"), member.replace("expect", &format!("{a}\nexpect")), member.replace("\"X\"", "\"Y\"").replace("expect", &format!("{b}\nexpect"))));
+        for start in ["launcher=true", "launcher=true\nshared_instance=true", "consent=true", "launcher=true\nbefore=[\"--import={file}\"]"] {
+            assert!(two(start, start).is_ok(), "{start}");
+            assert!(two(start, "").unwrap_err().contains("X and Y"), "{start}");
+        }
         assert!(Catalogue::parse(&format!("{session}{}{member}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
         assert!(Catalogue::parse(&format!("{session}{member}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"s\""))).is_err(), "a group named like a session");
     }

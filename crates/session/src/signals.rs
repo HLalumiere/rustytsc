@@ -8,8 +8,8 @@
 //! later, by SIGALRM. A second signal ends it at once. On Linux WinPR's timers use
 //! timerfd, not SIGALRM, so the alarm is ours alone.
 //!
-//! A terminal prompt waiting for an answer is cancelled by the first signal (it watches
-//! [`cancel_fd`]), so the disconnect can finish within the grace period. Should the
+//! A question waiting for an answer, on the terminal or in the launcher's dialog, is
+//! cancelled by the first signal (it watches [`cancel_fd`]), so the disconnect can finish within the grace period. Should the
 //! process end anyway (the alarm, a second signal), the terminal settings a prompt
 //! changed (echo off for a password) are put back first: no destructor runs then.
 
@@ -68,6 +68,28 @@ fn restore_tty() {
 /// session to end. `None` before [`install`].
 pub fn cancel_fd() -> Option<RawFd> {
     Some(CANCEL_READ.load(Ordering::SeqCst)).filter(|fd| *fd >= 0)
+}
+
+/// Wait until `fd` has something to read: `true`, or `false` once `cancel` (see
+/// [`cancel_fd`]) says that the session is asked to end.
+pub fn readable_unless(fd: RawFd, cancel: Option<RawFd>) -> std::io::Result<bool> {
+    let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: cancel.unwrap_or(-1), events: libc::POLLIN, revents: 0 }];
+    // Safety: two valid pollfd entries (one with a negative descriptor is passed over).
+    while unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(fds[1].revents == 0)
+}
+
+/// Whether a signal asked the session to end.
+pub fn cancelled() -> bool {
+    let Some(fd) = cancel_fd() else { return false };
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // Safety: one valid pollfd entry.
+    unsafe { libc::poll(&mut p, 1, 0) == 1 }
 }
 
 extern "C" fn on_signal(sig: libc::c_int) {
@@ -167,6 +189,9 @@ mod tests {
 
     #[test]
     fn a_signal_reaches_the_loop_and_arms_the_deadline() {
+        // (Questions of the other tests would be cancelled too.)
+        let _g = crate::launcher::tests::alone();
+        assert!(!cancelled());
         let fd = install().expect("install");
         unsafe { libc::raise(libc::SIGINT) };
         // The handler ran in this thread, before raise returned.
@@ -177,11 +202,13 @@ mod tests {
         let mut p = libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "a prompt would be cancelled");
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "and the next one too");
+        assert!(cancelled());
         // The alarm it armed, cancelled before it ends the test run (alarm returns the
         // seconds that were left).
         let left = unsafe { libc::alarm(0) };
         assert!(left > 0 && left <= GRACE_S, "deadline armed: {left}");
         assert_eq!(RECEIVED.swap(0, Ordering::SeqCst), 1);
         assert_eq!(name(libc::SIGTERM), "SIGTERM");
+        CANCEL_READ.store(-1, Ordering::SeqCst);
     }
 }

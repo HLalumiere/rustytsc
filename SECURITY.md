@@ -25,10 +25,6 @@ A problem in FreeRDP itself goes to FreeRDP's own
 [security policy](https://github.com/FreeRDP/FreeRDP/security/policy); tell us too if it
 affects rustytsc.
 
-## Supported versions
-
-Only the latest release (betas until 1.0) gets fixes.
-
 ## What rustytsc already does
 
 - **Untrusted files:**
@@ -38,10 +34,25 @@ Only the latest release (betas until 1.0) gets fixes.
 - **Saved passwords:**
   - they go in the desktop keyring;
   - a running session keeps none: the one it signed in with is held in the keyring's
-    memory until the session ends, for it to sign in again if its connection breaks;
-  - the connections directory is encrypted (AES-256-GCM).
+    memory until the session ends, for it to sign in again if its connection breaks.
+    The one exception: a password you asked to have remembered waits in the session's
+    memory until the remote computer confirms that it was right, for two minutes at most
+    once connected, and is dropped if it doesn't;
+  - one goes to a VNC server over a connection that isn't encrypted, or whose server
+    doesn't show who it is, only once you have accepted that for this server. Having a
+    password remembered doesn't accept it;
+  - if a server redirects a running session to another computer, that computer gets
+    nothing unasked: saved ones aren't looked up for it, and when it needs a sign-in, you
+    are asked, and the question names both computers. A redirection while the connection
+    is still being set up is followed with what the first computer was given, without
+    asking (server farms work that way);
+  - the connections directory is encrypted (AES-256-GCM);
+  - one saved in the directory is used for a connection that isn't encrypted, or with a
+    server that doesn't show who it is, only after you are told so and agree (once for
+    each server, if you then choose not to be asked again).
 - **Certificates:** they are checked against a trust store you answer once or always;
-  `/public` saves nothing.
+  `/public` saves nothing. A VNC server known by its certificate or key that later
+  shows neither is asked about, with a warning.
 - **Signed `.rdp` files:** they are checked as mstsc checks them.
 - **The audit:** a security review of the code (2026-12-02) and its findings are in
   [docs/archive/STATUS-REVIEWS.md](docs/archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02).

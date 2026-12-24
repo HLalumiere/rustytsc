@@ -160,7 +160,8 @@ pub enum ToApp {
     /// The app asked for a format the remote doesn't give (or it failed).
     ClipFailed { mime: String },
     /// The remote pastes what was copied locally: send it as `mime`
-    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]).
+    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]). A [`ToSession::ClipOffer`]
+    /// ends the request: no answer to it follows.
     ClipRequest { mime: String },
     Title(String),
     /// The remote wants relative mouse motion (games, 3D), or no longer.
@@ -532,9 +533,20 @@ fn no_fds(fds: &[OwnedFd]) -> Result<(), Error> {
     }
 }
 
+/// Room in a message with an image for all but its pixels.
+const IMAGE_REST: usize = 64;
+
+/// The most an image may be a side.
+const IMAGE_SIDE: u32 = 4096;
+
+/// Whether an image of this size goes in one message: a larger one can't be sent.
+pub fn image_fits(width: u32, height: u32) -> bool {
+    width <= IMAGE_SIDE && height <= IMAGE_SIDE && width as usize * height as usize * 4 <= MAX_MESSAGE - IMAGE_REST
+}
+
 /// Image pixels: exactly `width * height * 4` bytes, within the limits.
 fn check_image(width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {
-    if width > 4096 || height > 4096 || pixels.len() != width as usize * height as usize * 4 {
+    if !image_fits(width, height) || pixels.len() != width as usize * height as usize * 4 {
         return bad("image size doesn't match its pixels");
     }
     Ok(())
@@ -1305,6 +1317,22 @@ fn recv_with_fds(sock: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<(usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image said to fit goes in a message and is taken at the other end; one that
+    /// doesn't fit is neither sent nor taken.
+    #[test]
+    fn images_that_fit_can_be_sent() {
+        let cursor = |width: u32, height: u32| ToApp::Cursor { width, height, hot_x: 0, hot_y: 0, pixels: vec![0; (width * height * 4) as usize] };
+        assert!(image_fits(1024, 1023) && !image_fits(1024, 1024) && !image_fits(u32::MAX, u32::MAX));
+        assert!(matches!(round_app(cursor(1024, 1023)), ToApp::Cursor { height: 1023, .. }));
+        assert!(frame(&cursor(1024, 1024)).is_err());
+        // The largest there can be, in the messages with an image.
+        let (width, height) = (4080, 257);
+        assert!(image_fits(width, height) && width as usize * height as usize * 4 == MAX_MESSAGE - IMAGE_REST);
+        let pixels = vec![0; (width * height * 4) as usize];
+        assert!(frame(&ToApp::Overlay { x: 0, y: 0, width, height, pixels: pixels.clone() }).is_ok());
+        assert!(frame(&ToApp::TestPanel { x: 0, y: 0, width, height, pixels }).is_ok());
+    }
 
     /// A peer that doesn't read: queuing never blocks, the rest goes once it reads, in
     /// order, and a blocking send waits for the queue first (issue #13).

@@ -19,7 +19,16 @@ cd "$here"
 command -v cargo-about >/dev/null || { echo "needs cargo-about: cargo install --locked cargo-about" >&2; exit 1; }
 mkdir -p "$(dirname "$out")"
 cargo about generate --locked --workspace -c packaging/about.toml packaging/about.hbs -o "$out"
-freerdp="$(git -C vendor/FreeRDP describe --tags 2>/dev/null || echo unknown)"
+# FreeRDP's version from its sources: CI's checkout of it has no tags to describe it by.
+freerdp="$(sed -n 's/.*set(RAW_VERSION_STRING "\([0-9][^"]*\)").*/\1/p' vendor/FreeRDP/cmake/GetProjectVersion.cmake | head -1)"
+[ -n "$freerdp" ] || { echo "no version in vendor/FreeRDP/cmake/GetProjectVersion.cmake" >&2; exit 1; }
+# Its commit too, where git can read the checkout (WSL's can't read a Windows worktree).
+if commit="$(git -C vendor/FreeRDP rev-parse HEAD 2>/dev/null)"; then
+    freerdp+=" (commit $commit)"
+elif [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "can't tell vendor/FreeRDP's commit" >&2
+    exit 1
+fi
 {
     echo
     echo "## FreeRDP $freerdp"

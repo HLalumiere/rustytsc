@@ -46,16 +46,23 @@ cleanup() {
 # at most each: one that is still there then is killed. (A wait with no limit stood for
 # 37 minutes in CI, until the job's time was up: ffplay was still there after its
 # SIGTERM. Not seen again in 140 tries here; its handler calls exit(), which may wait for
-# a lock the interrupted thread holds.)
+# a lock the interrupted thread holds.) One that ended before is left alone: its number
+# may be another program's by now.
 stop() {
     local p
-    kill "$@" 2>/dev/null
+    for p in "$@"; do running "$p" && kill "$p" 2>/dev/null; done
     for p in "$@"; do
-        for _ in $(seq 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
-        kill -9 "$p" 2>/dev/null
+        for _ in $(seq 20); do running "$p" || break; sleep 0.1; done
+        running "$p" && kill -9 "$p" 2>/dev/null
         wait "$p" 2>/dev/null
     done
     return 0
+}
+# running PID: a program this shell started, and which hasn't ended.
+running() {
+    local p
+    for p in $(jobs -rp); do [ "$p" = "$1" ] && return 0; done
+    return 1
 }
 trap cleanup EXIT
 
@@ -101,6 +108,8 @@ session() {
     local p="$1"; shift
     local out; out="$(timeout 60 "$backend" "127.0.0.1:$p" --quiet 700 "$@" 2>&1)"
     [ "$verbose" = 1 ] && echo "$out" | sed 's/^/      | /' >&2
+    # (Kept for the end: this runs in a shell of its own, which can't count.)
+    grep '^frame: ' <<<"$out" | sed "s/^/$current: /" >>"$dir/frames"
     echo "$out"
 }
 
@@ -261,7 +270,7 @@ if wanted jpeg; then
             for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
             lossy x11vnc "$port2" --password secret12
             repaired x11vnc "$port2" --password secret12
-            kill "$x11" 2>/dev/null
+            stop "$x11"
         fi
     fi
 fi
@@ -684,13 +693,14 @@ if wanted x11vnc; then
         keys="$(grep -A3 '^KeyPress event' "$dir/xev.log")"
         expect "the session's key arrives by its keysym" "keysym 0x61, a\)" "$keys"
         expect "and a character without a key" "keysym 0xe9, eacute\)" "$keys"
-        kill "$x11" 2>/dev/null
+        # (Gone before the next one wants its port.)
+        stop "$x11"
         # The extensions as x11vnc has them: the pointer as pixels and a mask, and the
         # display's change of size.
         env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE x11vnc -display ":$display" -rfbport "$port2" -localhost -rfbauth "$dir/passwd" -forever -shared -xrandr -noxdamage -quiet >"$dir/x11vnc.log" 2>&1 &
         x11=$!; pids+=("$x11")
-        sleep 0.5
         for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
+        running "$x11" || bad "x11vnc didn't start again" "$(tail -5 "$dir/x11vnc.log")"
         (sleep 1; DISPLAY=":$display" xrandr --output VNC-0 --mode 1024x768 >/dev/null 2>&1) &
         changer=$!
         out="$(run "$port2" --password secret12 --quiet 3000 --click 300,300)"
@@ -703,6 +713,9 @@ if wanted x11vnc; then
         kill "$x11" 2>/dev/null
     fi
 fi
+
+# Every frame of every session could be drawn: one that can't is the crate's own fault.
+if [ -s "$dir/frames" ]; then case_ frames; bad "a session drew what can't be drawn" "$(cat "$dir/frames")"; fi
 
 echo
 echo "$passed passed, $failed failed"

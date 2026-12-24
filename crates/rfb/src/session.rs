@@ -39,6 +39,10 @@
 //! patience, and TCP's own keepalive watches the connections we make ourselves, for
 //! the servers without fences.
 //!
+//! **The handshake** has limits of its own ([`Patience`]): a port where something else
+//! listens and waits for us to speak, or a server that stands still in the middle of
+//! the sign-in, ends the attempt. The time the user takes to answer isn't counted.
+//!
 //! **Brought back** ([`Reconnect`]): a session whose link broke or went silent makes a
 //! new connection and signs in again, a few times over, and goes on with the server's
 //! desktop as it is then ([`Handler::reconnecting`], [`Handler::reconnected`]). Nothing
@@ -67,6 +71,8 @@ use std::time::{Duration, Instant};
 
 /// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
 pub const CF_DIBV5: u32 = 17;
+/// The same with an older header: either is a bitmap, whichever a program offers.
+pub const CF_DIB: u32 = 8;
 /// The numbers we give the two formats Windows knows by name alone.
 pub const HTML_ID: u32 = 0xC001;
 pub const RTF_ID: u32 = 0xC002;
@@ -80,6 +86,13 @@ pub const AHEAD: usize = 3;
 /// oldest of them is taken as shown, so a picture nobody acknowledges still moves, a
 /// frame at a time.
 const HOLD: Duration = Duration::from_secs(1);
+/// How long a format asked of the server's clipboard may take to come before the
+/// request is taken as failed: the protocol lets a server leave one unanswered. (What
+/// is being read meanwhile, a large picture of the clipboard's too, isn't cut short.)
+const CLIPBOARD_ANSWER: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(60) };
+/// How long the answer to a request that was given up, since the server's clipboard has
+/// changed, may still come and be taken for the answer to the next one: that one waits.
+const CLIPBOARD_LATE: Duration = Duration::from_secs(2);
 /// The least time between two fences that measure the trip there and back.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
@@ -109,11 +122,37 @@ impl Keepalive {
     }
 }
 
+/// How long a session waits for the server during the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patience {
+    /// For its first word (RFB's server speaks first), on the session's first
+    /// connection; one that brings it back has [`Reconnect::greeting`]. A server may
+    /// look up our name before it speaks, which takes a while where no name server
+    /// answers.
+    pub greeting: Duration,
+    /// For each thing it says after that, until the session runs. Long: some servers
+    /// ask a person there whether to let the viewer in, and say nothing meanwhile
+    /// (x11vnc gives that person two minutes).
+    pub sign_in: Duration,
+}
+
+impl Patience {
+    pub const USUAL: Self = Self { greeting: Duration::from_secs(30), sign_in: Duration::from_secs(180) };
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self::USUAL
+    }
+}
+
 /// How a session whose link broke is brought back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reconnect {
     /// The most new connections tried, one after the other, before the session ends
-    /// with what the last one failed on. Counted anew after each that brought it back.
+    /// with what the last one failed on. Counted anew after one that brought it back
+    /// for good: with a picture, and for `pause` at the least. (A server that signs us
+    /// in and is gone again at once, or says nothing more, isn't asked for ever.)
     pub attempts: u32,
     /// The wait before each attempt but the first, which is made at once.
     pub pause: Duration,
@@ -189,6 +228,11 @@ pub trait Handler: Ask + Send + 'static {
     /// for again ([`crate::Event::Undecoded`]).
     fn undecoded(&mut self, why: &str) {
         let _ = why;
+    }
+    /// Our clipboard's text, of this many bytes, wasn't sent: longer than a server that
+    /// takes text as it is copied is given ([`crate::MAX_OUR_CUT_TEXT`]).
+    fn text_too_long(&mut self, bytes: usize) {
+        let _ = bytes;
     }
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
@@ -530,11 +574,15 @@ where
     let (mut back, mut attempts) = (false, 0u32);
     let ended = loop {
         let opened = reach(&shared, &mut handler).and_then(|transport| {
-            // A server reached again says its first word in time, or isn't waited for.
-            if let Some(p) = policy.filter(|_| back) {
-                greeted(&shared, p.greeting)?;
-            }
-            Connection::open(transport, &opts, &mut handler)
+            // The server says its first word in time, or isn't waited for.
+            greeted(&shared, policy.filter(|_| back).map_or(opts.patience.greeting, |p| p.greeting))?;
+            // And the rest, a read or a write at a time. (On a stream that isn't a
+            // socket this fails, and there is no limit.)
+            let _ = crate::transport::patience(shared.socket().as_fd(), opts.patience.sign_in);
+            Connection::open(transport, &opts, &mut handler).map_err(|e| match e {
+                Error::Io(e) if e.kind() == io::ErrorKind::WouldBlock => Error::Stalled(opts.patience.sign_in),
+                e => e,
+            })
         });
         let ended = match opened {
             // RFB has no second sign-in on a connection (the server has closed it): a
@@ -549,6 +597,7 @@ where
                 if back {
                     carried.take(&rx);
                 }
+                let begun = Instant::now();
                 let mut driver = Driver::new(c, &shared, &opts, &carried);
                 let ended = match driver.run(&mut handler, &rx, back).map_err(|e| silent(e, opts.keepalive)) {
                     // What failed on a connection the server had closed (something of
@@ -557,7 +606,10 @@ where
                     ended => ended,
                 };
                 carried = driver.carry();
-                (back, attempts) = (true, 0);
+                back = true;
+                if policy.is_some_and(|p| begun.elapsed() >= p.pause) && !driver.unsettled {
+                    attempts = 0;
+                }
                 if !matches!(&ended, Err(e) if e.broke()) {
                     break ended;
                 }
@@ -787,10 +839,38 @@ struct Driver<'a, S> {
     // The clipboard.
     ours: Vec<ClipFormat>,
     giving: Option<Giving>,
+    /// Counts what `giving` was set to: an answer of the session's is for the count its
+    /// question went out with.
+    round: u64,
+    /// The session was asked for a format, in this round, and hasn't answered. One
+    /// question at a time: an answer doesn't say what it answers.
+    questioned: Option<u64>,
     theirs: Theirs,
     list: u64,
-    asked: Option<u32>,
+    /// The format wanted of the server's clipboard and not come yet.
+    asked: Option<Asked>,
+    /// The requests that were given up and whose answers may still come, oldest first:
+    /// one of a format at most.
+    late: Vec<Late>,
     gfx_bytes: u64,
+}
+
+/// A format wanted of the server's clipboard.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// As the session has it, and as the server does.
+    id: u32,
+    format: Format,
+    /// When the server was asked; `None`: not yet, for the sake of a late answer.
+    sent: Option<Instant>,
+}
+
+/// A request to the server that was given up: of which list, and when. (An answer says
+/// neither what it answers nor which list it is of, only its formats.)
+struct Late {
+    format: Format,
+    list: u64,
+    since: Instant,
 }
 
 /// A command the server hasn't confirmed, or that RFB hasn't: dropped, as
@@ -841,9 +921,16 @@ fn format_of(f: &ClipFormat) -> Option<Format> {
         (_, Some(HTML_NAME)) => Some(Format::Html),
         (_, Some(RTF_NAME)) => Some(Format::Rtf),
         (CF_UNICODETEXT, None) => Some(Format::Text),
-        (CF_DIBV5, None) => Some(Format::Dib),
+        (CF_DIB | CF_DIBV5, None) => Some(Format::Dib),
         _ => None,
     }
+}
+
+/// The Extended Clipboard's format for one of ours, and the number to ask for it by: a
+/// bitmap with the header it is sent with, whichever was offered.
+fn asked_as(f: &ClipFormat) -> Option<(Format, u32)> {
+    let format = format_of(f)?;
+    Some((format, if format == Format::Dib { CF_DIBV5 } else { f.id }))
 }
 
 /// And back, with the numbers we give.
@@ -889,9 +976,12 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             cursor: carried.cursor,
             ours: Vec::new(),
             giving: None,
+            round: 0,
+            questioned: None,
             theirs: Theirs::Nothing,
             list: carried.list,
             asked: None,
+            late: Vec::new(),
             gfx_bytes: 0,
             link: Follow::new(opts.follow.unwrap_or(follow::WINDOW), opts.compress, Instant::now()),
             // A quality that was fixed stays.
@@ -962,8 +1052,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         self.shared.stats.lock().unwrap().transport = transport;
         let socket = self.shared.socket();
         // No message that stops in its middle is waited for longer than a silent server.
-        if let Some(k) = self.keepalive {
-            crate::transport::patience(socket.as_fd(), k.dead()).map_err(Error::Io)?;
+        // (And for as long as it takes where nobody looks: the sign-in's limit is over.)
+        match self.keepalive {
+            Some(k) => crate::transport::patience(socket.as_fd(), k.dead()).map_err(Error::Io)?,
+            None => drop(crate::transport::patience(socket.as_fd(), Duration::ZERO)),
         }
         if back {
             self.unsettled = true;
@@ -1014,10 +1106,19 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 self.empty |= self.shared.wake.nothing(socket.as_fd()).map_err(Error::Io)?;
                 // Nothing of the server's is waiting: a still picture's repair, if due.
                 self.mend(handler)?;
-                let patience = match (self.patience(), self.mend_due()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let answer = self.asked.map(|asked| match asked.sent {
+                    Some(at) => CLIPBOARD_ANSWER.saturating_sub(at.elapsed()),
+                    None => self.held(asked.format),
+                });
+                if answer.is_some_and(|left| left.is_zero()) {
+                    if self.asked.is_some_and(|asked| asked.sent.is_some()) {
+                        self.unanswered(handler);
+                    } else {
+                        self.ask(handler)?;
+                    }
+                    continue;
+                }
+                let patience = [self.patience(), self.mend_due(), answer].into_iter().flatten().min();
                 let begun = Instant::now();
                 let readable = self.shared.wake.wait_for(socket.as_fd(), patience).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
@@ -1281,7 +1382,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     self.link.measure(bytes, took, waited, self.fresh.take().map(|at| at.elapsed()));
                     let asked_whole = self.c.last_answered_all();
                     if asked_whole {
-                        self.link.whole(bytes);
+                        self.link.whole(bytes, self.c.last_had_jpeg());
                     }
                     // (Nor does what comes while a piece is asked for exact: it is exact
                     // whatever the levels were.)
@@ -1292,7 +1393,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     answer = Some(bytes);
                     match self.settling {
                         // (The picture we asked for whole says nothing of the others.)
-                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), took, waited),
+                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), self.c.last_had_jpeg(), took, waited),
                         Settling::Updates(left) => self.settling = if left > 1 { Settling::Updates(left - 1) } else { Settling::Done },
                         _ => {}
                     }
@@ -1320,37 +1421,49 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             Event::Audio(audio) => handler.audio(audio),
             Event::Undecoded(why) => handler.undecoded(&why),
             Event::CutText(text) => {
+                self.unanswered(handler);
                 self.theirs = Theirs::Text(text);
                 self.list += 1;
                 handler.clipboard(ClipboardEvent::RemoteFormats(&[windows_format(Format::Text)]));
             }
+            // (What was asked of the clipboard that is gone won't come, or comes late.)
             Event::ClipboardFormats(formats) => {
+                self.unanswered(handler);
                 self.theirs = Theirs::Formats(formats);
                 self.list += 1;
                 let formats: Vec<ClipFormat> = formats.iter().map(windows_format).collect();
                 handler.clipboard(ClipboardEvent::RemoteFormats(&formats));
             }
             Event::Clipboard(clip) => {
-                if let Some(format) = self.asked.take() {
-                    let data = match format_of(&windows_format_by_id(format)) {
-                        Some(Format::Text) => clip.text.as_deref().map(text_to_windows),
-                        Some(Format::Rtf) => clip.rtf,
-                        Some(Format::Html) => clip.html,
-                        Some(Format::Dib) => clip.dib,
-                        None => None,
-                    };
-                    handler.clipboard(ClipboardEvent::RemoteData { format, data: data.as_deref(), list: self.list });
+                let has = |f| match f {
+                    Format::Text => clip.text.is_some(),
+                    Format::Rtf => clip.rtf.is_some(),
+                    Format::Html => clip.html.is_some(),
+                    Format::Dib => clip.dib.is_some(),
+                };
+                match self.asked.take_if(|asked| asked.sent.is_some() && has(asked.format)) {
+                    Some(Asked { id, format, .. }) => {
+                        let data = match format {
+                            Format::Text => clip.text.as_deref().map(text_to_windows),
+                            Format::Rtf => clip.rtf,
+                            Format::Html => clip.html,
+                            Format::Dib => clip.dib,
+                        };
+                        handler.clipboard(ClipboardEvent::RemoteData { format: id, data: data.as_deref(), list: self.list });
+                    }
+                    // Not what is wanted: the answer to a request that was given up, or
+                    // a server that hasn't got it.
+                    None => {
+                        let nothing = clip == Clip::default();
+                        self.other_answer(handler, |f| nothing || has(f))?;
+                    }
                 }
             }
             // Too long to keep: a request for it has failed, and nothing else is said.
-            Event::CutTextTooLong(_) => {
-                if let Some(format) = self.asked.take() {
-                    handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list: self.list });
-                }
-            }
+            Event::CutTextTooLong(_) => self.other_answer(handler, |_| true)?,
             Event::ClipboardRequest(formats) => {
-                let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(|f| Some((format_of(f)?, f.id))).filter(|(f, _)| formats.has(*f)).collect();
-                self.giving = Some(Giving::Formats(wanted, Clip::default()));
+                let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(asked_as).filter(|(f, _)| formats.has(*f)).collect();
+                self.begin_giving(Some(Giving::Formats(wanted, Clip::default())));
                 self.give(handler)?;
             }
             Event::Cursor(shape) => {
@@ -1386,20 +1499,90 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         Ok(())
     }
 
+    /// What was asked of the server's clipboard, if something was, won't come, or comes
+    /// late.
+    fn unanswered<H: Handler>(&mut self, handler: &mut H) {
+        if let Some(asked) = self.asked.take() {
+            self.give_up(asked);
+            handler.clipboard(ClipboardEvent::RemoteData { format: asked.id, data: None, list: self.list });
+        }
+    }
+
+    /// A request nobody waits for any more: its answer may still come.
+    fn give_up(&mut self, asked: Asked) {
+        if asked.sent.is_some() {
+            self.late.retain(|l| l.format != asked.format);
+            self.late.push(Late { format: asked.format, list: self.list, since: Instant::now() });
+        }
+    }
+
+    /// How long a request for this format waits yet: while the answer to one that was
+    /// given up may come, and would be an older clipboard's.
+    fn held(&self, format: Format) -> Duration {
+        let late = self.late.iter().find(|l| l.format == format && l.list != self.list);
+        late.map_or(Duration::ZERO, |l| CLIPBOARD_LATE.saturating_sub(l.since.elapsed()))
+    }
+
+    /// Ask the server for the format that is wanted, unless that has to wait.
+    fn ask<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
+        let Some(asked) = self.asked.filter(|asked| asked.sent.is_none()) else { return Ok(()) };
+        let format = asked.format;
+        if !self.held(format).is_zero() {
+            return Ok(());
+        }
+        match self.c.clipboard_request(Formats::of(&[format])) {
+            Ok(()) => {
+                // (What comes in this format from now on is taken for the answer.)
+                self.late.retain(|l| l.format != format);
+                self.asked = Some(Asked { sent: Some(Instant::now()), ..asked });
+            }
+            Err(Error::NotConfirmed(_)) => self.unanswered(handler),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// The server answered, without what is wanted now: the oldest request given up that
+    /// this can be the answer to has it, and what waited for that is asked for. With no
+    /// such request, the server hasn't got what is wanted.
+    fn other_answer<H: Handler>(&mut self, handler: &mut H, answers: impl Fn(Format) -> bool) -> Result<()> {
+        // (One left unanswered for that long is taken for ignored.)
+        self.late.retain(|l| l.since.elapsed() < CLIPBOARD_ANSWER);
+        if let Some(i) = self.late.iter().position(|l| answers(l.format)) {
+            self.late.remove(i);
+            return self.ask(handler);
+        }
+        if let Some(asked) = self.asked.take_if(|asked| asked.sent.is_some()) {
+            handler.clipboard(ClipboardEvent::RemoteData { format: asked.id, data: None, list: self.list });
+        }
+        Ok(())
+    }
+
+    /// Something else of our clipboard is to be given from now on, or nothing.
+    fn begin_giving(&mut self, giving: Option<Giving>) {
+        self.giving = giving;
+        self.round += 1;
+    }
+
     /// Ask the session for the next format the server wants of our clipboard, or, with
-    /// all of them in hand, send them.
+    /// all of them in hand, send them. While the session has a question it hasn't
+    /// answered, the next one waits.
     fn give<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
-        match &mut self.giving {
+        let format = match &mut self.giving {
             Some(Giving::Formats(wanted, clip)) => match wanted.front() {
-                Some((_, id)) => handler.clipboard(ClipboardEvent::DataRequest { format: *id }),
+                Some((_, id)) => *id,
                 None => {
                     let clip = std::mem::take(clip);
                     self.giving = None;
-                    dropped(self.c.clipboard_provide(&clip))?;
+                    return dropped(self.c.clipboard_provide(&clip));
                 }
             },
-            Some(Giving::Text) => handler.clipboard(ClipboardEvent::DataRequest { format: CF_UNICODETEXT }),
-            None => {}
+            Some(Giving::Text) => CF_UNICODETEXT,
+            None => return Ok(()),
+        };
+        if self.questioned.is_none() {
+            self.questioned = Some(self.round);
+            handler.clipboard(ClipboardEvent::DataRequest { format });
         }
         Ok(())
     }
@@ -1466,19 +1649,25 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             }
             Command::Offer(formats) => {
                 self.ours = formats;
-                self.giving = None;
+                self.begin_giving(None);
                 let ours = Formats::of(&self.ours.iter().filter_map(format_of).collect::<Vec<_>>());
                 if self.c.confirmed().clipboard.is_some_and(|caps| caps.notify) {
                     return dropped(self.c.clipboard_offer(ours));
                 }
                 // A server that isn't told what our clipboard holds is given its text.
                 if ours.has(Format::Text) {
-                    self.giving = Some(Giving::Text);
+                    self.begin_giving(Some(Giving::Text));
                     self.give(handler)?;
                 }
                 Ok(())
             }
             Command::Respond(data) => {
+                // The answer to a question of an earlier round: of a clipboard that has
+                // changed, or for a request that another replaced. What is wanted now is
+                // asked for instead.
+                if self.questioned.take() != Some(self.round) {
+                    return self.give(handler);
+                }
                 match self.giving.take() {
                     Some(Giving::Formats(mut wanted, mut clip)) => {
                         match (wanted.pop_front(), data) {
@@ -1499,7 +1688,11 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         if text.len() < unasked as usize {
                             dropped(self.c.clipboard_provide(&Clip { text: Some(text), ..Clip::default() }))
                         } else {
-                            self.c.cut_text(&text).map(|_| ())
+                            match self.c.cut_text(&text) {
+                                Err(Error::Ours(_)) => handler.text_too_long(text.len()),
+                                sent => drop(sent?),
+                            }
+                            Ok(())
                         }
                     }
                     None => Ok(()),
@@ -1512,11 +1705,14 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         let data = text_to_windows(text);
                         handler.clipboard(ClipboardEvent::RemoteData { format, data: Some(&data), list: self.list });
                     }
-                    (Theirs::Formats(formats), Some(wanted)) if formats.has(wanted) && self.asked.is_none() => match self.c.clipboard_request(Formats::of(&[wanted])) {
-                        Ok(()) => self.asked = Some(format),
-                        Err(Error::NotConfirmed(_)) => failed(handler, self.list),
-                        Err(e) => return Err(e),
-                    },
+                    // (One request at a time: a caller that asks again has given up the
+                    // one before.)
+                    (Theirs::Formats(formats), Some(wanted)) if formats.has(wanted) => {
+                        if let Some(before) = self.asked.replace(Asked { id: format, format: wanted, sent: None }) {
+                            self.give_up(before);
+                        }
+                        self.ask(handler)?;
+                    }
                     _ => failed(handler, self.list),
                 }
                 Ok(())
@@ -1751,8 +1947,13 @@ mod tests {
         }
         // Another program's number for HTML: the name decides.
         assert_eq!(format_of(&ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }), Some(Format::Html));
-        // Windows' older bitmap, plain text and what we don't know: not ours.
-        for id in [1, 8, 0xC050] {
+        // A bitmap is one with either header, and is asked for with the one that is sent.
+        let old = ClipFormat { id: CF_DIB, name: None };
+        assert_eq!(format_of(&old), Some(Format::Dib));
+        assert_eq!(asked_as(&old), Some((Format::Dib, CF_DIBV5)));
+        assert_eq!(asked_as(&ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }), Some((Format::Html, 0xC123)));
+        // Windows' plain text and what we don't know: not ours.
+        for id in [1, 0xC050] {
             assert_eq!(format_of(&ClipFormat { id, name: None }), None);
         }
     }

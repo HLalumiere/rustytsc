@@ -36,12 +36,13 @@ fn relay(mut from: TcpStream, mut to: TcpStream, kbit: impl Fn() -> u64) {
     let mut buf = [0u8; PACKET];
     let mut due = Instant::now();
     loop {
-        let rate = kbit().max(1) * 1000 / 8;
         let asked = Instant::now();
         let n = match from.read(&mut buf) {
             Ok(n) if n > 0 => n,
             _ => break,
         };
+        // (The speed as it is now: the wait for these bytes may have been a long one.)
+        let rate = kbit().max(1) * 1000 / 8;
         // (Bytes that were waiting are read at once.)
         let idle = asked.elapsed() > Duration::from_micros(200);
         // Not before the bytes sent so far have had their time. (A wait of under a
@@ -64,6 +65,20 @@ fn relay(mut from: TcpStream, mut to: TcpStream, kbit: impl Fn() -> u64) {
     let _ = from.shutdown(Shutdown::Both);
 }
 
+/// Join `client` to a connection of its own to `target`, each way on a thread.
+fn join(client: TcpStream, target: &str, kbit: impl Fn() -> u64 + Send + 'static) -> std::io::Result<()> {
+    let server = TcpStream::connect(target)?;
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
+    small(&server, libc::SO_RCVBUF);
+    small(&client, libc::SO_SNDBUF);
+    let (client_in, server_out) = (client.try_clone()?, server.try_clone()?);
+    // The client's side as it comes: fast enough never to matter.
+    std::thread::spawn(move || relay(client_in, server_out, || 1_000_000));
+    std::thread::spawn(move || relay(server, client, kbit));
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [port, target, kbit, rest @ ..] = &args[..] else {
@@ -74,17 +89,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(("127.0.0.1", port.parse::<u16>()?))?;
     println!("listening");
     for client in listener.incoming() {
-        let client = client?;
-        let server = TcpStream::connect(target)?;
-        client.set_nodelay(true)?;
-        server.set_nodelay(true)?;
-        small(&server, libc::SO_RCVBUF);
-        small(&client, libc::SO_SNDBUF);
-        let (client_in, server_out) = (client.try_clone()?, server.try_clone()?);
-        // The client's side as it comes: fast enough never to matter.
-        std::thread::spawn(move || relay(client_in, server_out, || 1_000_000));
         let file = file.clone();
-        std::thread::spawn(move || relay(server, client, move || file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).unwrap_or(kbit)));
+        let speed = move || file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).unwrap_or(kbit);
+        // One that comes to nothing (the server isn't there, say) is hung up on, and the
+        // next is waited for.
+        if let Err(e) = client.and_then(|client| join(client, target, speed)) {
+            println!("not joined: {e}");
+        }
     }
     Ok(())
 }

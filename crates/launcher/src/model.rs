@@ -148,7 +148,7 @@ impl Kind {
             Kind::Text { key } => Value::Text(f.get_str(key).unwrap_or_default().to_string()),
             Kind::Size => {
                 let s = size(f);
-                Value::Index(sizes(f).iter().position(|o| *o == s).unwrap_or(0))
+                Value::Index(sizes_with(s).iter().position(|o| *o == s).unwrap_or(0))
             }
             Kind::Speed => {
                 let v = f.get_int("connection type").filter(|v| (1..=7).contains(v)).unwrap_or(7);
@@ -238,8 +238,13 @@ pub fn size(f: &RdpFile) -> Size {
 /// The size choices for `f`: the presets, the file's own size if it isn't one, then full
 /// screen (mstsc's slider goes from small to "Full Screen").
 pub fn sizes(f: &RdpFile) -> Vec<Size> {
+    sizes_with(size(f))
+}
+
+/// [`sizes`] for a file whose own size is `s`.
+fn sizes_with(s: Size) -> Vec<Size> {
     let mut v: Vec<Size> = SIZES.iter().map(|&(w, h)| Size::Window(w, h)).collect();
-    if let s @ Size::Window(w, h) = size(f) {
+    if let Size::Window(w, h) = s {
         if !v.contains(&s) {
             // In u64: the file's size can be anything (100000 x 100000).
             let area = |a: u32, b: u32| u64::from(a) * u64::from(b);

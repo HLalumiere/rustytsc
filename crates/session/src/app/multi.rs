@@ -320,6 +320,7 @@ impl App {
         self.plan = Some(plan);
         if layout_changed {
             self.host_send_monitor();
+            self.host_damage_all();
         }
         let qh = self.qh();
         let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
@@ -568,6 +569,7 @@ impl App {
         if let Some(win) = self.win.as_ref().filter(|w| w.configured) {
             win.window.commit();
         }
+        self.host_damage_all();
         self.present(&qh);
     }
 
@@ -625,6 +627,10 @@ impl App {
     /// swaps showing nothing (Mesa on WSLg; no error is reported), so its renderer starts
     /// over too, and redraws everything.
     fn drop_extras(&mut self, qh: &QueueHandle<Self>) {
+        // One with the keyboard may send no leave.
+        if self.shortcuts.focus.as_ref().is_some_and(|f| self.extras.iter().any(|w| w.window.wl_surface() == f)) {
+            self.keys_left();
+        }
         self.extras.clear();
         if let Some(win) = self.win.as_mut() {
             win.gl = None;

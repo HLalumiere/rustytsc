@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/remote", "crates/rfb", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.87"
 repository = "https://github.com/HLalumiere/rustytsc"
@@ -12,6 +12,12 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 thiserror = "1"
 zeroize = "1"
+
+# The packages' programs, optimised as a whole: smaller, and calls between crates (each
+# rectangle of a picture makes some) can be inlined.
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 # Argon2id is slow unoptimised; tests derive keys too.
 [profile.dev.package.argon2]

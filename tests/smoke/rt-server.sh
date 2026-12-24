@@ -37,7 +37,7 @@ rt_build_server() {
     [ -n "${RT_BIN:-}" ] && return 0
     echo "building rt-server (seconds; the first time FreeRDP's test server tree too, minutes: $W/rt-build.log)"
     bash "$ROOT/scripts/test-server.sh" --build-rt-server > "$W/rt-build.log" 2>&1 \
-        || { echo "building rt-server failed (see $W/rt-build.log)"; return 2; }
+        || { echo "building rt-server failed: $(tail -1 "$W/rt-build.log") (see $W/rt-build.log)"; return 2; }
     RT_BIN=$(sed -n 's/^built: //p' "$W/rt-build.log" | tail -1)
     [ -x "$RT_BIN" ] || { echo "no rt-server built (see $W/rt-build.log)"; RT_BIN=; return 2; }
 }

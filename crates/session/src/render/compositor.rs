@@ -278,6 +278,15 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
     Ok(t)
 }
 
+/// Give `t` a plane of `size` (one byte a pixel) to put a picture's in, and bind it. One
+/// the GPU couldn't make is an error, not a plane that shows black.
+unsafe fn scratch_plane(gl: &glow::Context, t: glow::Texture, size: (u32, u32)) -> Result<(), String> {
+    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    clear_errors(gl);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+    gl_error(gl).map_or(Ok(()), |e| Err(format!("a {}x{} plane: {e}", size.0, size.1)))
+}
+
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
         Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, guided: false, yuv: None, planes: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
@@ -361,8 +370,7 @@ impl Compositor {
         if y.size.0 < w || y.size.1 < h {
             let size = (w.max(y.size.0).max(256), h.max(y.size.1).max(256));
             for t in y.planes {
-                gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                scratch_plane(gl, t, size)?;
                 for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                 }
@@ -429,21 +437,22 @@ impl Compositor {
         // Scratch planes big enough for this picture (they only grow). The brightness
         // is read a pixel at a time, and for the guide between its pixels; the colours
         // between their samples, or one at a time.
-        let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| {
+        let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| -> Result<(), String> {
             if size.0 >= need.0 && size.1 >= need.1 {
-                return;
+                return Ok(());
             }
-            *size = (need.0.max(size.0).max(256), need.1.max(size.1).max(256));
+            let grown = (need.0.max(size.0).max(256), need.1.max(size.1).max(256));
             for t in textures {
-                gl.bind_texture(glow::TEXTURE_2D, Some(*t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                scratch_plane(gl, *t, grown)?;
                 for (name, v) in [(glow::TEXTURE_MIN_FILTER, filter), (glow::TEXTURE_MAG_FILTER, filter), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, name, v as i32);
                 }
             }
+            *size = grown;
+            Ok(())
         };
-        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::LINEAR);
-        grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR);
+        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::LINEAR)?;
+        grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR)?;
         let (luma, colour) = ((w * h) as usize, (cw * ch) as usize);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
@@ -495,7 +504,7 @@ impl Compositor {
         gl.bind_texture(glow::TEXTURE_2D, Some(a.values));
         if a.size.0 < w || a.size.1 < h {
             let size = (w.max(a.size.0).max(256), h.max(a.size.1).max(256));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+            scratch_plane(gl, a.values, size)?;
             for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
             }
@@ -894,11 +903,7 @@ impl Gpu {
                     continue;
                 }
                 let (sx, sy) = (m.target.0 as f64 / m.width as f64, m.target.1 as f64 / m.height as f64);
-                for r in damage {
-                    let r = clip_rect(r, m.width, m.height);
-                    if r.width == 0 || r.height == 0 {
-                        continue;
-                    }
+                for r in once(damage, m.width, m.height) {
                     let d = Rect {
                         x: m.x + (r.x as f64 * sx).floor() as i32,
                         y: m.y + (r.y as f64 * sy).floor() as i32,
@@ -927,12 +932,35 @@ impl Gpu {
                 }
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // A frame (a part of one) that draws as much as one may: the GPU is let finish
+            // it, so that the server waits for the drawing and not only for our asking.
+            if frame.cover() >= remote::MAX_BATCH_COVER {
+                gl.finish();
+            }
         }
         if !desktop_damage.is_empty() {
             self.mips_stale = true;
         }
         Ok(desktop_damage)
     }
+}
+
+/// `damage` inside a picture of `width`×`height`, to be drawn once: rectangles that
+/// together cover more than the whole picture (it was drawn over again and again) become
+/// the one around them all.
+fn once(mut damage: Vec<Rect>, width: u32, height: u32) -> Vec<Rect> {
+    damage.iter_mut().for_each(|r| *r = clip_rect(*r, width, height));
+    damage.retain(|r| r.width > 0 && r.height > 0);
+    let area = |r: &Rect| r.width as u64 * r.height as u64;
+    if damage.len() < 2 || damage.iter().map(area).sum::<u64>() <= u64::from(width) * u64::from(height) {
+        return damage;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, 0, 0);
+    for r in &damage {
+        (left, top) = (left.min(r.x), top.min(r.y));
+        (right, bottom) = (right.max(r.x + r.width), bottom.max(r.y + r.height));
+    }
+    vec![Rect { x: left, y: top, width: right - left, height: bottom - top }]
 }
 
 /// Copy `r` of the read framebuffer's texture to (`x`, `y`) of the draw framebuffer's,
@@ -944,6 +972,18 @@ unsafe fn blit_bound(gl: &glow::Context, r: Rect, x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use freerdp::sys;
+
+    #[test]
+    fn what_was_drawn_over_and_over_is_shown_once() {
+        use super::{once, Rect};
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // As they are, but clipped, while together they are no more than the picture.
+        assert_eq!(once(vec![r(0, 0, 10, 10), r(30, 5, 20, 10), r(50, 0, 9, 9)], 40, 20), [r(0, 0, 10, 10), r(30, 5, 10, 10)]);
+        assert_eq!(once(vec![r(0, 0, 40, 20)], 40, 20), [r(0, 0, 40, 20)]);
+        // Past it, the one around them.
+        assert_eq!(once(vec![r(2, 3, 30, 10); 1000], 40, 20), [r(2, 3, 30, 10)]);
+        assert_eq!(once(vec![r(0, 0, 40, 20), r(4, 4, 1, 1)], 40, 20), [r(0, 0, 40, 20)]);
+    }
 
     /// The YUV shader's arithmetic in Rust (it must stay the same as `YUV_FRAGMENT`),
     /// for pixel (`x`, `y`) of `w`×`h` planes, with the chroma filter.

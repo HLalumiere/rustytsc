@@ -5,6 +5,11 @@ use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_St
     FreeRDP_Settings_Keys_UInt32 as U};
 use crate::Error;
 
+/// `GfxCapsFilter` for the graphics pipeline's capability sets 10.0 and later: a bit for
+/// each set not to offer, counted from 8.0 and 8.1 (a FreeRDP built with AV1 counts its own
+/// sets first; ours isn't).
+const GFX_CAPS_FROM_10: u32 = !0b11;
+
 /// How far to trust an `.rdp` file's choices of what to expose.
 #[derive(Debug, Clone, Copy)]
 pub enum FileTrust<'a> {
@@ -206,10 +211,17 @@ impl SettingsRef {
     /// off, so H.264 off alone would still let the server send it (issue #32). Applying a
     /// file or catalog settings calls this, and so does the connection just before it
     /// starts, after every other source of settings.
+    ///
+    /// The other way round, H.264 on with AVC444 off: a 10.x capability set can't say
+    /// "AVC420 only", so none is offered and the server stays at 8.1, which can. FreeRDP
+    /// left them out by itself until 3.34.
     pub fn no_avc444_without_h264(&mut self) -> Result<(), Error> {
         if !self.get_bool(B::FreeRDP_GfxH264) {
             self.set_bool(B::FreeRDP_GfxAVC444, false)?;
             self.set_bool(B::FreeRDP_GfxAVC444v2, false)?;
+        } else if !self.get_bool(B::FreeRDP_GfxAVC444) {
+            let filter = unsafe { sys::freerdp_settings_get_uint32(self.ptr, U::FreeRDP_GfxCapsFilter) };
+            self.set_u32(U::FreeRDP_GfxCapsFilter, filter | GFX_CAPS_FROM_10)?;
         }
         Ok(())
     }
@@ -285,6 +297,9 @@ impl SettingsRef {
         for (key, _) in rdpfile::catalog::LEFT_OUT {
             file.remove(key);
         }
+        // Nor the screens to use, which the session picks from rdpfile's reading: for one bad
+        // entry (`-1`, a comma at the end) FreeRDP refuses the whole file from 3.34 on.
+        file.remove("selectedmonitors");
         // mstsc's old "never redirect" keys win over the switches; FreeRDP parses them but
         // never applies them.
         for (old, key) in rdpfile::trust::NEVER_REDIRECT {
@@ -410,6 +425,9 @@ impl SettingsRef {
         // with the RD Gateway's credentials: one question, and a mistyped password gets
         // the retry. FreeRDP's default is off.
         self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
+        // UDP through the RD Gateway (new in FreeRDP 3.35, where it is on) only when asked,
+        // until it is tested against a real gateway: `rustytsc gateway udp:i:1`.
+        self.set_bool(B::FreeRDP_GatewayUdpTransport, false)?;
         // And without `redirectprinters` it shares the printers, as mstsc does and the
         // consent prompt asks about; FreeRDP's default is off. An untrusted file gets them
         // only if allowed: rdpfile::trust::restrict writes `redirectprinters:i:0` otherwise.
@@ -653,6 +671,20 @@ mod tests {
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
     }
 
+    /// UDP through the RD Gateway waits for the file to ask, as the editor shows it.
+    #[test]
+    fn udp_through_the_gateway_is_off_unless_the_file_asks() {
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            s.get_bool(B::FreeRDP_GatewayUdpTransport)
+        };
+        let gateway = "full address:s:h\ngatewayhostname:s:gw\ngatewayusagemethod:i:1\n";
+        assert!(!with(gateway));
+        assert!(with(&format!("{gateway}rustytsc gateway udp:i:1\n")));
+    }
+
     /// Review 2026-12-20 consent follow-up: a file without `redirectprinters` shares the
     /// printers, as mstsc does and the editor shows; an untrusted one only when allowed.
     #[test]
@@ -833,6 +865,18 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         assert_eq!(s.get_by_name("GfxAVC444").as_deref(), Some("FALSE"));
     }
 
+    /// A list of screens FreeRDP can't read doesn't cost the file.
+    #[test]
+    fn a_bad_list_of_screens_leaves_the_rest_of_the_file() {
+        for list in ["-1", "0,1,", "0,x", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18"] {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            let f = rdpfile::RdpFile::parse_str(&format!("full address:s:h\nselectedmonitors:s:{list}\nusername:s:me\n"));
+            s.apply_rdp_file(&f, FileTrust::Trusted).unwrap_or_else(|e| panic!("{list}: {e}"));
+            assert_eq!(s.get_string(S::FreeRDP_Username).as_deref(), Some("me"), "{list}");
+        }
+    }
+
     /// Issue #32: H.264 off turns AVC444 off as well, whatever turned it on (the client's
     /// defaults, the file's own AVC444 keys, FreeRDP's reading of auto-detect) and
     /// whatever turned H.264 off (the file, `--set` alone, a later setting).
@@ -847,6 +891,16 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         };
         assert_eq!(with("full address:s:h\n"), (true, true, true), "the defaults stay");
         assert_eq!(with("full address:s:h\nrustytsc avc444:i:0\n"), (true, false, true), "AVC444 off alone keeps H.264");
+        // It then offers no capability set the server could send AVC444 under.
+        let filter = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            unsafe { sys::freerdp_settings_get_uint32(s.ptr, U::FreeRDP_GfxCapsFilter) }
+        };
+        assert_eq!(filter("full address:s:h\nrustytsc avc444:i:0\n"), GFX_CAPS_FROM_10);
+        assert_eq!(filter("full address:s:h\n"), 0, "all of them otherwise");
+        assert_eq!(filter("full address:s:h\nrustytsc h264:i:0\n"), 0, "10.x can say no H.264 at all");
         assert_eq!(with("full address:s:h\nrustytsc h264:i:0\n"), (false, false, false));
         // `--set` without a file: only the key, so FreeRDP's parser has nothing to read.
         assert_eq!(with("rustytsc h264:i:0\n"), (false, false, false));

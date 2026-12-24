@@ -8,19 +8,25 @@ import zlib
 
 def read_ppm(path):
     """Return (width, height, rgb_bytes) of a binary P6 PPM with maxval 255.
-    Comments in the header aren't supported; other formats fail the assert."""
+    Comments in the header aren't supported; other formats fail the assert. A file cut
+    short (its writer was stopped) is a ValueError."""
     data = open(path, "rb").read()
     fields, pos = [], 0
     while len(fields) < 4:
         while data[pos:pos + 1].isspace():
             pos += 1
         start = pos
-        while not data[pos:pos + 1].isspace():
+        while pos < len(data) and not data[pos:pos + 1].isspace():
             pos += 1
+        if pos == len(data):
+            raise ValueError(f"{path}: cut short in its header")
         fields.append(data[start:pos])
     assert fields[0] == b"P6", "not a P6 PPM"
     w, h = int(fields[1]), int(fields[2])
-    return w, h, data[pos + 1:pos + 1 + w * h * 3]
+    pixels = data[pos + 1:pos + 1 + w * h * 3]
+    if len(pixels) < w * h * 3:
+        raise ValueError(f"{path}: cut short, {len(pixels)} of {w * h * 3} bytes of pixels")
+    return w, h, pixels
 
 
 def downscale(w, h, px, max_w):

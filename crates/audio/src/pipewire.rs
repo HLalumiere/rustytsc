@@ -283,8 +283,8 @@ fn delay_ms(t: &PwTime, rate: u32) -> u32 {
 }
 
 /// The stream's format, as `spa_format_audio_raw_build` writes it: an EnumFormat object
-/// for interleaved signed 16-bit samples at `rate` with `channels`, positioned front
-/// left and right for stereo (mono for one; unset for more).
+/// for interleaved signed 16-bit samples at `rate` with `channels`, each at its speaker
+/// ([`crate::speakers`]): PipeWire can only mix channels down whose places it knows.
 fn format_pod(rate: u32, channels: u32) -> Vec<u8> {
     const OBJECT: u32 = 15;
     const ID: u32 = 3;
@@ -299,15 +299,11 @@ fn format_pod(rate: u32, channels: u32) -> Vec<u8> {
     prop(0x10001, ID, 0x103); // format: S16 (little-endian)
     prop(0x10003, INT, rate);
     prop(0x10004, INT, channels);
-    let positions: &[u32] = match channels {
-        1 => &[2],    // MONO
-        2 => &[3, 4], // FL, FR
-        _ => &[],
-    };
-    if !positions.is_empty() {
-        w.extend([0x10005, 0, 8 + 4 * positions.len() as u32, ARRAY, 4, ID]);
-        w.extend(positions);
-        if positions.len() % 2 == 1 {
+    let speakers = crate::speakers(channels);
+    if !speakers.is_empty() {
+        w.extend([0x10005, 0, 8 + 4 * speakers.len() as u32, ARRAY, 4, ID]);
+        w.extend(speakers.iter().map(|s| s.spa));
+        if speakers.len() % 2 == 1 {
             w.push(0); // pods are padded to 8 bytes
         }
     }
@@ -472,6 +468,13 @@ mod tests {
         let mono = format_pod(48000, 1);
         assert_eq!(mono.len() % 8, 0);
         assert_eq!(u32::from_ne_bytes(mono[..4].try_into().unwrap()) as usize, mono.len() - 8);
+        // 5.1: FL, FR, FC, LFE, RL, RR, in the order Windows sends them; and every count
+        // of channels a player takes has as many places.
+        let surround: Vec<u32> = format_pod(48000, 6).chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(surround[34..], [65541, 0, 32, 13, 4, 3, 3, 4, 5, 6, 12, 13]);
+        for channels in 1..=8 {
+            assert_eq!(crate::speakers(channels).len(), channels as usize);
+        }
     }
 
     #[test]

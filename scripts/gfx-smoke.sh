@@ -181,9 +181,13 @@ session() {
         --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
     SPID=$!
 }
+# stop_session: a case's session that didn't come up, ended (one that signs in late would
+# stand beside the next case's window). Its case has failed already.
+stop_session() { smoke_end "$SPID"; CONN=; }
 # connected: the session signs in (40 s at most) and shows its window; the server names
-# its connection (CONN).
-connected() {
+# its connection (CONN). One that doesn't is stopped.
+connected() { came_up || { stop_session; return 1; }; }
+came_up() {
     if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
         fail "$CASE: no sign-in"; tail -5 "$LOG"; return 1
     fi
@@ -386,6 +390,10 @@ if want D3; then
                         cmd "gfx break off" "gfx break off$"
                         gfx "image 700 400 640 384 7" && same "D3: right again" again 700 400 640 384 24 0.99
                     fi
+                    # The desktop made again at the same size: a new surface, and a decoder
+                    # that has seen nothing, so the server's stream starts anew as well.
+                    cmd "draw surface" "draw surface$" \
+                        && gfx "image 700 400 640 384 8" && same "D3: H.264 on a surface made again at the same size" remade 700 400 640 384 24 0.99
                     errs=$(grep -aiE "H\.264|decod|graphics pipeline:|switching to shm" "$LOG" | grep -avE "^stats: | perf: " | head -3)
                     [ -z "$errs" ] && pass "D3: no decoding error in the log" || fail "D3: in the log: $(tr '\n' ';' <<< "$errs")"
                 else
@@ -413,6 +421,17 @@ if want D3; then
             mine | grep -aq "^graphics: version .* confirmed .*AVC420 no$" && pass "D3c (control): H.264 and AVC444 off: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')" \
                 || fail "D3c (control): $(mine | grep -a 'confirmed')"
             cmd "gfx codec avc420" "gfx codec avc420: not allowed by the client's capabilities$" && pass "D3c (control): AVC420 refused at the server"
+        fi
+        [ -n "$CONN" ] && end_session
+        # AVC444 off alone: AVC420 stays, and nothing newer than 8.1 is offered, since a
+        # 10.x set would let the server send AVC444 (FreeRDP offers them from 3.34 on).
+        session D3d "screen mode id:i:1" "rustytsc avc444:i:0"
+        if connected && gfx_up; then
+            if mine | grep -aq "^graphics: version 8\.1 confirmed .*AVC420 yes" && ! mine | grep -a "^graphics: the client advertises " | grep -aq "10\."; then
+                pass "D3d: AVC444 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
+            else
+                fail "D3d: AVC444 off in the file: $(mine | grep -a '^graphics: the client advertises ') / $(mine | grep -a 'confirmed')"
+            fi
         fi
         [ -n "$CONN" ] && end_session
     fi

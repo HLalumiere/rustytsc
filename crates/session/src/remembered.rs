@@ -1,37 +1,44 @@
 //! mstsc's "Don't ask me again for remote connections to this computer": the answer to
-//! an untrusted file's consent prompt, kept per remote computer, gateway and KDC proxy,
-//! so the next file for the same place that asks for no more than was asked then
-//! connects without the question, with the same redirections allowed.
+//! an untrusted file's consent prompt, kept per remote computer, gateway, KDC proxy and
+//! program started there, so the next file for the same place that asks for no more than
+//! was asked then connects without the question, with the same redirections allowed.
 //!
 //! Kept in `$XDG_CONFIG_HOME/rustytsc/consent` (else `~/.config/rustytsc/consent`), one
 //! line per place: host, gateway, what was asked for, what was allowed, KDC proxy, then
 //! `scope` and what each list redirection shared then, as `name=item;item` (tab-separated;
 //! redirections by name, comma-separated; a line without the KDC proxy has none; an
-//! answer whose items hold a tab, a line break or a `;` isn't kept). A line
+//! answer whose items hold a tab, a line break or a `;` isn't kept). For a file that
+//! starts a program, a last field says which (`starts=` and [`crate::consent::starts`]);
+//! a line without it holds for the desktop only. A line
 //! from before scopes were kept holds for no list redirection: a file asking for drives,
 //! devices or cameras is asked about again. Not read or written with `/public`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rdpfile::trust::{Assessment, Redirection};
+
+use crate::kept;
 
 /// Where a file connects and signs in: its computer (lower case, with the port unless
 /// 3389, an IPv6 address always in brackets), its gateway (lower case, empty for none)
 /// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
 /// Another protocol's server is another place than RDP's on the same computer and
 /// port: its name comes first, as in an address, and its port is always said
-/// (`vnc://host:5900`).
+/// (`vnc://host:5900`). And what it starts there, empty for the desktop: an answer for
+/// the one is none for the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
     pub gateway: String,
     pub kdc_proxy: String,
+    pub starts: String,
 }
 
 impl Place {
-    /// The place a file goes to; `None` without a computer, or with names that can't be
+    /// The place a file goes to, and what it `starts` there ([`crate::consent::starts`]);
+    /// `None` without a computer, or with names that can't be
     /// stored on one line (control characters: nothing is remembered for those).
-    pub fn of(a: &Assessment) -> Option<Self> {
+    pub fn of(a: &Assessment, starts: String) -> Option<Self> {
         let t = a.target.as_ref()?;
         // An IPv6 host is always bracketed, its port after it unless 3389, so
         // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 (`[fd00::5:3390]`) are two
@@ -53,7 +60,7 @@ impl Place {
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
         let ok_or_empty = |s: &str| s.is_empty() || ok(s);
-        (ok(&host) && ok_or_empty(&gateway) && ok_or_empty(&kdc_proxy)).then_some(Self { host, gateway, kdc_proxy })
+        (ok(&host) && ok_or_empty(&gateway) && ok_or_empty(&kdc_proxy) && ok_or_empty(&starts)).then_some(Self { host, gateway, kdc_proxy, starts })
     }
 }
 
@@ -73,6 +80,9 @@ type Scopes = Vec<(Redirection, Vec<String>)>;
 
 /// The field that starts the scopes on a line.
 const SCOPE: &str = "scope";
+
+/// What the field for the program started begins with (no redirection has the name).
+const STARTS: &str = "starts=";
 
 /// Whether a scope item can be kept on a line: tabs and line breaks end fields and
 /// lines, and `;` separates items, so an item holding one would read back as other
@@ -95,65 +105,54 @@ fn parse_names(s: &str) -> Option<Vec<Redirection>> {
     s.split(',').filter(|n| !n.is_empty()).map(Redirection::from_name).collect()
 }
 
-fn parse(text: &str) -> Vec<Answer> {
-    text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            let (host, gateway, requested, allowed, kdc_proxy, scopes) = match f[..] {
-                [h, g, r, a] => (h, g, r, a, "", None),
-                [h, g, r, a, k] => (h, g, r, a, k, None),
-                [h, g, r, a, k, SCOPE, ref rest @ ..] => (h, g, r, a, k, Some(rest)),
-                _ => return None,
-            };
-            let requested = parse_names(requested)?;
-            let scopes = match scopes {
-                Some(rest) => Some(
-                    rest.iter()
-                        .map(|s| {
-                            let (name, items) = s.split_once('=')?;
-                            Some((Redirection::from_name(name)?, items.split(';').filter(|i| !i.is_empty()).map(str::to_string).collect()))
-                        })
-                        .collect::<Option<Scopes>>()?,
-                ),
-                None => None,
-            };
-            // Each scope belongs to a redirection that was asked for, once: a line that
-            // names one twice, or one not asked for, wasn't written by `format`, and
-            // `find` would read the first as the answer.
-            if let Some(scopes) = &scopes {
-                let mut seen = Vec::new();
-                for (r, _) in scopes {
-                    if seen.contains(r) || !requested.contains(r) {
-                        return None;
-                    }
-                    seen.push(*r);
-                }
+fn parse(line: &str) -> Option<Answer> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let (host, gateway, requested, allowed, kdc_proxy, scopes) = match f[..] {
+        [h, g, r, a] => (h, g, r, a, "", None),
+        [h, g, r, a, k] => (h, g, r, a, k, None),
+        [h, g, r, a, k, SCOPE, ref rest @ ..] => (h, g, r, a, k, Some(rest)),
+        _ => return None,
+    };
+    let (starts, scopes) = match scopes {
+        Some([rest @ .., last]) if last.starts_with(STARTS) => (&last[STARTS.len()..], Some(rest)),
+        _ => ("", scopes),
+    };
+    let requested = parse_names(requested)?;
+    let scopes = match scopes {
+        Some(rest) => Some(
+            rest.iter()
+                .map(|s| {
+                    let (name, items) = s.split_once('=')?;
+                    Some((Redirection::from_name(name)?, items.split(';').filter(|i| !i.is_empty()).map(str::to_string).collect()))
+                })
+                .collect::<Option<Scopes>>()?,
+        ),
+        None => None,
+    };
+    // Each scope belongs to a redirection that was asked for, once: a line that
+    // names one twice, or one not asked for, wasn't written by `format`, and
+    // `find` would read the first as the answer.
+    if let Some(scopes) = &scopes {
+        let mut seen = Vec::new();
+        for (r, _) in scopes {
+            if seen.contains(r) || !requested.contains(r) {
+                return None;
             }
-            Some(Answer {
-                place: Place { host: host.to_string(), gateway: gateway.to_string(), kdc_proxy: kdc_proxy.to_string() },
-                requested,
-                allowed: parse_names(allowed)?,
-                scopes,
-            })
-        })
-        .collect()
+            seen.push(*r);
+        }
+    }
+    Some(Answer {
+        place: Place { host: host.to_string(), gateway: gateway.to_string(), kdc_proxy: kdc_proxy.to_string(), starts: starts.to_string() },
+        requested,
+        allowed: parse_names(allowed)?,
+        scopes,
+    })
 }
 
-fn format(answers: &[Answer]) -> String {
-    answers
-        .iter()
-        .map(|a| {
-            let rest = match &a.scopes {
-                Some(scopes) => {
-                    let fields: String = scopes.iter().map(|(r, items)| format!("\t{}={}", r.name(), items.join(";"))).collect();
-                    format!("\t{}\t{SCOPE}{fields}", a.place.kdc_proxy)
-                }
-                None if a.place.kdc_proxy.is_empty() => String::new(),
-                None => format!("\t{}", a.place.kdc_proxy),
-            };
-            format!("{}\t{}\t{}\t{}{rest}\n", a.place.host, a.place.gateway, names(&a.requested), names(&a.allowed))
-        })
-        .collect()
+fn format(a: &Answer) -> String {
+    let scopes: String = a.scopes.iter().flatten().map(|(r, items)| format!("\t{}={}", r.name(), items.join(";"))).collect();
+    let starts = if a.place.starts.is_empty() { String::new() } else { format!("\t{STARTS}{}", a.place.starts) };
+    format!("{}\t{}\t{}\t{}\t{}\t{SCOPE}{scopes}{starts}\n", a.place.host, a.place.gateway, names(&a.requested), names(&a.allowed), a.place.kdc_proxy)
 }
 
 /// What to allow for a file asking for `requested` at `place`, from `answers`: the answer
@@ -173,107 +172,108 @@ fn find(answers: &[Answer], place: &Place, requested: &[Redirection], scopes: &[
     Some(requested.iter().copied().filter(|r| a.allowed.contains(r)).collect())
 }
 
-/// Keep (or replace) the answer for a place; an error, and nothing changed, when a
-/// scope item can't be kept (see [`storable`]).
-fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<(), String> {
+/// The answer to keep for a place; an error when a scope item can't be kept (see
+/// [`storable`]).
+fn answer(place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<Answer, String> {
     let scopes: Scopes = scopes.iter().filter(|(r, _)| requested.contains(r)).cloned().collect();
     if let Some((r, _)) = scopes.iter().find(|(_, items)| !items.iter().all(|i| storable(i))) {
         return Err(format!("a name in the {} list holds a tab, a line break or a ';', which the kept answers can't hold", r.label()));
     }
-    answers.retain(|a| a.place != place);
-    answers.push(Answer { place, requested: requested.to_vec(), allowed: allowed.to_vec(), scopes: Some(scopes) });
-    Ok(())
-}
-
-/// rustytsc's folder of settings: `$XDG_CONFIG_HOME/rustytsc`, else `~/.config/rustytsc`.
-pub(crate) fn folder() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc"))
+    Ok(Answer { place, requested: requested.to_vec(), allowed: allowed.to_vec(), scopes: Some(scopes) })
 }
 
 fn path() -> Option<PathBuf> {
-    Some(folder()?.join("consent"))
-}
-
-/// Make `text` the file `p`: written to a new file, then renamed over the old one
-/// (mode 0600), its folder made first.
-pub(crate) fn replace(p: &std::path::Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = p.parent().ok_or("no folder")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = p.with_extension(format!("new{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let res = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, p));
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", p.display()));
-    }
-    Ok(())
+    Some(kept::folder()?.join("consent"))
 }
 
 /// Where the answers are kept, for telling the user (the home folder as `~`): the
 /// Flatpak and `XDG_CONFIG_HOME` put the file elsewhere than `~/.config`.
 pub fn shown_path() -> String {
     let Some(p) = path() else { return "rustytsc/consent in the settings folder".into() };
-    shown(&p, std::env::var_os("HOME").map(PathBuf::from).as_deref())
-}
-
-pub(crate) fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    match home.filter(|h| h.is_absolute() && h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => p.display().to_string(),
-    }
-}
-
-fn load() -> Vec<Answer> {
-    path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_default()
+    kept::shown(&p, std::env::var_os("HOME").map(PathBuf::from).as_deref())
 }
 
 /// The redirections to allow without asking, if the user said not to ask again for this
 /// place and the file asks for no more than it did then (`scopes`: what its list
 /// redirections share).
 pub fn lookup(place: &Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)]) -> Option<Vec<Redirection>> {
-    find(&load(), place, requested, scopes)
+    find(&kept::load(&path()?, parse), place, requested, scopes)
 }
 
-/// Remember an answer (written to a new file, then renamed over the old one; mode 0600).
+/// Remember an answer, in place of the one for the same place.
 pub fn save(place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<(), String> {
-    let p = path().ok_or("no home folder")?;
-    let mut answers = load();
-    put(&mut answers, place, requested, scopes, allowed)?;
-    replace(&p, &format(&answers))
+    save_in(&path().ok_or("no home folder")?, &answer(place, requested, scopes, allowed)?)
+}
+
+fn save_in(file: &Path, new: &Answer) -> Result<(), String> {
+    kept::change(file, |l| parse(l).is_some_and(|old| old.place == new.place), &format(new))
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_file_is_named_where_it_is() {
-        use std::path::Path;
-        let home = Some(Path::new("/home/someone"));
-        assert_eq!(shown(Path::new("/home/someone/.config/rustytsc/consent"), home), "~/.config/rustytsc/consent");
-        assert_eq!(shown(Path::new("/home/someone/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/consent"), home), "~/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/consent");
-        assert_eq!(shown(Path::new("/srv/cfg/rustytsc/consent"), home), "/srv/cfg/rustytsc/consent");
-        // A home of "/" (or none) isn't abbreviated.
-        assert_eq!(shown(Path::new("/cfg/rustytsc/consent"), Some(Path::new("/"))), "/cfg/rustytsc/consent");
-        assert_eq!(shown(Path::new("/cfg/rustytsc/consent"), None), "/cfg/rustytsc/consent");
-    }
-
     use super::*;
     use Redirection as R;
 
     fn place(s: &str) -> Place {
-        Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str(s))).unwrap()
+        let f = rdpfile::RdpFile::parse_str(s);
+        Place::of(&rdpfile::trust::assess(&f), crate::consent::starts(&f)).unwrap()
+    }
+
+    fn desktop(host: &str, gateway: &str, kdc_proxy: &str) -> Place {
+        Place { host: host.into(), gateway: gateway.into(), kdc_proxy: kdc_proxy.into(), starts: String::new() }
+    }
+
+    /// The answers in a file's text, and the text for answers.
+    fn parse(text: &str) -> Vec<Answer> {
+        text.lines().filter_map(super::parse).collect()
+    }
+    fn format(v: &[Answer]) -> String {
+        v.iter().map(super::format).collect()
+    }
+
+    /// Keep an answer as the file does.
+    fn put(v: &mut Vec<Answer>, place: Place, requested: &[R], scopes: &[(R, Vec<String>)], allowed: &[R]) -> Result<(), String> {
+        let new = answer(place, requested, scopes, allowed)?;
+        v.retain(|old| old.place != new.place);
+        v.push(new);
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_holds_for_the_program_it_was_given_for() {
+        let dir = kept::tests::Folder::new("starts");
+        let file = dir.0.join("consent");
+        let kept = |p: &Place| find(&kept::load(&file, super::parse), p, &[R::Clipboard], &[]);
+        let save = |p: &Place, allowed: &[R]| save_in(&file, &answer(p.clone(), &[R::Clipboard], &[], allowed).unwrap()).unwrap();
+        let plain = place("full address:s:h\n");
+        let app = |program: &str, args: &str| place(&format!("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:{program}\nremoteapplicationcmdline:s:{args}\n"));
+        let shell = place("full address:s:h\nalternate shell:s:cmd.exe\nshell working directory:s:C:\\x\n");
+        save(&plain, &[R::Clipboard]);
+        assert_eq!(kept(&plain), Some(vec![R::Clipboard]));
+        for other in [&app("powershell.exe", "-enc AAAA"), &app("excel", ""), &shell] {
+            assert_eq!(kept(other), None, "{other:?}");
+        }
+        // Each program has an answer of its own, for the same arguments only.
+        save(&app("excel", "a.xlsx"), &[]);
+        assert_eq!((kept(&app("excel", "a.xlsx")), kept(&app("excel", "b.xlsx")), kept(&app("excel", "")), kept(&plain)), (Some(vec![]), None, None, Some(vec![R::Clipboard])));
+        save(&shell, &[R::Clipboard]);
+        save(&shell, &[]);
+        assert_eq!(kept(&shell), Some(vec![]));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 3);
+        // The desktop's line is as it always was, and one from before holds for it alone.
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with("h\t\tclipboard\tclipboard\t\tscope\n"));
+        std::fs::write(&file, "h\t\tclipboard\tclipboard\n").unwrap();
+        assert_eq!((kept(&plain), kept(&app("excel", "a.xlsx"))), (Some(vec![R::Clipboard]), None));
+        // What a line can't hold isn't kept.
+        let f = rdpfile::RdpFile::parse_str("full address:s:h\n");
+        assert!(Place::of(&rdpfile::trust::assess(&f), "a\tb".into()).is_none());
     }
 
     #[test]
     fn places_are_lower_case_with_odd_ports() {
-        assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new(), kdc_proxy: String::new() });
-        assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into(), kdc_proxy: String::new() });
-        assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+        assert_eq!(place("full address:s:Host.Example\n"), desktop("host.example", "", ""));
+        assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), desktop("h:3390", "gw", ""));
+        assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n")), String::new()).is_none());
         // A VNC server is a place of its own, whatever its port, and never RDP's there.
         assert_eq!(place("full address:s:vnc://Host.Example\n").host, "vnc://host.example:5900");
         assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn an_answer_holds_for_no_more_than_was_asked() {
         let mut v = Vec::new();
-        let p = Place { host: "h".into(), gateway: String::new(), kdc_proxy: String::new() };
+        let p = desktop("h", "", "");
         put(&mut v, p.clone(), &[R::Clipboard, R::Drives], &[], &[R::Clipboard]).unwrap();
         // The same request, or less: the same answer, never more than asked.
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives], &[]), Some(vec![R::Clipboard]));
@@ -343,8 +343,8 @@ mod tests {
         // More than was asked then: ask again.
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Usb], &[]), None);
         // Another computer, or the same one through a gateway: ask.
-        assert_eq!(find(&v, &Place { host: "h2".into(), gateway: String::new(), kdc_proxy: String::new() }, &[R::Clipboard], &[]), None);
-        assert_eq!(find(&v, &Place { host: "h".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard], &[]), None);
+        assert_eq!(find(&v, &desktop("h2", "", ""), &[R::Clipboard], &[]), None);
+        assert_eq!(find(&v, &desktop("h", "gw", ""), &[R::Clipboard], &[]), None);
         // A new answer replaces the old one.
         put(&mut v, p.clone(), &[R::Clipboard], &[], &[]).unwrap();
         assert_eq!(v.len(), 1);
@@ -354,9 +354,9 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_skips_junk() {
         let mut v = Vec::new();
-        put(&mut v, Place { host: "a".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard, R::Drives], &[], &[R::Drives]).unwrap();
-        put(&mut v, Place { host: "b:3390".into(), gateway: String::new(), kdc_proxy: String::new() }, &[], &[], &[]).unwrap();
-        put(&mut v, Place { host: "c".into(), gateway: String::new(), kdc_proxy: "https://kdc/KdcProxy".into() }, &[R::Usb], &[], &[]).unwrap();
+        put(&mut v, desktop("a", "gw", ""), &[R::Clipboard, R::Drives], &[], &[R::Drives]).unwrap();
+        put(&mut v, desktop("b:3390", "", ""), &[], &[], &[]).unwrap();
+        put(&mut v, desktop("c", "", "https://kdc/KdcProxy"), &[R::Usb], &[], &[]).unwrap();
         let text = format(&v);
         assert_eq!(parse(&text), v);
         assert_eq!(parse("junk\nh\t\tclipboard,floppy\tclipboard\n"), vec![]);
@@ -403,7 +403,7 @@ mod tests {
     fn a_hostile_name_cant_widen_the_scope() {
         let a = rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("full address:s:host.corp\ndevicestoredirect:s:x\tusb=*\nusbdevicestoredirect:s:0x046d:0x0825\n"));
         assert_eq!(a.scope(R::PlugAndPlay), Some(&["x\tusb=*".to_string()][..]));
-        let p = Place::of(&a).unwrap();
+        let p = Place::of(&a, String::new()).unwrap();
         let mut v = Vec::new();
         assert!(put(&mut v, p.clone(), &a.redirections, &a.scopes, &a.redirections).is_err());
         assert!(v.is_empty());

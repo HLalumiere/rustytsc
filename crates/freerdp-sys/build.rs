@@ -43,13 +43,13 @@ fn export_version(include_dirs: &[PathBuf]) {
     println!("cargo:version_minor={minor}");
 }
 
-/// Use the system FreeRDP via pkg-config (≥ 3.10) and return its include dirs. Panics
+/// Use the system FreeRDP via pkg-config (≥ 3.11) and return its include dirs. Panics
 /// (failing the build) if any of the three libraries is missing.
 fn system() -> Vec<PathBuf> {
     let mut includes = Vec::new();
     for lib in ["freerdp-client3", "freerdp3", "winpr3"] {
         let l = pkg_config::Config::new()
-            .atleast_version("3.10")
+            .atleast_version("3.11")
             .probe(lib)
             .unwrap_or_else(|e| panic!("pkg-config could not find {lib}: {e}"));
         includes.extend(l.include_paths);
@@ -132,7 +132,6 @@ fn vendored() -> Vec<PathBuf> {
             "CHANNEL_RDPECAM_CLIENT",
             "CHANNEL_RDPEWA",
             "CHANNEL_RDPEWA_CLIENT",
-            // CHANNEL_RDPEMSC has no client implementation in FreeRDP 3.33 (server only).
         ],
     );
     off(
@@ -162,12 +161,27 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_CLANG_FORMAT",
             // FreeRDP-only extensions with unstable ABI; not used by Windows servers.
             "WITH_GFX_AV1",
+            "WITH_GFX_AV2",
             "WITH_GFX_AZURE",
+            // Channels new in 3.35 whose clients FreeRDP loads by itself with UDP or a plugin:
+            // the mouse cursor's (MS-RDPEMSC), which would answer the server beside ours
+            // (crates/freerdp/src/mousecursor.rs); the core input's (MS-RDPECI), which would
+            // take the input off the paths tested here; a screen reader's relay.
+            "CHANNEL_RDPEMSC",
+            "CHANNEL_RDPEMSC_CLIENT",
+            "CHANNEL_RDPECI",
+            "CHANNEL_RDPECI_CLIENT",
+            "CHANNEL_RDACCESS",
+            "CHANNEL_RDACCESS_CLIENT",
+            // Not a client's.
+            "WITH_RDPEUDP_SERVER",
+            "WITH_SDL_AUDIO",
             // FreeRDP's default, made explicit: with it on, a `/option` line in an .rdp
             // file is a command-line switch, which no trust check here would see.
             "WITH_EMBEDDED_CLI_IN_RDP_FILES",
         ],
     );
+    harden(&mut cfg);
     // Keep our install self-contained.
     cfg.define("CMAKE_INSTALL_LIBDIR", "lib");
 
@@ -185,6 +199,29 @@ fn vendored() -> Vec<PathBuf> {
 
     let inc = dst.join("include");
     vec![inc.join("freerdp3"), inc.join("winpr3")]
+}
+
+/// The compiler's and the linker's protections for the code that reads what a server
+/// sends: checked buffer functions, stack canaries, no jump over the stack's guard page,
+/// indirect jumps only to where one may land, and the relocation tables read-only. Named
+/// here because they are a distribution's defaults, not the compiler's: Ubuntu's gcc has
+/// most of them, Fedora's adds them only inside an rpm build, which ours isn't.
+#[cfg(feature = "vendored")]
+fn harden(cfg: &mut cmake::Config) {
+    // Undefined first: where the compiler or CFLAGS defines it already, a second
+    // definition would warn in every file. (Needs optimisation, which RelWithDebInfo has.)
+    for flag in ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3", "-fstack-protector-strong", "-fstack-clash-protection"] {
+        cfg.cflag(flag);
+    }
+    match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => cfg.cflag("-fcf-protection"),
+        Ok("aarch64") => cfg.cflag("-mbranch-protection=standard"),
+        _ => cfg,
+    };
+    // The variable replaces LDFLAGS, which CMake would have started it from.
+    println!("cargo:rerun-if-env-changed=LDFLAGS");
+    let given = env::var("LDFLAGS").unwrap_or_default();
+    cfg.define("CMAKE_SHARED_LINKER_FLAGS", format!("{given} -Wl,-z,relro,-z,now").trim_start());
 }
 
 /// The git directory of the checkout at `tree`, if it has one: `tree/.git` itself when it

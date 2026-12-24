@@ -22,10 +22,14 @@ use crate::session::{guard, state, PIXEL_FORMAT_BGRA32 as BGRA32};
 use crate::sys;
 use crate::Rect;
 
-pub use remote::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
+pub use remote::{GfxFrame, GfxOp, MAX_BATCH_BYTES, MAX_BATCH_COVER};
 
 /// Largest surface side we accept (the protocol allows 65535).
 const MAX_SIDE: u32 = 8192;
+/// Largest side of the desktop, which may be many monitors wide, each with a surface of
+/// its own (as `layout::MAX_DESKTOP_DIM`, and FreeRDP's own limit). Its pixels are held
+/// to [`MAX_PIXELS`]. (Whether the GPU can hold it is the front end's to say.)
+const MAX_DESKTOP_SIDE: u32 = 32766;
 /// Largest total of surface pixels (staging buffers are 4 bytes per pixel, and the GPU
 /// keeps a texture per surface): enough for a few 8K desktops.
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
@@ -42,6 +46,10 @@ const MAX_COVER: u64 = 16;
 /// so this bounds what a server's streams can make us hold to about 2 GB, where the
 /// surface budget alone would allow several times that.
 const MAX_H264_PIXELS: u64 = 8192 * 8192;
+/// Most H.264 decoders at once, however small their surfaces: each is a codec context
+/// with buffers of its own, and a session of the GPU's decoder. Servers stream a desktop
+/// as one surface a monitor (at most 16), or one a RemoteApp window.
+const MAX_DECODERS: usize = 64;
 
 /// Win32 error codes rdpgfx expects.
 const OK: u32 = 0;
@@ -58,13 +66,20 @@ pub(crate) struct Pipeline {
     ops: Vec<GfxOp>,
     /// Bytes in `ops` (for [`MAX_BATCH_BYTES`]).
     bytes: usize,
+    /// Pixels `ops` draw (for [`MAX_BATCH_COVER`]).
+    cover: u64,
+    /// Pixels all mapped surfaces show, scaled as the server asked (for [`MAX_PIXELS`]):
+    /// what changes in a small surface is drawn at that size.
+    shown: u64,
     /// Pixels in all live surfaces (for [`MAX_PIXELS`]).
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
     cache_pixels: u64,
     /// Pixels in all surfaces with an H.264 decoder (for [`MAX_H264_PIXELS`]).
     h264_pixels: u64,
-    /// A decoder was refused for [`MAX_H264_PIXELS`] (said once).
+    /// Those surfaces (for [`MAX_DECODERS`]).
+    decoders: usize,
+    /// A decoder was refused for [`MAX_H264_PIXELS`] or [`MAX_DECODERS`] (said once).
     h264_refused: bool,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
@@ -83,16 +98,36 @@ const SCRATCH_KEPT: usize = 16 << 20;
 impl Pipeline {
     /// The ops to hand on now, if any. A frame that ended goes out (to be acknowledged
     /// once shown), and updates outside a frame go out at once (as GDI's inter-frame
-    /// update). A batch past MAX_BATCH_BYTES goes out mid-frame (unacknowledged; the
-    /// frame's end will be).
+    /// update). A batch past MAX_BATCH_BYTES or MAX_BATCH_COVER goes out mid-frame
+    /// (unacknowledged; the frame's end will be).
     fn batch(&mut self) -> Option<GfxFrame> {
-        if !((!self.in_frame && (!self.ops.is_empty() || self.ended.is_some())) || self.bytes > MAX_BATCH_BYTES) {
+        let full = self.bytes > MAX_BATCH_BYTES || self.cover > MAX_BATCH_COVER;
+        if !((!self.in_frame && (!self.ops.is_empty() || self.ended.is_some())) || full) {
             return None;
         }
         let ops = std::mem::take(&mut self.ops);
-        self.bytes = 0;
+        (self.bytes, self.cover) = (0, 0);
         let (frame_id, started) = if self.in_frame { (None, None) } else { (self.ended.take(), self.started.take()) };
         Some(GfxFrame { ops, frame_id, started, whole: false })
+    }
+
+    /// Count the ops from `before` on, just added.
+    fn count(&mut self, before: usize) {
+        let new = self.ops.get(before..).unwrap_or_default();
+        self.bytes += new.iter().map(GfxOp::bytes).sum::<usize>();
+        self.cover += new.iter().map(GfxOp::cover).sum::<u64>();
+    }
+
+    /// Surface `s` is to show at `target` pixels. False if all surfaces together would
+    /// then show more than [`MAX_PIXELS`].
+    fn show(&mut self, s: &mut Surface, target: (u32, u32)) -> bool {
+        let px = u64::from(target.0) * u64::from(target.1);
+        let shown = self.shown - s.shown + px;
+        if shown > MAX_PIXELS {
+            return false;
+        }
+        (self.shown, s.shown) = (shown, px);
+        true
     }
 
     /// The channel is closing: a frame it started will never end. Its ops go out as
@@ -108,21 +143,23 @@ impl Pipeline {
     fn release(&mut self, s: &Surface) {
         let px = u64::from(s.width) * u64::from(s.height);
         self.pixels -= px;
+        self.shown -= s.shown;
         if s.h264.is_some() {
             self.h264_pixels -= px;
+            self.decoders -= 1;
         }
     }
 
-    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`]. False
-    /// if it has none after all.
+    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`] and
+    /// [`MAX_DECODERS`]. False if it has none after all.
     fn decoder(&mut self, s: &mut Surface) -> bool {
         if s.h264.is_some() {
             return true;
         }
         let px = u64::from(s.width) * u64::from(s.height);
-        if self.h264_pixels + px > MAX_H264_PIXELS {
+        if self.h264_pixels + px > MAX_H264_PIXELS || self.decoders >= MAX_DECODERS {
             if !std::mem::replace(&mut self.h264_refused, true) {
-                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
+                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would be more than {MAX_DECODERS}, or hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
             }
             return false;
         }
@@ -130,6 +167,7 @@ impl Pipeline {
             Ok(d) => {
                 s.h264 = Some(d);
                 self.h264_pixels += px;
+                self.decoders += 1;
                 true
             }
             Err(e) => {
@@ -171,6 +209,8 @@ struct Surface {
     height: u32,
     /// The size the server created, which is what gets mapped to the desktop.
     mapped: (u32, u32),
+    /// Pixels it shows on the desktop or in its window, once mapped (0 before).
+    shown: u64,
     /// BGRA, GDI's layout: `stride` = width·4 rounded to 16, plus 16 for SIMD over-reads.
     staging: Vec<u8>,
     stride: u32,
@@ -261,7 +301,7 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
         let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = p.ops.len();
         let rc = f(&mut p);
-        p.bytes += p.ops.get(before..).map_or(0, |new| new.iter().map(GfxOp::bytes).sum());
+        p.count(before);
         let batch = p.batch();
         drop(p);
         if let Some(frame) = batch {
@@ -422,9 +462,14 @@ impl Surface {
 // ---------------------------------------------------------------------------------------
 // Frames and the desktop
 
+/// A desktop of this size is one we take.
+fn desktop_fits(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= MAX_DESKTOP_SIDE && h <= MAX_DESKTOP_SIDE && u64::from(w) * u64::from(h) <= MAX_PIXELS
+}
+
 unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_RESET_GRAPHICS_PDU) -> u32 {
     let (w, h) = ((*pdu).width, (*pdu).height);
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+    if !desktop_fits(w, h) {
         return ERROR_INVALID_DATA;
     }
     with_pipeline(gfx, |p| {
@@ -581,7 +626,7 @@ pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     p.close_frame();
     p.ops.clear();
-    p.bytes = 0;
+    (p.bytes, p.cover) = (0, 0);
     p.ended = None;
 }
 
@@ -608,7 +653,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
         let alpha = pdu.pixelFormat == GFX_PIXEL_FORMAT_ARGB_8888;
-        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha });
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), shown: 0, staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha });
         let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
         let raw = Box::into_raw(s);
         let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
@@ -666,7 +711,7 @@ unsafe extern "C" fn map_surface_to_scaled_output(
 unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, target: Option<(u32, u32)>) -> u32 {
     with_pipeline(gfx, |p| {
         let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
-        if x > MAX_SIDE || y > MAX_SIDE {
+        if x > MAX_DESKTOP_SIDE || y > MAX_DESKTOP_SIDE {
             return ERROR_INVALID_DATA;
         }
         // The mapped size is what the server created (before rounding up to 16).
@@ -674,6 +719,9 @@ unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, targe
         let target = target.unwrap_or((w, h));
         if target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
             return ERROR_INVALID_DATA;
+        }
+        if !p.show(s, target) {
+            return ERROR_NOT_ENOUGH_MEMORY;
         }
         p.ops.push(GfxOp::Map { id, x: x as i32, y: y as i32, width: w, height: h, target });
         OK
@@ -704,7 +752,10 @@ unsafe fn map_window(gfx: *mut sys::RdpgfxClientContext, id: u16, window: u64, m
         if w == 0 || h == 0 || target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
             return ERROR_INVALID_DATA;
         }
-        p.ops.push(GfxOp::MapWindow { id, window, width: w, height: h, target });
+        if !p.show(s, target) {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        p.ops.push(GfxOp::MapWindow { id, window, width: w, height: h, target, surface: (s.width, s.height) });
         OK
     })
 }
@@ -978,7 +1029,8 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 if !s.alpha {
                     return OK;
                 }
-                let bytes = std::slice::from_raw_parts(data.0, if data.0.is_null() { 0 } else { data.1 as usize });
+                // (A command without data has a null pointer, which no slice may have.)
+                let bytes = if data.0.is_null() { &[][..] } else { std::slice::from_raw_parts(data.0, data.1 as usize) };
                 match decode_alpha(bytes, rect.width as usize, rect.height as usize) {
                     Some(alpha) => {
                         p.ops.push(GfxOp::UploadAlpha { id, rect, alpha });
@@ -1439,6 +1491,49 @@ mod tests {
         }
     }
 
+    /// What a frame draws counts, however few bytes ask for it: it goes on in parts, the
+    /// last one alone to be acknowledged.
+    #[test]
+    fn a_frame_that_draws_too_much_goes_on_in_parts() {
+        let all = Rect { x: 0, y: 0, width: 8192, height: 8192 };
+        let mut p = Pipeline { in_frame: true, frame_id: 9, ..Default::default() };
+        let mut parts = Vec::new();
+        for slot in 0..100 {
+            let before = p.ops.len();
+            p.ops.push(GfxOp::ToCache { id: 1, rect: all, slot });
+            p.count(before);
+            parts.extend(p.batch());
+        }
+        assert!(parts.iter().all(|f| f.frame_id.is_none() && f.cover() <= MAX_BATCH_COVER + (8192 * 8192)));
+        (p.in_frame, p.ended) = (false, Some(9));
+        let last = p.batch().expect("the frame's end");
+        assert_eq!(last.frame_id, Some(9));
+        assert_eq!(parts.iter().map(|f| f.ops.len()).sum::<usize>() + last.ops.len(), 100, "nothing lost");
+        assert!(parts.len() > 5, "{} parts", parts.len());
+    }
+
+    /// Three 4K monitors side by side are wider than any one surface may be.
+    #[test]
+    fn a_desktop_may_be_many_monitors_wide() {
+        assert!(desktop_fits(3 * 3840, 2160) && desktop_fits(8 * 3840, 2160) && desktop_fits(2160, 4 * 3840));
+        assert!(desktop_fits(MAX_DESKTOP_SIDE, 200) && !desktop_fits(MAX_DESKTOP_SIDE + 1, 200));
+        assert!(!desktop_fits(0, 1) && !desktop_fits(1, 0) && !desktop_fits(MAX_DESKTOP_SIDE, MAX_DESKTOP_SIDE));
+    }
+
+    /// Small surfaces scaled up count at the size they show.
+    #[test]
+    fn what_surfaces_show_is_bounded() {
+        let mut p = Pipeline::default();
+        let mut s: Vec<Surface> = (0..4).map(|id| surface16(id, 16, 16)).collect();
+        p.pixels = 4 * 16 * 16;
+        assert!(s.iter_mut().take(3).all(|s| p.show(s, (8192, 8192))));
+        assert!(!p.show(&mut s[3], (16, 16)));
+        // Mapped anew, a surface counts once; deleted, not at all.
+        assert!(p.show(&mut s[0], (8192, 8192)) && p.show(&mut s[0], (16, 16)) && p.show(&mut s[3], (16, 16)));
+        s.iter().for_each(|s| p.release(s));
+        assert_eq!((p.shown, p.pixels), (0, 0));
+    }
+
     /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
     /// and the deletes of its close go out at once instead of waiting for an EndFrame
     /// that never comes.
@@ -1533,7 +1628,7 @@ mod tests {
 
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
-        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
         let stride = s.stride as usize;
         let buf = s.staging();
         buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue
@@ -1545,7 +1640,7 @@ mod tests {
 
     #[test]
     fn fills_and_copies_reach_the_staging_buffer_too() {
-        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
         let px = |s: &mut Surface, x, y| s.read_staging(Rect { x, y, width: 1, height: 1 });
         let red = [0, 0, 0xFF, 0xFF];
         s.fill_staging(&[Rect { x: 2, y: 3, width: 4, height: 2 }], red);
@@ -1563,7 +1658,7 @@ mod tests {
 
     fn surface16(id: u16, width: u32, height: u32) -> Surface {
         let stride = (width * 4).div_ceil(16) * 16 + 16;
-        Surface { id, width, height, mapped: (width, height), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha: false }
+        Surface { id, width, height, mapped: (width, height), shown: 0, staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha: false }
     }
 
     /// H.264 decoders count against their own budget, given back with their surface.
@@ -1584,6 +1679,19 @@ mod tests {
         p.pixels += 32 * 32;
         p.release(&c);
         assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+    }
+
+    /// Nor may tiny surfaces have a decoder each without end.
+    #[test]
+    fn decoders_are_bounded_by_their_number() {
+        let mut p = Pipeline { pixels: 2 * 64 * 64, decoders: MAX_DECODERS - 1, ..Default::default() };
+        let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
+        p.h264_pixels = 63 * 256;
+        assert!(p.decoder(&mut a) && p.decoder(&mut a));
+        assert_eq!(p.decoders, MAX_DECODERS);
+        assert!(!p.decoder(&mut b) && b.h264.is_none(), "one too many");
+        p.release(&a);
+        assert!(p.decoder(&mut b), "one was given back");
     }
 
     /// Copies in place and between surfaces give what copying the source out first gives,

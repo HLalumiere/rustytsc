@@ -26,7 +26,7 @@ mod pulse;
 mod ring;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -328,11 +328,71 @@ fn logger(mut log: ring::Consumer<Snapshot>) -> Option<JoinHandle<()>> {
         .ok()
 }
 
+/// Where a channel is heard, as each sound server numbers it.
+pub(crate) struct Speaker {
+    /// PipeWire's `SPA_AUDIO_CHANNEL_*`.
+    pub(crate) spa: u32,
+    /// PulseAudio's `PA_CHANNEL_POSITION_*`.
+    pub(crate) pulse: i32,
+}
+
+/// The speakers of a stream with `channels`, in the order Windows sends their samples
+/// (its usual layout for each count: 5.1 is front left and right, centre, the low
+/// frequencies, rear left and right). None for a count no player takes.
+pub(crate) fn speakers(channels: u32) -> &'static [Speaker] {
+    const fn at(spa: u32, pulse: i32) -> Speaker {
+        Speaker { spa, pulse }
+    }
+    const FL: Speaker = at(3, 1);
+    const FR: Speaker = at(4, 2);
+    const FC: Speaker = at(5, 3);
+    const LFE: Speaker = at(6, 7);
+    const RL: Speaker = at(12, 5);
+    const RR: Speaker = at(13, 6);
+    const RC: Speaker = at(11, 4);
+    const SL: Speaker = at(7, 10);
+    const SR: Speaker = at(8, 11);
+    match channels {
+        1 => const { &[at(2, 0)] }, // mono
+        2 => const { &[FL, FR] },
+        3 => const { &[FL, FR, FC] },
+        4 => const { &[FL, FR, RL, RR] },
+        5 => const { &[FL, FR, FC, RL, RR] },
+        6 => const { &[FL, FR, FC, LFE, RL, RR] },
+        7 => const { &[FL, FR, FC, LFE, RC, SL, SR] },
+        8 => const { &[FL, FR, FC, LFE, RL, RR, SL, SR] },
+        _ => &[],
+    }
+}
+
+/// How long a player that closes waits for the thread writing to PulseAudio: a write
+/// returns within milliseconds, unless the sound server has stopped taking sound.
+const PULSE_END: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The thread writing to PulseAudio.
+struct PulseThread {
+    thread: JoinHandle<()>,
+    /// Nothing is ever sent: it closes as the thread ends.
+    ended: Receiver<()>,
+}
+
+impl PulseThread {
+    /// Wait for the thread, told to stop, for at most `within`. False if it hangs in a
+    /// write to a sound server that no longer answers: it is then left to end by itself,
+    /// for the caller (the session's thread) must not hang with it.
+    fn finish(self, within: std::time::Duration) -> bool {
+        if self.ended.recv_timeout(within) == Err(RecvTimeoutError::Timeout) {
+            return false;
+        }
+        let _ = self.thread.join();
+        true
+    }
+}
+
 /// Where the sound goes.
 enum Output {
     PipeWire(pipewire::Stream),
-    /// The thread writing to PulseAudio.
-    Pulse(JoinHandle<()>),
+    Pulse(PulseThread),
 }
 
 /// One open playback stream. Dropping it stops playback.
@@ -463,30 +523,41 @@ impl Player {
     /// The PulseAudio stream and the thread that writes to it, which plays once it is
     /// sent its feed. Made before it has the feed, so that if either fails, the caller
     /// still has it.
-    fn pulse(shared: &Arc<Shared>, cfg: Config) -> Result<(JoinHandle<()>, SyncSender<Feed>), String> {
-        let mut stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
+    fn pulse(shared: &Arc<Shared>, cfg: Config) -> Result<(PulseThread, SyncSender<Feed>), String> {
+        let stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
         let s = shared.clone();
         let (give, feed) = sync_channel::<Feed>(1);
-        let t = std::thread::Builder::new()
+        let (running, ended) = sync_channel::<()>(0);
+        let thread = std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
+                // Dropped after the stream, so it closes once all is done.
+                let _running = running;
+                let mut stream = stream;
                 let Ok(mut feed) = feed.recv() else { return };
                 let frames = (cfg.rate * CHUNK_MS / 1000).max(1) as usize;
                 let mut chunk = vec![0i16; frames * usize::from(cfg.channels)];
                 let mut delay = DelayFilter::default();
                 while !s.stop.load(Ordering::Acquire) {
                     feed.fill(&s, &mut chunk);
-                    if let Err(e) = stream.write(&chunk) {
+                    let written = stream.write(&chunk);
+                    // The player is gone, perhaps for long (see `PulseThread::finish`):
+                    // the statistics may be another's by now.
+                    if s.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = written {
                         eprintln!("audio: {e}; playback stops");
                         break;
                     }
-                    let measured = (stream.latency_us() / 1000) as u32;
-                    s.stats.device_ms.store(delay.update(measured, CHUNK_MS * 1000), Ordering::Relaxed);
+                    if let Some(measured) = stream.latency_ms() {
+                        s.stats.device_ms.store(delay.update(measured, CHUNK_MS * 1000), Ordering::Relaxed);
+                    }
                 }
                 s.stats.open.store(false, Ordering::Relaxed);
             })
             .map_err(|e| format!("audio thread: {e}"))?;
-        Ok((t, give))
+        Ok((PulseThread { thread, ended }, give))
     }
 
     /// Which output plays the sound: "PipeWire" or "PulseAudio".
@@ -525,7 +596,7 @@ impl Player {
     /// queued is never heard, and a new player is needed.
     pub fn is_alive(&self) -> bool {
         match &self.output {
-            Some(Output::Pulse(t)) => !t.is_finished(),
+            Some(Output::Pulse(t)) => !t.thread.is_finished(),
             Some(Output::PipeWire(s)) => s.is_alive(),
             None => false,
         }
@@ -545,14 +616,19 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        match self.output.take() {
-            Some(Output::Pulse(t)) => {
-                let _ = t.join();
+        let ended = match self.output.take() {
+            Some(Output::Pulse(t)) => t.finish(PULSE_END),
+            Some(Output::PipeWire(s)) => {
+                drop(s);
+                true
             }
-            Some(Output::PipeWire(s)) => drop(s),
-            None => {}
-        }
+            None => true,
+        };
         self.shared.stats.open.store(false, Ordering::Relaxed);
+        if !ended {
+            eprintln!("audio: PulseAudio doesn't answer; its stream is left to close by itself");
+            return;
+        }
         // The feed is gone with its output: the log thread prints what is left and ends.
         if let Some(t) = self.logger.take() {
             t.thread().unpark();
@@ -855,6 +931,28 @@ mod tests {
         let mut m = [1000i16];
         apply_volume(&mut m, 1, 0);
         assert_eq!(m, [0]);
+    }
+
+    #[test]
+    fn a_player_doesnt_hang_with_a_sound_server_that_stopped_taking_sound() {
+        let thread = |f: Box<dyn FnOnce() + Send>| {
+            let (running, ended) = sync_channel::<()>(0);
+            let thread = std::thread::spawn(move || {
+                let _running = running;
+                f();
+            });
+            PulseThread { thread, ended }
+        };
+        // Its write never returns: given up on.
+        let (release, held) = sync_channel::<()>(0);
+        let stuck = thread(Box::new(move || {
+            let _ = held.recv();
+        }));
+        assert!(!stuck.finish(std::time::Duration::from_millis(20)));
+        drop(release);
+        // One that ends is waited for, one that panicked too.
+        assert!(thread(Box::new(|| ())).finish(std::time::Duration::from_secs(60)));
+        assert!(thread(Box::new(|| std::panic::resume_unwind(Box::new(())))).finish(std::time::Duration::from_secs(60)));
     }
 
     #[test]

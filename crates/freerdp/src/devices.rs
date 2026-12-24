@@ -18,6 +18,8 @@ pub struct UsbDevice {
     /// The device class, then every interface's class.
     pub classes: Vec<u8>,
     pub name: String,
+    /// Its serial number, if it has one: what Windows ends its instance ID with.
+    pub serial: Option<String>,
 }
 
 /// Classes kept local, as FreeRDP does by default (and as mstsc does, which redirects these
@@ -119,9 +121,19 @@ pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
         }
         match vid_pid(item) {
             Some((v, p)) => {
-                let found: Vec<&UsbDevice> = present.iter().filter(|d| d.vid == v && d.pid == p).collect();
+                let mut found: Vec<&UsbDevice> = present.iter().filter(|d| d.vid == v && d.pid == p).collect();
                 if found.is_empty() {
                     skipped.push(format!("{v:04x}:{p:04x} (not plugged in)"));
+                }
+                // An instance ID names one device: of several alike, the one with its
+                // serial number, or none, for sharing all would share more than was asked.
+                if let (Some(instance), true) = (instance(item), found.len() > 1) {
+                    let alike = found.len();
+                    found.retain(|d| d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(instance)));
+                    if found.len() != 1 {
+                        found.clear();
+                        skipped.push(format!("{v:04x}:{p:04x} ({alike} such devices are plugged in, and the file names one that can't be told from the others)"));
+                    }
                 }
                 for d in found {
                     // A camera already goes through the camera channel; as USB too, it would
@@ -218,6 +230,12 @@ fn vid_pid(s: &str) -> Option<(u16, u16)> {
     Some((hex(up.get(v + 4..v + 8)?)?, hex(up.get(p + 4..p + 8)?)?))
 }
 
+/// The part of a device instance ID that tells one device from others alike, after
+/// `USB\VID_046D&PID_0825\`: its serial number, or a number Windows made up.
+fn instance(s: &str) -> Option<&str> {
+    s.split('\\').nth(2).filter(|i| !i.is_empty())
+}
+
 /// This computer's USB devices, from `/sys/bus/usb/devices` (none if it can't be read).
 pub fn present_usb() -> Vec<UsbDevice> {
     let root = std::path::Path::new("/sys/bus/usb/devices");
@@ -248,7 +266,7 @@ pub fn present_usb() -> Vec<UsbDevice> {
             }
         }
         let label = printable(&[read(&p, "manufacturer"), read(&p, "product")].into_iter().flatten().collect::<Vec<_>>().join(" "));
-        out.push(UsbDevice { bus, addr, vid, pid, classes, name: label });
+        out.push(UsbDevice { bus, addr, vid, pid, classes, name: label, serial: read(&p, "serial") });
     }
     out.sort_by_key(|d| (d.bus, d.addr));
     out
@@ -285,7 +303,7 @@ mod tests {
     use super::*;
 
     fn dev(bus: u8, addr: u8, vid: u16, pid: u16, classes: &[u8], name: &str) -> UsbDevice {
-        UsbDevice { bus, addr, vid, pid, classes: classes.to_vec(), name: name.into() }
+        UsbDevice { bus, addr, vid, pid, classes: classes.to_vec(), name: name.into(), serial: None }
     }
 
     fn present() -> Vec<UsbDevice> {
@@ -350,6 +368,29 @@ mod tests {
         assert!(p.notes[0].contains("skipped 1234:5678 (not plugged in)"), "{}", p.notes[0]);
         let p = plan(&file("usbdevicestoredirect:s:0403:6001\n"), &present());
         assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c"]);
+    }
+
+    #[test]
+    fn an_instance_id_shares_one_device_of_several_alike() {
+        let alike = |a: &str, b: &str| {
+            let mut list = present();
+            list.push(dev(2, 5, 0x0403, 0x6001, &[0x00, 0xFF], "FTDI Serial"));
+            list[3].serial = Some(a.into());
+            list[4].serial = Some(b.into());
+            list
+        };
+        let named = file("usbdevicestoredirect:s:USB\\VID_0403&PID_6001\\A1B2C3\n");
+        let p = plan(&named, &alike("FFFF", "a1b2c3"));
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:2:5"]);
+        // Neither has that serial number, or both do.
+        for list in [alike("FFFF", "EEEE"), alike("A1B2C3", "A1B2C3")] {
+            let p = plan(&named, &list);
+            assert_eq!(p.usb, None);
+            assert!(p.notes[0].contains("skipped 0403:6001 (2 such devices are plugged in"), "{}", p.notes[0]);
+        }
+        // Without an instance the file names every device of the kind.
+        let p = plan(&file("usbdevicestoredirect:s:0403:6001\n"), &alike("FFFF", "EEEE"));
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c#2:5"]);
     }
 
     #[test]

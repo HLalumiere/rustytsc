@@ -27,7 +27,7 @@ body:
     attributes:
       label: rustytsc version
       description: "`rustytsc-session --version` (it also prints FreeRDP's version)"
-      placeholder: "rustytsc-session 0.86.0 (FreeRDP 3.33.1)"
+      placeholder: "rustytsc-session 0.86.0 (FreeRDP 3.35.0)"
     validations:
       required: true
   - type: dropdown

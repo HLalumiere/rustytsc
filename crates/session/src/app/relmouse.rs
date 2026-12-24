@@ -133,6 +133,19 @@ impl App {
         self.apply_cursor(&qh);
     }
 
+    /// The seat has no pointer any more: nothing made for it is used with the next one.
+    pub(super) fn forget_pointer(&mut self) {
+        if self.rel.active() {
+            self.release_pointer();
+        }
+        if let Some(p) = self.rel.rel_pointer.take() {
+            p.destroy();
+        }
+        self.rel.focus = None;
+        self.pointer_serial = None;
+        self.cursor_shown = None;
+    }
+
     /// A button while relative mode is on: sent without a position.
     pub(super) fn relative_button(&self, button: remote::MouseButton, down: bool) {
         self.send(InputEvent::RelButton { button, down });

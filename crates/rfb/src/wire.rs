@@ -70,14 +70,19 @@ impl<S: Read> Wire<S> {
     /// a text whose length the server chose. Memory follows what arrived, not what the
     /// length claims.
     pub fn text(&mut self, len: usize, keep: usize, what: &'static str) -> Result<Vec<u8>> {
+        let kept = keep.min(len);
         let mut out = Vec::new();
-        let mut left = len;
+        while out.len() < kept {
+            // Room for a middling one at once, then for as much again as has come.
+            let from = out.len();
+            out.resize(kept.min((from * 2).max(64 * 1024)), 0);
+            self.fill(&mut out[from..], what)?;
+        }
+        let mut left = len - kept;
         let mut chunk = [0u8; 4096];
         while left > 0 {
             let n = left.min(chunk.len());
             self.fill(&mut chunk[..n], what)?;
-            let room = keep.saturating_sub(out.len()).min(n);
-            out.extend_from_slice(&chunk[..room]);
             left -= n;
         }
         Ok(out)
@@ -152,6 +157,19 @@ mod tests {
         // A length the stream doesn't have ends cleanly, with nothing allocated for it.
         let mut w = Wire::new(&data[..100]);
         assert!(matches!(w.text(u32::MAX as usize, 64, "a text"), Err(Error::Closed("a text"))));
+        let mut w = Wire::new(&data[..100]);
+        assert!(matches!(w.text(u32::MAX as usize, u32::MAX as usize, "a text"), Err(Error::Closed("a text"))));
+        // Kept whole, however the bytes come, and what follows is in step.
+        struct Dribble<'a>(&'a [u8]);
+        impl Read for Dribble<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(7);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let mut w = Wire::new(Dribble(&data));
+        assert_eq!(w.text(10_000, 10_000, "a text").unwrap(), &data[..10_000]);
+        assert_eq!(w.u8("next").unwrap(), 0xAA);
     }
 
     #[test]

@@ -199,7 +199,7 @@ if [ "$JOBS" -gt 1 ] && [ -z "${COMPARE_SLOT:-}" ]; then
     OUT=${COMPARE_OUT:-$ROOT/local/compare/$(date +%Y-%m-%d_%H%M%S)-vnc}
     mkdir -p "$OUT" "$CLIPS" || exit 2
     films
-    JOB_PIDS=()
+    JOB_PIDS=() JOB_NAMES=()
     for (( j = 1; j <= JOBS; j++ )); do
         group= k=0
         for viewer in $VIEWERS; do
@@ -208,18 +208,27 @@ if [ "$JOBS" -gt 1 ] && [ -z "${COMPARE_SLOT:-}" ]; then
         done
         [ -n "$group" ] || continue
         COMPARE_SLOT=$j COMPARE_OUT=$OUT/job$j SMOKE_DIR=/tmp/rt-compare-vnc-$j bash "$0" --still --slow "$SLOW_KBIT" --viewers "$group" > "$OUT/job$j.log" 2>&1 &
-        JOB_PIDS+=($!)
+        JOB_PIDS+=($!) JOB_NAMES+=("$j")
         echo "job $j:$group (its log: $OUT/job$j.log)"
     done
     trap 'echo "interrupted: stopping the jobs"; kill "${JOB_PIDS[@]}" 2> /dev/null; wait; exit 130' INT TERM HUP
-    wait
+    # A job that ended early has no rows for its viewers: said, and in the status.
+    WORST=0
+    for (( k = 0; k < ${#JOB_PIDS[@]}; k++ )); do
+        wait "${JOB_PIDS[k]}"
+        rc=$?
+        [ "$rc" = 0 ] && continue
+        [ "$rc" -gt "$WORST" ] && WORST=$rc
+        echo "FAILED: job ${JOB_NAMES[k]} (exit $rc): its viewers may be missing below: $(tail -1 "$OUT/job${JOB_NAMES[k]}.log") (the rest: $OUT/job${JOB_NAMES[k]}.log)"
+    done
+    grep -h ": left out$\|^no viewer named " "$OUT"/job*.log
     : > "$OUT/results.txt"
     for viewer in $VIEWERS; do cat "$OUT"/job*/results.txt 2> /dev/null | grep "^viewer=$viewer " >> "$OUT/results.txt"; done
     cat "$OUT"/job*/conditions.txt 2> /dev/null | awk -F= '!seen[$1]++' > "$OUT/conditions.txt"
     python3 "$ROOT/tests/compare/summary.py" table "$OUT/results.txt" "$OUT/conditions.txt" | tee "$OUT/summary.md"
     echo
     echo "the figures: $OUT; each job's logs and pictures: its job folder there"
-    exit 0
+    exit "$WORST"
 fi
 
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then

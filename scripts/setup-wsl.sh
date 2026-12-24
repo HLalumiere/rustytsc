@@ -18,9 +18,14 @@ if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   echo "==> Installing Rust via rustup"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default
 fi
+# A distro cargo has neither the env file nor rustup (as in scripts/cargo.sh).
 # shellcheck disable=SC1091
-source "$HOME/.cargo/env"
-rustup component add clippy rustfmt
+[ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
+if command -v rustup >/dev/null 2>&1; then
+  rustup component add clippy rustfmt
+else
+  echo "==> cargo here isn't rustup's: clippy and rustfmt come from where it came from, and it must be Rust $(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$(dirname "$0")/../Cargo.toml") or later"
+fi
 
 echo "==> Toolchain"
 cargo --version

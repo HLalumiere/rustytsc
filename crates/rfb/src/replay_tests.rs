@@ -3,7 +3,7 @@
 //! end a session in an error and in nothing else. (The fuzzer proper, which looks for
 //! such bytes instead of rolling dice, is `fuzz/`: see `scripts/rfb-fuzz.sh`.)
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::replay::{fuzz, recorded, replay, Tee};
+use crate::replay::{fuzz, recorded, replay, Feed, Tee};
 use crate::testserver::{Draw, Picture, Server, Sound, Step};
 use crate::{encoding, Connection, Event, Options, Screen};
 use std::path::PathBuf;
@@ -49,13 +49,28 @@ fn a_recording_read_with_other_options_is_refused_where_they_matter() {
 fn a_recording_cut_short_ends_in_words() {
     let all = recorded();
     for r in all.iter().filter(|r| r.data.len() < 60_000) {
-        let whole = replay(&r.data, &r.opts).updates;
-        for cut in (0..r.data.len()).step_by(r.data.len() / 23 + 1) {
+        // Where a message has ended and the next hasn't begun.
+        let mut c = Connection::open(Feed(&r.data), &r.opts, &mut crate::replay::Nobody).unwrap();
+        let mut between = std::collections::BTreeSet::new();
+        loop {
+            if !c.in_update() {
+                between.insert(r.data.len() - c.stream().unwrap().0.len());
+            }
+            if let Some(Event::Closed) = c.advance().unwrap() {
+                break;
+            }
+        }
+        assert!(between.len() > r.updates as usize && between.last() == Some(&r.data.len()), "{}: {between:?}", r.name);
+        let some = (0..r.data.len()).step_by(r.data.len() / 23 + 1);
+        let cuts: std::collections::BTreeSet<usize> = between.iter().flat_map(|&at| [at - 1, at, (at + 1).min(r.data.len())]).chain(some).collect();
+        for cut in cuts {
             let played = replay(&r.data[..cut], &r.opts);
-            assert!(played.updates <= whole, "{} cut at {cut}", r.name);
-            // Cut between two messages it ends like any session; elsewhere, in words.
-            if let Err(e) = &played.end {
-                assert!(!e.to_string().is_empty());
+            assert!(played.updates <= r.updates, "{} cut at {cut}", r.name);
+            // Cut between two messages it ends like any session; elsewhere it says so.
+            match &played.end {
+                Ok(()) => assert!(between.contains(&cut), "{} cut at {cut}, inside a message: a plain end", r.name),
+                Err(crate::Error::Closed(_)) => assert!(!between.contains(&cut), "{} cut at {cut}, between two messages: {:?}", r.name, played.end),
+                Err(e) => panic!("{} cut at {cut}: {e:?}", r.name),
             }
         }
     }
@@ -145,6 +160,10 @@ impl Dice {
     /// up, or the end come early.
     fn spoil(&mut self, data: &[u8]) -> Vec<u8> {
         let mut out = data.to_vec();
+        // (Of nothing, what was spoiled before may be: there is nothing to do.)
+        if out.is_empty() {
+            return out;
+        }
         let at = self.below(out.len());
         let length = (1 + self.below(24)).min(out.len() - at);
         match self.below(7) {
@@ -205,6 +224,18 @@ fn bytes_gone_wrong_end_a_session_and_nothing_else() {
         fuzz::zrle_tiles(&made_up);
         fuzz::tight_pixels(&made_up);
         fuzz::clipboard_data(&made_up);
+    }
+    // RSA-AES past its keys: anything at all, and messages that pass their check, with
+    // the numbers a sign-in is made of. (The proof right and a password asked for: in,
+    // by either type; not with a wrong proof, nor with a message that fails its check.)
+    assert!(fuzz::rsa_aes(&[2, 1, 2]) && fuzz::rsa_aes(&[3, 1, 2]));
+    assert!(!fuzz::rsa_aes(&[0, 1, 2]) && !fuzz::rsa_aes(&[6, 0, 1, 2]));
+    for _ in 0..1000 {
+        let length = dice.below(80);
+        let made_up: Vec<u8> = (0..length).map(|_| dice.roll() as u8).collect();
+        fuzz::rsa_aes(&made_up);
+        let small: Vec<u8> = made_up.iter().map(|b| b % 4).collect();
+        fuzz::rsa_aes(&small);
     }
     // Open H.264: flags, lengths and the stand-in decoder's frames, in letters it
     // knows and bytes it doesn't.

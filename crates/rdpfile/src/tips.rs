@@ -106,7 +106,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc kerberos start time", "When a new Kerberos ticket starts being valid, if not right away.\nLeave empty for now."),
     ("rustytsc kerberos renewable lifetime", "How long a Kerberos ticket can keep being renewed without signing in again, such as 7d.\nLeave empty for the domain's usual length."),
     // RD Gateway.
-    ("gatewayusagemethod", "Don't use an RD Gateway server: connect straight to the computer.\nAlways use this RD Gateway server: always go through the gateway below, as needed from outside a company network.\nUse it if a direct connection fails: try directly first, then the gateway.\nDetect the settings automatically: use the gateway your company's settings name.\nUse it, but bypass it for local addresses: the gateway, except for computers on your own network."),
+    ("gatewayusagemethod", "Don't use an RD Gateway server: connect straight to the computer.\nAlways use this RD Gateway server: always go through the gateway below, as needed from outside a company network.\nUse it if a direct connection fails: try directly first, then the gateway. Choose this to reach computers on your own network without it.\nDetect the settings automatically: use the gateway your company's settings name.\nDon't use an RD Gateway server (bypass for local addresses): connect straight to the computer too. Windows writes this when no gateway is used and its box for local addresses is ticked."),
     ("gatewayhostname", "The name of the RD Gateway server your company gives you, such as gateway.example.com.\nAll the connection's traffic passes through it."),
     ("gatewaycredentialssource", "Allow me to select later: you are asked when connecting.\nAsk for password (NTLM): sign in to the gateway with a user name and password.\nUse my local credentials: use the account you are signed in with here.\nBasic: a user name and password sent in the simplest way; only over encrypted links.\nCookie: a token your company's sign-in page provides."),
     ("gatewayprofileusagemethod", "Use the default settings: the gateway settings your company provides.\nUse these settings: the gateway settings on this page."),
@@ -116,7 +116,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc gateway http", "On: reach the gateway over HTTPS, as almost all gateways expect."),
     ("rustytsc gateway websocket", "On: reach the gateway through a WebSocket, which some gateways and proxies prefer."),
     ("rustytsc gateway rpc", "On: reach very old gateways (Windows Server 2008 era) their way.\nOff: don't; newer gateways don't need it."),
-    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one.\nOff: everything goes over the regular connection."),
+    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one. This is new and hasn't been tried with a real gateway yet.\nOff: everything goes over the regular connection."),
     ("gatewaybrokeringtype", "On: the gateway's broker picks which computer you land on.\nOff: you connect to the computer named on the General page. Leave it as your connection file has it."),
     // RemoteApp.
     ("remoteapplicationmode", "On: only one program runs, in its own windows on your desktop, as if it were installed here.\nOff: the whole remote desktop is shown."),

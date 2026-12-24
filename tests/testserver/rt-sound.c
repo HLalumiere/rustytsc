@@ -58,6 +58,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <winpr/interlocked.h>
 #include <winpr/synch.h>
 #include <winpr/thread.h>
 #include <winpr/sysinfo.h>
@@ -119,11 +120,15 @@ typedef struct
 {
 	rtPeerContext* c;
 	RdpsndServerContext* snd;
-	CRITICAL_SECTION lock; /* all below */
+	CRITICAL_SECTION lock; /* all below, but what `acks` holds */
+	/* sent_ts, confirmed and the stream's confirms. The library calls us (a confirm, the
+	 * client's formats) with its own lock held, and takes that lock in what we call under
+	 * `lock`: so what it calls us with takes only this one, and nothing is called under it. */
+	CRITICAL_SECTION acks;
 	HANDLE kick;           /* the player thread looks again (reset by it) */
 	HANDLE thread;
 	BOOL quit;
-	BOOL ready;   /* the client's formats are in */
+	volatile LONG ready; /* the client's formats are in (set without the lock) */
 	BOOL want;    /* asked to play */
 	BOOL playing; /* a format is chosen and blocks go */
 	int format;   /* the client's format asked for (-1: the default) */
@@ -194,10 +199,23 @@ static UINT64 ms_of(UINT64 frames, UINT32 rate)
 	return rate ? frames * 1000u / rate : 0;
 }
 
+/* The stream's figures as they are now; `window`: the delays since the last report start
+ * again. */
+static rtStream figures(rtSound* s, BOOL window)
+{
+	EnterCriticalSection(&s->acks);
+	const rtStream now = s->st;
+	if (window)
+		s->st.win_n = 0;
+	LeaveCriticalSection(&s->acks);
+	return now;
+}
+
 /* While playing: what so far, and the delays since the last report. Under the lock. */
 static void report(rtSound* s, const char* what)
 {
-	const rtStream* t = &s->st;
+	const rtStream now = figures(s, TRUE);
+	const rtStream* t = &now;
 	if (t->win_n)
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms, %" PRIu32 " blocks, %" PRIu32
 		       " confirms, %" PRIu32 " blocks played, %" PRIu32 " with no delay, delay %" PRIu32
@@ -210,13 +228,13 @@ static void report(rtSound* s, const char* what)
 		       " with no delay, no delay since the last",
 		       s->c->id, what, ms_of(t->frames, s->src.nSamplesPerSec), t->blocks, t->confirms,
 		       t->played, t->undelayed);
-	s->st.win_n = 0;
 }
 
 /* The stream's summary. Under the lock, or with the thread gone. */
 static void summary(rtSound* s, const char* what)
 {
-	const rtStream* t = &s->st;
+	const rtStream now = figures(s, FALSE);
+	const rtStream* t = &now;
 	if (t->any_delay)
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms in %" PRIu32 " blocks, %" PRIu32
 		       " confirms, %" PRIu32 " blocks played, %" PRIu32 " with no delay, delay first %" PRIu32
@@ -247,9 +265,7 @@ static void sound_activated(RdpsndServerContext* snd)
 	}
 	rt_say("connection %u: sound: client version %u, %u formats: %s", s->c->id,
 	       (unsigned)snd->clientVersion, (unsigned)snd->num_client_formats, line);
-	EnterCriticalSection(&s->lock);
-	s->ready = TRUE;
-	LeaveCriticalSection(&s->lock);
+	(void)InterlockedExchange(&s->ready, TRUE);
 	(void)SetEvent(s->kick);
 }
 
@@ -257,13 +273,13 @@ static void sound_activated(RdpsndServerContext* snd)
 static UINT sound_confirm(RdpsndServerContext* snd, BYTE block, UINT16 ts)
 {
 	rtSound* s = snd->data;
-	EnterCriticalSection(&s->lock);
+	EnterCriticalSection(&s->acks);
 	rtStream* t = &s->st;
 	/* A block of the stream before (still on its way at a change of format) isn't this
 	 * one's, nor is a third confirm. */
 	if (s->confirmed[block] >= 2)
 	{
-		LeaveCriticalSection(&s->lock);
+		LeaveCriticalSection(&s->acks);
 		return CHANNEL_RC_OK;
 	}
 	t->confirms++;
@@ -275,7 +291,7 @@ static UINT sound_confirm(RdpsndServerContext* snd, BYTE block, UINT16 ts)
 		if (d < NO_DELAY_MS)
 		{
 			t->undelayed++;
-			LeaveCriticalSection(&s->lock);
+			LeaveCriticalSection(&s->acks);
 			return CHANNEL_RC_OK;
 		}
 		if (!t->any_delay)
@@ -290,7 +306,7 @@ static UINT sound_confirm(RdpsndServerContext* snd, BYTE block, UINT16 ts)
 			t->win_max = d;
 		t->win_n++;
 	}
-	LeaveCriticalSection(&s->lock);
+	LeaveCriticalSection(&s->acks);
 	return CHANNEL_RC_OK;
 }
 
@@ -328,8 +344,10 @@ static BOOL start_stream(rtSound* s)
 	}
 	char d[64];
 	describe(f, d, sizeof(d));
+	EnterCriticalSection(&s->acks);
 	memset(&s->st, 0, sizeof(s->st));
 	memset(s->confirmed, NOT_OURS, sizeof(s->confirmed));
+	LeaveCriticalSection(&s->acks);
 	s->playing = TRUE;
 	s->playing_format = want;
 	s->failed = FALSE;
@@ -358,8 +376,8 @@ static void stop_stream(rtSound* s, const char* what)
 		rt_say("connection %u: sound: Close failed (%u)", s->c->id, rc);
 }
 
-/* One block, timestamped now. Under the lock, so a confirm (which waits for it) never
- * comes before the block's timestamp is written down. */
+/* One block, timestamped now. Under the lock. Its number and timestamp are written down
+ * before it goes, so before its confirm. */
 static BOOL send_block(rtSound* s)
 {
 	const UINT32 rate = s->src.nSamplesPerSec;
@@ -382,9 +400,12 @@ static BOOL send_block(rtSound* s)
 		}
 	}
 	const UINT16 ts = (UINT16)(GetTickCount64() % TS_WRAP);
-	const BYTE block = s->snd->block_no;
+	/* The library counts on, then sends (FreeRDP 3.34 and later; before, the other way). */
+	const BYTE block = (BYTE)(s->snd->block_no + 1);
+	EnterCriticalSection(&s->acks);
 	s->sent_ts[block] = ts;
 	s->confirmed[block] = 0;
+	LeaveCriticalSection(&s->acks);
 	const UINT rc = s->snd->SendSamples(s->snd, buf, frames, ts);
 	free(buf);
 	if (rc != CHANNEL_RC_OK)
@@ -475,6 +496,7 @@ static BOOL sound_init(rtPeerContext* c)
 	s->tone = tone_hz > 0;
 	s->want = play_at_once;
 	InitializeCriticalSection(&s->lock);
+	InitializeCriticalSection(&s->acks);
 	return (s->kick = CreateEvent(NULL, TRUE, FALSE, NULL)) != NULL;
 }
 
@@ -648,6 +670,7 @@ static void sound_free(rtPeerContext* c)
 	if (s->kick)
 		(void)CloseHandle(s->kick);
 	DeleteCriticalSection(&s->lock);
+	DeleteCriticalSection(&s->acks);
 	free(s);
 	c->m[RT_SOUND] = NULL;
 }

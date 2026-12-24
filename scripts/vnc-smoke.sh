@@ -68,11 +68,13 @@
 #   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);
 #     typed on a terminal (tests/smoke/pty-run.py), a wrong one is asked for again on a
 #     new connection, and the right one is remembered in the keyring where the user says
-#     so, for the next session to sign in with nobody asked;
+#     so. The next session sends it over a connection that isn't encrypted only once the
+#     user accepts that, and with "always" the ones after it sign in with nobody asked;
 #   - a certificate that doesn't verify (VeNCrypt's X509Vnc) and a key nothing vouches
 #     for (RA2): refused with nobody to ask; shown and asked about on a terminal;
 #     remembered where the user says so, and then not asked about; refused when it isn't
-#     one --cert-fingerprint names; asked about with a warning when it changed;
+#     one --cert-fingerprint names; asked about with a warning when it changed; and a
+#     server known by one that shows neither isn't connected to without a yes;
 #   - TLS without a certificate (TLSVnc, which TigerVNC offers by itself) is taken before
 #     VNC authentication as it is: the session is encrypted, and the log and the
 #     password's question say that the server isn't checked.
@@ -129,19 +131,38 @@ done
 
 # on_x COMMAND...: an X client on the server's desktop (and nowhere near sway).
 on_x() { env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" "$@"; }
+# on_x_bg COMMAND... &: the same in the background: the program in this shell's place, so
+# that $! is the program's (on_x's would be a shell's, and ending that one leaves the
+# program running). Only ever with "&".
+on_x_bg() { exec env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" "$@"; }
 
+# Gone once it returns: the next server takes the same display and port.
 stop_server() {
     [ -n "${XEV_PID:-}" ] && kill "$XEV_PID" 2> /dev/null
     [ -n "${XMSG_PID:-}" ] && kill "$XMSG_PID" 2> /dev/null
-    [ -n "${XVNC_PID:-}" ] && kill "$XVNC_PID" 2> /dev/null
+    smoke_end "${XVNC_PID:-}"
     XEV_PID= XMSG_PID= XVNC_PID=
+}
+# server_up PID LOG DISPLAY COLOUR: the server PID, writing LOG, listens and has its
+# desktop painted, within 10 s. By its own word first: another server on the display (one
+# a killed run left) would answer xsetroot as well. Each try has its end: a server that
+# stands still answers never, and the watchdog can't break a command the script waits on.
+server_up() {
+    local i
+    for i in $(seq 100); do
+        kill -0 "$1" 2> /dev/null || return 1
+        grep -aq "Listening for VNC connections" "$2" \
+            && timeout 2 env -u WAYLAND_DISPLAY DISPLAY=":$3" xsetroot -solid "$4" 2> /dev/null && return 0
+        sleep 0.1
+    done
+    return 1
 }
 # The server with a desktop of its own (tests/smoke/rfb-fixed.py), if it runs.
 stop_fixed() { [ -n "${FIXED_PID:-}" ] && kill "$FIXED_PID" 2> /dev/null; FIXED_PID=; }
 # The second screen's server, if it runs.
 stop_head() {
     [ -n "${HEAD_XEV_PID:-}" ] && kill "$HEAD_XEV_PID" 2> /dev/null
-    [ -n "${HEAD_PID:-}" ] && kill "$HEAD_PID" 2> /dev/null
+    smoke_end "${HEAD_PID:-}"
     HEAD_XEV_PID= HEAD_PID=
 }
 # Only this run's sessions (see smoke_kill), the server and sway. Once.
@@ -183,12 +204,10 @@ start_server() {
     env -u WAYLAND_DISPLAY Xtigervnc ":$VNC_DISPLAY" -rfbport "$VNC_PORT" -localhost=1 -geometry "${DW}x${DH}" -depth 24 \
         -desktop "smoke desktop" -noreset -Log "*:stderr:100" "$@" > "$W/xvnc.log" 2>&1 &
     XVNC_PID=$!
-    local i
-    for i in $(seq 50); do on_x xsetroot -solid '#205080' 2> /dev/null && break; sleep 0.1; done
-    kill -0 "$XVNC_PID" 2> /dev/null || { echo "Xvnc didn't start:"; tail -5 "$W/xvnc.log"; return 2; }
-    on_x xmessage -geometry 300x200+400+300 -bg '#a03020' -fg '#a03020' -buttons "" " " > /dev/null 2>&1 &
+    server_up "$XVNC_PID" "$W/xvnc.log" "$VNC_DISPLAY" '#205080' || { echo "Xvnc didn't start:"; tail -5 "$W/xvnc.log"; return 2; }
+    on_x_bg xmessage -geometry 300x200+400+300 -bg '#a03020' -fg '#a03020' -buttons "" " " > /dev/null 2>&1 &
     XMSG_PID=$!
-    on_x stdbuf -oL xev -geometry 200x200+20+20 > "$W/xev.log" 2>&1 &
+    on_x_bg stdbuf -oL xev -geometry 200x200+20+20 > "$W/xev.log" 2>&1 &
     XEV_PID=$!
     sleep 0.5
 }
@@ -259,6 +278,15 @@ on_terminal() {
     LOG=$W/$name.log
     python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "$secs" "${answers[@]}" -- "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc "$@" &
     SPID=$!
+}
+# accept_unprotected NAME: a session on a terminal is asked before it sends the saved
+# password to a server that isn't encrypted, and told "always".
+accept_unprotected() {
+    on_terminal "$1" 60 --answer "Connect anyway?" "a" --
+    signed_in "$1" || return 0
+    has "tty: If you go on, your password is sent without asking for it." && pass "$1: asked before the saved password goes unencrypted" || fail "$1: the question doesn't say that the password is sent"
+    grep -qx "vnc	$PLACE	unprotected	plain" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && pass "$1: and \"always\" is kept" || fail "$1: \"always\" isn't kept"
+    end_session 0
 }
 # refused NAME WHAT ARGS...: a session with nobody to ask (no terminal) doesn't connect:
 # exit 1, and WHAT (grep -E) in its log.
@@ -479,10 +507,17 @@ if signed_in typed; then
     [ "$(grep -ac "vnc: reached" "$LOG")" = 2 ] && pass "each try was a connection of its own" || fail "$(grep -ac "vnc: reached" "$LOG") connections, not 2"
     grep -a "Username" "$LOG" | grep -q . && fail "a user name was asked for" || pass "no user name was asked for"
     smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 && pass "the password is saved for the server and its port" || { fail "the password wasn't saved"; grep -a "keyring" "$LOG"; }
+    grep -q "	unprotected	" "$XDG_CONFIG_HOME/rustytsc/servers" 2> /dev/null && fail "remembering it accepted the unencrypted connection for good" || pass "and that accepts nothing for the next session"
     end_session 0
     grep -aqF -e "wrong123" -e "$PASSWORD" "$LOG" && grep -av "typed \"" "$LOG" | grep -aqF -e "wrong123" -e "$PASSWORD" && fail "a password is in the log beyond what was typed" || pass "no password in the log beyond the typing"
 fi
-# The next session: nobody to ask, and nobody asked.
+# The next session: with nobody to ask, the saved password isn't sent unencrypted. Once
+# that is accepted, nobody is asked.
+LOG=$W/saved-nobody.log
+setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc < /dev/null > "$LOG" 2>&1
+rc=$?
+[ "$rc" = 1 ] && has "Connection failed: the connection to $PLACE isn't protected, and wasn't accepted" && ! has "with the saved password" && pass "with nobody to ask, the saved password isn't sent unencrypted (exit 1)" || { fail "saved-nobody: exit $rc, or the password was sent"; tail -4 "$LOG"; }
+accept_unprotected saved-asked
 if NO_PIPE=1 start_session saved "$W/win.rustytsc"; then
     has "keyring: signing in to the VNC server $PLACE with the saved password" && pass "the next session signs in with the saved password" || fail "signed in, but not by the keyring's word"
     end_session 0
@@ -497,7 +532,10 @@ has "keyring: not used (/public)" && ! has "signed in to the remote computer" &&
 if start_session gone "$W/win.rustytsc"; then
     stop_server
     gone 0 "the server going away"
-    has "the server closed the connection" || has "ended" && pass "the end is the server's, in the log" || fail "nothing in the log says the server ended it"
+    # (Every end is logged as "ended: REASON": the reason has to be the server's.)
+    ENDED=$(grep -aoE "vnc: ended: .*" "$LOG" | tail -1)
+    [[ $ENDED == "vnc: ended: Server {"* || $ENDED == 'vnc: ended: Error("the server closed the connection'* ]] \
+        && pass "the end is the server's, in the log ($ENDED)" || fail "the log doesn't say that the server ended it: ${ENDED:-no 'ended:' line}"
 fi
 
 # --- Nobody listening ----------------------------------------------------------------------
@@ -523,7 +561,7 @@ refused cert-other "certificate refused: $PLACE's certificate \(sha256 $FINGERPR
 if start_session cert-named "$W/win.rustytsc" "--cert-fingerprint=sha256:$FINGERPRINT"; then
     pass "a certificate --cert-fingerprint names is taken, with nobody asked"
     wins | grep -q "^127.0.0.1 - Remote Desktop Connection|" && ! has "not encrypted" && pass "inside TLS nothing says 'not encrypted'" || fail "the title or the log says 'not encrypted' inside TLS: $(wins)"
-    [ -e "$SERVERS" ] && fail "and it was written to $SERVERS" || pass "and nothing is remembered for it"
+    grep -q "	certificate	" "$SERVERS" 2> /dev/null && fail "and it was written to $SERVERS" || pass "and it isn't remembered"
     end_session 0
 fi
 # Asked on a terminal: shown, accepted for always.
@@ -577,6 +615,9 @@ stop_server
 
 # --- TLS without a certificate (VeNCrypt's TLSVnc, as TigerVNC offers it by itself) ----------
 start_server -AcceptSetDesktopSize=0 -SecurityTypes TLSVnc,VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# The server was known by a certificate, and now shows nothing: not without a yes.
+refused tls-known "Connection failed: the connection to $PLACE isn't protected, and wasn't accepted"
+rm -f "$SERVERS"
 if start_session tls "$W/win.rustytsc"; then
     grep -aq "TLSVnc" "$W/xvnc.log" && pass "offered TLSVnc beside VNC authentication, the session takes TLSVnc" || { fail "the server's log names no TLSVnc:"; grep -ai "security type" "$W/xvnc.log" | tail -3; }
     has "vnc: this session is encrypted, with a server that doesn't show who it is" && pass "the log says the session is encrypted, and the server not checked" || fail "no word in the log on a server nobody checked"
@@ -858,9 +899,7 @@ fi
 # for the small rectangles of either: all three kinds come).
 if command -v ffmpeg > /dev/null && command -v ffplay > /dev/null; then
     ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=1" -frames:v 1 "$W/still.png"
-    # (Not through on_x: a function in the background is a shell of its own, and ending
-    # that one leaves the picture standing where the next checks click.)
-    env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 "$W/still.png" > /dev/null 2>&1 &
+    on_x_bg SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 "$W/still.png" > /dev/null 2>&1 &
     FILM_PID=$!
     sleep 2
     for quality in 2 5; do
@@ -1057,6 +1096,7 @@ if signed_in kept; then
     smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 || { fail "the password wasn't saved again"; grep -a "keyring" "$LOG"; }
     end_session 0
 fi
+accept_unprotected back-asked
 if NO_PIPE=1 start_session saved-back "$W/win.rustytsc"; then
     sleep 1
     kill -STOP "$XVNC_PID"
@@ -1094,7 +1134,7 @@ kill -CONT "$XVNC_PID" 2> /dev/null
 # "slow"), and a moving picture for it to carry. The quality, left to the connection,
 # goes down, and the trace says why.
 if command -v ffplay > /dev/null; then
-    on_x env SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
+    on_x_bg SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
     FILM_PID=$!
     "$BIN/examples/slow" "$SLOW_PORT" "127.0.0.1:$VNC_PORT" 4000 > "$W/slow.log" 2>&1 &
     RELAY_PID=$!
@@ -1124,15 +1164,14 @@ stop_server
 # probe; two X servers are two machines, so each has a pointer of its own, as a machine
 # with a tablet for each screen has.)
 GREEN="32 160 64"
-on_head() { env -u WAYLAND_DISPLAY DISPLAY=":$HEAD_DISPLAY" "$@"; }
+# on_head_bg COMMAND... &: an X client on the second server's desktop, as on_x_bg.
+on_head_bg() { exec env -u WAYLAND_DISPLAY DISPLAY=":$HEAD_DISPLAY" "$@"; }
 start_head() {
     env -u WAYLAND_DISPLAY Xtigervnc ":$HEAD_DISPLAY" -rfbport "$HEAD_PORT" -localhost=1 -geometry 640x480 -depth 24 \
         -desktop "second screen" -noreset -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" -Log "*:stderr:100" > "$W/xvnc2.log" 2>&1 &
     HEAD_PID=$!
-    local i
-    for i in $(seq 50); do on_head xsetroot -solid '#20a040' 2> /dev/null && break; sleep 0.1; done
-    kill -0 "$HEAD_PID" 2> /dev/null || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
-    on_head stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
+    server_up "$HEAD_PID" "$W/xvnc2.log" "$HEAD_DISPLAY" '#20a040' || { echo "the second Xvnc didn't start:"; tail -5 "$W/xvnc2.log"; return 2; }
+    on_head_bg stdbuf -oL xev -geometry 200x200+20+20 > "$W/xevhead.log" 2>&1 &
     HEAD_XEV_PID=$!
     sleep 0.5
 }
@@ -1176,7 +1215,7 @@ if start_head; then
     # One tablet for all the screens (what a machine has unless it is set up otherwise):
     # the pointer goes to the first screen's server, as the same part of its picture as
     # it is of the whole desktop. The desktop's (1080, 250) is the first server's (600, 250).
-    on_x stdbuf -oL xev -root > "$W/xevroot.log" 2>&1 &
+    on_x_bg stdbuf -oL xev -root > "$W/xevroot.log" 2>&1 &
     ROOT_XEV_PID=$!
     file_with heads-one "vnc heads:s:$HEAD_PORT"
     if start_session heads-one "$W/heads-one.rustytsc"; then
@@ -1245,9 +1284,9 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
         has "frames: hold released, the whole desktop drawn anew" && ! has "frames: hold released after" && pass "the new size's first whole picture is shown at once" \
             || { fail "the picture was held after the new size:"; grep -a "frames: hold" "$LOG"; }
         # Something to see and to click on the second screen.
-        on_x xmessage -geometry 300x200+1800+200 -bg '#20a040' -fg '#20a040' -buttons "" " " > /dev/null 2>&1 &
+        on_x_bg xmessage -geometry 300x200+1800+200 -bg '#20a040' -fg '#20a040' -buttons "" " " > /dev/null 2>&1 &
         XMSG2_PID=$!
-        on_x stdbuf -oL xev -geometry 200x200+1800+500 > "$W/xev2.log" 2>&1 &
+        on_x_bg stdbuf -oL xev -geometry 200x200+1800+500 > "$W/xev2.log" 2>&1 &
         XEV2_PID=$!
         sleep 1.5
         smoke_shot ours-1 HEADLESS-1 1

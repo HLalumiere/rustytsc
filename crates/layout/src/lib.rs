@@ -146,8 +146,8 @@ impl Layout {
     /// monitor at a time follows its own size so). The monitor keeps the edge facing the
     /// primary monitor (its corner stays at 0,0); monitors beyond the moving edges move
     /// with them, so neighbours still touch. `None` for an unknown id, or when that would
-    /// make monitors overlap (some beyond both edges, as in a grid or an L) or the
-    /// desktop too large: [`build`] from the outputs, that one at this size, then.
+    /// make monitors overlap (some beyond both edges, as in a grid or an L), leave one
+    /// that touches no other, or make the desktop too large: [`build`] from the outputs, that one at this size, then.
     pub fn resized(&self, id: u32, width: i32, height: i32) -> Option<Layout> {
         let i = self.monitors.iter().position(|m| m.output_id == id)?;
         let old = self.monitors[i].clone();
@@ -186,7 +186,25 @@ impl Layout {
         let b = out.monitors.iter().map(|m| m.bottom).max().unwrap_or(0);
         (out.desktop_left, out.desktop_top, out.desktop_width, out.desktop_height) = (l, t, r - l, b - t);
         let fits = out.desktop_width <= MAX_DESKTOP_DIM && out.desktop_height <= MAX_DESKTOP_DIM;
-        (fits && !out.overlaps()).then_some(out)
+        // A monitor further out moves even if it is another one's neighbour.
+        let holds = out.connected() || !self.connected();
+        (fits && holds && !out.overlaps()).then_some(out)
+    }
+
+    /// Whether every monitor can be reached from every other over shared edges.
+    fn connected(&self) -> bool {
+        let touch = |a: &Monitor, b: &Monitor| {
+            let (across, down) = (a.right.min(b.right) - a.left.max(b.left), a.bottom.min(b.bottom) - a.top.max(b.top));
+            (across == 0 && down > 0) || (down == 0 && across > 0)
+        };
+        let mut left: Vec<&Monitor> = self.monitors.iter().collect();
+        let mut reached: Vec<&Monitor> = left.pop().into_iter().collect();
+        while let Some(m) = reached.pop() {
+            let (near, far) = left.into_iter().partition(|o| touch(m, o));
+            left = far;
+            reached.extend::<Vec<_>>(near);
+        }
+        left.is_empty()
     }
 
     /// Whether two monitors overlap.
@@ -345,6 +363,26 @@ fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
     outputs.iter().map(|o| (o.id, (xs[&o.id], ys[&o.id]))).collect()
 }
 
+/// Whether two outputs show some of the same part of the local desktop.
+fn overlap(a: &Output, b: &Output) -> bool {
+    let shared = |a: i32, a_len: i32, b: i32, b_len: i32| (a + a_len).min(b + b_len) - a.max(b) > TOL;
+    shared(a.logical_x, a.logical_width, b.logical_x, b.logical_width) && shared(a.logical_y, a.logical_height, b.logical_y, b.logical_height)
+}
+
+/// `outputs` without those that show what another of them shows (mirrored displays, or
+/// partly over each other): no two remote monitors may overlap, and a window on the one
+/// kept shows on both. The output `primary` is kept, then the first ones.
+fn without_mirrors(outputs: Vec<&Output>, primary: u32) -> Vec<&Output> {
+    let mut kept: Vec<&Output> = Vec::new();
+    let (first, rest): (Vec<&Output>, Vec<&Output>) = outputs.iter().partition(|o| o.id == primary);
+    for o in first.into_iter().chain(rest) {
+        if !kept.iter().any(|k| overlap(k, o)) {
+            kept.push(o);
+        }
+    }
+    outputs.into_iter().filter(|o| kept.iter().any(|k| k.id == o.id)).collect()
+}
+
 /// Build the RDP layout.
 ///
 /// `primary` is the output the user treats as primary (Wayland has no such concept,
@@ -353,7 +391,8 @@ fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
 ///
 /// Errors: no outputs, a zero or negative size, a duplicate id, a selected id that doesn't
 /// exist, more than [`MAX_MONITORS`], or a desktop wider or taller than [`MAX_DESKTOP_DIM`].
-/// Logically non-overlapping outputs never overlap in the result.
+/// Monitors never overlap in the result: of outputs that do (mirrored displays), one gets
+/// the monitor.
 pub fn build(outputs: &[Output], primary: u32, mode: &Mode) -> Result<Layout, LayoutError> {
     if outputs.is_empty() {
         return Err(LayoutError::NoOutputs);
@@ -386,14 +425,15 @@ pub fn build(outputs: &[Output], primary: u32, mode: &Mode) -> Result<Layout, La
             }
         }
     };
-    if selected.len() > MAX_MONITORS {
-        return Err(LayoutError::TooManyMonitors(selected.len()));
-    }
     let primary_id = if selected.iter().any(|o| o.id == primary) {
         primary
     } else {
         selected[0].id
     };
+    let selected = without_mirrors(selected, primary_id);
+    if selected.len() > MAX_MONITORS {
+        return Err(LayoutError::TooManyMonitors(selected.len()));
+    }
 
     let pos = physical_positions(&selected);
     let (px, py) = pos[&primary_id];
@@ -533,8 +573,45 @@ mod tests {
         // Stacked: the one below moves down.
         let l = layout_of(&[(0, 0, 0, 1920, 1080, true), (1, 0, 1080, 1920, 2160, false)]);
         assert_eq!(monitor_rects(&l.resized(0, 1920, 1200).unwrap()), vec![(0, 0, 1920, 1200), (0, 1200, 1920, 2280)]);
+        // One above the primary grows past its right edge: the one beside the primary
+        // would go with it, and touch neither.
+        let beside = layout_of(&[(0, 0, 0, 2560, 1440, true), (1, 2560, 0, 4480, 1080, false), (2, 500, -1080, 2420, 0, false)]);
+        assert_eq!(beside.resized(2, 2320, 1080), None);
+        assert!(beside.resized(2, 1920, 900).is_some());
         // Too wide for Windows.
         assert_eq!(l.resized(0, MAX_DESKTOP_DIM + 1, 1080), None);
+    }
+
+    #[test]
+    fn mirrored_outputs_share_one_monitor() {
+        let mode = Mode::Multimon { selected: vec![] };
+        let ids = |l: &Layout| l.monitors.iter().map(|m| m.output_id).collect::<Vec<_>>();
+        // A laptop and a projector showing the same, at sizes of their own.
+        let mirrored = [out(0, 0, 0, 1920, 1080, 1.0), out(1, 0, 0, 3840, 2160, 2.0)];
+        let l = build(&mirrored, 0, &mode).unwrap();
+        assert_eq!((ids(&l), l.outputs.len(), l.desktop_width), (vec![0], 1, 1920));
+        assert_eq!(ids(&build(&mirrored, 1, &mode).unwrap()), [1]);
+        // With a third screen beside them, which stays where it is.
+        let three = [mirrored[0].clone(), mirrored[1].clone(), out(2, 1920, 0, 1280, 1024, 1.0)];
+        let l = build(&three, 2, &mode).unwrap();
+        assert_eq!(monitor_rects(&l), [(0, 0, 1280, 1024), (-1920, 0, 0, 1080)]);
+        assert_eq!(ids(&l), [2, 0]);
+        // One partly over another.
+        let partly = [out(0, 0, 0, 1920, 1080, 1.0), out(1, 960, 0, 1920, 1080, 1.0)];
+        assert_eq!(ids(&build(&partly, 0, &mode).unwrap()), [0]);
+        assert_eq!(build(&partly, 0, &Mode::Span { selected: vec![] }).unwrap().desktop_width, 1920);
+        // Chosen alone, each is itself.
+        assert_eq!(ids(&build(&mirrored, 0, &Mode::Multimon { selected: vec![1] }).unwrap()), [1]);
+        // Whatever the arrangement, no monitors overlap.
+        let mut seed = 1u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 16) % n) as i32
+        };
+        for _ in 0..2000 {
+            let outs: Vec<Output> = (0..4).map(|id| out(id, next(6) * 480, next(6) * 270, 480 * (1 + next(4)), 270 * (1 + next(4)), 1.0)).collect();
+            assert_no_overlap(&build(&outs, 0, &mode).unwrap());
+        }
     }
 
     #[test]

@@ -31,6 +31,24 @@ smoke_term() {
     for i in $(seq $(( ${2:-1} * 10 ))); do [ -z "$(smoke_mine "$1")" ] && return 0; sleep 0.1; done
     return 0
 }
+# smoke_child PID: PID is still this script's own child (a pid that ended and was given
+# to another program isn't).
+smoke_child() { [ -n "${1:-}" ] && [ "$(ps -o ppid= -p "$1" 2> /dev/null | tr -d ' ')" = "$$" ]; }
+# smoke_end PID [SECS]: a program the script started (its pid from $!) ended, and gone
+# once this returns, so its port and its display are free for the next one: TERM, and
+# KILL after SECS (5). Woken first: a TERM to one that was stopped (kill -STOP) waits
+# until it goes on, and it would outlive the run, frozen, with its port.
+smoke_end() {
+    local i
+    if smoke_child "${1:-}"; then
+        kill -TERM "$1" 2> /dev/null
+        kill -CONT "$1" 2> /dev/null
+        for i in $(seq $(( ${2:-5} * 10 ))); do smoke_child "$1" || break; sleep 0.1; done
+        smoke_child "$1" && kill -KILL "$1" 2> /dev/null
+    fi
+    [ -z "${1:-}" ] || wait "$1" 2> /dev/null
+    return 0
+}
 # smoke_watchdog SECS: past SECS, the script is sent TERM (its trap stops what it
 # started). Sets WATCHDOG; `kill $WATCHDOG` takes it away, its sleep with it. One that
 # outlived its script (killed outright, with no cleanup) signals nothing: by then the

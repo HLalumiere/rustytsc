@@ -363,7 +363,7 @@ impl Default for Directory {
 pub(crate) type ChildLists<'a> = HashMap<NodeId, Vec<&'a Node>>;
 
 /// Siblings' order: by position, then by name (a stable sort keeps the rest as stored).
-fn sibling_order(a: &&Node, b: &&Node) -> std::cmp::Ordering {
+pub(crate) fn sibling_order(a: &&Node, b: &&Node) -> std::cmp::Ordering {
     a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name))
 }
 
@@ -376,7 +376,7 @@ impl Directory {
     }
 
     /// Add `n` at the end of `nodes`, and to the index.
-    fn push(&mut self, n: Node) {
+    pub(crate) fn push(&mut self, n: Node) {
         self.at.entry(n.id).or_insert(self.nodes.len());
         self.nodes.push(n);
     }
@@ -535,7 +535,7 @@ impl Directory {
     /// The position after the last of `parent`'s children (`except` left out). When the
     /// last one's is u32::MAX (only a crafted file's), the children are renumbered 0..n
     /// first, keeping their order, so the next one still goes last.
-    fn next_order(&mut self, parent: NodeId, except: Option<NodeId>) -> u32 {
+    pub(crate) fn next_order(&mut self, parent: NodeId, except: Option<NodeId>) -> u32 {
         let max = self.nodes.iter().filter(|n| n.parent == Some(parent) && Some(n.id) != except).map(|n| n.order).max();
         match max {
             None => 0,
@@ -588,10 +588,16 @@ impl Directory {
         if id == self.root {
             return Err(Error::Invalid("the root can't be removed".into()));
         }
-        let gone = self.under(id);
-        self.nodes.retain(|n| !gone.contains(&n.id));
-        self.reindex();
+        self.remove_all(&self.under(id));
         Ok(())
+    }
+
+    /// Remove the entries `gone`, which has whatever they hold in it too.
+    pub(crate) fn remove_all(&mut self, gone: &HashSet<NodeId>) {
+        if !gone.is_empty() {
+            self.nodes.retain(|n| !gone.contains(&n.id));
+            self.reindex();
+        }
     }
 
     /// A copy of `id` and its subtree with fresh ids, placed after it.
@@ -599,7 +605,7 @@ impl Directory {
         let parent = self.get(id).and_then(|n| n.parent).ok_or_else(|| Error::Invalid("the root can't be copied".into()))?;
         // Only the subtree is copied, not the whole directory.
         let copies = copies(self, &self.child_lists(), id, parent)?;
-        let copy = self.place_copies(copies, parent);
+        let copy = self.place_copies(copies, parent, None);
         let index = self.children(parent).iter().position(|n| n.id == id).map_or(usize::MAX, |i| i + 1);
         self.move_to(copy, parent, index)?;
         Ok(copy)
@@ -607,24 +613,40 @@ impl Directory {
 
     /// Copy `from`'s node `id` and everything under it into `parent` here, with fresh ids.
     pub fn copy_subtree(&mut self, from: &Directory, id: NodeId, parent: NodeId) -> Result<NodeId, Error> {
-        self.copy_from(from, &from.child_lists(), id, parent)
+        self.copy_from(from, &from.child_lists(), id, parent, None)
     }
 
     /// As [`copy_subtree`](Self::copy_subtree), with `from`'s children already gathered
-    /// (for many copies from one directory).
-    pub(crate) fn copy_from(&mut self, from: &Directory, kids: &ChildLists<'_>, id: NodeId, parent: NodeId) -> Result<NodeId, Error> {
+    /// and the copy's position known (for many copies from one directory; `None`: the end).
+    pub(crate) fn copy_from(&mut self, from: &Directory, kids: &ChildLists<'_>, id: NodeId, parent: NodeId, order: Option<u32>) -> Result<NodeId, Error> {
         let copies = copies(from, kids, id, parent)?;
-        Ok(self.place_copies(copies, parent))
+        Ok(self.place_copies(copies, parent, order))
     }
 
-    /// Add the nodes [`copies`] made, the first (the copied node) after `parent`'s
-    /// children.
-    fn place_copies(&mut self, copies: Vec<Node>, parent: NodeId) -> NodeId {
+    /// A directory of its own holding `id` and everything under it, with the ids they have
+    /// here, in a root that sets nothing.
+    pub(crate) fn only(&self, id: NodeId) -> Directory {
+        let mut out = Directory::new();
+        let under = self.under(id);
+        for n in self.nodes.iter().filter(|n| under.contains(&n.id)) {
+            let mut n = n.clone();
+            if n.id == id {
+                n.parent = Some(out.root);
+                n.order = 0;
+            }
+            out.push(n);
+        }
+        out
+    }
+
+    /// Add the nodes [`copies`] made, the first (the copied node) at `order` in `parent`, or
+    /// after its children.
+    fn place_copies(&mut self, copies: Vec<Node>, parent: NodeId, order: Option<u32>) -> NodeId {
         let top = copies.first().expect("at least the node itself").id;
         for n in copies {
             self.push(n);
         }
-        let order = self.next_order(parent, Some(top));
+        let order = order.unwrap_or_else(|| self.next_order(parent, Some(top)));
         self.get_mut(top).expect("just added").order = order;
         top
     }

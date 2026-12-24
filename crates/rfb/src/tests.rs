@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, guided: false, video: None, audio: None, compress: None, follow: None, repair: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, guided: false, video: None, audio: None, compress: None, follow: None, repair: None, patience: crate::session::Patience::USUAL, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -394,26 +394,31 @@ fn the_test_servers_clock_keeps_a_sounds_blocks_in_time() {
     use crate::testserver::Sound;
     use std::time::{Duration, Instant};
     // Three blocks 40 ms apart, by the clock: the last comes 80 ms after the first,
-    // whatever the sending took (and never before).
+    // whatever the sending took (and never before: counted here from a moment before the
+    // first was sent, so that a wait of this thread's own can't make it look sooner).
     let at = |ms| Step::At(Duration::from_millis(ms));
     let block = || Step::Sound(Sound::Data(vec![0; 4]));
     let script = vec![Step::Update(vec![Draw::Audio]), at(1000), block(), at(1040), block(), at(1080), block(), Step::Close];
-    let (times, _) = against(Server { script, ..Server::default() }, |stream| {
+    let ((start, times), _) = against(Server { script, ..Server::default() }, |stream| {
         let mut c = Connection::open(stream, &Options { audio: Some(crate::audio::Format::STEREO), ..OPEN }, &mut Nobody).unwrap();
         c.request_update(false).unwrap();
-        let mut times = Vec::new();
+        let (mut start, mut times) = (None, Vec::new());
         loop {
             match c.read() {
                 Ok(Event::Audio(crate::Audio::Data(_))) => times.push(Instant::now()),
-                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
-                Ok(Event::Closed) | Err(_) => return times,
+                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => {
+                    // (The first picture is here: the script begins with the next request.)
+                    start.get_or_insert_with(Instant::now);
+                    drop(c.request_update(true));
+                }
+                Ok(Event::Closed) | Err(_) => return (start.unwrap(), times),
                 Ok(_) => {}
             }
         }
     });
     assert_eq!(times.len(), 3);
-    let whole = times[2] - times[0];
-    assert!(whole >= Duration::from_millis(70) && whole < Duration::from_millis(1000), "{whole:?}");
+    let whole = times[2] - start;
+    assert!(whole >= Duration::from_millis(80) && whole < Duration::from_millis(1000), "{whole:?}");
 }
 
 #[test]
@@ -421,15 +426,17 @@ fn a_server_is_held_to_what_the_text_says_of_its_sound() {
     use crate::audio::{Format, MAX_DATA};
     use crate::testserver::Sound;
     let (stereo, none) = (Options { audio: Some(Format::STEREO), ..OPEN }, OPEN);
-    // The server says it has sound, as QEMU does: a rectangle of the desktop's size.
+    // The server says it has sound, as QEMU does: a rectangle of the desktop's size. (By
+    // the script's own step, so that it reads our answer to it: a server that hung up on
+    // that would leave us a broken pipe in place of what is looked for.)
+    let after = |message: &[u8]| vec![Step::Update(vec![Draw::Audio]), Step::Sent(message.to_vec())];
     let has_sound = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 64, 0, 48, 0xff, 0xff, 0xfe, 0xfd];
-    let after = |message: &[u8]| vec![Step::Sent([&has_sound[..], message].concat())];
     let too_long = (MAX_DATA as u32 + 4).to_be_bytes();
     let cases: Vec<(Vec<Step>, &Options, &str)> = vec![
         // Sound from a server that never said it has any, or was never asked for it.
         (vec![Step::Sent(vec![255, 1, 0, 1])], &stereo, "a message of type 255, which is none of RFB's own"),
         (vec![Step::Sent(vec![255, 1, 0, 1])], &none, "a message of type 255, which is none of RFB's own"),
-        (after(&[]), &none, "a rectangle in encoding -259, which we never asked for"),
+        (vec![Step::Sent(has_sound)], &none, "a rectangle in encoding -259, which we never asked for"),
         // And then only what the text has.
         (after(&[255, 0, 0, 1]), &stereo, "a QEMU message of kind 0, where 1 (audio) is the one a server sends"),
         (after(&[255, 1, 0, 3]), &stereo, "a QEMU audio message with operation 3"),
@@ -452,7 +459,8 @@ fn a_server_is_held_to_what_the_text_says_of_its_sound() {
     }
     // Six bytes are whole samples of one channel.
     let mono = Options { audio: Some(Format { rate: 8000, channels: 1 }), ..OPEN };
-    let (events, end, _) = heard(after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 0, 2, 0, 0xff, 0xff]), &mono);
+    let script = [after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 0, 2, 0, 0xff, 0xff]), vec![Step::Update(vec![]), Step::Close]].concat();
+    let (events, end, _) = heard(script, &mono);
     assert!(end.is_none(), "{end:?}");
     assert_eq!(events[1..], [crate::Audio::Data(vec![1, 2, -1])]);
 }
@@ -483,9 +491,11 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
         Step::Update(vec![sent(a, 0, b"K\x05\x80\x80", 5), sent(b, 2, b"", 35)]),
         Step::Update(vec![sent(b, 0, b"D\x01\0\0", 35)]),
     ];
-    for planes in [false, true] {
+    // As planes, or as pixels made here, with the brightness as a guide for the colours
+    // or without: one grey all over is the same each way.
+    for (planes, guided) in [(false, false), (false, true), (true, false)] {
         let ((canvas, said), report) = against(Server { width: 64, height: 32, script: script.clone(), ..Server::default() }, |stream| {
-            let mut c = Connection::open(stream, &Options { video: Some(FAKE), planes, ..OPEN }, &mut Nobody).unwrap();
+            let mut c = Connection::open(stream, &Options { video: Some(FAKE), planes, guided, ..OPEN }, &mut Nobody).unwrap();
             let mut canvas = Canvas::default();
             canvas.apply(&c.desktop()).unwrap();
             c.request_update(false).unwrap();
@@ -529,7 +539,7 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
         });
         let report = report.strict();
         assert!(report.played);
-        assert!(canvas.bgra == report.framebuffer, "planes {planes}");
+        assert!(canvas.bgra == report.framebuffer, "planes {planes}, guided {guided}");
         assert_eq!(said.len(), 2, "{said:?}");
         let whole = report.messages.iter().filter(|m| matches!(m, Message::UpdateRequest { incremental: false, .. })).count();
         assert_eq!(whole, 2, "the first picture, and the one after what wasn't decoded");
@@ -1279,6 +1289,26 @@ fn a_large_update_comes_in_parts_and_only_the_last_is_acknowledged() {
     assert!(canvas.bgra == report.strict().framebuffer);
 }
 
+/// A few bytes may ask for the whole desktop to be drawn again and again: the update comes
+/// in parts then too, and none of it is refused.
+#[test]
+fn an_update_that_draws_far_more_than_it_holds_comes_in_parts() {
+    let copies = (0..10).map(|i| Draw::Copy { x: i, y: 1, width: 40, height: 40, from: (0, 0) }).collect();
+    let (canvas, report) = against(Server { script: vec![Step::Update(copies)], ..Server::default() }, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        assert_eq!(frame(&mut c, &mut canvas), Some(1));
+        // A copy within the desktop is drawn twice, and none counts as less than 4096
+        // pixels: three to a part.
+        c.set_cover_limit(3 * 2 * 4096);
+        c.request_update(true).unwrap();
+        let parts: Vec<_> = (0..4).map(|_| frame(&mut c, &mut canvas)).collect();
+        assert_eq!(parts, [None, None, None, Some(2)]);
+        canvas
+    });
+    assert!(canvas.bgra == report.strict().framebuffer);
+}
+
 #[test]
 fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
     // 1100×1000 pixels are 4.4 MB, in two rectangles of 2.2 MB: none is past a strip.
@@ -1295,6 +1325,31 @@ fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
         });
         assert_eq!(ops.0, strips, "{height}");
         assert!(ops.1.bgra == report.strict().framebuffer, "{height}");
+    }
+}
+
+#[test]
+fn a_tall_picture_of_tiles_goes_to_the_gpu_in_strips() {
+    // 1100×1000 in one rectangle: strips of 896 rows, 64 at a time, and the 104 left.
+    for encoding in [16, 5] {
+        let whole = Draw::Encoded { x: 0, y: 0, width: 1100, height: 1000, picture: Picture::Blocks(3), encoding };
+        let server = Server { width: 1100, height: 1000, script: vec![Step::Update(vec![whole])], ..Server::default() };
+        let (canvas, report) = against(server, |stream| {
+            let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+            let mut canvas = Canvas::default();
+            canvas.apply(&c.desktop()).unwrap();
+            c.request_update(false).unwrap();
+            frame(&mut c, &mut canvas);
+            c.request_update(true).unwrap();
+            let Event::Frame(f) = c.read().unwrap() else { panic!("a frame was due") };
+            let rows: Vec<i32> = f.ops.iter().map(|op| if let remote::GfxOp::Upload { rect, .. } = op { rect.height } else { panic!("{op:?}") }).collect();
+            assert_eq!(rows, [896, 104]);
+            canvas.apply(&f).unwrap();
+            canvas
+        });
+        let report = report.strict();
+        assert!(report.played);
+        assert!(canvas.bgra == report.framebuffer, "encoding {encoding}");
     }
 }
 

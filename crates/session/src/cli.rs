@@ -95,6 +95,9 @@ pub struct Options {
     pub domain: Option<String>,
     /// `--cert-fingerprint`: certificates to accept without asking, `sha256:aa:bb:...`.
     pub cert_fingerprints: Vec<String>,
+    /// The window's title is a file's own that isn't trusted (`rustytsc title`): it is
+    /// shown after the computer's name, not in its place.
+    pub title_untrusted: bool,
     // Ours: connection and media.
     /// `--tcp-only`: decline the server's reliable UDP tunnel.
     pub tcp_only: bool,
@@ -158,7 +161,7 @@ usage: rustytsc-session [file.rdp] [/v:host[:port]] [switches]
 
 mstsc's switches:
   /v:host[:port]       the remote computer (overrides the file's address)
-  /g:gateway           connect through this RD Gateway
+  /g:gateway[:port]    connect through this RD Gateway
   /f                   start fullscreen
   /w:width /h:height   window and desktop size, both together, 200 to 8192
   /multimon            one remote monitor per local one (fullscreen)
@@ -192,7 +195,9 @@ Sign-in:
                            (and its gateway), then exit
   --cert-fingerprint=sha256:HEX
                            accept this server certificate without asking; with it, any
-                           other certificate that would need a question is refused
+                           other certificate that would need a question is refused,
+                           and so is a VNC server that shows neither a certificate
+                           nor a key
 
 Connection, sound and picture:
   --fullscreen             start fullscreen (as /f)
@@ -420,7 +425,13 @@ fn mstsc(o: &mut Options, arg: &str, name: &str, value: Option<&str>) -> Result<
     };
     match name {
         "v" => o.server = Some(need()?),
-        "g" => o.gateway = Some(need()?),
+        "g" => {
+            let gateway = need()?;
+            if rdpfile::Address::parse(&gateway, crate::bridge::GATEWAY_PORT).is_none() {
+                return Err(format!("{arg}: not a gateway's name, with or without a port"));
+            }
+            o.gateway = Some(gateway);
+        }
         "w" => o.width = Some(size()?),
         "h" => o.height = Some(size()?),
         "admin" => flag(&mut o.admin)?,
