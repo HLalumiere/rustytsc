@@ -461,6 +461,8 @@ jobs:
       actions: read
     env:
       TAG: ${{ needs.tested.outputs.tag }}
+    outputs:
+      newest: ${{ steps.newest.outputs.newest }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -499,7 +501,22 @@ jobs:
             --title "$title" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
 
-  # A v* tag, after the release: rustytsc's own Flatpak repository, made from the release's
+      # The Flatpak repository holds one build, the newest release's: publishing an older
+      # tag again (to put its files right, say) must not put that build in its place.
+      - name: Whether it is the newest release
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          released="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')"
+          newest="$(printf '%s\n' "$released" "$TAG" | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)"
+          if [ "$newest" = "$TAG" ]; then
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$newest is newer than $TAG: the Flatpak repository stays as it is."
+          fi
+
+  # A v* tag, after the release, if it is the newest: rustytsc's own Flatpak repository, made from the release's
   # bundle and signed (scripts/flatpak-repo.sh), published on GitHub Pages through the
   # gh-pages branch, which is replaced each time. Users install with
   # `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
@@ -508,6 +525,7 @@ jobs:
   flatpak-repo:
     name: Flatpak repository
     needs: [tested, release]
+    if: needs.release.outputs.newest == 'true'
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
