@@ -106,24 +106,61 @@ impl Redirection {
         }
     }
 
+    /// The keys that turn redirections on or off: the numbers, and the lists (which turn
+    /// theirs on when they name something).
+    const FLAGS: [&'static str; 11] = [
+        "redirectclipboard",
+        "disableclipboardredirection",
+        "redirectprinters",
+        "disableprinterredirection",
+        "redirectdrives",
+        "redirectsmartcards",
+        "redirectwebauthn",
+        "redirectcomports",
+        "redirectposdevices",
+        "audiocapturemode",
+        "redirectlocation",
+    ];
+    const LISTS: [&'static str; 4] = ["drivestoredirect", "devicestoredirect", "usbdevicestoredirect", "camerastoredirect"];
+
+    /// Every key [`requested_from`](Self::requested_from) asks about.
+    pub fn keys() -> impl Iterator<Item = &'static str> {
+        Self::FLAGS.into_iter().chain(Self::LISTS)
+    }
+
+    /// What `value` says for `key`, one of [`keys`](Self::keys): on or off, or `None` when
+    /// it is none the key can have (then it counts as absent, as in a file).
+    pub fn says(key: &str, value: &crate::Value) -> Option<bool> {
+        match value {
+            crate::Value::Int(v) if Self::FLAGS.contains(&key) => i32::try_from(*v).ok().filter(|v| *v >= 0).map(|v| v != 0),
+            crate::Value::Str(s) if Self::LISTS.contains(&key) => Some(names_any(s)),
+            _ => None,
+        }
+    }
+
     /// Whether `file` turns this redirection on, using mstsc defaults for absent keys.
     pub fn requested_by(self, file: &RdpFile) -> bool {
-        let flag = |k: &str, default: bool| file.get_int(k).map_or(default, |v| v != 0);
-        let list = |k: &str| file.get_str(k).is_some_and(|v| v.split(';').any(|x| !x.trim().is_empty()));
-        let never = |k: &str| flag(k, false);
+        self.requested_from(|k| if Self::LISTS.contains(&k) { file.get_str(k).map(names_any) } else { file.get_bool(k) })
+    }
+
+    /// [`requested_by`](Self::requested_by), from what each key says ([`says`](Self::says);
+    /// `None`: absent) instead of a file.
+    pub fn requested_from(self, says: impl Fn(&'static str) -> Option<bool>) -> bool {
+        let flag = |k, default: bool| says(k).unwrap_or(default);
+        let on = |k| flag(k, false);
         match self {
-            Self::Clipboard => flag("redirectclipboard", true) && !never("disableclipboardredirection"),
-            Self::Printers => flag("redirectprinters", true) && !never("disableprinterredirection"),
-            Self::Drives => list("drivestoredirect") || flag("redirectdrives", false),
+            Self::Clipboard => flag("redirectclipboard", true) && !on("disableclipboardredirection"),
+            Self::Printers => flag("redirectprinters", true) && !on("disableprinterredirection"),
+            Self::Drives => on("drivestoredirect") || on("redirectdrives"),
             Self::SmartCards => flag("redirectsmartcards", true),
             Self::WebAuthn => flag("redirectwebauthn", true),
-            Self::SerialPorts => flag("redirectcomports", false),
-            Self::PointOfService => flag("redirectposdevices", false),
-            Self::PlugAndPlay => list("devicestoredirect"),
-            Self::Usb => list("usbdevicestoredirect"),
-            Self::Cameras => list("camerastoredirect"),
-            Self::Microphone => flag("audiocapturemode", false),
-            Self::Location => flag("redirectlocation", false),
+            Self::SerialPorts => on("redirectcomports"),
+            Self::PointOfService => on("redirectposdevices"),
+            Self::PlugAndPlay => on("devicestoredirect"),
+            Self::Usb => on("usbdevicestoredirect"),
+            Self::Cameras => on("camerastoredirect"),
+            Self::Microphone => on("audiocapturemode"),
+            Self::Location => on("redirectlocation"),
         }
     }
 
@@ -190,6 +227,11 @@ impl Redirection {
             Self::Location => file.set_int("redirectlocation", 0),
         }
     }
+}
+
+/// Whether a `;`-separated list names anything.
+fn names_any(list: &str) -> bool {
+    list.split(';').any(|x| !x.trim().is_empty())
 }
 
 /// What an `.rdp` file would do, for showing to the user before connecting.
@@ -550,6 +592,19 @@ drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#v
         // Other levels stay, an absent key stays absent.
         assert_eq!(restrict(&RdpFile::parse_str("authentication level:i:1\n"), &[]).get_int("authentication level"), Some(1));
         assert!(restrict(&RdpFile::parse_str("full address:s:h\n"), &[]).get("authentication level").is_none());
+    }
+
+    #[test]
+    fn every_key_a_redirection_goes_by_is_listed() {
+        for r in Redirection::ALL {
+            // (Said off, then on, so that each side of an "or" and an "and" is asked.)
+            for says in [Some(false), Some(true), None] {
+                r.requested_from(|k| {
+                    assert!(Redirection::keys().any(|x| *x == *k), "{k}");
+                    says
+                });
+            }
+        }
     }
 
     #[test]

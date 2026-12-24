@@ -512,9 +512,37 @@ fn connections_under(kids: &ChildLists<'_>, other: &Directory, id: NodeId) -> us
 
 /// What the connections of `other`, a directory someone else exported, ask for, as
 /// [`rdpfile::trust::assess`] reads each one's `.rdp` file: asked before it comes in.
+///
+/// One walk down from the root, carrying only what the keys that matter say: a file made
+/// of every connection, with all it inherits, would let a crafted directory (many
+/// settings at its root, many connections) take all the memory there is.
 pub fn requested(other: &Directory) -> Vec<Redirection> {
-    let files: Vec<RdpFile> = other.nodes().filter(|n| n.kind == Kind::Connection).map(|n| resolve::to_rdp(other, n.id)).collect();
-    Redirection::ALL.into_iter().filter(|r| files.iter().any(|f| r.requested_by(f))).collect()
+    let keys: Vec<&'static str> = Redirection::keys().collect();
+    // What a node's own settings say, per key; `None` for one it doesn't set. (One no
+    // `.rdp` file can hold says nothing, but still hides the one above it.)
+    let own = |n: &crate::tree::Node| -> Vec<Option<Option<bool>>> {
+        keys.iter().map(|k| n.settings.get(*k).map(|v| resolve::writable(k, v).then(|| Redirection::says(k, &v.to_rdp())).flatten())).collect()
+    };
+    let kids = other.child_lists();
+    let mut left = Redirection::ALL.to_vec();
+    let mut stack = vec![(other.root, vec![None; keys.len()])];
+    while let Some((id, above)) = stack.pop() {
+        let Some(n) = other.get(id).filter(|_| !left.is_empty()) else { continue };
+        let own = own(n);
+        if n.kind == Kind::Connection {
+            let protocol = resolve::named(n, true).unwrap_or_default();
+            left.retain(|r| {
+                !r.requested_from(|k| {
+                    let i = keys.iter().position(|x| *x == k)?;
+                    own[i].or(above[i].filter(|_| resolve::given(k, protocol, false))).flatten()
+                })
+            });
+            continue;
+        }
+        let here: Vec<_> = own.iter().zip(&above).map(|(o, a)| o.or(*a)).collect();
+        stack.extend(kids.get(&id).into_iter().flatten().map(|c| (c.id, here.clone())));
+    }
+    Redirection::ALL.into_iter().filter(|r| !left.contains(r)).collect()
 }
 
 /// `other`, a directory someone else exported, as it may come in: what
@@ -853,6 +881,76 @@ mod tests {
         assert_eq!(f.get_int("authentication level"), Some(2));
         assert!(f.get("rustytsc log file").is_none() && f.get("rustytsc certificate fingerprints").is_none());
         assert!(f.get("alternate full address").is_none());
+    }
+
+    /// `requested` as it was: every connection's file, then each redirection asked of all.
+    fn requested_by_files(other: &Directory) -> Vec<Redirection> {
+        let files: Vec<RdpFile> = other.nodes().filter(|n| n.kind == Kind::Connection).map(|n| resolve::to_rdp(other, n.id)).collect();
+        Redirection::ALL.into_iter().filter(|r| files.iter().any(|f| r.requested_by(f))).collect()
+    }
+
+    #[test]
+    fn what_a_directory_asks_for_is_found_as_from_its_files() {
+        let mut seed = 0x5eed_0043_0043_0043u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let keys: Vec<&str> = Redirection::keys().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for round in 0..1500 {
+            let mut d = Directory::new();
+            let mut groups = vec![d.root];
+            for i in 0..below(5) {
+                let kind = if below(3) == 0 { Kind::Group } else { Kind::Connection };
+                let id = d.add(groups[below(groups.len())], kind, &format!("e{i}")).unwrap();
+                if kind == Kind::Group {
+                    groups.push(id);
+                }
+            }
+            let ids: Vec<NodeId> = d.nodes().map(|n| n.id).collect();
+            for id in ids {
+                let n = d.get_mut(id).unwrap();
+                if below(4) == 0 {
+                    n.settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Vnc.name().into()));
+                }
+                // Mostly off, so that some directories ask for little.
+                for k in &keys {
+                    let v = match below(12) {
+                        0..=4 => Value::Int(0),
+                        5 => Value::Int(1),
+                        6 => Value::Int([-1, 1 << 40][below(2)]),
+                        7 => Value::Str([" ; ", "", "x\ny"][below(3)].into()),
+                        8 => Value::Str(["*", ";a"][below(2)].into()),
+                        _ => continue,
+                    };
+                    n.settings.insert((*k).into(), v);
+                }
+            }
+            let found = requested(&d);
+            assert_eq!(found, requested_by_files(&d), "round {round}: {d:?}");
+            seen.insert(found.len());
+        }
+        assert!(seen.len() > 8, "{seen:?}");
+    }
+
+    /// A crafted directory, many settings at its root and many connections, is answered
+    /// from what matters: a file of each connection would be 600 million settings.
+    #[test]
+    fn what_a_huge_directory_asks_for_is_found_at_once() {
+        let root = NodeId::new();
+        let mut json = format!(r#"{{"version":1,"root":"{root}","nodes":[{{"id":"{root}","parent":null,"kind":"group","name":"","settings":{{"redirectprinters":0,"redirectwebauthn":0,"redirectsmartcards":0"#);
+        for i in 0..20_000 {
+            json += &format!(r#","unknown {i}":1"#);
+        }
+        json += "}}";
+        for i in 0..30_000 {
+            json += &format!(r#",{{"id":"{}","parent":"{root}","kind":"connection","name":"c{i}"}}"#, NodeId::new());
+        }
+        let d = Directory::from_json((json + "]}").as_bytes()).unwrap();
+        assert_eq!(requested(&d), [Redirection::Clipboard]);
     }
 
     /// Keys padded with spaces or no-break spaces (and in another case) are the keys
