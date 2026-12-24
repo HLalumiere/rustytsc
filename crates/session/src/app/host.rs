@@ -62,6 +62,8 @@ pub struct Hosted {
     reading: std::collections::VecDeque<Reading>,
     /// A timer checks on those reads.
     polling: bool,
+    /// Messages the socket hasn't taken yet go once it does (a source waits for that).
+    flushing: std::cell::Cell<bool>,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
     /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
@@ -304,7 +306,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -335,9 +337,7 @@ impl App {
         }
         // Its size first, for the window the app opens.
         self.host_send_monitor();
-        let Some(h) = self.hosted.as_mut() else { return false };
-        if let Err(e) = h.chan.send(&ToApp::WantAttach) {
-            eprintln!("host: {e}");
+        if !self.host_send(ToApp::WantAttach) {
             return false;
         }
         eprintln!("host: leaving full screen, back to the app");
@@ -359,28 +359,28 @@ impl App {
     /// Send the statistics overlay to the app (`None` hides it).
     pub(super) fn host_overlay(&self, img: Option<&crate::ui::Image>, margin: u32) {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        // The app is behind with its reading: the next figures will do.
+        if img.is_some() && h.chan.queued() > 0 {
+            return;
+        }
         let m = match img {
             Some(i) => ToApp::Overlay { x: margin, y: margin, width: i.width, height: i.height, pixels: i.pixels.clone() },
             None => ToApp::Overlay { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
-        if let Err(e) = h.chan.send(&m) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(m);
     }
 
     /// Send the test runner's panel to the app at `at` (device pixels; `None` hides it).
     /// True if it goes.
     pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) -> bool {
-        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return false };
+        if !self.shown_by_app() {
+            return false;
+        }
         let m = match img {
             Some((i, (x, y))) => ToApp::TestPanel { x, y, width: i.width, height: i.height, pixels: i.pixels.clone() },
             None => ToApp::TestPanel { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
-        let sent = h.chan.send(&m);
-        if let Err(e) = &sent {
-            eprintln!("host: {e}");
-        }
-        sent.is_ok()
+        self.host_send(m)
     }
 
     /// The plain arrow over our own controls in the app's view (the test panel); the
@@ -388,9 +388,7 @@ impl App {
     pub(super) fn host_cursor_default(&mut self) {
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         h.cursor = Some(CursorShape::Default);
-        if let Err(e) = h.chan.send(&ToApp::CursorNamed("default".into())) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(ToApp::CursorNamed("default".into()));
     }
 
     /// The app shows our desktop (we have no window of our own for it).
@@ -482,10 +480,8 @@ impl App {
         h.unsent.clear();
         h.undrawn_since = None;
         h.cursor = None;
-        if let Err(e) = h.chan.send(&ToApp::Attached) {
-            eprintln!("host: {e}");
-        }
         let scaling = h.scaling;
+        self.host_send(ToApp::Attached);
         self.host_send_monitor();
         self.host_send(ToApp::Scaling(scaling));
         eprintln!("host: back in the app");
@@ -553,9 +549,7 @@ impl App {
             }
             h.reading.clear();
         }
-        if let Err(e) = h.chan.send(&ToApp::Detached) {
-            eprintln!("host: {e}");
-        }
+        self.host_send(ToApp::Detached);
         eprintln!("host: moved to a {} of its own", if fullscreen { "full screen" } else { "window" });
         // The monitors' own sizes again (one followed the app's view).
         self.relayout();
@@ -752,6 +746,8 @@ impl App {
             b.stale.push(full);
         }
         h.unsent.push(full);
+        // Its descriptors can't be queued: this waits for the app, which has just sent
+        // the size.
         if let Err(e) = h.chan.send(&ToApp::Buffers { serial: h.pool, kind: BufferKind::Shm, buffers: vec![info; POOL], fds }) {
             eprintln!("host: {e}");
         }
@@ -938,29 +934,64 @@ impl App {
         self.host_send(ToApp::Marks(hostproto::Marks { view_only: self.view_only, unencrypted: self.unencrypted }));
     }
 
-    /// Send `m` to the app, if there is one.
-    pub(super) fn host_send(&self, m: ToApp) {
-        self.host_send_any(&m);
+    /// Send `m` to the app, if there is one. True if it goes.
+    pub(super) fn host_send(&self, m: ToApp) -> bool {
+        self.host_send_any(&m)
     }
 
     /// [`host_send`](Self::host_send) for any message, a borrowed clipboard chunk
-    /// (`ToApp::clip_chunk`) among them.
-    pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) {
-        if let Some(h) = self.hosted.as_ref() {
-            if let Err(e) = h.chan.send(m) {
+    /// (`ToApp::clip_chunk`) among them. Never waits for the app: what its socket doesn't
+    /// take now goes once it does, and an app that has stopped reading for good counts as
+    /// gone.
+    pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) -> bool {
+        let Some(h) = self.hosted.as_ref() else { return false };
+        match h.chan.queue(m) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.host_flush_later();
+                true
+            }
+            Err(e) => {
+                eprintln!("host: {e}");
+                if matches!(e, hostproto::Error::Stalled(_)) {
+                    // Read as the app's end closed (see `host_readable`).
+                    let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
+                }
+                false
+            }
+        }
+    }
+
+    /// Write the rest of what was sent to the app as its socket takes it.
+    fn host_flush_later(&self) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.flushing.get()) else { return };
+        let watch = match h.chan.socket().try_clone() {
+            Ok(s) => s,
+            // The next message tries again.
+            Err(e) => return eprintln!("host socket: {e}"),
+        };
+        let added = self.loop_handle.insert_source(Generic::new(watch, Interest::WRITE, Mode::Level), |_, _, app: &mut App| {
+            let Some(h) = app.hosted.as_ref() else { return Ok(PostAction::Remove) };
+            let left = h.chan.flush();
+            if let Ok(false) = left {
+                return Ok(PostAction::Continue);
+            }
+            if let Err(e) = left {
                 eprintln!("host: {e}");
             }
+            h.flushing.set(false);
+            Ok(PostAction::Remove)
+        });
+        match added {
+            Ok(_) => h.flushing.set(true),
+            Err(e) => eprintln!("event loop: {e}"),
         }
     }
 
     /// Tell the app which remote monitor it shows, if there is a choice.
     pub(super) fn host_send_monitor(&mut self) {
         let Some((index, count, width, height)) = self.host_monitors() else { return };
-        if let Some(h) = self.hosted.as_ref() {
-            if let Err(e) = h.chan.send(&ToApp::Monitor { index, count, width, height }) {
-                eprintln!("host: {e}");
-            }
-        }
+        self.host_send(ToApp::Monitor { index, count, width, height });
     }
 
     /// Show the next (`step` 1) or previous (-1) remote monitor in the app. False when
@@ -1063,9 +1094,8 @@ impl App {
         h.perf.sent += 1;
         h.undrawn_since.get_or_insert_with(Instant::now);
         let damage = damage.into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
-        if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {
-            eprintln!("host: {e}");
-        }
+        let frame = ToApp::Frame { pool: h.pool, buffer: i as u8, damage };
+        self.host_send(frame);
         self.shown_once = true;
         // Sent is as good as shown, unless the app has stopped drawing them (the tab
         // isn't shown): then the timer acknowledges them one at a time (HIDDEN_AFTER).
@@ -1175,7 +1205,7 @@ impl App {
         if self.test_over() {
             return;
         }
-        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;
         }
@@ -1187,9 +1217,10 @@ impl App {
             CursorShape::Image(img) if !hostproto::image_fits(img.width, img.height) => ToApp::CursorNamed("default".into()),
             CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
         };
-        match h.chan.send(&m) {
-            Ok(()) => h.cursor = Some(self.cursor.clone()),
-            Err(e) => eprintln!("host: {e}"),
+        if self.host_send(m) {
+            if let Some(h) = self.hosted.as_mut() {
+                h.cursor = Some(self.cursor.clone());
+            }
         }
     }
 }
