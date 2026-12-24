@@ -20,6 +20,8 @@ const MIN_TO_COMPRESS: usize = 12;
 /// The decoder's state: Tight's four zlib streams, which last as long as the connection.
 pub(crate) struct Tight {
     streams: [Inflater; 4],
+    /// Room for a rectangle's filtered data, kept from one to the next.
+    data: Vec<u8>,
     /// We named a JPEG quality: only then may a server send JPEG.
     jpeg: bool,
     /// A JPEG picture is handed on as its planes, not as pixels.
@@ -49,13 +51,16 @@ fn compact<S: Read>(wire: &mut Wire<S>) -> Result<usize> {
     Ok(length)
 }
 
+/// The most room kept for the next rectangle: servers send them of 64K pixels or fewer.
+const KEPT: usize = 256 * 1024;
+
 /// The largest picture handed on as planes, in bytes of pixels: a larger one goes as
 /// pixels, which go in strips.
 const PLANES_MOST: usize = 32 << 20;
 
 impl Tight {
     pub fn new(jpeg: bool) -> Self {
-        Self { streams: Default::default(), jpeg, planes: false, was_jpeg: false }
+        Self { streams: Default::default(), data: Vec::new(), jpeg, planes: false, was_jpeg: false }
     }
     /// A JPEG picture is handed on as its planes ([`Decoded::Planes`]) where it has
     /// the kind a GPU converts.
@@ -141,7 +146,9 @@ impl Tight {
         };
 
         // The filtered data: as it is when short, else a length and that much of a stream.
-        let mut data = vec![0; row * height];
+        // (What an earlier one left in the room is written over, all of it.)
+        let mut data = std::mem::take(&mut self.data);
+        data.resize(row * height, 0);
         if data.len() < MIN_TO_COMPRESS {
             wire.fill(&mut data, "a Tight rectangle")?;
         } else {
@@ -158,20 +165,29 @@ impl Tight {
             inflating.finish()?;
         }
 
-        let mut bgra = Vec::with_capacity(width * height * 4);
+        let mut bgra = vec![0; width * height * 4];
+        // (A rectangle without pixels has no rows, whatever their length.)
+        let (row, across) = (row.max(1), (width * 4).max(1));
         match filter {
             // Copy: the pixels.
-            0 => data.chunks_exact(3).for_each(|rgb| bgra.extend_from_slice(&tpixel(rgb))),
+            0 => data.chunks_exact(3).zip(bgra.chunks_exact_mut(4)).for_each(|(rgb, p)| p.copy_from_slice(&tpixel(rgb))),
             // Palette: each pixel's place in it; for two colours a bit each, the row's
             // first pixel in the byte's highest bit, every row from a new byte.
             1 => {
-                for line in data.chunks_exact(row.max(1)).take(height) {
-                    for x in 0..width {
-                        let index = if palette.len() == 2 { usize::from(line[x / 8] >> (7 - x % 8) & 1) } else { usize::from(line[x]) };
-                        let Some(colour) = palette.get(index) else {
+                if let [zero, one] = palette[..] {
+                    for (line, out) in data.chunks_exact(row).zip(bgra.chunks_exact_mut(across)) {
+                        for (byte, eight) in line.iter().zip(out.chunks_mut(8 * 4)) {
+                            for (i, p) in eight.chunks_exact_mut(4).enumerate() {
+                                p.copy_from_slice(if byte >> (7 - i) & 1 == 0 { &zero } else { &one });
+                            }
+                        }
+                    }
+                } else {
+                    for (&index, p) in data.iter().zip(bgra.chunks_exact_mut(4)) {
+                        let Some(colour) = palette.get(usize::from(index)) else {
                             return protocol(format!("a Tight rectangle with colour {index} of a palette of {}", palette.len()));
                         };
-                        bgra.extend_from_slice(colour);
+                        p.copy_from_slice(colour);
                     }
                 }
             }
@@ -179,15 +195,22 @@ impl Tight {
             // left + above - above-left, kept within 0 to 255; what lies outside the
             // rectangle counts as 0.
             _ => {
-                let mut rgb = vec![0u8; data.len()];
-                for i in 0..data.len() {
-                    let (x, y) = (i / 3 % width, i / 3 / width);
-                    let at = |dx: usize, dy: usize| if x >= dx && y >= dy { i32::from(rgb[i - dx * 3 - dy * width * 3]) } else { 0 };
-                    let predicted = (at(1, 0) + at(0, 1) - at(1, 1)).clamp(0, 255);
-                    rgb[i] = data[i].wrapping_add(predicted as u8);
+                let mut above = vec![0u8; row];
+                for (line, out) in data.chunks_exact(row).zip(bgra.chunks_exact_mut(across)) {
+                    let (mut left, mut above_left) = ([0u8; 3], [0u8; 3]);
+                    for ((data, above), p) in line.chunks_exact(3).zip(above.chunks_exact_mut(3)).zip(out.chunks_exact_mut(4)) {
+                        let up = [above[0], above[1], above[2]];
+                        let sum = |c: usize| data[c].wrapping_add((i16::from(left[c]) + i16::from(up[c]) - i16::from(above_left[c])).clamp(0, 255) as u8);
+                        (left, above_left) = ([sum(0), sum(1), sum(2)], up);
+                        // (This row's pixel takes its place in the row above the next.)
+                        above.copy_from_slice(&left);
+                        p.copy_from_slice(&tpixel(&left));
+                    }
                 }
-                rgb.chunks_exact(3).for_each(|rgb| bgra.extend_from_slice(&tpixel(rgb)));
             }
+        }
+        if data.capacity() <= KEPT {
+            self.data = data;
         }
         Ok(Decoded::Pixels(bgra))
     }
@@ -272,6 +295,28 @@ mod tests {
         let data = [[100, 100, 40], [100, 156, 20], [100, 156, 10], [1, 2, 3]].concat();
         let square = [&[0x40, 2][..], &deflated(&mut z, &data)].concat();
         assert_eq!(once(&square, 2, 2).unwrap(), [[40, 100, 100, 255], [60, 0, 200, 255], [50, 0, 200, 255], [73, 2, 0, 255]]);
+    }
+
+    #[test]
+    fn the_gradient_filter_is_the_texts_sum_on_any_picture() {
+        // Noise, 37×23, against the sum as the text has it, pixel by pixel.
+        let (width, height) = (37, 23);
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..width * height * 3).map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as u8
+        }).collect();
+        let mut rgb = vec![0u8; data.len()];
+        for i in 0..data.len() {
+            let (x, y) = (i / 3 % width, i / 3 / width);
+            let at = |dx: usize, dy: usize| if x >= dx && y >= dy { i32::from(rgb[i - dx * 3 - dy * width * 3]) } else { 0 };
+            rgb[i] = data[i].wrapping_add((at(1, 0) + at(0, 1) - at(1, 1)).clamp(0, 255) as u8);
+        }
+        let mut compressed = Vec::with_capacity(data.len() + 64);
+        Compress::new(Compression::default(), true).compress_vec(&data, &mut compressed, FlushCompress::Sync).unwrap();
+        let bytes = [&[0x40, 2][..], &crate::testserver::compact(compressed.len()), &compressed].concat();
+        let expected: Vec<[u8; 4]> = rgb.chunks_exact(3).map(tpixel).collect();
+        assert_eq!(once(&bytes, width, height).unwrap(), expected);
     }
 
     #[test]
