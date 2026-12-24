@@ -132,7 +132,6 @@ fn vendored() -> Vec<PathBuf> {
             "CHANNEL_RDPECAM_CLIENT",
             "CHANNEL_RDPEWA",
             "CHANNEL_RDPEWA_CLIENT",
-            // CHANNEL_RDPEMSC has no client implementation in FreeRDP 3.33 (server only).
         ],
     );
     off(
@@ -162,7 +161,21 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_CLANG_FORMAT",
             // FreeRDP-only extensions with unstable ABI; not used by Windows servers.
             "WITH_GFX_AV1",
+            "WITH_GFX_AV2",
             "WITH_GFX_AZURE",
+            // Channels new in 3.35 whose clients FreeRDP loads by itself with UDP or a plugin:
+            // the mouse cursor's (MS-RDPEMSC), which would answer the server beside ours
+            // (crates/freerdp/src/mousecursor.rs); the core input's (MS-RDPECI), which would
+            // take the input off the paths tested here; a screen reader's relay.
+            "CHANNEL_RDPEMSC",
+            "CHANNEL_RDPEMSC_CLIENT",
+            "CHANNEL_RDPECI",
+            "CHANNEL_RDPECI_CLIENT",
+            "CHANNEL_RDACCESS",
+            "CHANNEL_RDACCESS_CLIENT",
+            // Not a client's.
+            "WITH_RDPEUDP_SERVER",
+            "WITH_SDL_AUDIO",
             // FreeRDP's default, made explicit: with it on, a `/option` line in an .rdp
             // file is a command-line switch, which no trust check here would see.
             "WITH_EMBEDDED_CLI_IN_RDP_FILES",
