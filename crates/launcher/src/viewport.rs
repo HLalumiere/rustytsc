@@ -191,8 +191,12 @@ struct Inner {
 }
 
 impl Drop for Inner {
-    /// The shortcuts held for this session go back to the compositor.
+    /// The shortcuts held for this session go back to the compositor, and the window it
+    /// was in and the keyboard, which outlive it, no longer call it.
     fn drop(&mut self) {
+        if let Some((s, id)) = self.scale_watch.get_mut().take() {
+            s.disconnect(id);
+        }
         if let Some(t) = self.inhibited.get_mut().take() {
             t.restore_system_shortcuts();
         }
@@ -862,9 +866,9 @@ impl Viewport {
             }
             if let Some(s) = surface {
                 let weak = Rc::downgrade(inner);
-                let area = a.clone();
                 let id = s.connect_scale_notify(move |_| {
                     if let Some(inner) = weak.upgrade() {
+                        let area = inner.area.clone();
                         Viewport { inner }.measure(&area);
                     }
                 });
