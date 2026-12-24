@@ -173,31 +173,43 @@ pub fn editable(dir: &Directory, id: NodeId) -> RdpFile {
 
 /// What `id` gets from the groups above it, as [`editable`] has it: what its editor
 /// compares its settings with, to keep those it sets itself. Nothing for the root; no
-/// protocol for a connection, whose own it always is.
+/// protocol for a connection, whose own it always is, and only an account it would sign in
+/// with ([`credentials_above`]).
 pub fn inherited(dir: &Directory, id: NodeId) -> RdpFile {
     let Some((n, parent)) = dir.get(id).and_then(|n| Some((n, n.parent?))) else { return RdpFile::new() };
-    let mut f = editable(dir, parent);
+    let mut f = settings_file(dir, parent, true);
     if n.kind == Kind::Connection {
         f.remove(PROTOCOL_KEY);
     }
+    set_account(&mut f, credentials_above(dir, id, Account::Server));
     f
 }
 
 fn file(dir: &Directory, id: NodeId, every: bool) -> RdpFile {
+    let mut f = settings_file(dir, id, every);
+    set_account(&mut f, credentials(dir, id, Account::Server));
+    f
+}
+
+/// The settings `id`'s chain sets, as an `.rdp` file, without an account.
+fn settings_file(dir: &Directory, id: NodeId, every: bool) -> RdpFile {
     let mut f = RdpFile::new();
     let signed = |k: &str| k.eq_ignore_ascii_case("signature") || k.eq_ignore_ascii_case("signscope");
     for (k, (v, _)) in gathered(dir, id, every).into_iter().filter(|(k, (v, _))| writable(k, v) && !signed(k.trim())) {
         f.set(&k, v.to_rdp());
     }
-    if let Some((c, _)) = credentials(dir, id, Account::Server) {
-        if !c.user.is_empty() && one_line(&c.user) {
-            f.set_str("username", &c.user);
-        }
-        if !c.domain.is_empty() && one_line(&c.domain) {
-            f.set_str("domain", &c.domain);
-        }
-    }
     f
+}
+
+/// Write an account's user name and domain (never its password) into `f`.
+fn set_account(f: &mut RdpFile, account: Option<(&Credentials, Origin)>) {
+    let Some((c, _)) = account else { return };
+    if !c.user.is_empty() && one_line(&c.user) {
+        f.set_str("username", &c.user);
+    }
+    if !c.domain.is_empty() && one_line(&c.domain) {
+        f.set_str("domain", &c.domain);
+    }
 }
 
 /// Whether a setting goes into an `.rdp` file as one entry: a key read as one (none
@@ -355,6 +367,9 @@ mod tests {
         assert_eq!(who(&d, wall, Account::Server), Some(("W".into(), Origin::Here)));
         assert_eq!(credentials_above(&d, wall, Account::Server), None);
         assert_eq!(credentials_above(&d, web, Account::Server).map(|(c, o)| (c.user.clone(), o)), Some(("A".into(), Origin::From(root))));
+        // What its editor starts from says the same: a user name typed there that happens to
+        // be the other protocol's account's is the entry's own.
+        assert_eq!((inherited(&d, wall).get_str("username"), inherited(&d, web).get_str("username"), inherited(&d, eu).get_str("username")), (None, Some("A"), Some("A")));
         // A group is shown the nearest account above it, whatever its protocol.
         assert_eq!(who(&d, eu, Account::Gateway), Some(("G".into(), Origin::From(prod))));
         assert_eq!(who(&d, eu, Account::Server), Some(("A".into(), Origin::From(root))));
