@@ -14,6 +14,7 @@
 mod config;
 mod encoding;
 pub mod catalog;
+pub mod folders;
 pub mod foreign;
 pub mod keys;
 pub mod sign;

@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -53,9 +53,11 @@ impl DerivedPassword {
     }
 }
 
-/// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default).
+/// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default), always an
+/// absolute path: where there is no home folder at all, one that isn't there and can't be
+/// made, never one in the folder the program was started in.
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    let base = rdpfile::folders::xdg("XDG_DATA_HOME", ".local/share").unwrap_or_else(|| "/nonexistent".into());
     base.join("rustytsc").join("connections.rtd")
 }
 
@@ -562,6 +564,7 @@ pub(crate) mod tests {
     use crate::tree::{Credentials, Kind, Value};
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
 
     thread_local! {
         /// Makes this thread's next rekeying of the backups fail, as a full disk would.
@@ -1165,6 +1168,7 @@ pub(crate) mod tests {
     #[test]
     fn the_default_path_follows_xdg() {
         let p = default_path();
+        assert!(p.is_absolute(), "{p:?}");
         assert!(p.ends_with("rustytsc/connections.rtd"), "{p:?}");
     }
 }
