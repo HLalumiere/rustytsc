@@ -644,6 +644,10 @@ impl App {
                 if !std::mem::replace(&mut self.unencrypted, true) {
                     self.title = crate::prompt::title(&format!("{NOT_ENCRYPTED} - {}", self.title));
                     self.host_send_marks();
+                    // A connection made again may be the first that isn't encrypted: the
+                    // window there already, and its bar, say so too.
+                    self.update_title();
+                    self.draw_bar();
                 }
             }
             Event::Gfx(frame) => self.gfx_frame(&frame, qh),
