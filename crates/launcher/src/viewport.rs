@@ -89,6 +89,8 @@ struct Gl {
     texture: glow::Texture,
     /// The texture's size, once it has one.
     size: (u32, u32),
+    /// The largest side a texture can have here.
+    max_side: u32,
     panel_loc: Option<glow::UniformLocation>,
     /// The statistics panel's texture and size, once one came.
     panel: Option<(glow::Texture, (u32, u32))>,
@@ -185,8 +187,8 @@ struct Inner {
     focused: Cell<bool>,
     /// The window whose shortcuts we hold, to give them back.
     inhibited: RefCell<Option<gdk::Toplevel>>,
-    /// The area got no GLES 3 context (or couldn't set it up): the session is asked to
-    /// show itself in a window of its own instead.
+    /// The session's picture can't be shown here (see [`Viewport::cannot_draw`]): it is
+    /// asked to show itself in a window of its own instead.
     gl_failed: Cell<bool>,
     /// The keyboard whose lock keys the session follows, and our watches on them.
     lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
@@ -630,15 +632,12 @@ impl Viewport {
                     match shm::Mapping::new(fd.as_fd(), len, false) {
                         Ok(map) => bufs.push(Buf { map, size: (b.width, b.height), stride: b.stride as usize }),
                         Err(e) => {
-                            eprintln!("tab: a shared buffer: {e}");
-                            return;
+                            self.set_pool(serial, Vec::new());
+                            return self.cannot_draw(&format!("a shared buffer: {e}"));
                         }
                     }
                 }
-                inner.pool.set(serial);
-                *inner.bufs.borrow_mut() = bufs;
-                inner.pending.borrow_mut().take();
-                inner.held.set(None);
+                self.set_pool(serial, bufs);
             }
             ToApp::Frame { pool, buffer, damage } => {
                 if pool != inner.pool.get() || buffer as usize >= inner.bufs.borrow().len() {
@@ -792,20 +791,14 @@ impl Viewport {
                 None => match unsafe { setup() } {
                     Ok(gl) => {
                         *inner.gl.borrow_mut() = Some(gl);
+                        inner.gl_failed.set(false);
                         None
                     }
                     Err(e) => Some(e),
                 },
             };
             if let Some(e) = failed {
-                // Nothing could be drawn here: the session shows itself in a window of
-                // its own, which falls back to shared memory by itself.
-                eprintln!("tab: {e}; the session moves to a window of its own");
-                inner.gl_failed.set(true);
-                let me = Viewport { inner };
-                if !me.inner.detached.get() {
-                    me.send(&ToSession::Detach(hostproto::Detach::Window));
-                }
+                Viewport { inner }.cannot_draw(&e);
                 return;
             }
             // A new texture (the widget moved to another window): draw the picture on
@@ -851,6 +844,25 @@ impl Viewport {
             inner.fb.set((w.max(0), h.max(0)));
             Viewport { inner }.measure(a);
         });
+    }
+
+    /// The session's picture can't be shown here, for `why`: the session shows itself in a
+    /// window of its own, which falls back to shared memory by itself, and this place goes
+    /// once it has.
+    fn cannot_draw(&self, why: &str) {
+        eprintln!("tab: {why}; the session moves to a window of its own");
+        self.inner.gl_failed.set(true);
+        if !self.inner.detached.get() {
+            self.send(&ToSession::Detach(hostproto::Detach::Window));
+        }
+    }
+
+    /// The session's pool is `serial` with buffers `bufs` (none: its frames go back unshown).
+    fn set_pool(&self, serial: u32, bufs: Vec<Buf>) {
+        self.inner.pool.set(serial);
+        *self.inner.bufs.borrow_mut() = bufs;
+        self.inner.pending.borrow_mut().take();
+        self.inner.held.set(None);
     }
 
     /// The area's size in device pixels at its surface's scale, which may be fractional,
@@ -900,6 +912,12 @@ impl Viewport {
         let mut gl_ref = inner.gl.borrow_mut();
         let Some(g) = gl_ref.as_mut() else { return };
         let pending = inner.pending.borrow_mut().take();
+        let too_large = pending.as_ref().and_then(|(b, _)| inner.bufs.borrow().get(*b as usize).map(|b| b.size)).filter(|&s| !fits(s, g.max_side));
+        if let Some((w, h)) = too_large {
+            // GL would refuse the texture without a word, and the area stay black.
+            self.set_pool(inner.pool.get(), Vec::new());
+            return self.cannot_draw(&format!("a {w}x{h} picture is over the {} pixels a side OpenGL has here", g.max_side));
+        }
         if let Some((buffer, damage)) = pending {
             if let Some(b) = inner.bufs.borrow().get(buffer as usize) {
                 let started = std::time::Instant::now();
@@ -1276,7 +1294,8 @@ unsafe fn setup() -> Result<Gl, String> {
     ] {
         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
     }
-    Ok(Gl { gl, program, vao, texture, size: (0, 0), panel_loc, panel: None, test_panel: None })
+    let max_side = u32::try_from(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)).unwrap_or(0);
+    Ok(Gl { gl, program, vao, texture, size: (0, 0), max_side, panel_loc, panel: None, test_panel: None })
 }
 
 /// Draw the statistics panel (or `test`: the test runner's) 1:1 over the picture
@@ -1391,6 +1410,11 @@ fn cap_damage(all: &mut Vec<Rect>) {
     if all.len() > MAX_DAMAGE || (all.len() > 1 && area >= u64::from(boxed.width) * u64::from(boxed.height)) {
         *all = vec![boxed];
     }
+}
+
+/// Whether a texture can hold `size`, with sides of at most `max` pixels (0: not known).
+fn fits(size: (u32, u32), max: u32) -> bool {
+    max == 0 || size.0.max(size.1) <= max
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
