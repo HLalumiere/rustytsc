@@ -108,6 +108,9 @@ pub struct TestPanel {
     inside: bool,
     /// A click began on the panel (shown by the app): its release comes here too.
     captured: bool,
+    /// The buttons pressed over the panel in the app's view and not let go yet: the
+    /// remote hears nothing of them.
+    taken: Vec<u32>,
     corner: Corner,
     buttons: Vec<ui::PanelRect>,
     hover: Option<PanelButton>,
@@ -353,22 +356,23 @@ impl App {
     /// stay here; a release goes where its press went.
     pub(super) fn test_app_button(&mut self, code: u32, pressed: bool) -> bool {
         const LEFT: u32 = 0x110;
-        if pressed && self.test.inside {
-            if code == LEFT {
-                self.test.captured = true;
-                self.test_input(Input::Press);
-            }
+        if !takes_button(&mut self.test.taken, code, pressed, self.test.inside) {
+            return false;
+        }
+        if code != LEFT {
             return true;
         }
-        if !pressed && code == LEFT && self.test.captured {
+        if pressed {
+            self.test.captured = true;
+            self.test_input(Input::Press);
+        } else if self.test.captured {
             self.test.captured = false;
             self.test_input(Input::Release);
             if !self.test.inside {
                 self.test_input(Input::Leave);
             }
-            return true;
         }
-        false
+        true
     }
 
     /// The pointer is at our window or the app's view no longer (leaving it for our own
@@ -446,9 +450,36 @@ enum Input {
     Release,
 }
 
+/// Whether a button is the panel's: one pressed `inside` it, until its release (`taken`
+/// holds those), wherever that is.
+fn takes_button(taken: &mut Vec<u32>, code: u32, pressed: bool, inside: bool) -> bool {
+    let was = taken.iter().position(|&c| c == code).map(|i| taken.swap_remove(i)).is_some();
+    if pressed && inside {
+        taken.push(code);
+    }
+    if pressed { inside } else { was }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_goes_where_its_press_went() {
+        const RIGHT: u32 = 0x111;
+        let mut taken = Vec::new();
+        // Pressed over the panel, let go outside it: the remote hears neither.
+        assert!(takes_button(&mut taken, RIGHT, true, true));
+        assert!(takes_button(&mut taken, RIGHT, false, false));
+        // Pressed on the desktop, let go over the panel: the remote hears both.
+        assert!(!takes_button(&mut taken, RIGHT, true, false));
+        assert!(!takes_button(&mut taken, RIGHT, false, true));
+        // A release that never came doesn't take the next click's.
+        assert!(takes_button(&mut taken, RIGHT, true, true));
+        assert!(!takes_button(&mut taken, RIGHT, true, false));
+        assert!(!takes_button(&mut taken, RIGHT, false, false));
+    }
+
 
     /// Right-aligned with a margin; top or bottom; never off the left or top edge.
     #[test]
