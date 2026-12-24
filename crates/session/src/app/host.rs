@@ -35,6 +35,8 @@ pub struct Hosted {
     bufs: Vec<Buf>,
     /// Changed since the last frame sent (the app's damage), in the tab's pixels.
     unsent: Vec<Rect>,
+    /// What the tab was last drawn from and how (see [`Shown`]).
+    drawn_as: Option<Shown>,
     /// The pointer's last place on the desktop (buttons go there).
     at: (i32, i32),
     /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
@@ -90,6 +92,15 @@ struct Reading {
     started: Instant,
     /// Time the session spent on it so far (not the GPU's).
     spent_ns: u64,
+}
+
+/// How the tab shows the desktop: its part `view`, scaled into `place` of the tab, by the
+/// GPU or the CPU. With another of these all of the tab is drawn anew.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    view: Rect,
+    place: Rect,
+    gpu: bool,
 }
 
 /// How often a read-back in flight is checked on.
@@ -158,8 +169,10 @@ impl Hosted {
     }
 
     /// `damage` (desktop pixels) changed, the tab showing the desktop's `view`: every
-    /// buffer lacks it. Shown scaled, any change in the view redraws the whole tab.
-    fn add(&mut self, damage: &[Rect], view: Rect) {
+    /// buffer lacks it. Shown scaled, that is the pixels sampled from it, or with the GPU
+    /// (whose filter reaches further) the whole tab.
+    fn add(&mut self, damage: &[Rect], shown: Shown) {
+        let view = shown.view;
         if self.detached {
             return;
         }
@@ -170,8 +183,10 @@ impl Hosted {
             inside.iter().map(|r| Rect { x: r.x - view.x, y: r.y - view.y, ..*r }).collect()
         } else if inside.is_empty() {
             Vec::new()
-        } else {
+        } else if shown.gpu {
             vec![full]
+        } else {
+            inside.iter().filter_map(|r| sampled(*r, view, shown.place)).collect()
         };
         for r in rects {
             add_damage(&mut self.unsent, r);
@@ -222,6 +237,16 @@ fn fit(view: (u32, u32), out: (u32, u32), keep: bool) -> Rect {
     Rect { x: (out.0 as i32 - w) / 2, y: (out.1 as i32 - h) / 2, width: w, height: h }
 }
 
+/// The pixels of `place`, showing `view` scaled by the nearest pixel (as [`copy_scaled`]
+/// does), that come from `r` inside `view`; None if it falls between them all.
+fn sampled(r: Rect, view: Rect, place: Rect) -> Option<Rect> {
+    // Pixel `t` of `to` shows pixel floor(t * from / to), at least `v` from ceil(v * to / from) on.
+    let first = |v: i32, from: i32, to: i32| (v as u64 * to as u64).div_ceil(from as u64) as i32;
+    let (x0, x1) = (first(r.x - view.x, view.width, place.width), first(r.x + r.width - view.x, view.width, place.width));
+    let (y0, y1) = (first(r.y - view.y, view.height, place.height), first(r.y + r.height - view.y, view.height, place.height));
+    (x1 > x0 && y1 > y0).then_some(Rect { x: place.x + x0, y: place.y + y0, width: x1 - x0, height: y1 - y0 })
+}
+
 /// A desktop point for a point in the tab (device pixels), the tab showing the
 /// desktop's `view` scaled into `place` (outside it: the nearest edge).
 fn to_desktop(p: (f64, f64), place: Rect, view: Rect) -> (i32, i32) {
@@ -245,8 +270,8 @@ fn button(code: u32) -> Option<MouseButton> {
 }
 
 /// Copy the desktop's `view` (the desktop BGRX, `desk` big) into `place` of `dst`
-/// (`out` big, `stride` a row), black around it: the `rects` (in `dst`) only at 1:1,
-/// else all of it, nearest pixel (without a GPU).
+/// (`out` big, `stride` a row), black around it, the nearest pixel where it is scaled
+/// (without a GPU): the `rects` of `dst` only.
 #[allow(clippy::too_many_arguments)]
 fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u32, u32), stride: usize, place: Rect, rects: &[Rect]) {
     let (dw, dh) = (desk.0 as usize, desk.1 as usize);
@@ -274,18 +299,26 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u
     // Each placed column's source column, worked out once rather than per pixel.
     let (x0, x1) = (px.min(ow), (px + pw).min(ow));
     let columns: Vec<usize> = (x0..x1).map(|x| vx + ((x - px) * vw / pw).min(vw - 1)).collect();
-    for y in 0..oh {
-        let row = &mut dst[y * stride..y * stride + ow * 4];
-        if y < py || y >= py + ph {
-            row.fill(0);
-            continue;
-        }
-        let sy = vy + ((y - py) * vh / ph).min(vh - 1);
-        let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
-        row[..x0 * 4].fill(0);
-        row[x1 * 4..].fill(0);
-        for (px, &sx) in row[x0 * 4..x1 * 4].chunks_exact_mut(4).zip(&columns) {
-            px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
+    for r in rects {
+        let r = crate::render::clip_rect(*r, out.0, out.1);
+        let (left, right) = (r.x as usize, (r.x + r.width) as usize);
+        // The columns of it with the picture, and black at both sides of them.
+        let from = x0.clamp(left, right);
+        let to = x1.clamp(from, right);
+        let columns = if to > from { &columns[from - x0..to - x0] } else { &[] };
+        for y in r.y as usize..(r.y + r.height) as usize {
+            let row = &mut dst[y * stride + left * 4..y * stride + right * 4];
+            if y < py || y >= py + ph {
+                row.fill(0);
+                continue;
+            }
+            let sy = vy + ((y - py) * vh / ph).min(vh - 1);
+            let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
+            row[..(from - left) * 4].fill(0);
+            row[(to - left) * 4..].fill(0);
+            for (px, &sx) in row[(from - left) * 4..(to - left) * 4].chunks_exact_mut(4).zip(columns) {
+                px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
+            }
         }
     }
 }
@@ -306,7 +339,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -755,10 +788,19 @@ impl App {
 
     /// The desktop changed (`damage`, desktop pixels): note it for the tab.
     pub(super) fn host_damage(&mut self, damage: &[Rect]) {
-        let view = self.host_view();
+        let shown = self.host_shows();
         if let Some(h) = self.hosted.as_mut() {
-            h.add(damage, view);
+            h.add(damage, shown);
         }
+    }
+
+    /// How the tab shows the desktop now.
+    fn host_shows(&self) -> Shown {
+        let view = self.host_view();
+        // Several monitors keep their sizes: one shown keeps its shape, black around.
+        let keep = self.host_scaling() == Some(Scaling::Fit);
+        let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), self.host_size().unwrap_or_default(), keep);
+        Shown { view, place, gpu: self.gpu.is_some() }
     }
 
     /// The tab shows another part of the desktop from now on: all of it is drawn again.
@@ -1021,13 +1063,14 @@ impl App {
         if !self.host_finish_read(false) {
             return;
         }
-        let view = self.host_view();
-        let keep = self.host_scaling() == Some(Scaling::Fit);
+        let shown = self.host_shows();
+        let Shown { view, place, .. } = shown;
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
-        // Several monitors keep their sizes: one shown keeps its shape, black around.
-        let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), size, keep);
+        if h.drawn_as.replace(shown) != Some(shown) {
+            h.damage_all();
+        }
         if h.unsent.is_empty() {
             return;
         }
@@ -1292,7 +1335,7 @@ mod tests {
         let src = vec![9u8; 2 * 2 * 4];
         let mut dst = vec![1u8; 4 * 2 * 4];
         let all = r(0, 0, 2, 2);
-        copy_scaled(&src, (2, 2), all, &mut dst, (4, 2), 16, fit((2, 2), (4, 2), true), &[]);
+        copy_scaled(&src, (2, 2), all, &mut dst, (4, 2), 16, fit((2, 2), (4, 2), true), &[r(0, 0, 4, 2)]);
         assert_eq!(&dst[..4], &[0, 0, 0, 0]);
         assert_eq!(&dst[4..8], &[9, 9, 9, 9]);
         assert_eq!(&dst[12..16], &[0, 0, 0, 0]);
@@ -1341,10 +1384,52 @@ mod tests {
         assert_eq!(dst[12..16], [4; 4]);
         assert_eq!(dst[..12], [0; 12], "only the damage");
         let mut big = vec![0u8; 4 * 4 * 4];
-        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, Rect { x: 0, y: 0, width: 4, height: 4 }, &[]);
+        let whole = Rect { x: 0, y: 0, width: 4, height: 4 };
+        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, whole, &[whole]);
         assert_eq!(big[0], 1);
         assert_eq!(big[3 * 4], 2);
         assert_eq!(big[3 * 16 + 3 * 4], 4);
+    }
+
+    /// Drawing only what a change touches leaves the tab as drawing all of it does.
+    #[test]
+    fn a_change_shown_scaled_redraws_the_pixels_it_shows_in() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let desk = (23u32, 17u32);
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let views = [r(0, 0, 23, 17), r(4, 3, 12, 9)];
+        // Smaller, larger, and stretched unevenly; all of the tab, or with bars.
+        for (view, out, keep) in views.iter().flat_map(|&v| [(9, 7), (50, 41), (31, 8), (12, 40)].into_iter().flat_map(move |o| [(v, o, false), (v, o, true)])) {
+            let place = fit((view.width as u32, view.height as u32), out, keep);
+            let stride = out.0 as usize * 4;
+            let whole = r(0, 0, out.0 as i32, out.1 as i32);
+            let mut src = vec![0u8; (desk.0 * desk.1 * 4) as usize];
+            let mut part = vec![0u8; stride * out.1 as usize];
+            for _ in 0..60 {
+                let (x, y) = (next(desk.0), next(desk.1));
+                let damage = r(x as i32, y as i32, 1 + next(desk.0 - x) as i32, 1 + next(desk.1 - y) as i32);
+                for y in damage.y..damage.y + damage.height {
+                    for x in damage.x..damage.x + damage.width {
+                        src[((y * desk.0 as i32 + x) * 4) as usize..][..4].fill(next(256) as u8);
+                    }
+                }
+                let rects: Vec<Rect> = intersect(damage, view).and_then(|d| sampled(d, view, place)).into_iter().collect();
+                copy_scaled(&src, desk, view, &mut part, out, stride, place, &rects);
+                let mut all = vec![1u8; part.len()];
+                copy_scaled(&src, desk, view, &mut all, out, stride, place, &[whole]);
+                assert!(part == all, "{damage:?} of {view:?} in {place:?} of {out:?}");
+            }
+        }
+        // A rectangle over a bar and the picture is black in the bar.
+        let (src, place) = (vec![9u8; 2 * 2 * 4], r(2, 0, 2, 2));
+        let mut dst = vec![1u8; 6 * 2 * 4];
+        copy_scaled(&src, (2, 2), r(0, 0, 2, 2), &mut dst, (6, 2), 24, place, &[r(1, 0, 2, 1), r(5, 1, 1, 1), r(0, 1, 1, 1)]);
+        let px: Vec<u8> = dst.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(px, [1, 0, 9, 1, 1, 1, 0, 1, 1, 1, 1, 0]);
     }
 
     #[test]
@@ -1358,7 +1443,7 @@ mod tests {
         let place = Rect { x: 2, y: 1, width: 6, height: 5 };
         let (ow, oh, stride) = (9usize, 8usize, 9 * 4 + 8);
         let mut dst = vec![0xAA; stride * oh];
-        copy_scaled(&src, (dw as u32, dh as u32), view, &mut dst, (ow as u32, oh as u32), stride, place, &[]);
+        copy_scaled(&src, (dw as u32, dh as u32), view, &mut dst, (ow as u32, oh as u32), stride, place, &[Rect { x: 0, y: 0, width: ow as i32, height: oh as i32 }]);
         let (vx, vy, vw, vh, px, py, pw, ph) = (1, 1, 5, 4, 2, 1, 6, 5);
         for y in 0..oh {
             for x in 0..ow {
