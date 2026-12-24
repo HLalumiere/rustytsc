@@ -19,7 +19,8 @@
 #   --no-build    run what is built, as it is (CI's jobs build in a step of their own,
 #                 and --ci implies it)
 #   --shard NAME  the scripts of one of CI's parallel jobs
-#   --logs DIR    each script's output goes to DIR/NAME.log (default /tmp/rt-smoke)
+#   --logs DIR    each script's output goes to DIR/NAME.log (default /tmp/rt-smoke,
+#                 which has to be yours)
 #   --list        the list: name, shard, script
 #   --shards      the shards, as JSON
 #   --check       the list is whole: every scripts/*-smoke.sh is in it or left out with
@@ -169,6 +170,13 @@ BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 for f in rustytsc rustytsc-session livetest examples/fakesession; do
     [ -x "$BIN/$f" ] || fail "$BIN/$f is missing: scripts/cargo.sh build --workspace --bins --examples"
 done
+# The default's name is known to everyone on the machine: one that someone else made
+# first, or a link, is refused (the logs would be written where they say, and the results
+# read from them).
+if [ "$LOGS" = /tmp/rt-smoke ]; then
+    mkdir -m 700 "$LOGS" 2> /dev/null || { [ ! -L "$LOGS" ] && [ -d "$LOGS" ] && [ -O "$LOGS" ] && chmod 700 "$LOGS"; } \
+        || fail "$LOGS isn't a folder of yours: remove it, or name another with --logs"
+fi
 mkdir -p "$LOGS" || fail "can't make $LOGS"
 LOGS=$(cd "$LOGS" && pwd)
 rm -f "$LOGS"/*.result
