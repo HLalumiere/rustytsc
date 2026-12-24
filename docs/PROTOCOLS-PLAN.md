@@ -1607,8 +1607,8 @@ what builds on what: the measured link first, the figures last):
   - **Up** when every update of a window would have come within 30 ms on a better
     rung, three windows on end, going by all of an update's time. Where it is our own
     work that takes the time and only the wait allows it, one rung is tried after four
-    times as many windows. A step up that had to be taken back doubles the count, to
-    48. With a step up the whole picture is asked for again, so a rung is gone up to
+    times as many windows. A step up that had to be taken back soon doubles the count,
+    to 48. With a step up the whole picture is asked for again, so a rung is gone up to
     only where that picture would come within half a second.
   - **The link's speed** (the statistics' "link"): that of the updates we mostly waited
     for; raised by an update that came whole after the socket was found empty, which
@@ -1625,7 +1625,9 @@ what builds on what: the measured link first, the figures last):
       (a minute of exact pictures at four a second through 4 Mbit/s), and then took
       the quality from JPEG 4 to JPEG 0, which makes none of them lighter. A trial is
       judged on all the updates for their pixels, and on a JPEG rung an update as heavy
-      for its pixels as the exact ones were says nothing of the link.
+      for its pixels as the exact ones were says nothing of the link, unless such
+      updates have JPEG in them and bring most of the pixels two windows on end (a film
+      after a page of text).
     - TigerVNC's pings before each update hid that the socket had been empty before
       it: the link's speed stayed at the slow link's after it had become a fast one.
   - **Checked:** 875 unit tests (the crate's 151: the rules a window at a time, the

@@ -1341,7 +1341,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     self.link.measure(bytes, took, waited, self.fresh.take().map(|at| at.elapsed()));
                     let asked_whole = self.c.last_answered_all();
                     if asked_whole {
-                        self.link.whole(bytes);
+                        self.link.whole(bytes, self.c.last_had_jpeg());
                     }
                     // (Nor does what comes while a piece is asked for exact: it is exact
                     // whatever the levels were.)
@@ -1352,7 +1352,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     answer = Some(bytes);
                     match self.settling {
                         // (The picture we asked for whole says nothing of the others.)
-                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), took, waited),
+                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), self.c.last_had_jpeg(), took, waited),
                         Settling::Updates(left) => self.settling = if left > 1 { Settling::Updates(left - 1) } else { Settling::Done },
                         _ => {}
                     }
