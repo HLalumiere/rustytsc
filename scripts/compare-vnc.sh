@@ -10,6 +10,8 @@
 # machine only). The viewers run on a desktop of their own (a headless sway, as the
 # smoke tests': nothing shows on yours), each with the settings it starts with:
 #   rustytsc      the release build's rustytsc-session
+#   rustytsc-jpeg the same with "Picture quality" on JPEG 8, which is what TigerVNC's
+#                 viewer asks for: the two with the same pictures to decode
 #   tigervnc      TigerVNC's vncviewer, an X program: on an Xwayland of its own, whose
 #                 processor time is counted with the viewer's
 #   remote-viewer virt-viewer's, which draws with gtk-vnc
@@ -50,14 +52,14 @@
 # Needs Xtigervnc, ffmpeg with libx264, ffplay, sway, gcc, wayland-scanner and python3.
 # The films are made once (~/.cache/rustytsc/compare). The figures and each run's logs
 # go to local/compare/DATE-vnc (not committed), the table to its summary.md; about
-# twelve minutes for all. The figures are this machine's: they compare the viewers with
+# fourteen minutes for all. The figures are this machine's: they compare the viewers with
 # one another, here.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VW=${RT_VIEWERS_DIR:-$HOME/.cache/rustytsc/viewers}
 CLIPS=$HOME/.cache/rustytsc/compare
 ARGS=("$@")
-FETCH= SECONDS_EACH=20 SLOW_KBIT=10000 VIEWERS="screen rustytsc tigervnc remote-viewer remmina"
+FETCH= SECONDS_EACH=20 SLOW_KBIT=10000 VIEWERS="screen rustytsc rustytsc-jpeg tigervnc remote-viewer remmina"
 while [ $# -gt 0 ]; do
     case "$1" in
         --fetch) FETCH=1 ;;
@@ -250,8 +252,9 @@ start_viewer() {
     local name=$1 port=$2
     VPIDS=() VKILL=()
     case "$name" in
-        rustytsc)
+        rustytsc | rustytsc-jpeg)
             printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\nvnc allow none:i:1\n' "$port" > "$W/compare.rustytsc"
+            [ "$name" = rustytsc-jpeg ] && echo "vnc quality:i:8" >> "$W/compare.rustytsc"
             # shellcheck disable=SC2086
             setsid "$REL/rustytsc-session" "$W/compare.rustytsc" /w:1280 /h:720 --trust-file ${COMPARE_SESSION_ARGS:-} < /dev/null > "$RUN.viewer.log" 2>&1 &
             VPIDS=($!) VKILL=($!) ;;
@@ -379,11 +382,11 @@ walk(json.load(sys.stdin))' > "$RUN.windows.txt" 2>&1
 for viewer in $VIEWERS; do
     case "$viewer" in
         screen) [ -n "$XWAYLAND" ] || { echo "screen: no Xwayland (--fetch gets one): left out"; continue; } ;;
-        rustytsc) ;;
+        rustytsc | rustytsc-jpeg) ;;
         tigervnc) [ -n "$TIGERVNC" ] && [ -n "$XWAYLAND" ] || { echo "tigervnc: no vncviewer or no Xwayland (--fetch gets them): left out"; continue; } ;;
         remote-viewer) [ -n "$REMOTE_VIEWER" ] || { echo "remote-viewer: not here (--fetch gets it): left out"; continue; } ;;
         remmina) [ -n "$REMMINA" ] || { echo "remmina: not here (--fetch gets it): left out"; continue; } ;;
-        *) echo "no viewer named $viewer (screen, rustytsc, tigervnc, remote-viewer, remmina)"; continue ;;
+        *) echo "no viewer named $viewer (screen, rustytsc, rustytsc-jpeg, tigervnc, remote-viewer, remmina)"; continue ;;
     esac
     for work in ${COMPARE_WORK:-video text quiet slow}; do run "$viewer" "$work"; done
 done

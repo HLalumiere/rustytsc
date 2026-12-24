@@ -38,7 +38,8 @@ def runs(path):
     return out
 
 
-NAMES = {"screen": "No viewer (the film on the screen itself)", "rustytsc": "rustytsc", "tigervnc": "TigerVNC's vncviewer",
+NAMES = {"screen": "No viewer (the film on the screen itself)", "rustytsc": "rustytsc", "rustytsc-jpeg": "rustytsc, asked for JPEG 8",
+         "tigervnc": "TigerVNC's vncviewer",
          "remote-viewer": "remote-viewer (gtk-vnc)", "remmina": "Remmina (libvncclient)"}
 WORK = {
     "video": "A film over the whole desktop (1280×720, 30 frames a second)",
