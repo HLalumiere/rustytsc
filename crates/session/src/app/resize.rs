@@ -207,10 +207,25 @@ impl App {
             if let Some(tab) = self.host_size().filter(|_| self.host_resizes()) {
                 self.follow_size_after(even(tab), Duration::ZERO);
             }
-        } else {
+        } else if self.dynamic_resolution {
             self.follow_window_size();
+        } else if self.win.as_ref().is_some_and(|w| follows_desktop(w.configured, w.floating, w.fullscreen, w.suggested.is_some())) {
+            // The other way round: the window has the desktop's size.
+            self.apply_size();
+            self.place_configured();
+            // Drawn at its new size with the next picture, whatever that changes.
+            if let Some(win) = self.win.as_mut() {
+                win.damage = vec![remote::Rect { x: 0, y: 0, width: size.0 as i32, height: size.1 as i32 }];
+            }
         }
     }
+}
+
+/// Whether a window goes on having the desktop's size as that changes: one whose size is
+/// ours to choose, and that neither the user nor the compositor (`suggested`) has given
+/// another.
+fn follows_desktop(configured: bool, floating: bool, fullscreen: bool, suggested: bool) -> bool {
+    configured && floating && !fullscreen && !suggested
 }
 
 /// Whether a window takes the size asked for at the start: one whose size is ours to
@@ -221,7 +236,18 @@ fn takes_start_size(configured: bool, floating: bool, fullscreen: bool, has_view
 
 #[cfg(test)]
 mod tests {
-    use super::{takes_start_size, target, Asked};
+    use super::{follows_desktop, takes_start_size, target, Asked};
+
+    #[test]
+    fn a_window_of_the_desktops_size_follows_it() {
+        assert!(follows_desktop(true, true, false, false));
+        // Sized by the user or the compositor, or not there yet (its first configure
+        // takes the size there is then).
+        assert!(!follows_desktop(true, true, false, true));
+        assert!(!follows_desktop(true, false, false, false));
+        assert!(!follows_desktop(true, true, true, false));
+        assert!(!follows_desktop(false, true, false, false));
+    }
 
     #[test]
     fn a_start_size_is_for_a_window_whose_size_is_ours() {

@@ -748,7 +748,7 @@ impl App {
 
     /// The main window's size or scale changed without a configure: its frame and geometry
     /// follow with its next commit. (Before its first configure, that places them.)
-    fn place_configured(&mut self) {
+    pub(super) fn place_configured(&mut self) {
         if self.win.as_ref().is_some_and(|w| w.configured) {
             self.frame_place();
         }
@@ -800,7 +800,13 @@ impl App {
         self.check_shown();
         // A classic (not graphics pipeline) desktop changes size with its frames.
         if size.0 > 0 && size.1 > 0 {
+            let before = self.win.as_ref().map(|w| w.size);
             self.desktop_size_seen(size);
+            // The window took the desktop's new size: this picture, drawn already, shows
+            // at it from now on.
+            if let Some(win) = self.win.as_ref().filter(|w| w.configured && Some(w.size) != before) {
+                win.window.commit();
+            }
         }
     }
 
