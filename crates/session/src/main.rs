@@ -129,6 +129,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let ended = run(opts, file);
+    // What the user asked to remember may still be on its way to the keyring. (Less time
+    // for a session that a signal ends: see `signals::GRACE_S`.)
+    keyring::finish(std::time::Duration::from_secs(if signals::cancelled() { 1 } else { 5 }));
     match ended {
         Ok(code) => code,
         Err(e) => {

@@ -5,7 +5,8 @@
 //! session's own terms ([`crate::events`]).
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use freerdp::sys::{
     FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
@@ -243,8 +244,9 @@ pub struct KeyringState {
     /// Hosts whose saved credentials were offered once; a second request for one means
     /// they were rejected, so it prompts.
     pub tried: std::collections::HashSet<Target>,
-    /// Typed credentials to save once the connection is up.
-    pub to_save: Vec<(Target, keyring::Saved)>,
+    /// Typed credentials to save once the server says that they are good (which some
+    /// never do: see [`drop_unconfirmed`]), and when they were typed.
+    pub to_save: ToSave,
     /// What each sign-in under way was given, if it wasn't the keyring's saved ones: to
     /// be held in the keyring once the connection is up. A smart card's PIN beside a
     /// password ([`Asked`]): neither is given where the other is asked for.
@@ -257,6 +259,24 @@ pub struct KeyringState {
     pub back: bool,
     /// The "not available" note was shown.
     pub said_unavailable: bool,
+}
+
+type ToSave = Arc<Mutex<Vec<(Target, keyring::Saved, Instant)>>>;
+
+/// How long a server that let the connection in has to say that the sign-in was good. It
+/// may be the user's turn meanwhile, at the remote computer's own sign-in screen.
+const CONFIRMED_WITHIN: Duration = Duration::from_secs(120);
+
+/// Drop the credentials to save that were typed `limit` ago or longer: the session keeps
+/// no password while it waits for a word that may never come.
+fn drop_unconfirmed(to_save: &Mutex<Vec<(Target, keyring::Saved, Instant)>>, limit: Duration) {
+    to_save.lock().unwrap_or_else(PoisonError::into_inner).retain(|(t, _, typed)| {
+        let keep = typed.elapsed() < limit;
+        if !keep {
+            eprintln!("keyring: the credentials for {} weren't saved: the remote computer didn't say whether they were right", t.describe());
+        }
+        keep
+    });
 }
 
 /// What a sign-in asked for: the computer's or the gateway's credentials, or (`true`) a
@@ -305,7 +325,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     }
     if let Some(t) = &target {
         // A request again for the same host means what was given was rejected.
-        keyring.to_save.retain(|(s, _)| s != t);
+        keyring.unsaved().retain(|(s, ..)| s != t);
         let first = keyring.tried.insert(t.clone());
         let user = prompt::account(req.domain.as_deref(), req.username.as_deref());
         match keyring::lookup(t, user.as_deref()) {
@@ -330,13 +350,37 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     keyring.given(asked, &c);
     if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
-        // Saved once they are accepted (see `connected`).
-        keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
+        // Saved once they are accepted (see `logged_on`).
+        keyring.save_later(t, keyring::Saved { user, password: password.clone() });
     }
     Some(c)
 }
 
 impl KeyringState {
+    /// The credentials waiting to be saved.
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Vec<(Target, keyring::Saved, Instant)>> {
+        self.to_save.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save_later(&self, target: Target, saved: keyring::Saved) {
+        self.unsaved().push((target, saved, Instant::now()));
+    }
+
+    /// The connection is up: what is to be saved and wasn't yet waits for the server's
+    /// word, but not for ever.
+    fn await_word(&self) {
+        if self.unsaved().is_empty() {
+            return;
+        }
+        let to_save = Arc::downgrade(&self.to_save);
+        std::thread::spawn(move || {
+            std::thread::sleep(CONFIRMED_WITHIN);
+            if let Some(to_save) = to_save.upgrade() {
+                drop_unconfirmed(&to_save, CONFIRMED_WITHIN);
+            }
+        });
+    }
+
     /// The connection broke and FreeRDP makes it again: each attempt is a sign-in of
     /// its own, with the saved credentials offered again.
     fn again(&mut self) {
@@ -368,6 +412,7 @@ impl KeyringState {
     fn ended(&mut self) {
         self.to_hold.clear();
         self.held.clear();
+        drop_unconfirmed(&self.to_save, Duration::ZERO);
     }
 }
 
@@ -459,6 +504,7 @@ impl Handler for Bridge {
         // FreeRDP's settings forget the passwords now: the keyring holds them for the
         // session's length, for a reconnect to sign in with.
         self.keyring.hold();
+        self.keyring.await_word();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
@@ -466,15 +512,10 @@ impl Handler for Bridge {
     /// Save the credentials the user asked to remember, now that they are known to be
     /// good (on a thread: the keyring may ask to be unlocked).
     fn logged_on(&mut self) {
-        let to_save = std::mem::take(&mut self.keyring.to_save);
-        if !to_save.is_empty() {
-            std::thread::spawn(move || {
-                for (t, s) in to_save {
-                    match keyring::save(&t, &s.user, &s.password) {
-                        Ok(()) => eprintln!("keyring: saved the credentials for {}", t.describe()),
-                        Err(e) => eprintln!("keyring: couldn't save the credentials for {}: {}", t.describe(), prompt::clean(&e, false)),
-                    }
-                }
+        for (t, s, _) in std::mem::take(&mut *self.keyring.unsaved()) {
+            keyring::saving(format!("the credentials for {}", t.describe()), move || match keyring::save(&t, &s.user, &s.password) {
+                Ok(()) => eprintln!("keyring: saved the credentials for {}", t.describe()),
+                Err(e) => eprintln!("keyring: couldn't save the credentials for {}: {}", t.describe(), prompt::clean(&e, false)),
             });
         }
     }
@@ -517,8 +558,7 @@ impl Handler for Bridge {
     fn logon_error(&mut self, err: &LogonError) {
         eprintln!("server: {} / {}", prompt::clean(&err.kind_name, false), prompt::clean(&err.data_name, false));
         // The password typed may be the wrong one: it isn't saved.
-        if logon_failed(err) && !self.keyring.to_save.is_empty() {
-            self.keyring.to_save.clear();
+        if logon_failed(err) && !std::mem::take(&mut *self.keyring.unsaved()).is_empty() {
             eprintln!("keyring: not saving the credentials: the server reported a logon problem");
         }
     }
@@ -537,6 +577,7 @@ impl Handler for Bridge {
         self.keyring.back = false;
         // (What was typed for this connection, if what was held didn't do.)
         self.keyring.hold();
+        self.keyring.await_word();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Reconnected);
     }
@@ -788,6 +829,25 @@ mod tests {
         assert_eq!(gateway(&built(&["/v:h"], Some(&f))), ("file.example".into(), 8443, true));
         assert_eq!(gateway(&built(&["/v:h", "/g:gw.example"], Some(&f))), ("gw.example".into(), 443, true));
         assert!(cli::parse(["/v:h", "/g:gw.example:x"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn credentials_nobody_confirmed_arent_kept() {
+        let place = Target::new(Kind::Server, "pc.example").unwrap();
+        let waiting = |k: &KeyringState| k.to_save.lock().unwrap().len();
+        let ask = |k: &KeyringState| k.save_later(place.clone(), keyring::Saved { user: "ada".into(), password: "x".into() });
+        let k = KeyringState { allowed: true, ..KeyringState::default() };
+        // The server has a while to say that they were good; then they go.
+        ask(&k);
+        drop_unconfirmed(&k.to_save, std::time::Duration::from_secs(3600));
+        assert_eq!(waiting(&k), 1);
+        drop_unconfirmed(&k.to_save, std::time::Duration::ZERO);
+        assert_eq!(waiting(&k), 0);
+        // Nor do they outlive the session.
+        let mut k = k;
+        ask(&k);
+        k.ended();
+        assert_eq!(waiting(&k), 0);
     }
 
     // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin

@@ -643,7 +643,7 @@ impl SignIn {
             // this one does, too, as the question said.
             let open = open.filter(|open| !pins::accepted(Protocol::Vnc.name(), &self.host, self.port).is_some_and(|o| o.covers(*open)));
             let (host, port) = (self.host.clone(), self.port);
-            std::thread::spawn(move || match keyring::save(&t, &s.user, &s.password) {
+            keyring::saving(format!("the password for {}", t.describe()), move || match keyring::save(&t, &s.user, &s.password) {
                 Ok(()) => {
                     if let Some(Err(e)) = open.map(|open| pins::accept(Protocol::Vnc.name(), &host, port, open)) {
                         eprintln!("vnc: what its connections lack couldn't be remembered ({}): it is asked about again", prompt::clean(&e, false));

@@ -8,7 +8,8 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
 
@@ -177,6 +178,34 @@ fn others(mut accounts: Vec<String>, user: &str) -> Vec<String> {
     accounts.sort();
     accounts.dedup();
     accounts
+}
+
+/// The saves under way: what each saves, and a channel that closes when it is done.
+static SAVING: Mutex<Vec<(String, mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
+
+/// Do `save`, which saves `what`, on a thread of its own: the keyring may ask to be
+/// unlocked. The process waits for it at its end ([`finish`]).
+pub fn saving(what: String, save: impl FnOnce() + Send + 'static) {
+    let (done, under_way) = mpsc::channel::<()>();
+    SAVING.lock().unwrap_or_else(PoisonError::into_inner).push((what, under_way));
+    std::thread::spawn(move || {
+        let _done = done;
+        save();
+    });
+}
+
+/// Wait up to `limit` for the saves under way; what wasn't saved by then is said, and
+/// returned.
+pub fn finish(limit: Duration) -> Vec<String> {
+    let until = Instant::now() + limit;
+    let mut left = Vec::new();
+    for (what, under_way) in std::mem::take(&mut *SAVING.lock().unwrap_or_else(PoisonError::into_inner)) {
+        if under_way.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("keyring: {what} may not be saved: the session has ended, and the keyring hasn't answered (is it waiting to be unlocked?)");
+            left.push(what);
+        }
+    }
+    left
 }
 
 /// Remove what was saved for `target`. True if there was something.
@@ -680,6 +709,20 @@ mod tests {
         let left = |i: usize| held::names().iter().any(|n| n.to_string_lossy() == format!("vnc:swept.example:5901#{i}{}", owners[i]));
         assert_eq!([left(0), left(1), left(2), left(3), left(4)], [true, false, false, true, true]);
         assert_eq!(own.read().unwrap().password, "mine");
+    }
+
+    #[test]
+    fn the_end_waits_for_what_is_being_saved_but_not_for_ever() {
+        use std::time::Duration;
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (said, saved) = std::sync::mpsc::channel();
+        super::saving("the quick one".into(), move || said.send(()).unwrap());
+        super::saving("the stuck one".into(), move || assert!(wait.recv().is_err()));
+        // (The other tests' saves fail at once, there being no keyring.)
+        assert_eq!(super::finish(Duration::from_secs(1)), ["the stuck one"]);
+        assert!(saved.try_recv().is_ok());
+        drop(go);
+        assert!(super::finish(Duration::ZERO).is_empty());
     }
 
     #[test]
