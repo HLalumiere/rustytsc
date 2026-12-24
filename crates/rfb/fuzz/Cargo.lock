@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "thiserror",
 ]
@@ -234,7 +234,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "remote"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "layout",
  "zeroize",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "rfb"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "flate2",
  "layout",

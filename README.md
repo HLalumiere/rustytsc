@@ -126,12 +126,14 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.5.0** ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.5.0)); the first release, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.5.1** ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.5.1)); the first release, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory;
 - connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+
+New in 1.5.1: newer versions of the libraries for encryption, drawing and error messages; nothing works differently.
 
 New in 1.5.0: the fixes of a complete review of the code, over 230 of them. Saved passwords go to a VNC server that isn't encrypted, or doesn't show who it is, only once you accept that for the server; a redirected connection's sign-in names both computers; pictures paste to VNC servers that have the Extended Clipboard; and many smaller faults in tabs, RemoteApp, sound and the connections directory are gone. [SECURITY.md](SECURITY.md) says what is protected and how.
 

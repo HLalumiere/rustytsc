@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.5.0, the third release, after 1.0.0 and 1.0.2 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.5.1, the third release, after 1.0.0 and 1.0.2 (both 2026-12-21; 1.5.0 was out for a few hours on 2026-12-24 before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -56,6 +56,12 @@ Stages 1 to 3 are an afternoon and test code that is already there; 5 and 6 are 
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
+
+## Library updates (2026-12-24, 1.5.1)
+Dependabot's five proposals of 2026-12-24, each built and read first (no CI runs for a pull request).
+- **Taken:** openssl 0.10.83 with libc 0.2.192; thiserror 2; glow 0.18, whose uploads and read-backs take `PixelUnpackData` and `PixelPackData` with an `Option` inside (15 calls, the same behaviour). The fuzzing project's lock file is raised by hand: Dependabot doesn't see it.
+- **Not taken:** libloading 0.9 needs Rust 1.88 (`rust-version` is 1.87), and khronos-egl keeps 0.8 in the build anyway; gio 0.22 needs Rust 1.92 and brings a second glib beside the one pango, cairo and GTK use: it goes with gtk4 0.11, all at once.
+- **Checked:** 1,094 unit tests, clippy, all 20 smoke scripts (1,593 checks, 8 skipped).
 
 ## Full code review (2026-12-24, merged as 1.5.0)
 A third review from scratch, of the code at 1.4.0: 302 reports, of which 247 distinct findings stood after a second reviewer tried to refute each (1 high, 49 medium, 197 low). 237 are fixed, three of them in part, and 10 are left as they are. The branches' combined changes were then read by four reviewers who had not made them; what they found (two medium, the rest low) is fixed too.
