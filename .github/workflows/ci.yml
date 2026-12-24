@@ -451,6 +451,12 @@ jobs:
           flatpak --version
           flatpak --user install -y --noninteractive --bundle rustytsc.flatpak
           flatpak list --all --columns=application,branch,version,installation,runtime
+          # The licenses of the libraries it bundles (license-files in the manifest).
+          files="$(flatpak info --user --show-location io.github.hlalumiere.rustytsc)/files"
+          for module in cjson uriparser pcsc-lite libcbor libfido2 fuse3; do
+            [ -n "$(find "$files/share/licenses" -path "*/$module/*" -type f 2>/dev/null)" ] \
+              || echo "::warning::The Flatpak has no license file of $module"
+          done
           for t in Xvfb xvfb-run dbus-daemon dbus-run-session python3 gdbus sway xdg-dbus-proxy bwrap; do
             echo "$t: $(command -v "$t" || echo none)"
           done
