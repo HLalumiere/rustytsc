@@ -22,6 +22,10 @@ name = "backend"
 required-features = ["testserver"]
 
 [[example]]
+name = "decoders"
+required-features = ["testserver"]
+
+[[example]]
 name = "film"
 required-features = ["testserver"]
 

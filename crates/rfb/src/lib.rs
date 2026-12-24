@@ -60,12 +60,12 @@ mod wire;
 
 pub use audio::Audio;
 pub use client::{encoding, fence, latin1};
-pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
+pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_OUR_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};
 pub use handshake::{Options, Require, Version};
 pub use security::ra2::ServerKey;
 pub use security::Ask;
-pub use session::{Handler, Keepalive, Reconnect, Session, SessionHandle};
+pub use session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle};
 pub use transport::Transport;
 pub use stream::Certificate;
 pub use pixel::PixelFormat;

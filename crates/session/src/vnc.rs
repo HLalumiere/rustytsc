@@ -971,6 +971,11 @@ impl rfb::Handler for Glue {
         eprintln!("A picture sent as H.264 couldn't be decoded ({}): all of the picture is asked for again.", prompt::clean(why, false));
     }
 
+    /// The same: a paste on the server gives an older text, and this is why.
+    fn text_too_long(&mut self, bytes: usize) {
+        eprintln!("The copied text ({} KB) wasn't given to the remote computer: this server takes up to {} KB.", bytes.div_ceil(1024), rfb::MAX_OUR_CUT_TEXT / 1024);
+    }
+
     /// Said where anyone reads the session's lines, not only with `--debug`: with a
     /// mouse that takes motion the remote pointer drifts from ours until ours is locked.
     fn pointer_mode(&mut self, relative: bool) {

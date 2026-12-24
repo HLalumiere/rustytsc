@@ -2,7 +2,7 @@
 use crate::audio::{self, Audio};
 use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
-use crate::decode::{self, Decoded};
+use crate::decode::{self, Decoded, STRIP_BYTES};
 use crate::error::{protocol, Error, Result};
 use crate::follow::Levels;
 use crate::handshake::{handshake, Options, Version};
@@ -23,10 +23,12 @@ pub const SURFACE: u16 = 0;
 /// 8192×8192). The protocol's own limit, 65535 a side, is 16 GiB of pixels.
 pub const MAX_SIDE: u32 = 16384;
 pub const MAX_PIXELS: u64 = 8192 * 8192;
-/// Raw pixels go to the GPU in strips of about this many bytes.
-const STRIP_BYTES: usize = 4 << 20;
+
 /// The longest clipboard text taken from the server; a longer one is read and dropped.
 pub const MAX_CUT_TEXT: usize = 16 << 20;
+/// The longest text of ours sent as ClientCutText. The protocol has no limit, but
+/// libvncserver (x11vnc and others) closes the connection of a client that sends more.
+pub const MAX_OUR_CUT_TEXT: usize = 1 << 20;
 
 /// The encodings we ask for, the ones we would rather have first (SetEncodings).
 pub const ENCODINGS: &[i32] =
@@ -140,6 +142,12 @@ impl Update {
             Decoded::Solid(bgra) => self.push(GfxOp::Fill { id: SURFACE, rects: vec![Rect { x, y, width, height }], bgra }),
             Decoded::Planes { yuv, planes } => self.push(GfxOp::UploadPlanes { id: SURFACE, rect: Rect { x, y, width, height }, yuv, planes }),
             Decoded::Pixels(bgra) if bgra.len() <= STRIP_BYTES => self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y, width, height }, bgra }),
+            Decoded::Strips(rows, strips) => {
+                for (i, bgra) in strips.into_iter().enumerate() {
+                    let height = bgra.len() / (width as usize * PixelFormat::BYTES);
+                    self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y: y + (i * rows) as i32, width, height: height as i32 }, bgra });
+                }
+            }
             Decoded::Pixels(bgra) => {
                 let row = width as usize * PixelFormat::BYTES;
                 let rows = (STRIP_BYTES / row).max(1);
@@ -425,6 +433,10 @@ impl<S: Read + Write> Connection<S> {
         if width == 0 || height == 0 {
             return Err(Error::Ours(format!("a desktop of {width}×{height} pixels")));
         }
+        // (What we don't draw isn't asked for: the answer would end the session.)
+        if check_size(width, height).is_err() {
+            return Err(Error::Ours(format!("a desktop of {width}×{height} pixels, more than rustytsc draws")));
+        }
         pseudo::check_screens(width, height, screens).map_err(Error::Ours)?;
         self.wire.send(&client::set_desktop_size(width, height, screens))
     }
@@ -580,9 +592,13 @@ impl<S: Read + Write> Connection<S> {
     }
 
     /// ClientCutText: our clipboard's text, as Latin-1. Returns whether all of it could
-    /// be sent as it is ([`client::latin1`]).
+    /// be sent as it is ([`client::latin1`]). Nothing is sent of one longer than
+    /// [`MAX_OUR_CUT_TEXT`].
     pub fn cut_text(&mut self, text: &str) -> Result<bool> {
         let (bytes, whole) = client::latin1(text);
+        if bytes.len() > MAX_OUR_CUT_TEXT {
+            return Err(Error::Ours(format!("a clipboard text of {} bytes, where servers take {MAX_OUR_CUT_TEXT}", bytes.len())));
+        }
         self.wire.send(&client::cut_text(&bytes))?;
         Ok(whole)
     }

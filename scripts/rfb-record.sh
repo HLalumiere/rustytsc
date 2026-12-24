@@ -21,20 +21,21 @@ port=$((5900 + display))
 port2=$((port + 100))
 dest="crates/rfb/tests/streams"
 dir="$(mktemp -d)"
+# The new recordings, until all of them are there: a run that fails leaves the old ones.
+new="$dir/streams"
 pids=()
 cleanup() {
     for pid in "${pids[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null; done
     rm -rf "$dir"
 }
 trap cleanup EXIT
-for tool in Xtigervnc x11vnc vncpasswd ffmpeg ffplay xmessage xsetroot xrandr; do
+for tool in Xtigervnc x11vnc vncpasswd ffmpeg ffplay xmessage xsetroot xrandr xdpyinfo; do
     command -v "$tool" >/dev/null 2>&1 || { echo "needs $tool"; exit 1; }
 done
 
 bash scripts/cargo.sh build -q -p rfb --features testserver --example probe || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
-mkdir -p "$dest"
-rm -f "$dest"/*.bin
+mkdir -p "$new"
 lines=()
 export DISPLAY=":$display"
 
@@ -79,7 +80,7 @@ record() {
         (sleep 0.7; xsetroot -solid '#406080'; sleep 0.5; xsetroot -mod 3 9 -fg '#e0c040' -bg '#303030') &
         local changer=$!
         # shellcheck disable=SC2086
-        out="$("$probe" "127.0.0.1:$p" $sign_in --quiet 1500 --record "$dest/$name.bin" "$@" 2>&1)"
+        out="$("$probe" "127.0.0.1:$p" $sign_in --quiet 1500 --record "$new/$name.bin" "$@" 2>&1)"
         wait "$changer"
         line="$(sed -n 's/^stream: //p' <<<"$out")"
         [ -n "$line" ] || { echo "no stream from $name:"; echo "$out" | sed 's/^/    /'; exit 1; }
@@ -133,7 +134,7 @@ wait "$resizer"
 
 # Nothing of this machine in what is kept.
 for name in "$(hostname)" "${USER:-$(id -un)}"; do
-    if grep -a -l -i -F -- "$name" "$dest"/*.bin; then echo "\"$name\" is in a recording: not kept"; rm -f "$dest"/*.bin; exit 1; fi
+    if grep -a -l -i -F -- "$name" "$new"/*.bin; then echo "\"$name\" is in a recording: none is kept"; exit 1; fi
 done
 
 {
@@ -143,6 +144,9 @@ done
     echo "# shape asked for, Tight's JPEG quality), the desktop at the end, the whole updates,"
     echo "# and the SHA-256 of the picture at the end."
     printf '%s\n' "${lines[@]}"
-} >"$dest/streams.txt"
+} >"$new/streams.txt"
+mkdir -p "$dest"
+rm -f "$dest"/*.bin
+mv "$new"/* "$dest"/ || exit 1
 echo
 du -ch "$dest"/*.bin | tail -1

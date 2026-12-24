@@ -1,7 +1,8 @@
 //! A session through the crate's backend, as the application will run one: the
 //! connection on its own thread behind `remote::Backend`, frames acknowledged as they
 //! come, and a list of things to do. For checking against real servers
-//! (`scripts/rfb-servers.sh`); `probe` is the same for the connection alone.
+//! (`scripts/rfb-servers.sh`); `probe` is the same for the connection alone. It fails
+//! where the session ended by itself, or a frame came that can't be drawn ("frame: ...").
 //!
 //! cargo run -p rfb --features testserver --example backend -- HOST:PORT [options] [ACTION...]
 //!   --password TEXT   --user NAME   --allow-none   --trust   --root FILE   --no-cursor
@@ -40,6 +41,8 @@ enum Told {
     Frame(u32),
     Formats(Vec<ClipFormat>),
     Asked,
+    /// A frame that can't be drawn: the crate's own fault.
+    Broken,
     Ended,
 }
 
@@ -77,6 +80,7 @@ impl Handler for Printer {
     fn frame(&mut self, frame: GfxFrame) {
         if let Err(e) = self.canvas.lock().unwrap().apply(&frame) {
             println!("frame: {e}");
+            let _ = self.tx.send(Told::Broken);
         }
         if let Some(id) = frame.frame_id {
             let _ = self.tx.send(Told::Frame(id));
@@ -121,6 +125,9 @@ impl Handler for Printer {
     }
     fn undecoded(&mut self, why: &str) {
         println!("H.264 not decoded: {why}");
+    }
+    fn text_too_long(&mut self, bytes: usize) {
+        println!("clipboard: our text of {bytes} bytes wasn't sent: too long");
     }
     fn pointer_mode(&mut self, relative: bool) {
         println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" });
@@ -176,6 +183,7 @@ struct Run {
     hold: bool,
     fetch: bool,
     ours: Option<String>,
+    broken: bool,
     ended: bool,
 }
 
@@ -206,6 +214,7 @@ impl Run {
                     let text = self.ours.as_deref().map(|t| t.replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect());
                     self.handle.clipboard_respond(text);
                 }
+                Ok(Told::Broken) => self.broken = true,
                 Ok(Told::Ended) | Err(RecvTimeoutError::Disconnected) => self.ended = true,
                 Err(RecvTimeoutError::Timeout) => break,
             }
@@ -259,7 +268,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let canvas = Arc::new(Mutex::new(Canvas::default()));
     let (tx, told) = mpsc::channel();
     let handle = Session::connect(&opts.host.clone(), port, Duration::from_secs(10), opts, Printer { user, password, trust, canvas: canvas.clone(), tx })?;
-    let mut run = Run { handle, told, frames: 0, held: None, hold: false, fetch, ours: None, ended: false };
+    let mut run = Run { handle, told, frames: 0, held: None, hold: false, fetch, ours: None, broken: false, ended: false };
 
     // The first picture, however long the sign-in takes; then the list.
     run.listen_until(Duration::from_secs(15), false, 1);
@@ -362,5 +371,5 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         let rgb: Vec<u8> = canvas.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         std::fs::write(&path, [format!("P6\n{} {}\n255\n", canvas.width, canvas.height).as_bytes(), &rgb].concat())?;
     }
-    Ok(alive)
+    Ok(alive && !run.broken)
 }
