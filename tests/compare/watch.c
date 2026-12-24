@@ -29,6 +29,14 @@
  *       (lost: no change within three seconds; unseen: keys not pressed, because the
  *       answer wasn't on the screen in either colour, which is the measuring's fault
  *       and no viewer's)
+ *   watch still LAST OUT MS...   waits for the film's frame LAST (its last: the film
+ *                           then stands still), and saves the desktop's picture as the
+ *                           output has it so many ms after that frame first showed, as
+ *                           OUT-MS.ppm (1280x720; only where the picture is shown at
+ *                           its own size and whole: that film has a second magenta
+ *                           block in the desktop's bottom right corner, which has to
+ *                           be on the output too), and prints
+ *     still film_ms=N saved=N       or     still failed=WHY
  *
  * The output's frames come as the compositor makes them (copy_with_damage: one for each
  * frame that changed anything), so a time is exact to one frame of the output. Status 1
@@ -249,10 +257,56 @@ static void key(int down) {
 
 static int by_size(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 
+/* watch still: the film's last frame awaited, then the desktop's picture saved at each of
+ * the times after it. The film's frame number is counted on from the eight bits that
+ * show, so the film may be longer than 256 frames (as long as no more than 127 of them
+ * are skipped at once). */
+static int stand_still(int last_frame, const char *out, int count, char **at) {
+    if (scale < 0.999 || scale > 1.001) { printf("still failed=scaled\n"); return 0; }
+    if (origin_x + 1280 > (int)pic.width || origin_y + 720 > (int)pic.height) { printf("still failed=cut-off\n"); return 0; }
+    int last = -1, total = 0;
+    double start = now(), seen = 0;
+    while (!seen) {
+        if (now() - start > 90) { printf("still failed=the-film-never-ended-(frame-%d)\n", total); return 0; }
+        if (!grab(1, 200)) continue;
+        int n = counter();
+        if (n < 0 || n == last) continue;
+        if (last < 0) total = n;
+        else if (((n - last) & 255) < 128) total += (n - last) & 255;
+        last = n;
+        if (total >= last_frame) seen = now();
+    }
+    /* All of the desktop, or nothing is said about it: a viewer whose window is smaller
+     * shows a part, and what is beside it isn't the picture. */
+    if (!magenta(origin_x + 1256, origin_y + 708)) { printf("still failed=cut-off\n"); return 0; }
+    int saved = 0;
+    for (int k = 0; k < count; k++) {
+        /* The output's frames as they come until then: the last one is the picture
+         * at that time. */
+        double due = seen + atof(at[k]) / 1000;
+        for (double left; (left = due - now()) > 0;) grab(1, (int)(left * 1000) + 1);
+        char name[4096];
+        snprintf(name, sizeof name, "%s-%s.ppm", out, at[k]);
+        FILE *f = fopen(name, "wb");
+        if (!f) { perror(name); return 2; }
+        fprintf(f, "P6\n1280 720\n255\n");
+        for (int y = 0; y < 720; y++)
+            for (int x = 0; x < 1280; x++) {
+                struct rgb c = pixel(origin_x + x, origin_y + y);
+                fputc(c.r, f), fputc(c.g, f), fputc(c.b, f);
+            }
+        if (fclose(f)) { perror(name); return 2; }
+        saved++;
+    }
+    printf("still film_ms=%.0f saved=%d\n", (seen - start) * 1000, saved);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int run = argc == 4 && !strcmp(argv[1], "run");
-    if (!run && !(argc == 2 && !strcmp(argv[1], "locate"))) {
-        fprintf(stderr, "usage: watch locate | watch run SECONDS KEYS\n");
+    int still = argc >= 5 && !strcmp(argv[1], "still");
+    if (!run && !still && !(argc == 2 && !strcmp(argv[1], "locate"))) {
+        fprintf(stderr, "usage: watch locate | watch run SECONDS KEYS | watch still LAST OUT MS...\n");
         return 2;
     }
     double seconds = run ? atof(argv[2]) : 0;
@@ -273,6 +327,7 @@ int main(int argc, char **argv) {
         if (!found) pump(100);
     }
     if (!found) { fprintf(stderr, "watch: no locator on the output (a magenta block, 48x24)\n"); return 1; }
+    if (still) return stand_still(atoi(argv[2]), argv[3], argc - 4, argv + 4);
     if (!run) {
         printf("origin %d %d scale %.3f answer %d %d\n", origin_x, origin_y, scale, at_x(1180), at_y(640));
         return 0;
