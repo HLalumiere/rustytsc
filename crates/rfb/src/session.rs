@@ -141,7 +141,9 @@ impl Default for Patience {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reconnect {
     /// The most new connections tried, one after the other, before the session ends
-    /// with what the last one failed on. Counted anew after each that brought it back.
+    /// with what the last one failed on. Counted anew after one that brought it back
+    /// for good: with a picture, and for `pause` at the least. (A server that signs us
+    /// in and is gone again at once, or says nothing more, isn't asked for ever.)
     pub attempts: u32,
     /// The wait before each attempt but the first, which is made at once.
     pub pause: Duration,
@@ -581,6 +583,7 @@ where
                 if back {
                     carried.take(&rx);
                 }
+                let begun = Instant::now();
                 let mut driver = Driver::new(c, &shared, &opts, &carried);
                 let ended = match driver.run(&mut handler, &rx, back).map_err(|e| silent(e, opts.keepalive)) {
                     // What failed on a connection the server had closed (something of
@@ -589,7 +592,10 @@ where
                     ended => ended,
                 };
                 carried = driver.carry();
-                (back, attempts) = (true, 0);
+                back = true;
+                if policy.is_some_and(|p| begun.elapsed() >= p.pause) && !driver.unsettled {
+                    attempts = 0;
+                }
                 if !matches!(&ended, Err(e) if e.broke()) {
                     break ended;
                 }

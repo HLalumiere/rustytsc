@@ -1657,7 +1657,7 @@ what builds on what: the measured link first, the figures last):
   - **Brought back** (`rfb::Reconnect`): a session whose connection broke or went
     silent connects again and signs in again: at once, then every three seconds (as
     RDP), 20 times unless the file says otherwise. The count begins anew once it is
-    back. A server reached again has ten seconds for its first word, so a machine
+    back with a picture and has stayed for three seconds. A server reached again has ten seconds for its first word, so a machine
     that takes connections and says nothing doesn't hold an attempt for ever.
   - **Not a session the server closed.** RFB has no word for why a server ends: an
     orderly close is a logout, a server stopped, a viewer who asked to be alone, an

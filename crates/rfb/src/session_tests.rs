@@ -1710,6 +1710,54 @@ fn attempts_that_fail_are_counted_and_the_last_ends_the_session() {
 }
 
 #[test]
+fn a_connection_that_didnt_last_or_had_no_picture_counts_as_an_attempt_that_failed() {
+    use std::io::{Read, Write};
+    // The attempts a session with `reconnect` says it makes at `port` before it ends.
+    let attempts = |port: u16, reconnect: Reconnect| {
+        let (handle, seen, _) = returning_to(port, Options { reconnect: Some(reconnect), ..watchful() }, None, vec![]);
+        let mut attempts = Vec::new();
+        loop {
+            match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+                Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+                Seen::Reconnecting(attempt, ..) => attempts.push(attempt),
+                Seen::Ended(reason) => {
+                    assert_eq!(reason, EndReason::Error(SILENT.into()));
+                    break attempts;
+                }
+                _ => {}
+            }
+        }
+    };
+    // Signed in, a picture, and silence, each time: gone long before the pause was over.
+    let silent = || Server { fence: true, script: then_silent(1), ..Server::default() };
+    let (port, served) = listening_each(vec![silent(), silent()]);
+    assert_eq!(attempts(port, Reconnect { attempts: 1, pause: Duration::from_secs(30), greeting: Duration::from_secs(5) }), [1]);
+    served.join().unwrap();
+
+    // A server, by hand, that signs us in, sends a fence (so it can be asked for a sign
+    // of life) and nothing more, each time.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut theirs, _) = listener.accept().unwrap();
+            let mut twelve = [0; 12];
+            theirs.write_all(b"RFB 003.008\n").unwrap();
+            theirs.read_exact(&mut twelve).unwrap();
+            theirs.write_all(&[1, 1]).unwrap();
+            theirs.read_exact(&mut twelve[..1]).unwrap();
+            theirs.write_all(&[0, 0, 0, 0]).unwrap();
+            theirs.read_exact(&mut twelve[..1]).unwrap();
+            theirs.write_all(&[&[0u8, 64, 0, 48][..], &crate::PixelFormat::BGRX.bytes(), &[0, 0, 0, 1, b'x']].concat()).unwrap();
+            theirs.write_all(&[248, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+            let _ = theirs.read_to_end(&mut Vec::new());
+        }
+    });
+    assert_eq!(attempts(port, Reconnect { attempts: 2, pause: Duration::from_millis(1), greeting: Duration::from_secs(5) }), [1, 2]);
+    served.join().unwrap();
+}
+
+#[test]
 fn the_sign_in_is_asked_for_again_and_one_turned_down_then_is_the_callers_to_answer() {
     let locked = |password: &[u8], script| Server { security: vec![2], password: Some(password.to_vec()), fence: true, script, ..Server::default() };
     let silent = || then_silent(1);
