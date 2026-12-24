@@ -37,6 +37,8 @@ enum Seen {
     Paced(bool),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
+    /// A step of a still picture's repair.
+    Repair(crate::repair::Told),
     /// The link broke, for this reason: the attempt to bring the session back, of how many.
     Reconnecting(u32, u32, String),
     Reconnected(u32, u32, String),
@@ -131,6 +133,9 @@ impl Handler for Recorder {
     }
     fn quality(&mut self, step: &crate::follow::Step) {
         self.tx.send(Seen::Quality(step.levels, step.why, step.refresh)).unwrap();
+    }
+    fn repair(&mut self, told: crate::repair::Told) {
+        self.tx.send(Seen::Repair(told)).unwrap();
     }
     fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
         self.tx.send(Seen::Reconnecting(attempt, most, why.into())).unwrap();
@@ -1305,6 +1310,80 @@ fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time
         // answer says that what was made before the change has come.
         let fences = report.messages.iter().filter(|m| matches!(m, Message::Fence { flags, payload } if flags & crate::fence::REQUEST != 0 && payload.first() == Some(&b'q'))).count();
         assert_eq!(fences, if fence { 2 + ups } else { 0 });
+    }
+}
+
+#[test]
+fn what_came_as_jpeg_is_asked_for_again_exact_once_no_more_of_it_comes() {
+    use crate::decode::picture::tests::{gradient, JPEG_420, SIZE};
+    use crate::repair::Told;
+    let (width, height) = (SIZE.0 as u16, SIZE.1 as u16);
+    let shows: Vec<[u8; 3]> = (0..SIZE.0 * SIZE.1).map(|i| gradient(i % SIZE.0, i / SIZE.0)).collect();
+    let body = [&[0x90][..], &crate::testserver::compact(JPEG_420.len()), JPEG_420].concat();
+    let jpeg = |x, y| Draw::Sent { x, y, width, height, encoding: 7, body: body.clone(), shows: shows.clone() };
+    // With a server that has fences, and with one that hasn't.
+    for fence in [false, true] {
+        // A JPEG picture at one place five times over, a moment apart (a film), and then
+        // one at another place, lower and to the right. Then nothing.
+        let mut script: Vec<Step> = (0..5).flat_map(|_| [Step::Update(vec![jpeg(3, 2)]), Step::Pause(Duration::from_millis(20))]).collect();
+        script.push(Step::Update(vec![jpeg(70, 50)]));
+        let opts = Options { jpeg: Some(6), repair: Some(Duration::from_millis(400)), ..options() };
+        let s = start_with(Server { width: 128, height: 96, fence, script, ..Server::default() }, opts, None);
+        assert_eq!(s.next(), Seen::Connected(128, 96, "test desktop".into()));
+        assert_eq!((s.next(), s.next(), s.next(), s.next()), (Seen::Caps(Capabilities::NONE), Seen::Frame(None), Seen::ClipReady, Seen::Frame(Some(1))));
+        // While JPEG keeps coming, nothing is asked for again.
+        for id in 1..=6 {
+            assert_eq!(s.after(id), [], "after frame {id}");
+        }
+        // Still now. The first picture's squares (of 16 pixels: 4 across, 3 down), then
+        // the other's, which lie under none of the first: each asked for, each answered
+        // exact, and the second asked for as soon as the first has come.
+        assert_eq!(s.next(), Seen::Repair(Told::Asked((0, 0, 64, 48), 24)));
+        assert_eq!(s.next(), Seen::Frame(Some(8)));
+        assert!(matches!(s.next(), Seen::Repair(Told::Came(_, 12))));
+        assert_eq!(s.next(), Seen::Repair(Told::Asked((64, 48, 64, 48), 12)));
+        assert_eq!(s.next(), Seen::Frame(Some(9)));
+        assert!(matches!(s.next(), Seen::Repair(Told::Came(_, 0))));
+        // And that is all: nothing on screen is as JPEG left it.
+        s.quiet();
+        s.quiet();
+        let (report, canvas) = s.end();
+        assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+        // No JPEG quality named while the pieces are asked for, and the one that was
+        // chosen again after them.
+        let lists = encodings(&report);
+        assert_eq!(lists.iter().map(|l| jpeg_of(l)).collect::<Vec<_>>(), [Some(6), None, Some(6)]);
+        let parts: Vec<_> = report.messages.iter().filter_map(|m| if let Message::UpdateRequest { incremental: false, x, y, width, height } = m { Some((*x, *y, *width, *height)) } else { None }).collect();
+        assert_eq!(parts, [(0, 0, 128, 96), (0, 0, 64, 48), (64, 48, 64, 48)]);
+        // The order the server saw: the levels, the two pieces, the levels again.
+        let order: Vec<_> = report.messages.iter().filter(|m| matches!(m, Message::SetEncodings(_) | Message::UpdateRequest { incremental: false, .. })).map(|m| matches!(m, Message::SetEncodings(_))).collect();
+        assert_eq!(order, [true, false, true, false, false, true]);
+    }
+}
+
+#[test]
+fn a_picture_that_is_exact_or_a_session_that_wasnt_asked_to_repairs_nothing() {
+    use crate::decode::picture::tests::{gradient, JPEG_420, SIZE};
+    let (width, height) = (SIZE.0 as u16, SIZE.1 as u16);
+    let shows: Vec<[u8; 3]> = (0..SIZE.0 * SIZE.1).map(|i| gradient(i % SIZE.0, i / SIZE.0)).collect();
+    let body = [&[0x90][..], &crate::testserver::compact(JPEG_420.len()), JPEG_420].concat();
+    let jpeg = Draw::Sent { x: 3, y: 2, width, height, encoding: 7, body, shows };
+    let raw = Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 9 };
+    let quiet = Some(Duration::from_millis(50));
+    // JPEG, and no repair asked for; JPEG that exact pixels have covered since.
+    for (repair, script) in [(None, vec![Step::Update(vec![jpeg.clone()])]), (quiet, vec![Step::Update(vec![jpeg.clone()]), Step::Update(vec![raw])])] {
+        let updates = script.len() as u32;
+        let s = start_with(Server { width: 128, height: 96, script, ..Server::default() }, Options { jpeg: Some(6), repair, ..options() }, None);
+        assert_eq!(s.next(), Seen::Connected(128, 96, "test desktop".into()));
+        assert_eq!((s.next(), s.next(), s.next(), s.next()), (Seen::Caps(Capabilities::NONE), Seen::Frame(None), Seen::ClipReady, Seen::Frame(Some(1))));
+        for id in 1..=updates {
+            assert_eq!(s.after(id), []);
+        }
+        s.quiet();
+        s.quiet();
+        let (report, _) = s.end();
+        assert_eq!(encodings(&report).len(), 1);
+        assert_eq!(requests(&report).iter().filter(|r| !r.0).count(), 1);
     }
 }
 

@@ -155,6 +155,9 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         // Without the key, or with any other number (11 is how the dialog writes
         // "automatic"), the quality follows the link.
         follow: (!matches!(named.get_int("vnc quality"), Some(0..=10))).then_some(rfb::follow::WINDOW),
+        // What came as JPEG is asked for again, exact, once the picture stands still,
+        // unless the file says to leave it.
+        repair: on("vnc repair", true).then_some(rfb::repair::QUIET),
         // The same for how hard the server packs what it sends: 0 to 9, else its own.
         compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
         encoding: encoding(&named),
@@ -845,6 +848,10 @@ impl rfb::Handler for Glue {
         trace!("picture quality {step}");
     }
 
+    fn repair(&mut self, told: rfb::repair::Told) {
+        trace!("a still picture: {told}");
+    }
+
     fn paced(&mut self, continuous: bool) {
         trace!("{}", if continuous { "updates come as the server has them (ContinuousUpdates)" } else { "updates come one for each request" });
     }
@@ -930,6 +937,8 @@ mod tests {
         // The picture as the connection allows, the pointer drawn here, the clipboard
         // shared, the keyboard and the mouse ours to use.
         assert_eq!((d.jpeg, d.follow, d.cursor, d.clipboard, d.view_only), (None, Some(rfb::follow::WINDOW), true, true, false));
+        // A still picture is made exact again, unless the file says to leave it.
+        assert_eq!((d.repair, options(&["f.rdp"], "full address:s:vnc://h\nvnc repair:i:0\n").repair), (Some(rfb::repair::QUIET), None));
         let more = options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:6\nvnc local cursor:i:0\nredirectclipboard:i:0\n");
         assert_eq!((more.jpeg, more.follow, more.cursor, more.clipboard), (Some(6), None, false, false));
         // Quality 10 is "exact"; 11, or a number that is none of them, follows the link.

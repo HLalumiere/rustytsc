@@ -10,6 +10,7 @@ use crate::security::Ask;
 use crate::stream::Stream;
 use crate::pixel::PixelFormat;
 use crate::pseudo::{self, Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen};
+use crate::repair::{self, Lossy};
 use crate::wire::Wire;
 use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES};
 use std::collections::VecDeque;
@@ -115,6 +116,8 @@ struct Update {
     bytes: usize,
     /// The pixels its rectangles have covered so far, to say when it is the whole desktop.
     area: u64,
+    /// One of its rectangles was a JPEG picture.
+    jpeg: bool,
     started: Instant,
 }
 
@@ -185,6 +188,10 @@ pub struct Connection<S> {
     asked_all: bool,
     /// The last whole update was that picture.
     last_answered_all: bool,
+    /// Which parts of the desktop hold what came as JPEG ([`repair`]).
+    lossy: Lossy,
+    /// The last whole update had JPEG in it.
+    last_had_jpeg: bool,
     /// What the server has confirmed of the extensions.
     confirmed: Confirmed,
     /// The server takes how far the pointer moved, not where it is.
@@ -249,6 +256,8 @@ impl<S: Read + Write> Connection<S> {
             last_area: 0,
             asked_all: false,
             last_answered_all: false,
+            lossy: Lossy::new(h.init.width, h.init.height),
+            last_had_jpeg: false,
             confirmed: Confirmed::default(),
             relative: false,
             updated: false,
@@ -355,6 +364,27 @@ impl<S: Read + Write> Connection<S> {
     /// the answer to a request, and no ordinary update.
     pub fn last_answered_all(&self) -> bool {
         self.last_answered_all
+    }
+
+    /// Which parts of the desktop hold what came as JPEG.
+    pub fn lossy(&self) -> &Lossy {
+        &self.lossy
+    }
+    /// Whether the last whole update had a JPEG picture in it.
+    pub fn last_had_jpeg(&self) -> bool {
+        self.last_had_jpeg
+    }
+
+    /// FramebufferUpdateRequest for a part of the desktop, all of it and not what
+    /// changed (RFC 6143, 7.5.3): the server sends that part as it is now, in the
+    /// encodings and at the levels asked for last. The part is cut to the desktop;
+    /// nothing is sent for one that is empty.
+    pub fn request_part(&mut self, (x, y, width, height): repair::Place) -> Result<()> {
+        let (width, height) = (width.min(self.width.saturating_sub(x)), height.min(self.height.saturating_sub(y)));
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.wire.send(&client::update_request(false, x, y, width, height))
     }
 
     /// FramebufferUpdateRequest for the whole desktop (RFC 6143, 7.5.3): `incremental`
@@ -586,7 +616,7 @@ impl<S: Read + Write> Connection<S> {
                         let started = Instant::now();
                         self.wire.u8("an update")?;
                         let rects_left = self.wire.u16("an update")?;
-                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, area: 0, started });
+                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, area: 0, jpeg: false, started });
                         // One with no rectangles is whole already.
                         if rects_left > 0 {
                             return Ok(None);
@@ -707,6 +737,7 @@ impl<S: Read + Write> Connection<S> {
             check_size(width, height)?;
             (self.width, self.height) = (width, height);
             self.stale = true;
+            self.lossy.resize(width, height);
             surface(width, height).into_iter().for_each(|op| u.push(op));
         }
         Ok(())
@@ -738,6 +769,7 @@ impl<S: Read + Write> Connection<S> {
             let (x, y, w, h) = (i32::from(x16), i32::from(y16), i32::from(w16), i32::from(h16));
             let enc = self.wire.i32("a rectangle")?;
             let (width, height) = (i32::from(self.width), i32::from(self.height));
+            let place = (x16, y16, w16, h16);
             // A pseudo-encoding's rectangle is no part of the picture: its four numbers
             // mean what the extension says.
             let pseudo = enc < 0 && enc != encoding::TIGHT_PNG;
@@ -849,6 +881,7 @@ impl<S: Read + Write> Connection<S> {
                     if w > 0 && h > 0 {
                         u.raw = Some(Raw { x, y, width: w, rows_left: h });
                     }
+                    self.lossy.exact(place);
                 }
                 // 7.7.2: where on the desktop the rectangle's pixels are now.
                 encoding::COPY_RECT => {
@@ -860,11 +893,26 @@ impl<S: Read + Write> Connection<S> {
                     if w > 0 && h > 0 {
                         u.push(GfxOp::Copy { src: SURFACE, dst: SURFACE, rect: Rect { x: sx, y: sy, width: w, height: h }, to: vec![(x, y)] });
                     }
+                    self.lossy.copied((sx as u16, sy as u16), place);
                 }
-                encoding::RRE => u.draw(x, y, w, h, decode::rre::decode(&mut self.wire, w as usize, h as usize)?),
-                encoding::HEXTILE => u.draw(x, y, w, h, decode::hextile::decode(&mut self.wire, w as usize, h as usize)?),
-                encoding::TIGHT => u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize, false)?),
-                encoding::TIGHT_PNG => u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize, true)?),
+                encoding::RRE => {
+                    u.draw(x, y, w, h, decode::rre::decode(&mut self.wire, w as usize, h as usize)?);
+                    self.lossy.exact(place);
+                }
+                encoding::HEXTILE => {
+                    u.draw(x, y, w, h, decode::hextile::decode(&mut self.wire, w as usize, h as usize)?);
+                    self.lossy.exact(place);
+                }
+                // Tight's JPEG is the one picture that isn't the server's to the bit.
+                encoding::TIGHT | encoding::TIGHT_PNG => {
+                    u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize, enc == encoding::TIGHT_PNG)?);
+                    if self.tight.was_jpeg() {
+                        u.jpeg = true;
+                        self.lossy.jpeg(place);
+                    } else {
+                        self.lossy.exact(place);
+                    }
+                }
                 // 7.7.6: a length, and that many bytes of the connection's zlib stream.
                 encoding::ZRLE => {
                     let length = self.wire.u32("a ZRLE rectangle")? as usize;
@@ -876,6 +924,7 @@ impl<S: Read + Write> Connection<S> {
                     let decoded = decode::zrle::decode(&mut data, w as usize, h as usize)?;
                     data.into_inner().finish()?;
                     u.draw(x, y, w, h, decoded);
+                    self.lossy.exact(place);
                 }
                 // "Open H.264 Encoding": flags and data for the context of this place
                 // and size. What it decodes to is drawn; what can't be decoded isn't,
@@ -895,6 +944,9 @@ impl<S: Read + Write> Connection<S> {
                         self.stale = true;
                         self.pending.push_back(Event::Undecoded(why));
                     }
+                    // A film's picture is no JPEG left behind: asking for it again
+                    // would bring the film's again (`repair`).
+                    self.lossy.exact(place);
                 }
                 e => return protocol(format!("a rectangle in encoding {e}, which we never asked for")),
             }
@@ -907,6 +959,8 @@ impl<S: Read + Write> Connection<S> {
             let whole = u.area >= u64::from(self.width) * u64::from(self.height);
             self.last_area = u.area;
             self.last_answered_all = whole && std::mem::take(&mut self.asked_all);
+            self.last_had_jpeg = u.jpeg;
+            self.lossy.end_update();
             self.updated = true;
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }

@@ -24,6 +24,8 @@ pub(crate) struct Tight {
     jpeg: bool,
     /// A JPEG picture is handed on as its planes, not as pixels.
     planes: bool,
+    /// The last rectangle was a JPEG picture.
+    was_jpeg: bool,
 }
 
 fn tpixel(rgb: &[u8]) -> Colour {
@@ -53,7 +55,7 @@ const PLANES_MOST: usize = 32 << 20;
 
 impl Tight {
     pub fn new(jpeg: bool) -> Self {
-        Self { streams: Default::default(), jpeg, planes: false }
+        Self { streams: Default::default(), jpeg, planes: false, was_jpeg: false }
     }
     /// A JPEG picture is handed on as its planes ([`Decoded::Planes`]) where it has
     /// the kind a GPU converts.
@@ -66,8 +68,15 @@ impl Tight {
         self.jpeg = true;
     }
 
+    /// Whether the last rectangle decoded was a JPEG picture: not the server's pixels
+    /// to the bit ([`crate::repair`]).
+    pub fn was_jpeg(&self) -> bool {
+        self.was_jpeg
+    }
+
     /// One rectangle of `width`×`height`, of Tight or (`png`) of TightPNG.
     pub fn decode<S: Read>(&mut self, wire: &mut Wire<S>, width: usize, height: usize, png: bool) -> Result<Decoded> {
+        self.was_jpeg = false;
         // The first byte: which streams begin anew (its low four bits), and what follows.
         let control = wire.u8("a Tight rectangle")?;
         for (i, stream) in self.streams.iter_mut().enumerate() {
@@ -92,6 +101,7 @@ impl Tight {
             0..=7 if !png => {}
             0..=7 => return protocol("a TightPNG rectangle through Tight's filters and zlib, which TightPNG hasn't"),
             9 if self.jpeg => {
+                self.was_jpeg = true;
                 let data = whole(wire)?;
                 if self.planes && width * height * 4 <= PLANES_MOST {
                     if let Some((yuv, planes)) = picture::jpeg_planes(&data, width, height) {
