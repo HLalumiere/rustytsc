@@ -2115,9 +2115,25 @@ what builds on what: the measured link first, the figures last):
     viewer within 9 to 12 ms and 0.2 to 0.3 % of a core); with exact pictures on
     the fast link 5 to 9 of 600 frames never showed (as for remote-viewer, which
     gets the same 210 Mbit/s; none with JPEG); and with a JPEG quality fixed in the
-    file the slow link shows 5.2 frames a second, fewer than TigerVNC's viewer's 7.5
-    (the quality then stays as chosen, by design; what else TigerVNC does there is
-    not looked into yet).
+    file the slow link decides, the two viewers showing the same (next point).
+  - **The slow link's row with JPEG 8 was not like for like** (looked into
+    2026-12-23, after the merge, and merged as 1.2.13; it read as 5.2 frames a second for us against 7.5
+    for TigerVNC's viewer). TigerVNC's viewer doesn't hold the quality it starts
+    with: its log says "Throughput 15103 kbit/s - changing to quality 6" (its
+    AutoSelect goes from 8 to 6 under 16 Mbit/s), and the server's count shows it,
+    JPEG at 1:20 where the fast link's was 1:12. Measured with the quality the same
+    on both sides, 20 s each through 10 Mbit/s:
+
+    | Quality | rustytsc | TigerVNC's viewer |
+    |---|---|---|
+    | 8 (TigerVNC with `-AutoSelect=0`) | 5.2 frames a second, a key in 385 ms | 5.0, 354 ms |
+    | 6 (TigerVNC left alone) | 8.0, 257 ms | 7.5, 277 ms |
+
+    So nothing is slower in our session; a fixed quality is a fixed number of bytes
+    a frame, and the link divides. "Automatic" is our answer to what AutoSelect
+    does, and goes further (19.9 frames a second). The two runs are repeatable:
+    `COMPARE_QUALITY=6` for the rustytsc-jpeg row, `COMPARE_TIGERVNC_ARGS=-AutoSelect=0`
+    for TigerVNC's viewer.
   - **Not measured:** H.264 (Xvnc doesn't send it), the sharp filter, the cursor,
     sound, reconnecting: nothing here compares them. And nothing on a desktop that
     composes on the GPU: the sway here draws on the processor (pixman) in WSL2, so

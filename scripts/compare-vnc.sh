@@ -44,9 +44,11 @@
 # one that is neither is left out. Remmina looks for its plugins in /usr/lib alone: the
 # unpacked copy is given the folder it is in (the path in a copy of the program).
 #
-# COMPARE_SESSION_ARGS adds arguments to rustytsc-session's (--debug=vnc for its trace, or
-# --set="vnc quality:i:8" to measure a setting); COMPARE_WORK names the runs to do, of
-# "video text quiet slow".
+# COMPARE_SESSION_ARGS adds arguments to rustytsc-session's (--debug=vnc for its trace; none
+# with a space in it), COMPARE_QUALITY is the JPEG quality of the rustytsc-jpeg row (8),
+# COMPARE_TIGERVNC_ARGS adds to TigerVNC's viewer's (-AutoSelect=0 keeps it to the quality
+# it starts with: left alone it goes from 8 to 6 on a link under 16 Mbit/s); COMPARE_WORK
+# names the runs to do, of "video text quiet slow".
 #
 # Build first: scripts/cargo.sh build --release -p rustytsc-session -p rfb --bins --examples
 # Needs Xtigervnc, ffmpeg with libx264, ffplay, sway, gcc, wayland-scanner and python3.
@@ -254,17 +256,18 @@ start_viewer() {
     case "$name" in
         rustytsc | rustytsc-jpeg)
             printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\nvnc allow none:i:1\n' "$port" > "$W/compare.rustytsc"
-            [ "$name" = rustytsc-jpeg ] && echo "vnc quality:i:8" >> "$W/compare.rustytsc"
+            [ "$name" = rustytsc-jpeg ] && echo "vnc quality:i:${COMPARE_QUALITY:-8}" >> "$W/compare.rustytsc"
             # shellcheck disable=SC2086
             setsid "$REL/rustytsc-session" "$W/compare.rustytsc" /w:1280 /h:720 --trust-file ${COMPARE_SESSION_ARGS:-} < /dev/null > "$RUN.viewer.log" 2>&1 &
             VPIDS=($!) VKILL=($!) ;;
         tigervnc)
+            # shellcheck disable=SC2086
             # An X program: on an Xwayland of its own (a window of the sway here), since
             # sway's own needs /tmp/.X11-unix to be root's, which it isn't everywhere.
             unpacked "$XWAYLAND" ":$LOCAL" -geometry 1280x720 -noreset > "$RUN.xwayland.log" 2>&1 &
             VPIDS=($!) VKILL=($!)
             for _ in $(seq 50); do [ -S "/tmp/.X11-unix/X$LOCAL" ] && break; sleep 0.1; done
-            env -u WAYLAND_DISPLAY DISPLAY=":$LOCAL" LD_LIBRARY_PATH="$(libs_for "$TIGERVNC")" "$TIGERVNC" "127.0.0.1::$port" > "$RUN.viewer.log" 2>&1 &
+            env -u WAYLAND_DISPLAY DISPLAY=":$LOCAL" LD_LIBRARY_PATH="$(libs_for "$TIGERVNC")" "$TIGERVNC" ${COMPARE_TIGERVNC_ARGS:-} "127.0.0.1::$port" > "$RUN.viewer.log" 2>&1 &
             VPIDS+=($!) VKILL+=($!) ;;
         remote-viewer)
             unpacked "$REMOTE_VIEWER" "vnc://127.0.0.1:$port" > "$RUN.viewer.log" 2>&1 &
