@@ -139,12 +139,19 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         });
     }
     add_action(&win, v, "ctrl-alt-del", |v| v.ctrl_alt_del());
-    add_action(&win, v, "disconnect", |v| v.disconnect());
     {
-        let v = v.downgrade();
+        let l = Rc::downgrade(l);
+        add_action(&win, v, "disconnect", move |v| {
+            if let Some(l) = l.upgrade() {
+                l.disconnect_view(v);
+            }
+        });
+    }
+    {
+        let (l, v) = (Rc::downgrade(l), v.downgrade());
         win.connect_close_request(move |_| {
-            if let Some(v) = v.upgrade() {
-                v.disconnect();
+            if let (Some(l), Some(v)) = (l.upgrade(), v.upgrade()) {
+                l.disconnect_view(&v);
             }
             glib::Propagation::Proceed
         });

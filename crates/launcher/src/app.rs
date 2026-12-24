@@ -790,6 +790,20 @@ impl Launcher {
         }
     }
 
+    /// The tab or window showing `v` was closed: its session ends, as with
+    /// [`disconnect`](Self::disconnect). Nothing if it has ended already: how it did is
+    /// still to be said.
+    pub fn disconnect_view(&self, v: &Viewport) {
+        if v.is_closed() {
+            return;
+        }
+        let id = self.views.borrow().iter().find(|(_, (x, _))| x.same(v)).map(|(id, _)| *id);
+        match id {
+            Some(id) => self.disconnect(id),
+            None => v.disconnect(),
+        }
+    }
+
     /// Send session `id` SIGTERM, while it runs.
     fn terminate(&self, id: u32) {
         if let Some(r) = self.sessions.borrow().get(&id) {

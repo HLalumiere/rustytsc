@@ -422,12 +422,16 @@ impl Manager {
         self.right.set_visible_child_name("details");
         {
             let me = self.me.clone();
+            let launcher = self.launcher.clone();
             self.tabs.connect_close_page(move |view, page| {
                 // SAFETY: set in `add_tab` with this type, never changed. Closing the
                 // tab ends its session, unless the session is moving elsewhere.
                 if let Some(v) = unsafe { page.child().steal_data::<crate::viewport::Viewport>("viewport") } {
                     if !v.take_moving() {
-                        v.disconnect();
+                        match launcher.upgrade() {
+                            Some(l) => l.disconnect_view(&v),
+                            None => v.disconnect(),
+                        }
                     }
                     v.reset_cursor();
                 }
@@ -1338,10 +1342,11 @@ impl Manager {
 
     /// Disconnect every session shown in a tab (the manager is closing).
     pub fn disconnect_tabs(&self) {
+        let Some(l) = self.launcher() else { return };
         for i in 0..self.tabs.n_pages() {
             // SAFETY: as in the close handler.
             if let Some(v) = unsafe { self.tabs.nth_page(i).child().data::<crate::viewport::Viewport>("viewport") } {
-                unsafe { v.as_ref() }.disconnect();
+                l.disconnect_view(unsafe { v.as_ref() });
             }
         }
     }
