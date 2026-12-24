@@ -46,6 +46,9 @@ everything around them is rustytsc as it runs.</sub>
     source and our own test server; not yet tried against a QEMU);
   - a QEMU machine's several screens, each on a port of its own, as one desktop with
     one pointer (checked against QEMU; not yet with a guest's desktop on two screens);
+  - measured beside TigerVNC's viewer, remote-viewer and Remmina: less processor
+    time for a film and for scrolling text, and on a slow link a picture that keeps
+    moving ([the figures](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance));
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why
@@ -122,7 +125,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.2.11**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.2.12**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);

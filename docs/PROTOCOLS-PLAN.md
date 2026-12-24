@@ -1537,6 +1537,7 @@ what builds on what: the measured link first, the figures last):
    *Merged 2026-12-23 as 1.2.11: see Progress.*
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
+   *Merged 2026-12-23 as 1.2.12: see Progress. V6 is done.*
 
 **Progress**
 - **Step 1, pacing** (2026-12-22, merged as 1.2.3; branch v6-pacing, deleted):
@@ -2052,6 +2053,80 @@ what builds on what: the measured link first, the figures last):
   - **Not checked:** a guest with a desktop. That X, a Wayland compositor or Windows
     spreads one tablet over two screens as expected, and keeps two tablets to their
     screens when told to, is for live case V32 (group `vnc-qemu-heads`), not run.
+- **Step 8, the comparison** (merged 2026-12-23 as 1.2.12; the branch v6-compare, deleted):
+  - **`scripts/compare-vnc.sh`** runs one Xvnc desktop (1280×720, this machine)
+    through rustytsc, TigerVNC's vncviewer, remote-viewer (gtk-vnc) and Remmina
+    (libvncclient), each with the settings it starts with, each on a headless sway,
+    with nobody at the keyboard: a film over the whole desktop, scrolling text, a
+    quiet desktop, and the film through a link of 10 Mbit/s (the crate's `slow`
+    relay). Unlike the compare scripts before it, nobody has to do the same thing
+    twice by hand.
+  - **Measured off the screen, the same for every viewer** (`tests/compare/watch.c`,
+    wlr-screencopy with damage): the films carry their frame number in a corner as a
+    Gray code of eight cells, read from each of the output's frames, which gives the
+    frames that reached the screen, those that never did, and the longest
+    standstill; a window on the remote desktop changes colour at every key
+    (`tests/compare/answer.c`), and the time from the press here to the first frame
+    with the new colour is the way there and back. The viewers' processor time is
+    /proc's, the compositor's beside it; what the server sent is Xvnc's own count
+    for the connection.
+  - **The measuring checked against itself:** a row with no viewer (the film on the
+    screen itself) reads 30.0 frames a second with none missed, and a key's answer
+    in 1 ms. Two full runs agree within a point on every figure.
+  - **Found while building it, all in the measuring and none in a viewer:** the
+    remote pointer's shape sat on the pixel read for the answer's colour (now read
+    near the answer's corner; keys not pressed for that reason are counted apart, as
+    "unseen"); a plain binary frame number read as numbers never sent where a viewer
+    draws an update in pieces (hence the Gray code); TigerVNC's viewer takes keys
+    only with the X focus, which nobody gives on an X server with no window manager
+    (`tests/compare/xfocus.c`).
+  - **The other viewers without root** (`--fetch`): Ubuntu's packages unpacked under
+    `~/.cache/rustytsc/viewers`. TigerVNC's viewer, an X program, runs on an Xwayland
+    started as a window of the sway (sway's own needs `/tmp/.X11-unix` to be root's
+    with the sticky bit, which WSL's isn't); Remmina looks for its plugins in
+    `/usr/lib` alone, so its unpacked copy is given the folder's path.
+  - **The figures** (2026-12-23, 20 s a run, a share of one core; rustytsc 1.2.11,
+    TigerVNC 1.13.1, virt-viewer 11.0 with gtk-vnc 1.3.1, Remmina 1.4.43 with
+    libvncclient 0.9.14):
+
+    | | rustytsc | rustytsc, JPEG 8 | TigerVNC | remote-viewer | Remmina |
+    |---|---|---|---|---|---|
+    | Film: processor | 20.4 % | 18.1 % | 30.2 % | 60.8 % | 24.4 % |
+    | Film: for each frame | 6.9 ms | 6.0 ms | 10.1 ms | 20.5 ms | 8.1 ms |
+    | Film: frames a second (never shown, of 600) | 29.8 (5) | 30.0 (0) | 30.1 (0) | 29.7 (7) | 30.1 (0) |
+    | Film: sent by the server | 210 Mbit/s | 63 Mbit/s | 67 Mbit/s | 209 Mbit/s | 373 Mbit/s |
+    | Film: compositor | 1.7 % | 2.4 % | 2.3 % | 7.4 % | 6.9 % |
+    | Text: processor | 9.8 % | 17.4 % | 27.4 % | 36.6 % | 21.4 % |
+    | 10 Mbit/s: frames a second | 19.9 | 5.2 | 7.5 | 1.6 | 0.9 |
+    | 10 Mbit/s: a key to its picture (half within) | 121 ms | 385 ms | 277 ms | 912 ms | 1252 ms |
+    | Quiet: processor | 0.3 % | 0.3 % | 0.2 % | 0.3 % | 0.3 % |
+    | Quiet: a key to its picture | 11 ms | 11 ms | 9 ms | 12 ms | 12 ms |
+
+  - **What they say of "VNC: what we add":**
+    - *Tight's JPEG converted on the GPU:* with the pictures TigerVNC's viewer asks
+      for, 18 % of a core against its 30 % (6.0 ms a frame against 10.1).
+    - *Every rectangle a GPU operation, uploaded only where it changed:* text at 10 %
+      against 21 to 37 %; the compositor at 1.5 to 2.4 % beside us and about 7 %
+      beside the GTK viewers, which hand over whole pictures.
+    - *Pacing, and the quality following the link:* through 10 Mbit/s 20 frames a
+      second and a key answered in 121 ms; the next best shows 7.5 and takes 277 ms,
+      the other two about one frame a second and a second for a key.
+  - **Where we are no better, and said so in the wiki:** a quiet desktop (every
+    viewer within 9 to 12 ms and 0.2 to 0.3 % of a core); with exact pictures on
+    the fast link 5 to 9 of 600 frames never showed (as for remote-viewer, which
+    gets the same 210 Mbit/s; none with JPEG); and with a JPEG quality fixed in the
+    file the slow link shows 5.2 frames a second, fewer than TigerVNC's viewer's 7.5
+    (the quality then stays as chosen, by design; what else TigerVNC does there is
+    not looked into yet).
+  - **Not measured:** H.264 (Xvnc doesn't send it), the sharp filter, the cursor,
+    sound, reconnecting: nothing here compares them. And nothing on a desktop that
+    composes on the GPU: the sway here draws on the processor (pixman) in WSL2, so
+    the figures compare the viewers with one another on this machine and are no
+    absolute numbers. `scripts/compare-vnc.sh` is not one of CI's: it takes 14
+    minutes and needs the other viewers.
+  - **Checked, for the step:** the measuring against itself (the row with no viewer,
+    two full runs alike); 932 unit tests and clippy (no Rust changed); the branch's
+    CI, and CodeQL with no open alert.
 
 ### V7. Later, each on its own
 

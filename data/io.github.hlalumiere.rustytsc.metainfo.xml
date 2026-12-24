@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.12" date="2026-12-23" type="stable">
+      <description>
+        <p>Nothing new in the app: its VNC sessions were measured beside TigerVNC's viewer, remote-viewer and Remmina (processor time, frames shown, the time from a key to its picture, on a fast and on a slow link). The figures are in the wiki's "Graphics and Performance".</p>
+      </description>
+    </release>
     <release version="1.2.11" date="2026-12-23" type="stable">
       <description>
         <p>A virtual machine that shows each of its screens on a port of its own (QEMU) is one VNC session: name the other ports under "Ports of the computer's other screens", and the screens are one desktop, side by side, with one pointer and one keyboard. With "Use all my monitors" each screen fills a monitor. Checked against QEMU; not yet with a desktop on two screens.</p>
