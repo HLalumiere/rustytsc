@@ -266,6 +266,9 @@ enum Role {
     Popup { surface: WlSurface, sub: WlSubsurface, parent: u32 },
 }
 
+/// A popup's parts cut off: left, top, right, bottom ([`Local::crop`]).
+type Crop = (u32, u32, u32, u32);
+
 /// A remote window's Wayland window.
 pub(crate) struct Local {
     /// Its EGL surface; dropped before the role's surface.
@@ -324,7 +327,7 @@ pub(crate) struct Local {
     /// the pointer there).
     placed: bool,
     /// Popups: the position last given to its subsurface, and the crop it was for.
-    position: Option<((i32, i32), (u32, u32, u32, u32))>,
+    position: Option<((i32, i32), Crop)>,
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
@@ -2356,8 +2359,7 @@ mod tests {
 
     #[test]
     fn the_windows_a_server_names_are_bounded() {
-        let mut rail = Rail::default();
-        rail.resync = Some(HashSet::new());
+        let mut rail = Rail { resync: Some(HashSet::new()), ..Rail::default() };
         for id in 0..2 * MAX_WINDOWS as u32 {
             assert_eq!(rail.entry(id).is_some(), (id as usize) < MAX_WINDOWS);
             rail.heard(id);
