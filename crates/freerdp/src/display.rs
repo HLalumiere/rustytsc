@@ -325,25 +325,26 @@ mod tests {
         let d = Display::new(std::ptr::null_mut());
         let mut closing: sys::DispClientContext = unsafe { std::mem::zeroed() };
         let mut next: sys::DispClientContext = unsafe { std::mem::zeroed() };
+        let next = &raw mut next;
         closing.SendMonitorLayout = Some(fails);
-        next.SendMonitorLayout = Some(sends);
+        unsafe { (*next).SendMonitorLayout = Some(sends) };
         unsafe {
             connected(&d, &mut closing);
             caps(&mut closing, 1, 0, 0);
             d.request_layout(&two_monitors());
             (0..3).for_each(|_| d.flush());
             assert_eq!(FAILED.load(Ordering::SeqCst), 1, "not tried again on a channel that is closing");
-            connected(&d, &mut next);
+            connected(&d, next);
             d.flush();
             assert!(SENT.lock().unwrap().is_empty(), "no capabilities yet");
-            caps(&mut next, 2, 0, 0);
+            caps(next, 2, 0, 0);
             (0..3).for_each(|_| d.flush());
             assert_eq!(SENT.lock().unwrap()[..], [(2, 1920)], "both monitors, once");
             // A newer request is tried at once, and replaces one that failed.
-            next.SendMonitorLayout = Some(fails);
+            (*next).SendMonitorLayout = Some(fails);
             d.request(800, 600, Scale::default());
             d.flush();
-            next.SendMonitorLayout = Some(sends);
+            (*next).SendMonitorLayout = Some(sends);
             d.request(1024, 768, Scale::default());
             (0..3).for_each(|_| d.flush());
             assert_eq!(SENT.lock().unwrap()[1..], [(1, 1024)]);
