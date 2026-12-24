@@ -2254,7 +2254,7 @@ anything was said of it.
   (none here does: the wait and its doubling are unit-tested, the path through the
   session is not); live case V33 (group `vnc-still-exact`), not run.
 
-### After V6: H.264's halved colour, made full size with the brightness as a guide (branch `guided-chroma`, 2026-12-24, not merged)
+### After V6: H.264's halved colour, made full size with the brightness as a guide (2026-12-24; merged as 1.4.0)
 
 Asked for after the measurement above: try it on the GPU for H.264 4:2:0, and measure
 whether it is worth keeping. The branch starts from `vnc-repair`.
@@ -2370,8 +2370,12 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
   measured); hardware decoding (the decoded planes take the same path, but every
   run here decoded in software); a GPU that isn't this one, an integrated one above
   all; a picture that arrives in pieces (the seams between rectangles are as
-  before, not better); the eighteen other smoke scripts and the branch's CI, not
-  run.
+  before, not better).
+- **Checked again for the merge**, on the branch with main's 1.3.0 in it (the
+  work was built on the repair's branch before that merged): 945 unit tests and
+  clippy; `scripts/compare-guided.sh` once more; all twenty smoke scripts; the
+  catalogue's 178 cases in 114 groups (D11 new); the branch's CI, and CodeQL with
+  no open alert.
 
 ### V7. Later, each on its own
 

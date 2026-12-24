@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.4.0" date="2026-12-24" type="stable">
+      <description>
+        <p>A new setting, "Sharper colour in H.264 video", under Codecs with the advanced settings: coloured text and thin coloured lines keep less of a fringe where the video carries one colour for every four pixels. It is off unless you turn it on.</p>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-24" type="stable">
       <description>
         <p>A VNC picture that stands still is made exact: the parts that came as JPEG are asked for again once nothing moves, and shown as the remote computer has them. "Make a still picture exact", under Experience, turns it off.</p>
