@@ -213,6 +213,7 @@ mod tests {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
             Decoded::Planes { yuv, planes } => planes.to_bgra(width, height, &yuv).unwrap().chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
             Decoded::Solid(c) => vec![c; width * height],
+            Decoded::Strips(..) => panic!("strips, of a small rectangle"),
         };
         assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
         Ok(out)

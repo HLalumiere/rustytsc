@@ -37,7 +37,7 @@ pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -
             return protocol(format!("an RRE rectangle {w}×{h} at {x},{y}, outside its {width}×{height}"));
         }
     }
-    Ok(Decoded::Pixels(painter.bgra))
+    Ok(painter.done())
 }
 
 #[cfg(test)]

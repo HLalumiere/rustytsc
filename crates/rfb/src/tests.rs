@@ -1298,6 +1298,31 @@ fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
     }
 }
 
+#[test]
+fn a_tall_picture_of_tiles_goes_to_the_gpu_in_strips() {
+    // 1100×1000 in one rectangle: strips of 896 rows, 64 at a time, and the 104 left.
+    for encoding in [16, 5] {
+        let whole = Draw::Encoded { x: 0, y: 0, width: 1100, height: 1000, picture: Picture::Blocks(3), encoding };
+        let server = Server { width: 1100, height: 1000, script: vec![Step::Update(vec![whole])], ..Server::default() };
+        let (canvas, report) = against(server, |stream| {
+            let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+            let mut canvas = Canvas::default();
+            canvas.apply(&c.desktop()).unwrap();
+            c.request_update(false).unwrap();
+            frame(&mut c, &mut canvas);
+            c.request_update(true).unwrap();
+            let Event::Frame(f) = c.read().unwrap() else { panic!("a frame was due") };
+            let rows: Vec<i32> = f.ops.iter().map(|op| if let remote::GfxOp::Upload { rect, .. } = op { rect.height } else { panic!("{op:?}") }).collect();
+            assert_eq!(rows, [896, 104]);
+            canvas.apply(&f).unwrap();
+            canvas
+        });
+        let report = report.strict();
+        assert!(report.played);
+        assert!(canvas.bgra == report.framebuffer, "encoding {encoding}");
+    }
+}
+
 // The extensions: what the pseudo-encodings bring, and what goes out only once the
 // server has confirmed it.
 

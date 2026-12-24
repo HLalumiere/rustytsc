@@ -57,7 +57,7 @@ pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -
             }
         }
     }
-    Ok(Decoded::Pixels(painter.bgra))
+    Ok(painter.done())
 }
 
 #[cfg(test)]

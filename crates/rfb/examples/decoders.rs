@@ -3,14 +3,14 @@
 //! again and again, with nothing drawn: the recorded streams (`tests/streams`), then a
 //! desktop of 1024×512, sent raw and then once more in eight rectangles of an encoding,
 //! as noise, as blocks of a few colours and as one colour. (RRE is in the recorded
-//! streams alone: the test server takes too long to make it.) For each: the
-//! milliseconds it took once, the best of its runs.
+//! streams alone: the test server takes too long to make it.) And one of 2048×1024 as
+//! one rectangle, which goes to the GPU in strips. For each: the milliseconds it took
+//! once, the best of its runs.
 use rfb::replay::{frames, recorded, Tee};
 use rfb::testserver::{Draw, Picture, Server, Step};
 use rfb::{encoding, Connection, Event, Options};
 use std::time::{Duration, Instant};
 
-const SIZE: (u16, u16) = (1024, 512);
 
 struct Nobody;
 impl rfb::Ask for Nobody {
@@ -25,10 +25,12 @@ impl rfb::Ask for Nobody {
     }
 }
 
-/// What the test server sends for one picture of the whole desktop, in eight parts.
-fn made(encoding: i32, picture: Picture, opts: &Options) -> Vec<u8> {
-    let part = |i: u16| Draw::Encoded { x: i % 4 * 256, y: i / 4 * 256, width: 256, height: 256, picture, encoding };
-    let server = Server { width: SIZE.0, height: SIZE.1, script: vec![Step::Update((0..8).map(part).collect()), Step::Close], ..Server::default() };
+/// What the test server sends for one picture of a desktop of 4×2 parts, or of one,
+/// `width` and `height` each.
+fn made(encoding: i32, picture: Picture, eight: bool, (width, height): (u16, u16), opts: &Options) -> Vec<u8> {
+    let (across, down) = if eight { (4, 2) } else { (1, 1) };
+    let part = |i: u16| Draw::Encoded { x: i % across * width, y: i / across * height, width, height, picture, encoding };
+    let server = Server { width: across * width, height: down * height, script: vec![Step::Update((0..across * down).map(part).collect()), Step::Close], ..Server::default() };
     let (stream, served) = server.spawn();
     let mut c = Connection::open(Tee::new(stream, Vec::new()), opts, &mut Nobody).expect("the test server's session");
     c.request_update(false).unwrap();
@@ -69,7 +71,10 @@ fn main() {
     let encodings = [("tight", encoding::TIGHT), ("zrle", encoding::ZRLE), ("hextile", encoding::HEXTILE)];
     for (name, encoding) in encodings {
         for (kind, picture) in [("noise", Picture::Noise(1)), ("blocks", Picture::Blocks(1)), ("flat", Picture::Flat(1))] {
-            time(&format!("{name} {kind}"), &made(encoding, picture, &opts), &opts);
+            time(&format!("{name} {kind}"), &made(encoding, picture, true, (256, 256), &opts), &opts);
         }
+    }
+    for (name, encoding) in &encodings[1..] {
+        time(&format!("{name} large"), &made(*encoding, Picture::Blocks(1), false, (2048, 1024), &opts), &opts);
     }
 }

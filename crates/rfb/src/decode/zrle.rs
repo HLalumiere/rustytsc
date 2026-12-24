@@ -126,11 +126,7 @@ pub(crate) fn decode<S: Read>(data: &mut Wire<S>, width: usize, height: usize) -
         }
     }
     // One colour all over is worth saying so.
-    let first: Option<Colour> = painter.bgra.first_chunk().copied();
-    match first {
-        Some(first) if painter.bgra.chunks_exact(4).all(|p| p == first) => Ok(Decoded::Solid(first)),
-        _ => Ok(Decoded::Pixels(painter.bgra)),
-    }
+    Ok(painter.one_colour().map_or_else(|| painter.done(), Decoded::Solid))
 }
 
 /// The most compressed bytes a rectangle of `width`×`height` may bring: what its pixels
@@ -156,8 +152,8 @@ mod tests {
         let mut data = Wire::new(bytes);
         let out = match decode(&mut data, width, height)? {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
-            Decoded::Planes { .. } => panic!("planes, which only a JPEG picture has"),
             Decoded::Solid(c) => vec![c; width * height],
+            other => panic!("{other:?}"),
         };
         assert_eq!(data.first_u8().unwrap(), None, "bytes left over");
         Ok(out)

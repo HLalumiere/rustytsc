@@ -2,7 +2,7 @@
 use crate::audio::{self, Audio};
 use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
-use crate::decode::{self, Decoded};
+use crate::decode::{self, Decoded, STRIP_BYTES};
 use crate::error::{protocol, Error, Result};
 use crate::follow::Levels;
 use crate::handshake::{handshake, Options, Version};
@@ -23,8 +23,7 @@ pub const SURFACE: u16 = 0;
 /// 8192×8192). The protocol's own limit, 65535 a side, is 16 GiB of pixels.
 pub const MAX_SIDE: u32 = 16384;
 pub const MAX_PIXELS: u64 = 8192 * 8192;
-/// Raw pixels go to the GPU in strips of about this many bytes.
-const STRIP_BYTES: usize = 4 << 20;
+
 /// The longest clipboard text taken from the server; a longer one is read and dropped.
 pub const MAX_CUT_TEXT: usize = 16 << 20;
 /// The longest text of ours sent as ClientCutText. The protocol has no limit, but
@@ -139,6 +138,12 @@ impl Update {
             Decoded::Solid(bgra) => self.push(GfxOp::Fill { id: SURFACE, rects: vec![Rect { x, y, width, height }], bgra }),
             Decoded::Planes { yuv, planes } => self.push(GfxOp::UploadPlanes { id: SURFACE, rect: Rect { x, y, width, height }, yuv, planes }),
             Decoded::Pixels(bgra) if bgra.len() <= STRIP_BYTES => self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y, width, height }, bgra }),
+            Decoded::Strips(rows, strips) => {
+                for (i, bgra) in strips.into_iter().enumerate() {
+                    let height = bgra.len() / (width as usize * PixelFormat::BYTES);
+                    self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y: y + (i * rows) as i32, width, height: height as i32 }, bgra });
+                }
+            }
             Decoded::Pixels(bgra) => {
                 let row = width as usize * PixelFormat::BYTES;
                 let rows = (STRIP_BYTES / row).max(1);
