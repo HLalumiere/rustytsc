@@ -117,8 +117,30 @@ struct Buf {
 /// A paste of the remote clipboard waiting for the session's data.
 struct ClipWait {
     mime: String,
-    data: Vec<u8>,
+    /// What came so far; `None`: too much, and the rest is dropped.
+    data: Option<Vec<u8>>,
     done: async_channel::Sender<Option<Vec<u8>>>,
+}
+
+impl ClipWait {
+    /// The most taken for one paste. The session takes [`MAX_DATA`](crate::clipboard::MAX_DATA)
+    /// from the server, and text can double as it becomes UTF-8.
+    const MAX: usize = 2 * crate::clipboard::MAX_DATA;
+
+    /// The next part of the answer (`None`: it failed), with `more` to come. True once
+    /// it is whole. One that is too large still waits for its last part: the parts carry
+    /// no name but the type, and the rest would go to the next paste of the same type.
+    fn part(&mut self, data: Option<Vec<u8>>, more: bool, max: usize) -> bool {
+        let Some(part) = data else {
+            self.data = None;
+            return true;
+        };
+        match &mut self.data {
+            Some(d) if d.len() + part.len() <= max => d.extend_from_slice(&part),
+            d => *d = None,
+        }
+        !more
+    }
 }
 
 struct Inner {
@@ -489,7 +511,7 @@ impl Viewport {
     pub fn request_clip(&self, mime: &str) -> async_channel::Receiver<Option<Vec<u8>>> {
         let (done, rx) = async_channel::bounded(1);
         if !self.is_closed() {
-            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Vec::new(), done });
+            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Some(Vec::new()), done });
             self.send(&ToSession::ClipRequest { mime: mime.to_string() });
         }
         rx
@@ -499,18 +521,10 @@ impl Viewport {
     fn clip_data(&self, mime: &str, data: Option<Vec<u8>>, more: bool) {
         let mut waits = self.inner.clip_waits.borrow_mut();
         let Some(i) = waits.iter().position(|w| w.mime == mime) else { return };
-        let ok = data.is_some_and(|d| {
-            let w = &mut waits[i];
-            w.data.len() + d.len() <= crate::clipboard::MAX_DATA && {
-                w.data.extend_from_slice(&d);
-                true
-            }
-        });
-        if ok && more {
-            return;
+        if waits[i].part(data, more, ClipWait::MAX) {
+            let w = waits.remove(i);
+            let _ = w.done.try_send(w.data);
         }
-        let w = waits.remove(i);
-        let _ = w.done.try_send(ok.then_some(w.data));
     }
 
     /// Send `m` without ever blocking the main loop: what the socket can't take now is
@@ -1545,6 +1559,42 @@ mod tests {
         assert_eq!(evdev_button(2), Some(0x112));
         assert_eq!(evdev_button(9), Some(0x114));
         assert_eq!(evdev_button(4), None);
+    }
+
+    #[test]
+    fn a_paste_that_is_too_large_leaves_nothing_for_the_next() {
+        // Review 2026-12-24 R35: the paste went at the part that was one too many, and the
+        // parts after it were taken for the next paste of the same type.
+        let wait = || {
+            let (done, _) = async_channel::bounded(1);
+            ClipWait { mime: "text/plain".into(), data: Some(Vec::new()), done }
+        };
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 6]), true, 10));
+        assert!(!w.part(Some(vec![2; 6]), true, 10), "too much, but its parts still come");
+        assert!(!w.part(Some(vec![3; 1]), true, 10));
+        assert!(w.part(Some(vec![4; 1]), false, 10));
+        assert_eq!(w.data, None);
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 5]), true, 10));
+        assert!(w.part(Some(vec![2; 5]), false, 10));
+        assert_eq!(w.data, Some([[1; 5], [2; 5]].concat()));
+        // An empty copy, and one that failed on the way.
+        let mut w = wait();
+        assert!(w.part(Some(Vec::new()), false, 10));
+        assert_eq!(w.data, Some(Vec::new()));
+        let mut w = wait();
+        assert!(!w.part(Some(vec![1; 5]), true, 10));
+        assert!(w.part(None, false, 10));
+        assert_eq!(w.data, None);
+    }
+
+    #[test]
+    fn a_picture_over_the_texture_limit_is_noticed() {
+        assert!(fits((8192, 4320), 8192));
+        assert!(!fits((8193, 1), 8192));
+        assert!(!fits((1, 8193), 8192));
+        assert!(fits((16384, 16384), 0), "a limit GL doesn't give stops nothing");
     }
 
     #[test]
