@@ -496,7 +496,7 @@ unsafe fn run_inner(
     install_callbacks(ctx, instance);
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
-    let reason = session_loop(ctx, instance, rx, shared);
+    let reason = caught(|| session_loop(ctx, instance, rx, shared));
 
     *shared.ctx.lock().unwrap() = None;
     sys::freerdp_disconnect(instance);
@@ -507,6 +507,13 @@ unsafe fn run_inner(
     }
     sys::freerdp_client_context_free(ctx);
     reason
+}
+
+/// What `session` ended with. A panic in it (in the handler, or in our own code between
+/// FreeRDP's callbacks) ends the session as an error: the connection is still taken down
+/// after it, and the handler still told.
+fn caught(session: impl FnOnce() -> DisconnectReason) -> DisconnectReason {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(session)).unwrap_or_else(|_| DisconnectReason::Error(Error::Thread("it panicked".into())))
 }
 
 /// Make `next` the settings for another sign-in attempt after `attempt`'s: the account
@@ -531,7 +538,9 @@ fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef) -> Result<(), E
     }
     if !attempt.get_bool(B::FreeRDP_GatewayUseSameCredentials) {
         for key in [S::FreeRDP_GatewayUsername, S::FreeRDP_GatewayDomain, S::FreeRDP_GatewayPassword] {
-            next.set_string(key, attempt.get_string(key).as_deref())?;
+            // (One is a password: our copy is wiped.)
+            let value = attempt.get_string(key).map(zeroize::Zeroizing::new);
+            next.set_string(key, value.as_ref().map(|v| v.as_str()))?;
         }
     }
     for (cert, len) in [
@@ -570,13 +579,7 @@ unsafe fn session_loop(
     shared: &Shared,
 ) -> DisconnectReason {
     if sys::freerdp_connect(instance) == 0 {
-        return if state(ctx).disconnect_requested() {
-            DisconnectReason::Local
-        } else if state(ctx).auth_gave_up.load(Ordering::SeqCst) {
-            DisconnectReason::Error(Error::TooManyAttempts)
-        } else {
-            DisconnectReason::Error(last_error(ctx))
-        };
+        return ended_here(state(ctx)).unwrap_or_else(|| DisconnectReason::Error(last_error(ctx)));
     }
     forget_passwords(ctx);
 
@@ -629,8 +632,7 @@ unsafe fn session_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        // While hidden, the picture is redrawn when display updates are allowed again.
-        if state(ctx).refresh.swap(false, Ordering::SeqCst) && !hidden {
+        if state(ctx).refresh.swap(false, Ordering::SeqCst) && !redrawn_when_shown(hidden, suppresses_output(ctx)) {
             refresh(ctx);
         }
 
@@ -643,14 +645,14 @@ unsafe fn session_loop(
                     eprintln!("reconnect: keeping the old monitor layout ({e})");
                 }
             }
-            if state(ctx).disconnect_requested() || sys::client_auto_reconnect(instance) == 0 {
+            if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
             eprintln!("reconnected");
             forget_passwords(ctx);
             match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
                 Some(reason) => return reason,
-                None => state(ctx).handler().reconnected(),
+                None => guard((), || state(ctx).handler().reconnected()),
             }
             // A new connection starts with display updates on.
             if hidden {
@@ -662,8 +664,8 @@ unsafe fn session_loop(
         state(ctx).display.flush();
     }
 
-    if state(ctx).disconnect_requested() {
-        return DisconnectReason::Local;
+    if let Some(reason) = ended_here(state(ctx)) {
+        return reason;
     }
     let code = sys::freerdp_get_last_error(ctx);
     let info = sys::freerdp_error_info(instance);
@@ -671,6 +673,18 @@ unsafe fn session_loop(
         DisconnectReason::Server { error_info: info }
     } else {
         DisconnectReason::Error(last_error(ctx))
+    }
+}
+
+/// Why the session ended, if we ended it, whatever FreeRDP's last error says (it takes
+/// some of these for the user cancelling).
+fn ended_here(st: &State) -> Option<DisconnectReason> {
+    if st.disconnect_requested() {
+        Some(DisconnectReason::Local)
+    } else if st.auth_gave_up.load(Ordering::SeqCst) {
+        Some(DisconnectReason::Error(Error::TooManyAttempts))
+    } else {
+        None
     }
 }
 
@@ -759,6 +773,20 @@ unsafe fn suppress_output(ctx: *mut sys::rdpContext, hidden: bool) {
     }
 }
 
+/// Whether FreeRDP sends Suppress Output: the setting is on and the server takes it.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread.
+unsafe fn suppresses_output(ctx: *mut sys::rdpContext) -> bool {
+    SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_SuppressOutput)
+}
+
+/// Whether the desktop needs no drawing afresh now, for it is drawn when the picture is
+/// shown again: only while `hidden`, and only if the server was told so (`suppresses`).
+fn redrawn_when_shown(hidden: bool, suppresses: bool) -> bool {
+    hidden && suppresses
+}
+
 /// The whole desktop, as an inclusive rectangle.
 ///
 /// # Safety
@@ -779,7 +807,7 @@ unsafe fn desktop_area(ctx: *mut sys::rdpContext) -> sys::RECTANGLE_16 {
 /// As for [`suppress_output`].
 unsafe fn refresh(ctx: *mut sys::rdpContext) {
     eprintln!("graphics: asking the server to draw the desktop afresh");
-    if SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_SuppressOutput) {
+    if suppresses_output(ctx) {
         suppress_output(ctx, true);
         suppress_output(ctx, false);
         return;
@@ -819,7 +847,7 @@ unsafe extern "C" fn retry_dialog(
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        if st.disconnect_requested() {
+        if ended_here(st).is_some() {
             return -1;
         }
         let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
@@ -1684,6 +1712,21 @@ mod tests {
         assert!(!stop.load(Ordering::SeqCst));
         assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
         assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
+    }
+
+    #[test]
+    fn a_panic_ends_the_session_as_an_error() {
+        assert_eq!(caught(|| DisconnectReason::Local), DisconnectReason::Local);
+        let quiet = || std::panic::resume_unwind(Box::new(()));
+        assert!(matches!(caught(quiet), DisconnectReason::Error(Error::Thread(_))));
+    }
+
+    /// Hidden, a server that wasn't told so (Suppress Output off) draws nothing afresh
+    /// when the picture comes back: it is asked at once.
+    #[test]
+    fn a_hidden_picture_waits_only_if_the_server_draws_it_when_shown() {
+        assert!(redrawn_when_shown(true, true));
+        assert!(!redrawn_when_shown(true, false) && !redrawn_when_shown(false, true));
     }
 
     #[test]
