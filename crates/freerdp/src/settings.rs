@@ -425,6 +425,9 @@ impl SettingsRef {
         // with the RD Gateway's credentials: one question, and a mistyped password gets
         // the retry. FreeRDP's default is off.
         self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
+        // UDP through the RD Gateway (new in FreeRDP 3.35, where it is on) only when asked,
+        // until it is tested against a real gateway: `rustytsc gateway udp:i:1`.
+        self.set_bool(B::FreeRDP_GatewayUdpTransport, false)?;
         // And without `redirectprinters` it shares the printers, as mstsc does and the
         // consent prompt asks about; FreeRDP's default is off. An untrusted file gets them
         // only if allowed: rdpfile::trust::restrict writes `redirectprinters:i:0` otherwise.
@@ -666,6 +669,20 @@ mod tests {
         assert!(with(&format!("{gateway}promptcredentialonce:i:1\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
+    }
+
+    /// UDP through the RD Gateway waits for the file to ask, as the editor shows it.
+    #[test]
+    fn udp_through_the_gateway_is_off_unless_the_file_asks() {
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            s.get_bool(B::FreeRDP_GatewayUdpTransport)
+        };
+        let gateway = "full address:s:h\ngatewayhostname:s:gw\ngatewayusagemethod:i:1\n";
+        assert!(!with(gateway));
+        assert!(with(&format!("{gateway}rustytsc gateway udp:i:1\n")));
     }
 
     /// Review 2026-12-20 consent follow-up: a file without `redirectprinters` shares the
