@@ -155,6 +155,8 @@ struct Inner {
     moving: Cell<bool>,
     /// The connection's name, for the tab or window title.
     name: RefCell<String>,
+    /// A finger holds the left button down.
+    touching: Cell<bool>,
     /// Ctrl+Alt+Enter went to us, not the session: its release too.
     swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
@@ -258,6 +260,7 @@ impl Viewport {
             held: Cell::new(None),
             moving: Cell::new(false),
             name: RefCell::new(String::new()),
+            touching: Cell::new(false),
             swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
             on_hello: RefCell::new(None),
@@ -1092,25 +1095,35 @@ impl Viewport {
         });
         area.add_controller(buttons);
 
-        // A touchscreen tap: the left button.
+        // A finger on a touchscreen: the left button, held while it moves.
         let click = gtk::GestureClick::new();
         click.set_button(0);
         click.set_touch_only(true);
         let me = self.downgrade();
-        click.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |_, _, x, y| {
             let Some(me) = me.upgrade() else { return };
             me.inner.area.grab_focus();
             me.pointer(x, y);
-            if let Some(b) = evdev_button(g.current_button()) {
-                me.send(&ToSession::Button { button: b, pressed: true });
+            me.touch(true);
+        });
+        let me = self.downgrade();
+        click.connect_update(move |g, seq| {
+            let Some(me) = me.upgrade().filter(|me| me.inner.touching.get()) else { return };
+            if let Some((x, y)) = g.point(seq) {
+                me.pointer(x, y);
             }
         });
         let me = self.downgrade();
-        click.connect_released(move |g, _, x, y| {
+        click.connect_released(move |_, _, x, y| {
             let Some(me) = me.upgrade() else { return };
             me.pointer(x, y);
-            if let Some(b) = evdev_button(g.current_button()) {
-                me.send(&ToSession::Button { button: b, pressed: false });
+            me.touch(false);
+        });
+        // Taken away (the compositor's own gesture, a palm): no release comes.
+        let me = self.downgrade();
+        click.connect_cancel(move |_, _| {
+            if let Some(me) = me.upgrade() {
+                me.touch(false);
             }
         });
         area.add_controller(click);
@@ -1129,6 +1142,13 @@ impl Viewport {
             glib::Propagation::Stop
         });
         area.add_controller(scroll);
+    }
+
+    /// A finger came down on the picture, or left it: the left button.
+    fn touch(&self, down: bool) {
+        if self.inner.touching.replace(down) != down {
+            self.send(&ToSession::Button { button: BTN_LEFT, pressed: down });
+        }
     }
 
     /// The seat's keyboard, whose lock keys the session follows.
@@ -1199,10 +1219,13 @@ fn widget_point(w: &gtk::Widget, ev: &gdk::Event) -> Option<(f64, f64)> {
     Some((f64::from(p.x()), f64::from(p.y())))
 }
 
+/// The left button's evdev code.
+const BTN_LEFT: u32 = 0x110;
+
 /// The evdev code of a GDK button (1 left, 2 middle, 3 right, 8 back, 9 forward).
 fn evdev_button(b: u32) -> Option<u32> {
     Some(match b {
-        1 => 0x110,
+        1 => BTN_LEFT,
         2 => 0x112,
         3 => 0x111,
         8 => 0x113,
