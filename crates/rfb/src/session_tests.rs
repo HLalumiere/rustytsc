@@ -276,6 +276,27 @@ fn updates_are_asked_for_as_frames_are_acknowledged_and_shown() {
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
+#[test]
+fn all_of_the_picture_is_asked_for_again_when_told_to_redraw() {
+    let update = |seed| Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed }]);
+    let s = start(Server { script: vec![update(7)], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Frame 1 isn't acknowledged, so nothing more is asked for. All of the picture is,
+    // whatever waits to be shown; then the changes again, as frames are shown.
+    s.quiet();
+    assert!(s.handle.redraw());
+    assert_eq!(s.next(), Seen::Frame(Some(2)));
+    s.quiet();
+    assert!(s.handle.ack_frame(2));
+    assert_eq!(s.next(), Seen::Frame(Some(3)));
+    s.quiet();
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    assert_eq!(requests(&report), [(false, 64, 48), (false, 64, 48), (true, 64, 48)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
 /// The frames that come in the next fifth of a second, by their ids.
 fn frames_now(s: &Running) -> Vec<u32> {
     let mut ids = Vec::new();
