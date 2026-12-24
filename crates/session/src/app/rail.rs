@@ -276,6 +276,7 @@ pub(crate) struct Local {
     size: (u32, u32),
     configured: bool,
     frame_pending: bool,
+    drawn_at: Option<std::time::Instant>,
     /// Its surface changed since it was last drawn.
     dirty: bool,
     /// The compositor is resizing it (the server asked, from the remote frame).
@@ -598,6 +599,12 @@ const POPUP_BLACK_MAX: Duration = Duration::from_millis(150);
 fn are_borders(m: (i32, i32, i32, i32)) -> bool {
     let near = |v: i32| (v - m.0).abs() <= 1;
     (1..=32).contains(&m.0) && m.2 > 0 && m.3 > 0 && near(m.2) && near(m.3) && (m.1 == 0 || near(m.1))
+}
+
+/// Whether a window can draw now or soon: not one waiting for a frame callback that is
+/// [`super::ACK_AFTER`] late (on another workspace, say), as for the desktop's windows.
+fn draws_soon(frame_pending: bool, drawn_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !frame_pending || drawn_at.is_some_and(|t| now.saturating_duration_since(t) < super::ACK_AFTER)
 }
 
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
@@ -1491,7 +1498,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1576,6 +1583,7 @@ impl App {
     /// changed (their next swap gives the compositor only that), then draw.
     pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
         let mut waiting = false;
+        let now = std::time::Instant::now();
         if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
             for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
@@ -1590,7 +1598,7 @@ impl App {
                             }
                         }
                     }
-                    waiting |= l.dirty;
+                    waiting |= l.dirty && l.configured && g.has_window(window) && draws_soon(l.frame_pending, l.drawn_at, now);
                 }
             }
         }
@@ -1749,6 +1757,7 @@ impl App {
             match drawn {
                 Ok(()) => {
                     l.frame_pending = true;
+                    l.drawn_at = Some(std::time::Instant::now());
                     l.dirty = false;
                     drew = true;
                     // Minimizing an unmapped window does nothing: again once it shows.
@@ -2374,6 +2383,15 @@ mod tests {
         for m in [(0, 0, 0, 0), (0, 0, 5, 9), (0, 0, 7, 0), (7, 0, -7, 7), (7, 0, 7, 20), (40, 0, 40, 40)] {
             assert!(!are_borders(m), "{m:?}");
         }
+    }
+
+    #[test]
+    fn frames_dont_wait_for_a_window_that_has_stopped_drawing() {
+        use super::super::ACK_AFTER;
+        let at = std::time::Instant::now();
+        assert!(draws_soon(false, None, at) && draws_soon(false, Some(at), at + ACK_AFTER * 9));
+        assert!(draws_soon(true, Some(at), at + ACK_AFTER / 2));
+        assert!(!draws_soon(true, Some(at), at + ACK_AFTER));
     }
 
     #[test]
