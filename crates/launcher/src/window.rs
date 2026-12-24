@@ -1106,10 +1106,21 @@ impl Dialog {
                 let fd = gtk::FileDialog::builder().title("Share a Folder").modal(true).build();
                 let folders = folders.clone();
                 let fill = fill.clone();
+                let over = win.clone();
                 fd.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
-                    if let Some(p) = res.ok().and_then(|f| f.path()) {
-                        folders.borrow_mut().push(p.display().to_string());
-                        fill();
+                    let Some(p) = res.ok().and_then(|f| f.path()) else { return };
+                    match p.to_str().filter(|p| devices::can_hold(key, p)) {
+                        Some(p) => {
+                            folders.borrow_mut().push(p.to_string());
+                            fill();
+                        }
+                        None => {
+                            let body = format!("{}\n\nIts path has a semicolon, a line break or another character that a connection's list of folders can't hold. Rename the folder, or share the one above it.", p.display());
+                            let d = adw::AlertDialog::new(Some("This folder can't be shared"), Some(&body));
+                            d.set_body_use_markup(false);
+                            d.add_response("close", "_Close");
+                            d.present(Some(&over));
+                        }
                     }
                 });
             });
