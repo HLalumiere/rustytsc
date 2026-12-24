@@ -40,6 +40,7 @@ mod events;
 mod flags;
 mod gateway;
 mod keymap;
+mod kept;
 mod keyring;
 mod launcher;
 mod module;
@@ -518,23 +519,24 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 /// redirections allowed, or an error if the user said no.
 fn file_consent(opts: &cli::Options, f: &RdpFile, drives: Option<&freerdp::Drives>) -> Result<Vec<Redirection>, String> {
     let a = untrusted_assessment(opts, f, drives);
+    let effective = with_switches(opts, f);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
     // Not with /public: nothing is kept on this machine.
-    let place = remembered::Place::of(&a).filter(|_| !opts.public);
+    let place = remembered::Place::of(&a, consent::starts(&effective)).filter(|_| !opts.public);
     let kept = place.as_ref().and_then(|p| remembered::lookup(p, &a.redirections, &a.scopes));
     let allowed = if opts.connect_untrusted {
         // The live tests look for these lines.
-        eprintln!("{}", prompt::clean(&a.to_string(), true));
+        eprintln!("{}", consent::summary(&a, &effective).0);
         preset_allows(&a, preset)
     } else if let (Some(p), Some(v)) = (&place, kept) {
-        eprintln!("{}", prompt::clean(&a.to_string(), true));
+        eprintln!("{}", consent::summary(&a, &effective).0);
         eprintln!("consent: not asking: you said not to ask again for {} (in {})", prompt::clean(&p.host, false), prompt::clean(&remembered::shown_path(), false));
         if preset.is_some() {
             eprintln!("consent: --allow decides what this file may use, not the answer kept");
         }
         kept_allows(&a, preset, v)
     } else {
-        match consent::ask(&a, preset, place.is_some()) {
+        match consent::ask(&a, &effective, preset, place.is_some()) {
             consent::Consent::Connect { allowed, remember } => {
                 if let (true, Some(p)) = (remember, place) {
                     let host = prompt::clean(&p.host, false);
@@ -733,7 +735,7 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
             a.set_scope(Redirection::Drives, items.to_vec());
         }
     }
-    let mut summary = prompt::clean(&a.to_string(), true);
+    let mut summary = consent::summary(&a, &eff).0;
     if file.is_none() {
         // What an empty file would request isn't what the client's defaults turn on.
         if let Some(i) = summary.rfind("\nRequests access to:") {
@@ -760,7 +762,7 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         // The same answer kept as the connection would find (see `file_consent`).
         let kept = file.filter(|_| !opts.connect_untrusted && !opts.public).and_then(|f| {
             let u = untrusted_assessment(opts, f, drives.as_ref());
-            let place = remembered::Place::of(&u)?;
+            let place = remembered::Place::of(&u, consent::starts(&with_switches(opts, f)))?;
             remembered::lookup(&place, &u.redirections, &u.scopes).map(|v| (place.host, v))
         });
         match kept {

@@ -4,8 +4,10 @@
 //! redirections are off unless the user allows them (here, or with `--allow`); files made
 //! by the user themselves skip all this with `--trust-file`.
 
+use rdpfile::catalog::Protocol;
 use rdpfile::sign::Signature;
 use rdpfile::trust::{Assessment, Redirection};
+use rdpfile::RdpFile;
 
 use crate::prompt::{clean, line, tell, yes};
 
@@ -17,6 +19,101 @@ pub enum Consent {
     Connect { allowed: Vec<Redirection>, remember: bool },
     /// Don't connect (a no, an empty answer, or no terminal to ask on).
     Refuse,
+}
+
+/// What says which program a file starts on the remote computer, and what it is given:
+/// the keys, and how the summary names them.
+const STARTS: [(&str, &str); 6] = [
+    ("remoteapplicationprogram", "Program"),
+    ("remoteapplicationcmdline", "Arguments"),
+    ("remoteapplicationfile", "File to open"),
+    ("remoteapplicationguid", "Program ID"),
+    ("alternate shell", "Starts instead of the desktop"),
+    ("shell working directory", "Start in"),
+];
+/// And how the server reads the arguments and the folder.
+const EXPANDS: [&str; 2] = ["remoteapplicationexpandcmdline", "remoteapplicationexpandworkingdir"];
+
+/// Whether `file` starts a program instead of the desktop. (Only RDP has that.)
+fn starts_a_program(file: &RdpFile) -> bool {
+    Protocol::of_file(file) == Protocol::Rdp && (file.get_int("remoteapplicationmode").unwrap_or(0) != 0 || file.get_str("alternate shell").is_some_and(|s| !s.trim().is_empty()))
+}
+
+/// The program `file` starts, with all it is given, as a remembered answer is kept for
+/// ([`crate::remembered::Place`]): two that differ in anything are two texts. Empty for
+/// the desktop.
+pub fn starts(file: &RdpFile) -> String {
+    if !starts_a_program(file) {
+        return String::new();
+    }
+    let texts = STARTS.iter().filter_map(|(key, _)| Some((*key, file.get_str(key).filter(|v| !v.is_empty())?.to_string())));
+    let numbers = ["remoteapplicationmode"].iter().chain(&EXPANDS).filter_map(|key| Some((*key, file.get_int(key)?.to_string())));
+    texts.chain(numbers).map(|(key, value)| format!("{key}={}", value.replace('\\', "\\\\").replace(';', "\\;"))).collect::<Vec<_>>().join(";")
+}
+
+/// The longest value of a file's the summary shows, and the longest list of what a
+/// redirection shares, in characters. A file can hold a megabyte: the lines that say who
+/// made it and what it asks for must not be lost behind one value.
+const LONGEST: usize = 300;
+const LONGEST_LIST: usize = 1000;
+
+/// `s`, cut (and marked so) when it is too long to show. Sets `cut` then.
+fn shorten(s: &str, cut: &mut bool) -> String {
+    match s.char_indices().nth(LONGEST) {
+        Some((end, _)) => {
+            *cut = true;
+            format!("{} [... {} more characters]", &s[..end], s[end..].chars().count())
+        }
+        None => s.to_string(),
+    }
+}
+
+/// What `file` would do, in words, one line for each thing, its values cut to a length
+/// that can be shown; and whether any was: the user then hasn't seen all of it, and no
+/// answer is kept.
+pub fn summary(a: &Assessment, file: &RdpFile) -> (String, bool) {
+    let (a, mut cut) = shown(a);
+    let mut text = a.to_string();
+    if starts_a_program(file) {
+        for (key, label) in STARTS {
+            if let Some(value) = file.get_str(key).filter(|v| !v.is_empty()) {
+                text += &format!("\n{label}: {}", clean(&shorten(value, &mut cut), false));
+            }
+        }
+    }
+    (clean(&text, true), cut)
+}
+
+/// `a` with its values cut to a length that can be shown, and whether any was.
+fn shown(a: &Assessment) -> (Assessment, bool) {
+    let (mut a, mut cut) = (a.clone(), false);
+    for address in [&mut a.target, &mut a.full_address].into_iter().flatten() {
+        address.host = shorten(&address.host, &mut cut);
+    }
+    for value in [&mut a.gateway, &mut a.kdc_proxy, &mut a.remote_app].into_iter().flatten() {
+        *value = shorten(value, &mut cut);
+    }
+    match &mut a.signature {
+        Signature::Valid { signer: text, .. } | Signature::Invalid(text) => *text = shorten(text, &mut cut),
+        Signature::Unsigned | Signature::Unverified => {}
+    }
+    // ("*" is everything, whatever else is named.)
+    for (_, items) in a.scopes.iter_mut().filter(|(_, items)| !items.iter().any(|i| i == "*")) {
+        let (all, mut room) = (items.len(), LONGEST_LIST);
+        let mut some = Vec::new();
+        for item in items.iter() {
+            let item = shorten(item, &mut cut);
+            let Some(left) = room.checked_sub(item.chars().count()) else { break };
+            room = left;
+            some.push(item);
+        }
+        if some.len() < all {
+            cut = true;
+            some.push(format!("and {} more", all - some.len()));
+        }
+        *items = some;
+    }
+    (a, cut)
 }
 
 /// The sentence above the summary, by what the signature says.
@@ -31,12 +128,15 @@ fn heading(a: &Assessment) -> &'static str {
 /// Ask, in the launcher's dialog when it started us, else on the terminal. `preset` is
 /// `--allow` from the command line, which answers the question about redirections (the
 /// dialog shows them ticked); the user still confirms the connection. `can_remember`
-/// offers "don't ask again for this computer".
-pub fn ask(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
+/// offers "don't ask again for this computer", where all of what the file does fits in
+/// the question. `file`: what `a` was made of.
+pub fn ask(a: &Assessment, file: &RdpFile, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
+    let (summary, cut) = summary(a, file);
+    let can_remember = can_remember && !cut;
     if crate::launcher::present() {
-        return from_launcher(a, preset, can_remember);
+        return from_launcher(a, summary, preset, can_remember);
     }
-    tell(&format!("\n{}\n{}", heading(a), clean(&a.to_string(), true)));
+    tell(&format!("\n{}\n{summary}", heading(a)));
     let requested = &a.redirections;
     let allowed: Vec<Redirection> = match preset {
         Some(p) => requested.iter().copied().filter(|r| p.contains(r)).collect(),
@@ -59,7 +159,7 @@ pub fn ask(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -
     };
     let names: Vec<&str> = allowed.iter().map(|r| r.label()).collect();
     tell(&format!("Allowed: {}", if names.is_empty() { "nothing".into() } else { names.join(", ") }));
-    let host = a.target.as_ref().map_or_else(|| "the remote computer".into(), |t| clean(&t.host, false));
+    let host = shown(a).0.target.map_or_else(|| "the remote computer".into(), |t| clean(&t.host, false));
     match line(&format!("Connect to {host}? [y/N]: "), true).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("y" | "yes") => {
             let remember = can_remember && yes(&format!("Don't ask again for connections to {host} that ask for no more than this? [y/N]: "));
@@ -70,16 +170,16 @@ pub fn ask(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -
 }
 
 /// Ask the launcher (see [`ask`]). What it allows is kept to what the file asks for.
-fn from_launcher(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
+fn from_launcher(a: &Assessment, summary: String, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
     let requested = &a.redirections;
     let names = |v: &mut dyn Iterator<Item = &Redirection>| v.map(|r| r.name().to_string()).collect::<Vec<_>>();
     let req_names = names(&mut requested.iter());
     let preset_names = names(&mut requested.iter().filter(|r| preset.is_some_and(|p| p.contains(r))));
-    let host = a.target.as_ref().map(|t| clean(&t.host, false)).unwrap_or_default();
+    let host = shown(a).0.target.map(|t| clean(&t.host, false)).unwrap_or_default();
     let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Consent {
         id,
         heading: heading(a).to_string(),
-        summary: clean(&a.to_string(), true),
+        summary,
         host,
         requested: req_names,
         preset: preset_names,
@@ -126,6 +226,58 @@ mod tests {
         assert!(parse_choice("4", &req).is_err());
         assert!(parse_choice("0", &req).is_err());
         assert!(parse_choice("drives", &req).is_err());
+    }
+
+    #[test]
+    fn the_summary_names_the_program_and_all_it_is_given() {
+        let said = |text: &str| {
+            let f = RdpFile::parse_str(text);
+            summary(&rdpfile::trust::assess(&f), &f).0
+        };
+        let app = said("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationname:s:Word\nremoteapplicationprogram:s:powershell.exe\nremoteapplicationcmdline:s:-enc AAAA\n");
+        assert!(app.contains("RemoteApp: Word\n") && app.ends_with("\nProgram: powershell.exe\nArguments: -enc AAAA"), "{app}");
+        let shell = said("full address:s:h\nalternate shell:s:cmd.exe\nshell working directory:s:C:\\x\n");
+        assert!(shell.ends_with("\nStarts instead of the desktop: cmd.exe\nStart in: C:\\x"), "{shell}");
+        // Nothing started, nothing said: not RDP's keys in a VNC file, nor a program
+        // without the switch that starts it.
+        for text in ["full address:s:h\n", "full address:s:vnc://h\nalternate shell:s:x\n", "full address:s:h\nremoteapplicationprogram:s:x\n"] {
+            assert!(!said(text).contains("Program") && !said(text).contains("Starts"), "{text}");
+            assert_eq!(starts(&RdpFile::parse_str(text)), "");
+        }
+    }
+
+    #[test]
+    fn what_is_started_reads_one_way_only() {
+        let app = |program: &str, args: &str| starts(&RdpFile::parse_str(&format!("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:{program}\nremoteapplicationcmdline:s:{args}\n")));
+        assert_eq!(app("a", "b"), "remoteapplicationprogram=a;remoteapplicationcmdline=b;remoteapplicationmode=1");
+        assert_ne!(app("a;remoteapplicationcmdline=b", ""), app("a", "b"));
+        assert_ne!(app("a\\;remoteapplicationcmdline=b", ""), app("a\\", "b"));
+    }
+
+    #[test]
+    fn a_long_value_hides_nothing_and_isnt_remembered() {
+        let _g = crate::launcher::tests::LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = crate::launcher::tests::fake_launcher(|m| match m {
+            promptproto::ToLauncher::Consent { id, .. } => Some(promptproto::ToSession::Consent { id: *id, allowed: Some(vec![]), remember: true }),
+            _ => None,
+        });
+        let long = "é\\".repeat(30_000);
+        let usb: Vec<String> = (0..500).map(|i| format!("0x{i:04x}:0x0001")).collect();
+        let texts = [
+            format!("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationname:s:{long}\nremoteapplicationprogram:s:{long}\nremoteapplicationcmdline:s:{long}\ngatewayhostname:s:{long}\nkdcproxyname:s:{long}\nusbdevicestoredirect:s:{}\n", usb.join(";")),
+            "full address:s:h\n".to_string(),
+        ];
+        let answers: Vec<Consent> = texts.iter().map(|t| RdpFile::parse_str(t)).map(|f| ask(&rdpfile::trust::assess(&f), &f, None, true)).collect();
+        crate::launcher::tests::detach();
+        let asked = launcher.join().unwrap();
+        let promptproto::ToLauncher::Consent { summary, remember, .. } = &asked[0] else { panic!("{:?}", asked[0]) };
+        for line in ["\nPublisher: unknown\n", "\nRequests access to: ", "0x0000:0x0001", " more", "\nProgram: ", "\nArguments: "] {
+            assert!(summary.contains(line), "{line}");
+        }
+        assert!(!remember && summary.len() < promptproto::MAX_LINE / 2, "{}", summary.len());
+        // "Don't ask again" wasn't offered, so it isn't taken either.
+        assert_eq!(answers[0], Consent::Connect { allowed: vec![], remember: false });
+        assert_eq!(answers[1], Consent::Connect { allowed: vec![], remember: true });
     }
 
     #[test]
