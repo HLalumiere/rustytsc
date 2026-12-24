@@ -394,26 +394,31 @@ fn the_test_servers_clock_keeps_a_sounds_blocks_in_time() {
     use crate::testserver::Sound;
     use std::time::{Duration, Instant};
     // Three blocks 40 ms apart, by the clock: the last comes 80 ms after the first,
-    // whatever the sending took (and never before).
+    // whatever the sending took (and never before: counted here from a moment before the
+    // first was sent, so that a wait of this thread's own can't make it look sooner).
     let at = |ms| Step::At(Duration::from_millis(ms));
     let block = || Step::Sound(Sound::Data(vec![0; 4]));
     let script = vec![Step::Update(vec![Draw::Audio]), at(1000), block(), at(1040), block(), at(1080), block(), Step::Close];
-    let (times, _) = against(Server { script, ..Server::default() }, |stream| {
+    let ((start, times), _) = against(Server { script, ..Server::default() }, |stream| {
         let mut c = Connection::open(stream, &Options { audio: Some(crate::audio::Format::STEREO), ..OPEN }, &mut Nobody).unwrap();
         c.request_update(false).unwrap();
-        let mut times = Vec::new();
+        let (mut start, mut times) = (None, Vec::new());
         loop {
             match c.read() {
                 Ok(Event::Audio(crate::Audio::Data(_))) => times.push(Instant::now()),
-                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
-                Ok(Event::Closed) | Err(_) => return times,
+                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => {
+                    // (The first picture is here: the script begins with the next request.)
+                    start.get_or_insert_with(Instant::now);
+                    drop(c.request_update(true));
+                }
+                Ok(Event::Closed) | Err(_) => return (start.unwrap(), times),
                 Ok(_) => {}
             }
         }
     });
     assert_eq!(times.len(), 3);
-    let whole = times[2] - times[0];
-    assert!(whole >= Duration::from_millis(70) && whole < Duration::from_millis(1000), "{whole:?}");
+    let whole = times[2] - start;
+    assert!(whole >= Duration::from_millis(80) && whole < Duration::from_millis(1000), "{whole:?}");
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHa
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -226,7 +226,8 @@ impl Running {
         self.ended()
     }
     fn ended(self) -> (Report, Canvas) {
-        assert!(!self.handle.send(InputEvent::MouseMove { x: 1, y: 1 }) || !self.handle.is_finished(), "a command taken after the end");
+        // (Its end was said: from then on it takes nothing.)
+        assert!(!self.handle.send(InputEvent::MouseMove { x: 1, y: 1 }), "a command taken after the end");
         Box::new(self.handle).join();
         let canvas = std::mem::take(&mut *self.canvas.lock().unwrap());
         (self.served.join().unwrap().strict(), canvas)
@@ -306,16 +307,13 @@ fn all_of_the_picture_is_asked_for_again_when_told_to_redraw() {
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
-/// The frames that come in the next fifth of a second, by their ids.
-fn frames_now(s: &Running) -> Vec<u32> {
-    let mut ids = Vec::new();
-    while let Ok(seen) = s.seen.recv_timeout(Duration::from_millis(200)) {
-        match seen {
-            Seen::Frame(Some(id)) => ids.push(id),
-            other => panic!("only frames were due, and this came: {other:?}"),
-        }
+/// These frames come, however long they take, and then nothing more.
+#[track_caller]
+fn frames(s: &Running, due: &[u32]) {
+    for id in due {
+        assert_eq!(s.next(), Seen::Frame(Some(*id)));
     }
-    ids
+    s.quiet();
 }
 
 fn paced(report: &Report) -> Vec<String> {
@@ -331,32 +329,33 @@ fn paced(report: &Report) -> Vec<String> {
 fn updates_come_unasked_from_a_server_that_has_them_and_are_held_to_what_is_shown() {
     let update = |seed| Step::Update(vec![Draw::Raw { x: seed as u16, y: 2, width: 20, height: 10, seed }]);
     let script = (1..=6).map(update).chain([Step::UntilOff]).chain((7..=8).map(update)).collect();
+    let began = Instant::now();
     let s = start(Server { fence: true, continuous: true, script, ..Server::default() });
     s.begun();
     // The server said it has them before it sent its first picture. Then its updates
     // with no request: as many as may wait to be shown, and no more until one is.
     assert_eq!(s.next(), Seen::Paced(true));
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(frames_now(&s), [2, 3]);
+    frames(&s, &[2, 3]);
     assert!(s.handle.ack_frame(1));
-    assert_eq!(frames_now(&s), [4]);
+    frames(&s, &[4]);
     // Two shown at once (the later one says so for both): two more.
     assert!(s.handle.ack_frame(3));
-    assert_eq!(frames_now(&s), [5, 6]);
+    frames(&s, &[5, 6]);
     assert!(s.handle.ack_frame(6));
-    assert_eq!(frames_now(&s), [7]);
+    frames(&s, &[7]);
     // Off screen: the updates are switched off, and nothing comes.
     assert!(s.handle.show_output(false));
     assert!(s.handle.ack_frame(7));
-    assert_eq!(frames_now(&s), []);
+    frames(&s, &[]);
     // On screen again: on again, and the rest comes.
     assert!(s.handle.show_output(true));
-    assert_eq!(frames_now(&s), [8, 9]);
+    frames(&s, &[8, 9]);
     assert!(s.handle.ack_frame(9));
     s.quiet();
     // The trip there and back was measured, by a fence of ours.
     let stats = s.handle.stats();
-    assert!((1..1000).contains(&stats.rtt_ms), "{stats:?}");
+    assert!(stats.rtt_ms >= 1 && u128::from(stats.rtt_ms) <= began.elapsed().as_millis(), "{stats:?}");
     let (report, canvas) = s.end();
     assert!(report.played);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
@@ -1193,7 +1192,16 @@ fn the_session_runs_inside_tls_and_says_so() {
 fn listening(server: Server) -> (u16, JoinHandle<Report>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, std::thread::spawn(move || server.run(listener.accept().unwrap().0)))
+    (port, std::thread::spawn(move || server.run(accepted(&listener))))
+}
+
+/// The next connection to `listener`, which gives up after ten seconds of silence, as
+/// [`Server::pair`]'s do: a test that would hang fails instead.
+fn accepted(listener: &TcpListener) -> TcpStream {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
 }
 
 /// A session that makes its own connection, and what it tells.
@@ -1233,8 +1241,11 @@ fn a_server_that_cant_be_reached_is_said_in_words() {
         assert!(seen.try_recv().is_err());
         reason
     };
-    // A port nobody listens on: one that was free a moment ago.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // A port nobody listens on, and which no other test is given meanwhile: our own end
+    // of a connection has it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     assert_eq!(ended("127.0.0.1", port), format!("no connection to 127.0.0.1, port {port}: nothing listens there"));
     // A name that is none: a label too long for any (no resolver is asked).
     let name = format!("{}.invalid", "a".repeat(64));
@@ -1303,7 +1314,7 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     let locked = || Server { security: vec![2], password: Some(b"sesame12".to_vec()), ..Server::default() };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(accepted(&listener))).collect::<Vec<Report>>());
     let (tx, seen) = mpsc::channel();
     let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec!["wrong too", "sesame12"] };
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
@@ -1325,15 +1336,16 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     let (tx, seen) = mpsc::channel();
     let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] };
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
-    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Reached(port), Seen::Asked(2, false)]);
-    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    assert_eq!([next(), next()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().signed_in, Some(false));
 
     // A session given up at the question of a later try ends as the user's own.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(accepted(&listener))).collect::<Vec<Report>>());
     let (tx, seen) = mpsc::channel();
     struct GivesUp(Recorder);
     impl Ask for GivesUp {
@@ -1360,8 +1372,9 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     }
     let recorder = GivesUp(Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] });
     let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
-    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
-    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Local));
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    assert_eq!([next(), next()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Ended(EndReason::Local));
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), None]);
 }
@@ -1614,11 +1627,12 @@ fn a_server_that_goes_silent_is_asked_and_then_given_up() {
     let s = start_with(Server { fence: true, script: then_silent(1), ..Server::default() }, watchful(), None);
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(s.after(1), []);
+    // (Before its last bytes are asked for: what delays this thread only makes it longer.)
     let since = Instant::now();
+    assert_eq!(s.after(1), []);
     assert_eq!(s.next(), Seen::Ended(EndReason::Error(SILENT.into())));
     // Asked after a tenth of a second, given up two tenths later: not before.
-    assert!(since.elapsed() >= Duration::from_millis(250), "{:?}", since.elapsed());
+    assert!(since.elapsed() >= Duration::from_millis(300), "{:?}", since.elapsed());
     let (report, _) = s.ended();
     // Asked once, with a fence that waits for nothing.
     assert_eq!(alive(&report), 1);
@@ -1628,13 +1642,15 @@ fn a_server_that_goes_silent_is_asked_and_then_given_up() {
 fn a_quiet_server_that_answers_is_left_alone() {
     // Quiet, but there: each of our fences is answered, and nothing ends.
     let s = start_with(Server { fence: true, script: vec![picture(5)], ..Server::default() }, watchful(), None);
+    let since = Instant::now();
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
     std::thread::sleep(Duration::from_millis(700));
     assert!(s.seen.try_recv().is_err() && !s.handle.is_finished());
     let (report, _) = s.end();
     // One for each tenth of a second of nothing, about: several, and no flood.
-    assert!((2..=8).contains(&alive(&report)), "{} fences in 700 ms", alive(&report));
+    let most = since.elapsed().as_millis() as usize / 100;
+    assert!((2..=most).contains(&alive(&report)), "{} fences in {most} tenths of a second", alive(&report));
 
     // A server in the middle of an update reads no fence of ours, and is alive by the
     // update's bytes: a piece every 150 ms, for longer than a silent one is given.
@@ -1699,7 +1715,7 @@ fn listening_each(servers: Vec<Server>) -> (u16, JoinHandle<Vec<Report>>) {
         let running: Vec<JoinHandle<Report>> = servers
             .into_iter()
             .map(|server| {
-                let (stream, _) = listener.accept().unwrap();
+                let stream = accepted(&listener);
                 std::thread::spawn(move || server.run(stream))
             })
             .collect();
@@ -1833,7 +1849,7 @@ fn a_connection_that_didnt_last_or_had_no_picture_counts_as_an_attempt_that_fail
     let port = listener.local_addr().unwrap().port();
     let served = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut theirs, _) = listener.accept().unwrap();
+            let mut theirs = accepted(&listener);
             let mut twelve = [0; 12];
             theirs.write_all(b"RFB 003.008\n").unwrap();
             theirs.read_exact(&mut twelve).unwrap();
