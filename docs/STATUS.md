@@ -13,7 +13,7 @@ On this machine:
 
 Needing a setup we don't have here:
 - Smart cards (redirection and logon), serial ports.
-- RD Gateway (`/g:` exists, untested), KDC proxy, Kerberos against a real KDC, Entra ID (an Entra-joined host; its token callback needs a C shim, being variadic).
+- RD Gateway (`/g:` exists, untested), KDC proxy, Kerberos against a real KDC, Entra ID (an Entra-joined host; its token callback needs a C shim, being variadic). A Windows Server VM would give all four: the plan is at the end of this section.
 - Monitors left of or above the primary (the framebuffer origin).
 
 Needs a bare-metal Linux desktop: location from GeoClue (WSL has none; a fixed position works, and the test host's location services are off by policy), zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse in the app's tabs (P7), and Wi-Fi for UDP. Relative mouse in a window, fractional scaling (B9, at 125 %) and shortcut capture were checked on GNOME 51 in the VMware VM (2026-12-19, below). Also retest there the video frame rate with the host at 60 (`DWMFRAMEINTERVAL` 15), against the WSLg figures of 2026-12-17: a tab at 2560x1360, held to 33 to 50 by the GPU read-back (and whether handing the app GPU pictures without the copy, the `dmabuf` flag in `ToApp::Hello`, can remove it), a tab at 1080p (60 to 62), and the session's own full-screen window (37 to 57, paced by frame callbacks).
@@ -30,6 +30,19 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - **Rust dependency advisories** (`cargo audit`, 2026-12-02, 176 crates): no vulnerabilities. The yanked `pin-project-lite` 0.2.18 (via glib) was updated to 0.2.19. Two warnings remain, both behind `sctk-adwaita` 0.10, which pins `smithay-client-toolkit` 0.19:
   - `memmap2` 0.8.0 (RUSTSEC-2026-0186, unsound): an unchecked range in `advise_range` and `flush_range`. Its only user, `xkbcommon` 0.7, just maps the keymap and calls neither, so it isn't reachable. It goes away with an `smithay-client-toolkit` 0.20+ upgrade, which needs a newer `sctk-adwaita`.
   - `ttf-parser` 0.25.1 (RUSTSEC-2026-0192, unmaintained): parses only the local font the title bar is drawn with, never server data. No maintained replacement yet.
+
+### A Windows Server VM for the gateway, Kerberos and a feed (planned 2026-12-24; after V7 and SPICE)
+
+One VM with Windows Server 2022 or 2025 gives the setup four of the lines above lack: RD Gateway, the KDC proxy, Kerberos against a real KDC, and a feed of desktops and programs. Entra ID is a fifth stage, and optional. It comes after the remaining protocol plans ([PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): V7 and SPICE). The steps are written from memory, not checked against Microsoft's current texts: check each before building. A snapshot before every stage.
+
+1. **The VM.** A fixed address and a name WSL resolves (a line in `/etc/hosts` will do); Remote Desktop on; a plain session from rustytsc first.
+2. **A domain, which brings Kerberos.** The VM made the domain controller of a domain to throw away (`lab.test`); everything on a domain controller is for a lab only. Two test users and a group. Tests: signing in with Kerberos from WSL, `krb5.conf` pointed at the VM.
+3. **RD Gateway.** The RD Gateway role; a certificate, self-signed or from a certificate authority on the same VM (for a real chain), its root copied to WSL; one connection policy (who may use the gateway) and one resource policy (which computers they reach); 443 TCP and 3391 UDP open. Tests: `/g:` over each transport the dialog offers (HTTP, WebSocket, RPC, UDP), the gateway's consent message, a certificate that doesn't hold.
+4. **The KDC proxy.** The service that comes with the gateway's role, turned on. Tests: Kerberos through the gateway from a client that can't reach the domain controller (`rdgiskdcproxy`).
+5. **A feed (RD Web Access).** The Session Host, Connection Broker and Web Access roles as a quick session-based deployment; a collection with a desktop and two or three RemoteApp programs. Nothing in rustytsc reads a feed yet: this stage is where one would be built against. Until then its connection files test signed files and RemoteApp. Without licences it runs for 120 days.
+6. **Entra ID (optional; needs the internet and a tenant, a free one will do).** The lab's domain synchronised to the tenant (hybrid join), or the VM enrolled in Azure Arc with its sign-in extension (Server 2025, as far as we know). Tests: `enablerdsaadauth`, once the token callback's C shim and the browser's part exist.
+
+Stages 1 to 3 are an afternoon and test code that is already there; 5 and 6 are grounds for work still to be written.
 
 ## Not verified yet
 - VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V23 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.

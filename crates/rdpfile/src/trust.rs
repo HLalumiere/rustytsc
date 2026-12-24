@@ -324,7 +324,7 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
         out.remove(s.key);
     }
     // Keys rustytsc doesn't act on, which FreeRDP would: `password` signs in with no
-    // question to an account the file chose, `pcb` and the Azure keys change how it
+    // question to an account the file chose, `pcb` and the cloud broker's keys change how it
     // connects.
     for (key, _) in crate::catalog::LEFT_OUT {
         out.remove(key);
