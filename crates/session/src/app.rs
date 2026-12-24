@@ -140,6 +140,19 @@ struct Buf {
     pending: Vec<Rect>,
 }
 
+impl Drop for Win {
+    /// The objects that hang off its surface go with it (they don't by themselves).
+    fn drop(&mut self) {
+        self.gl = None;
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
+    }
+}
+
 /// The session window and its presentation state.
 struct Win {
     /// The window's EGL surface, when the GPU is used; dropped before the window.
@@ -155,7 +168,7 @@ struct Win {
     frame_maximized: bool,
     window: Window,
     viewport: Option<WpViewport>,
-    _fractional: Option<WpFractionalScaleV1>,
+    fractional: Option<WpFractionalScaleV1>,
     /// Preferred scale (fractional if the compositor supports it, else integer).
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
@@ -644,6 +657,10 @@ impl App {
                 if !std::mem::replace(&mut self.unencrypted, true) {
                     self.title = crate::prompt::title(&format!("{NOT_ENCRYPTED} - {}", self.title));
                     self.host_send_marks();
+                    // A connection made again may be the first that isn't encrypted: the
+                    // window there already, and its bar, say so too.
+                    self.update_title();
+                    self.draw_bar();
                 }
             }
             Event::Gfx(frame) => {
@@ -711,7 +728,7 @@ impl App {
             frame_maximized: false,
             window,
             viewport,
-            _fractional: fractional,
+            fractional,
             scale: 1.0,
             suggested: None,
             natural: None,
@@ -744,6 +761,14 @@ impl App {
         let max = self.screen_max;
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             size_win(win, dw, dh, max);
+        }
+    }
+
+    /// The main window's size or scale changed without a configure: its frame and geometry
+    /// follow with its next commit. (Before its first configure, that places them.)
+    pub(super) fn place_configured(&mut self) {
+        if self.win.as_ref().is_some_and(|w| w.configured) {
+            self.frame_place();
         }
     }
 
@@ -793,7 +818,13 @@ impl App {
         self.check_shown();
         // A classic (not graphics pipeline) desktop changes size with its frames.
         if size.0 > 0 && size.1 > 0 {
+            let before = self.win.as_ref().map(|w| w.size);
             self.desktop_size_seen(size);
+            // The window took the desktop's new size: this picture, drawn already, shows
+            // at it from now on.
+            if let Some(win) = self.win.as_ref().filter(|w| w.configured && Some(w.size) != before) {
+                win.window.commit();
+            }
         }
     }
 
@@ -1546,7 +1577,9 @@ impl App {
         self.shortcuts.focus = None;
         self.drop_test_panel();
         self.drop_notice();
-        // The surface under the pointer goes: no leave or release will come from it.
+        // The surface with the keyboard and the pointer goes: no leave or release may
+        // come from it.
+        self.keys_left();
         self.release_buttons();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
@@ -1634,6 +1667,7 @@ impl CompositorHandler for App {
                 forget_floating_size(win);
             }
             self.apply_size();
+            self.place_configured();
             // A window the compositor sizes (maximized, full screen) keeps its logical
             // size: its device pixels change, so the desktop follows, as with a
             // fractional scale.
@@ -1793,12 +1827,16 @@ impl SeatHandler for App {
 
     /// Drop the device when the seat loses it.
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        // A device that goes sends no leave: what it held down is released here.
         if cap == Capability::Keyboard {
             if let Some(kb) = self.keyboard.take() {
                 kb.release();
             }
+            self.keys_left();
         }
         if cap == Capability::Pointer {
+            self.release_buttons();
+            self.forget_pointer();
             if let Some(p) = self.pointer.take() {
                 p.pointer().release();
             }
@@ -1818,11 +1856,14 @@ impl KeyboardHandler for App {
         if let Some(t) = self.release_timer.take() {
             self.loop_handle.remove(t);
         }
-        let (kept, released) = still_held(std::mem::take(&mut self.held_on_leave), keys);
+        // (Those `pressed`: down when a surface of ours went without a leave.)
+        let mut held = std::mem::take(&mut self.held_on_leave);
+        held.extend(std::mem::take(&mut self.pressed));
+        let (kept, released) = still_held(held, keys);
         for sc in released {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }
-        self.pressed.extend(kept);
+        self.pressed = kept;
         self.swallowed.retain(|k| keys.contains(k));
         self.sync_locks = true;
         self.rail_focus(Some(surface));
@@ -1834,20 +1875,7 @@ impl KeyboardHandler for App {
     /// waits a moment: Wayland sends leave before enter, and focus may only be moving to
     /// another of our surfaces with the keys still held (Ctrl-click into another window).
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
-        if let Some(t) = self.release_timer.take() {
-            self.loop_handle.remove(t);
-        }
-        let timer = Timer::from_duration(RELEASE_AFTER);
-        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
-            app.release_timer = None;
-            app.release_held_on_leave();
-            TimeoutAction::Drop
-        });
-        match token {
-            Ok(t) => self.release_timer = Some(t),
-            Err(_) => self.release_held_on_leave(),
-        }
+        self.keys_left();
         self.locks_sent = None;
         // A grab that took the keyboard and the pointer.
         if self.pointer_serial.is_none() {
@@ -1911,8 +1939,28 @@ fn lock_sync(enter: bool, locks: (bool, bool, bool), sent: Option<(bool, bool, b
 }
 
 impl App {
+    /// The keyboard left our surface, or the surface went with it: the keys down on the
+    /// server go up there in a moment ([`RELEASE_AFTER`]), unless another surface of ours
+    /// has the keyboard by then with them still held.
+    pub(super) fn keys_left(&mut self) {
+        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        let timer = Timer::from_duration(RELEASE_AFTER);
+        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+            app.release_timer = None;
+            app.release_held_on_leave();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(t) => self.release_timer = Some(t),
+            Err(_) => self.release_held_on_leave(),
+        }
+    }
+
     /// Release the keys held when focus left (it didn't come back to us).
-    fn release_held_on_leave(&mut self) {
+    pub(super) fn release_held_on_leave(&mut self) {
         for sc in std::mem::take(&mut self.held_on_leave) {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }
@@ -2127,6 +2175,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
                 forget_floating_size(win);
             }
             app.apply_size();
+            app.place_configured();
             app.follow_window_size();
             if let Some(win) = &app.win {
                 if win.configured {

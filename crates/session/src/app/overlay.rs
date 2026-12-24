@@ -319,10 +319,11 @@ impl App {
     fn draw_overlay(&mut self) {
         let Some(lines) = self.overlay_lines() else { return };
         self.log_stats(&lines);
-        // For the app: at its scale, shown 1:1 (at most 3: the image goes in one message).
+        // For the app: at its scale, shown 1:1 (at most 3, and less if the image wouldn't
+        // go in one message).
         if self.overlay.as_ref().is_some_and(|o| o.surface.is_none()) {
             let s = self.host_shown().map_or(1.0, |(_, s, _)| s.clamp(1.0, 3.0));
-            if let Some(img) = ui::text_panel(&lines, s) {
+            if let Some((img, s)) = super::host::drawn_to_fit(s, 0.5, |s| ui::text_panel(&lines, s), |i| (i.width, i.height)) {
                 self.host_overlay(Some(&img), (f64::from(MARGIN) * s).round() as u32);
             }
             return;

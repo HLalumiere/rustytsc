@@ -151,15 +151,16 @@ impl Desktop {
                 for &(tx, ty) in to {
                     let target = Rect { x: tx, y: ty, ..*rect };
                     let (tx, ty, ..) = inside(&target)?;
-                    // The source as it was: the two may overlap.
-                    let mut from = Vec::with_capacity(rw * rh * 4);
-                    for row in 0..rh {
-                        let at = ((y + row) * w + x) * 4;
-                        from.extend_from_slice(&self.pixels[at..at + rw * 4]);
-                    }
-                    for row in 0..rh {
-                        let at = ((ty + row) * w + tx) * 4;
-                        self.pixels[at..at + rw * 4].copy_from_slice(&from[row * rw * 4..(row + 1) * rw * 4]);
+                    // The two may overlap: in the order that reads each row before it is
+                    // written over.
+                    let mut row = |row: usize| {
+                        let from = ((y + row) * w + x) * 4;
+                        self.pixels.copy_within(from..from + rw * 4, ((ty + row) * w + tx) * 4);
+                    };
+                    if ty > y {
+                        (0..rh).rev().for_each(&mut row);
+                    } else {
+                        (0..rh).for_each(&mut row);
                     }
                     add_damage(&mut self.damage, target);
                 }
@@ -336,6 +337,29 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_over_itself_takes_the_picture_as_it_was() {
+        let (w, h) = (9i32, 8i32);
+        let mut d = Desktop::default();
+        d.draw(&steps(vec![GfxOp::Reset { width: 9, height: 8 }, GfxOp::Create { id: 7, width: 9, height: 8, alpha: false }])).unwrap();
+        let start: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 1, 2, 0xff]).collect();
+        let r = rect(2, 2, 4, 3);
+        // Every place it fits, those over it among them; then on from there to another.
+        for (x, y) in (0..=h - r.height).flat_map(|y| (0..=w - r.width).map(move |x| (x, y))) {
+            let to = vec![(x, y), (3, 1)];
+            let mut want = start.clone();
+            for &(tx, ty) in &to {
+                let was = want.clone();
+                for (cx, cy) in (0..r.height).flat_map(|cy| (0..r.width).map(move |cx| (cx, cy))) {
+                    let at = |x: i32, y: i32| ((y * w + x) * 4) as usize;
+                    want[at(tx + cx, ty + cy)..][..4].copy_from_slice(&was[at(r.x + cx, r.y + cy)..][..4]);
+                }
+            }
+            d.draw(&steps(vec![GfxOp::Upload { id: 7, rect: rect(0, 0, w, h), bgra: start.clone() }, GfxOp::Copy { src: 7, dst: 7, rect: r, to }])).unwrap();
+            assert!(d.pixels == want, "to {x},{y}");
+        }
+    }
+
+    #[test]
     fn a_pictures_planes_are_made_pixels_without_the_gpu() {
         // Two by two, one colour sample for all four: grey, then towards blue.
         let planes = remote::Planes { across: 2, down: 2, colours: remote::Colours::Jpeg };
@@ -348,7 +372,8 @@ mod tests {
         d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![100, 100, 100, 100, 178, 128], planes }])).unwrap();
         assert_eq!(at(&d, 2, 1), remote::Planes::to_bgra(&planes, 1, 1, &[100, 178, 128]).unwrap());
         // Planes of another size than their rectangle's: the desktop is the GPU's.
-        assert!(d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![0; 5], planes }])).is_err() || d.gpu_only());
+        assert!(d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![0; 5], planes }])).is_err());
+        assert!(d.gpu_only() && d.take_damage().is_empty());
     }
 
     #[test]

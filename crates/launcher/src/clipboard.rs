@@ -1,13 +1,16 @@
 //! The clipboard for the sessions the app shows (in tabs and its windows). They have no
 //! keyboard focus, so no Wayland clipboard of their own: the app's stands in for it.
 //!
-//! * A local copy: every session is told what the clipboard offers
-//!   ([`ToSession::ClipOffer`]); when its server pastes, it asks us for the data
-//!   ([`ToApp::ClipRequest`](hostproto::ToApp::ClipRequest)), read here.
+//! * A local copy: the sessions on screen are told what the clipboard offers
+//!   ([`ToSession::ClipOffer`]), those in tabs behind others once their tab shows; when
+//!   a session's server pastes, it asks us for the data
+//!   ([`ToApp::ClipRequest`](hostproto::ToApp::ClipRequest)), read here. A session is
+//!   given only a copy it was told of, so a server behind another tab can't fetch what
+//!   is copied meanwhile.
 //! * A remote copy: the session's offer becomes the clipboard's content, a
 //!   [`RemoteClip`] that asks that session for the data when something pastes. Other
-//!   sessions are offered it too (without its [`OWNER_MIME`](hostproto::OWNER_MIME)
-//!   mark, so they take it), and read it through us like any local copy.
+//!   sessions are offered it the same way (its mark made the plain
+//!   [`OWNER_MIME`], so they take it), and read it through us like any local copy.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -17,18 +20,23 @@ use std::time::Duration;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
-use hostproto::{is_owner_mime, ToSession, CLIP_CHUNK};
+use hostproto::{is_owner_mime, ToSession, CLIP_CHUNK, OWNER_MIME};
 
 use crate::viewport::{Viewport, WeakViewport};
 
 /// How long the clipboard's owner gets to give data a session asked for.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same for another session's remote copy, which that session fetches from its
+/// server first (as long as it gives its server, and the asking session gives us).
+const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most clipboard data taken either way (as the session's own limit).
 pub const MAX_DATA: usize = 64 << 20;
 
 thread_local! {
-    /// The viewports alive, told of every local copy.
-    static VIEWPORTS: RefCell<Vec<WeakViewport>> = const { RefCell::new(Vec::new()) };
+    /// The viewports alive, each with the clipboard change its session was last told of.
+    static VIEWPORTS: RefCell<Vec<(WeakViewport, Option<u64>)>> = const { RefCell::new(Vec::new()) };
+    /// Counts the clipboard's changes.
+    static CHANGE: Cell<u64> = const { Cell::new(0) };
     /// The clipboard's changes are watched.
     static WATCHING: Cell<bool> = const { Cell::new(false) };
 }
@@ -39,12 +47,21 @@ fn clipboard() -> Option<gdk::Clipboard> {
 
 /// Tell `v`'s session of local copies from now on (and watch the clipboard, once).
 pub fn watch(v: &Viewport) {
-    VIEWPORTS.with(|vs| vs.borrow_mut().push(v.downgrade()));
+    VIEWPORTS.with(|vs| vs.borrow_mut().push((v.downgrade(), None)));
+    let weak = v.downgrade();
+    v.widget().connect_map(move |_| {
+        if let Some(v) = weak.upgrade() {
+            offer_new(&v);
+        }
+    });
     if WATCHING.with(|w| w.replace(true)) {
         return;
     }
     if let Some(c) = clipboard() {
-        c.connect_changed(|_| offer_all());
+        c.connect_changed(|_| {
+            CHANGE.with(|n| n.set(n.get() + 1));
+            offer_all();
+        });
     }
 }
 
@@ -57,35 +74,62 @@ fn remote_owner(c: &gdk::Clipboard) -> Option<Option<Viewport>> {
 }
 
 /// What the clipboard offers, for `v`'s session: a remote copy of another session's
-/// loses its [`OWNER_MIME`](hostproto::OWNER_MIME) mark (so it is taken); `v`'s own
-/// keeps it (so it isn't offered back). One from a session in a window of its own keeps
-/// its mark, which names that session alone. One from a session that has ended offers
-/// nothing.
+/// has the plain [`OWNER_MIME`] for its mark (so it is taken, and known to take a while);
+/// `v`'s own keeps it (so it isn't offered back). One from a session in a window of its
+/// own keeps its mark, which names that session alone. One from a session that has ended
+/// offers nothing.
 fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
     let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
     match remote_owner(c) {
         Some(None) => Vec::new(),
-        Some(Some(o)) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
+        Some(Some(o)) if !o.same(v) => mimes.map(|m| if is_owner_mime(&m) { OWNER_MIME.to_string() } else { m }).collect(),
         _ => mimes.collect(),
     }
 }
 
-/// Tell `v`'s session what the clipboard offers now.
+/// `v`'s session listens from now on (what it was told before may be lost): tell it what
+/// the clipboard offers, now or once it shows.
 pub fn offer_to(v: &Viewport) {
-    if let Some(c) = clipboard() {
-        v.send(&ToSession::ClipOffer { mimes: offer_for(&c, v) });
-    }
+    set_told(v, None);
+    offer_new(v);
 }
 
-/// The clipboard changed: tell every session.
+/// The clipboard change `v`'s session was last told of.
+fn told(v: &Viewport) -> Option<u64> {
+    VIEWPORTS.with(|vs| vs.borrow().iter().find(|(w, _)| w.upgrade().is_some_and(|o| o.same(v))).and_then(|(_, told)| *told))
+}
+
+fn set_told(v: &Viewport, change: Option<u64>) {
+    VIEWPORTS.with(|vs| {
+        if let Some((_, told)) = vs.borrow_mut().iter_mut().find(|(w, _)| w.upgrade().is_some_and(|o| o.same(v))) {
+            *told = change;
+        }
+    });
+}
+
+/// Whether a session last told of change `told` is told of change `now`: once, and only
+/// on screen.
+fn tells(shown: bool, told: Option<u64>, now: u64) -> bool {
+    shown && told != Some(now)
+}
+
+/// Tell `v`'s session what the clipboard offers now, if it is on screen and doesn't know.
+fn offer_new(v: &Viewport) {
+    let now = CHANGE.with(Cell::get);
+    let Some(c) = clipboard().filter(|_| tells(v.widget().is_mapped(), told(v), now)) else { return };
+    set_told(v, Some(now));
+    v.send(&ToSession::ClipOffer { mimes: offer_for(&c, v) });
+}
+
+/// The clipboard changed: tell the sessions on screen.
 fn offer_all() {
     let live: Vec<Viewport> = VIEWPORTS.with(|vs| {
         let mut vs = vs.borrow_mut();
-        vs.retain(|w| w.upgrade().is_some_and(|v| !v.is_closed()));
-        vs.iter().filter_map(WeakViewport::upgrade).collect()
+        vs.retain(|(w, _)| w.upgrade().is_some_and(|v| !v.is_closed()));
+        vs.iter().filter_map(|(w, _)| w.upgrade()).collect()
     });
     for v in &live {
-        offer_to(v);
+        offer_new(v);
     }
 }
 
@@ -122,15 +166,18 @@ fn clear(c: &gdk::Clipboard) {
     }
 }
 
-/// `v`'s server pastes: read the clipboard as `mime` and send it (or say it failed).
+/// `v`'s server pastes: read the clipboard as `mime` and send it (or say it failed, as for
+/// a copy made since `v`'s session was last told of one).
 pub fn read_for(v: &Viewport, mime: String) {
-    let Some(c) = clipboard() else {
+    let Some(c) = clipboard().filter(|_| told(v) == Some(CHANGE.with(Cell::get))) else {
         v.send(&ToSession::ClipFailed { mime });
         return;
     };
     let v = v.downgrade();
     glib::MainContext::default().spawn_local(async move {
-        let data = glib::future_with_timeout(READ_TIMEOUT, read_all(&c, &mime)).await.ok().flatten();
+        let remote = c.formats().mime_types().iter().any(|m| is_owner_mime(m));
+        let limit = if remote { REMOTE_READ_TIMEOUT } else { READ_TIMEOUT };
+        let data = glib::future_with_timeout(limit, read_all(&c, &mime)).await.ok().flatten();
         let Some(v) = v.upgrade() else { return };
         match data {
             Some(d) => send_chunks(&d, |data, more| v.send(&ToSession::clip_chunk(&mime, data, more))),
@@ -237,6 +284,16 @@ mod tests {
         let mut out = Vec::new();
         send_chunks(&vec![0u8; n], |d, more| out.push((d.len(), more)));
         out
+    }
+
+    /// Review 2026-12-24 R30: a session behind another tab hears of a copy once it shows.
+    #[test]
+    fn a_copy_is_told_once_and_only_on_screen() {
+        assert!(tells(true, None, 0));
+        assert!(!tells(false, None, 0));
+        assert!(tells(true, Some(3), 4));
+        assert!(!tells(true, Some(4), 4), "shown again, nothing copied since");
+        assert!(!tells(false, Some(3), 4));
     }
 
     #[test]

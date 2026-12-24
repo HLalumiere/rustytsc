@@ -17,14 +17,26 @@ pub fn owner_mime() -> &'static str {
     })
 }
 
-/// LF (or CRLF) line ends to CRLF.
-fn to_crlf(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\n', "\r\n")
+/// `s` with LF (or CRLF) line ends made CRLF, a character at a time (as replacing the one
+/// by the other twice would, without building the string twice: text can be tens of MB).
+fn crlf_lines(s: &str) -> impl Iterator<Item = char> + '_ {
+    let mut before = '\0';
+    s.chars().flat_map(move |c| {
+        let cr = (c == '\n' && before != '\r').then_some('\r');
+        before = c;
+        cr.into_iter().chain([c])
+    })
 }
 
 /// UTF-8 text to CF_UNICODETEXT bytes, NUL-terminated.
 pub fn to_unicode_text(s: &str) -> Vec<u8> {
-    let mut out: Vec<u8> = to_crlf(s).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // Room for ASCII, the longest for its UTF-8, with some CRs added.
+    let mut out = Vec::with_capacity(s.len() * 2 + s.len() / 16 + 2);
+    for c in crlf_lines(s) {
+        for u in c.encode_utf16(&mut [0; 2]) {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
     out.extend_from_slice(&[0, 0]);
     out
 }
@@ -32,7 +44,7 @@ pub fn to_unicode_text(s: &str) -> Vec<u8> {
 /// UTF-8 text to CF_TEXT bytes, NUL-terminated. Characters beyond Latin-1 become `?`
 /// (Windows converts CF_UNICODETEXT itself when that matters).
 pub fn to_ansi_text(s: &str) -> Vec<u8> {
-    let mut out: Vec<u8> = to_crlf(s).chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
+    let mut out: Vec<u8> = crlf_lines(s).map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
     out.push(0);
     out
 }
@@ -115,6 +127,18 @@ mod tests {
             assert_eq!(lf_lines(s.chars()), s.replace("\r\n", "\n"), "{s:?}");
             let w: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
             assert_eq!(from_unicode_text(&w), s.replace("\r\n", "\n"), "{s:?}");
+        }
+    }
+
+    /// Review 2026-12-24 R38: and the other way.
+    #[test]
+    fn line_ends_to_windows_as_replace_makes_them() {
+        for s in ["", "\r", "\n", "\r\n", "\r\r\n", "\r\n\r\n", "\n\n", "a\rb", "a\r\r", "x\r\n\ry\r", "\n\r", "é\n🎉\r\n€", "\0\n"] {
+            let old = s.replace("\r\n", "\n").replace('\n', "\r\n");
+            let wide: Vec<u8> = old.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            assert_eq!(to_unicode_text(s), wide, "{s:?}");
+            let ansi: Vec<u8> = old.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).chain([0]).collect();
+            assert_eq!(to_ansi_text(s), ansi, "{s:?}");
         }
     }
 

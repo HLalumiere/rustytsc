@@ -278,6 +278,15 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
     Ok(t)
 }
 
+/// Give `t` a plane of `size` (one byte a pixel) to put a picture's in, and bind it. One
+/// the GPU couldn't make is an error, not a plane that shows black.
+unsafe fn scratch_plane(gl: &glow::Context, t: glow::Texture, size: (u32, u32)) -> Result<(), String> {
+    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    clear_errors(gl);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+    gl_error(gl).map_or(Ok(()), |e| Err(format!("a {}x{} plane: {e}", size.0, size.1)))
+}
+
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
         Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, guided: false, yuv: None, planes: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
@@ -361,8 +370,7 @@ impl Compositor {
         if y.size.0 < w || y.size.1 < h {
             let size = (w.max(y.size.0).max(256), h.max(y.size.1).max(256));
             for t in y.planes {
-                gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                scratch_plane(gl, t, size)?;
                 for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                 }
@@ -429,21 +437,22 @@ impl Compositor {
         // Scratch planes big enough for this picture (they only grow). The brightness
         // is read a pixel at a time, and for the guide between its pixels; the colours
         // between their samples, or one at a time.
-        let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| {
+        let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| -> Result<(), String> {
             if size.0 >= need.0 && size.1 >= need.1 {
-                return;
+                return Ok(());
             }
-            *size = (need.0.max(size.0).max(256), need.1.max(size.1).max(256));
+            let grown = (need.0.max(size.0).max(256), need.1.max(size.1).max(256));
             for t in textures {
-                gl.bind_texture(glow::TEXTURE_2D, Some(*t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                scratch_plane(gl, *t, grown)?;
                 for (name, v) in [(glow::TEXTURE_MIN_FILTER, filter), (glow::TEXTURE_MAG_FILTER, filter), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, name, v as i32);
                 }
             }
+            *size = grown;
+            Ok(())
         };
-        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::LINEAR);
-        grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR);
+        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::LINEAR)?;
+        grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR)?;
         let (luma, colour) = ((w * h) as usize, (cw * ch) as usize);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
@@ -495,7 +504,7 @@ impl Compositor {
         gl.bind_texture(glow::TEXTURE_2D, Some(a.values));
         if a.size.0 < w || a.size.1 < h {
             let size = (w.max(a.size.0).max(256), h.max(a.size.1).max(256));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+            scratch_plane(gl, a.values, size)?;
             for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
             }

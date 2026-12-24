@@ -227,6 +227,8 @@ pub struct Gpu {
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
     /// composited from GFX surfaces, not uploaded from the CPU desktop).
     compositor: Option<compositor::Compositor>,
+    /// The server drew outside that pipeline, and it was said (once).
+    classic_said: bool,
     /// Make video's halved colours full size with the brightness as a guide
     /// ([`Gpu::set_guided`]).
     guided: bool,
@@ -449,6 +451,7 @@ impl Gpu {
             max_texture,
             mips_stale: true,
             compositor: None,
+            classic_said: false,
             guided: false,
             blend,
             blend_src,
@@ -532,7 +535,12 @@ impl Gpu {
     /// Does nothing once the graphics pipeline draws the desktop.
     pub fn upload(&mut self, desk: &Desktop, damage: &[Rect]) -> Result<(), String> {
         if self.compositor.is_some() {
-            return Ok(()); // the desktop comes from the graphics pipeline
+            // The desktop comes from the graphics pipeline. A server that goes back to
+            // drawing without it isn't shown: say so, for it looks frozen.
+            if desk.has_pixels() && !damage.is_empty() && !std::mem::replace(&mut self.classic_said, true) {
+                eprintln!("the server draws outside the graphics pipeline it began; that isn't shown");
+            }
+            return Ok(());
         }
         let (w, h) = (desk.width, desk.height);
         if !desk.has_pixels() {
@@ -963,6 +971,12 @@ impl Gpu {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
             let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
+            // Only what is read back is drawn.
+            let (parts, len) = read_parts(rects, out);
+            gl.enable(glow::SCISSOR_TEST);
+            if let Some(r) = bounds(parts.iter().map(|(r, _)| *r)) {
+                gl.scissor(r.x, out.1 as i32 - r.y - r.height, r.width, r.height);
+            }
             if place != full {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
@@ -975,10 +989,10 @@ impl Gpu {
             gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.disable(glow::SCISSOR_TEST);
             // Each rectangle into the pixel buffer, one after another. GL's rows go
             // bottom-up: read each at its mirrored place (its rows are turned round
             // when copied out).
-            let (parts, len) = read_parts(rects, out);
             let slot = (0..READS).find(|s| !h.reads.iter().any(|r| r.slot == *s)).expect("fewer than READS in flight");
             let pbo = &mut h.pbos[slot];
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.0));
@@ -1206,11 +1220,7 @@ fn read_parts(rects: &[Rect], out: (u32, u32)) -> (Vec<(Rect, usize)>, usize) {
     let clipped: Vec<Rect> = rects.iter().map(|r| clip_rect(*r, out.0, out.1)).filter(|r| r.width > 0 && r.height > 0).collect();
     let area = |r: &Rect| r.width as usize * r.height as usize;
     let sum: usize = clipped.iter().map(area).sum();
-    let boxed = clipped.iter().copied().reduce(|a, b| {
-        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-        Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
-    });
-    let list = match boxed {
+    let list = match bounds(clipped.iter().copied()) {
         Some(b) if sum > area(&b) => vec![b],
         _ => clipped,
     };
@@ -1243,6 +1253,14 @@ unsafe fn clear_errors(gl: &glow::Context) {
             break;
         }
     }
+}
+
+/// The smallest rectangle around `rects`.
+fn bounds(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
+    rects.reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+    })
 }
 
 /// The error the calls since [`clear_errors`] raised, if any, in words.
