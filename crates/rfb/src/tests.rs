@@ -426,15 +426,17 @@ fn a_server_is_held_to_what_the_text_says_of_its_sound() {
     use crate::audio::{Format, MAX_DATA};
     use crate::testserver::Sound;
     let (stereo, none) = (Options { audio: Some(Format::STEREO), ..OPEN }, OPEN);
-    // The server says it has sound, as QEMU does: a rectangle of the desktop's size.
+    // The server says it has sound, as QEMU does: a rectangle of the desktop's size. (By
+    // the script's own step, so that it reads our answer to it: a server that hung up on
+    // that would leave us a broken pipe in place of what is looked for.)
+    let after = |message: &[u8]| vec![Step::Update(vec![Draw::Audio]), Step::Sent(message.to_vec())];
     let has_sound = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 64, 0, 48, 0xff, 0xff, 0xfe, 0xfd];
-    let after = |message: &[u8]| vec![Step::Sent([&has_sound[..], message].concat())];
     let too_long = (MAX_DATA as u32 + 4).to_be_bytes();
     let cases: Vec<(Vec<Step>, &Options, &str)> = vec![
         // Sound from a server that never said it has any, or was never asked for it.
         (vec![Step::Sent(vec![255, 1, 0, 1])], &stereo, "a message of type 255, which is none of RFB's own"),
         (vec![Step::Sent(vec![255, 1, 0, 1])], &none, "a message of type 255, which is none of RFB's own"),
-        (after(&[]), &none, "a rectangle in encoding -259, which we never asked for"),
+        (vec![Step::Sent(has_sound)], &none, "a rectangle in encoding -259, which we never asked for"),
         // And then only what the text has.
         (after(&[255, 0, 0, 1]), &stereo, "a QEMU message of kind 0, where 1 (audio) is the one a server sends"),
         (after(&[255, 1, 0, 3]), &stereo, "a QEMU audio message with operation 3"),
@@ -457,7 +459,8 @@ fn a_server_is_held_to_what_the_text_says_of_its_sound() {
     }
     // Six bytes are whole samples of one channel.
     let mono = Options { audio: Some(Format { rate: 8000, channels: 1 }), ..OPEN };
-    let (events, end, _) = heard(after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 0, 2, 0, 0xff, 0xff]), &mono);
+    let script = [after(&[255, 1, 0, 2, 0, 0, 0, 6, 1, 0, 2, 0, 0xff, 0xff]), vec![Step::Update(vec![]), Step::Close]].concat();
+    let (events, end, _) = heard(script, &mono);
     assert!(end.is_none(), "{end:?}");
     assert_eq!(events[1..], [crate::Audio::Data(vec![1, 2, -1])]);
 }
