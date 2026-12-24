@@ -556,6 +556,28 @@ mod tests {
         }
     }
 
+    /// What the processor pays where no GPU makes the colours:
+    /// `cargo test --release -p remote guided_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn guided_speed() {
+        let (w, h) = (1280, 720);
+        // Brightness and colours that change from pixel to pixel, as a picture's do.
+        let yuv: Vec<u8> = (0..VIDEO.bytes(w, h)).map(|i| (i * 31 % 251) as u8).collect();
+        let doubled: Vec<u8> = (0..w * h * 3).map(|i| (i * 31 % 251) as u8).collect();
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1e3 / 50.0
+        };
+        let plain = time(&mut || { std::hint::black_box(VIDEO.to_bgra(w, h, std::hint::black_box(&yuv))); });
+        let guided = time(&mut || { std::hint::black_box(VIDEO.to_bgra_guided(w, h, std::hint::black_box(&yuv))); });
+        let again = time(&mut || { std::hint::black_box(halved(w, h, std::hint::black_box(&doubled))); });
+        println!("a 1280x720 picture's colours on the processor: {plain:.2} ms between their samples, {guided:.2} ms guided; doubled colours halved again: {again:.2} ms");
+    }
+
     #[test]
     fn doubled_colours_are_halved_to_each_squares_first() {
         // Five by three: the colour planes hold a value for every pixel, the same in
