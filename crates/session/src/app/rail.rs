@@ -563,6 +563,10 @@ fn awaiting(awaiting_size: bool, sent_at: Option<std::time::Instant>, now: std::
     awaiting_size && sent_at.is_none_or(|t| now.saturating_duration_since(t) < AWAIT_SIZE_MAX)
 }
 
+/// Most remote windows known at a time, well past what a session has: a server that
+/// names more has the rest ignored.
+const MAX_WINDOWS: usize = 1024;
+
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
 
@@ -614,6 +618,8 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// [`MAX_WINDOWS`] was reached, and said (once).
+    full_said: bool,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -676,9 +682,30 @@ impl Rail {
 
     /// The server named window `id` (an order for it): it is still there.
     fn heard(&mut self, id: u32) {
-        if let Some(seen) = self.resync.as_mut() {
+        if let Some(seen) = self.resync.as_mut().filter(|_| self.windows.contains_key(&id)) {
             seen.insert(id);
         }
+    }
+
+    /// Window `id`, new if the server hasn't named it before; None past [`MAX_WINDOWS`].
+    fn entry(&mut self, id: u32) -> Option<&mut Remote> {
+        if self.windows.len() >= MAX_WINDOWS && !self.windows.contains_key(&id) {
+            if !std::mem::replace(&mut self.full_said, true) {
+                eprintln!("remoteapp: the server has more than {MAX_WINDOWS} windows; the rest are not shown");
+            }
+            return None;
+        }
+        self.windows.entry(id).or_default();
+        self.heard(id);
+        self.windows.get_mut(&id)
+    }
+
+    /// Window `id` is gone.
+    fn forget(&mut self, id: u32) -> Option<Remote> {
+        if let Some(seen) = self.resync.as_mut() {
+            seen.remove(&id);
+        }
+        self.windows.remove(&id)
     }
 
     /// The server finished sending every window again: those it didn't send, which
@@ -886,15 +913,14 @@ impl App {
     fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
-            RailEvent::Window { window, .. } => rail.heard(window.id),
-            RailEvent::Cloak { id, .. } | RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
             RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
             _ => {}
         }
         match ev {
             RailEvent::Window { window, .. } => {
                 let id = window.id;
-                let r = rail.windows.entry(id).or_default();
+                let Some(r) = rail.entry(id) else { return };
                 let was_maximized = r.show == SW_MAXIMIZE;
                 r.merge(&window);
                 // Dragged out of maximized: Windows restores it under the pointer, partly
@@ -949,7 +975,7 @@ impl App {
                     rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
                 }
                 // It may come before the window does.
-                let r = rail.windows.entry(id).or_default();
+                let Some(r) = rail.entry(id) else { return };
                 if r.cloaked != cloaked {
                     r.cloaked = cloaked;
                     self.rail_sync(id, qh);
@@ -980,7 +1006,7 @@ impl App {
         let Some(rail) = self.rail.as_mut() else { return };
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
-        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| r.was_shown);
+        let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             self.rail_last_closed();
         }
@@ -2223,6 +2249,24 @@ mod tests {
         rail.heard(9); // a new one
         assert_eq!(rail.resync_end(), [2, 4]);
         assert!(rail.resync.is_none() && rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn the_windows_a_server_names_are_bounded() {
+        let mut rail = Rail::default();
+        rail.resync = Some(HashSet::new());
+        for id in 0..2 * MAX_WINDOWS as u32 {
+            assert_eq!(rail.entry(id).is_some(), (id as usize) < MAX_WINDOWS);
+            rail.heard(id);
+        }
+        assert_eq!(rail.windows.len(), MAX_WINDOWS);
+        assert_eq!(rail.resync.as_ref().map(HashSet::len), Some(MAX_WINDOWS));
+        // Those known go on, and one that goes makes room for another.
+        assert!(rail.entry(3).is_some());
+        assert!(rail.forget(3).is_some());
+        assert!(rail.entry(5000).is_some() && rail.entry(5001).is_none());
+        // New ones came with the server's windows: they are there.
+        assert!(rail.resync_end().is_empty());
     }
 
     #[test]
