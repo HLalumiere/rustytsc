@@ -88,6 +88,10 @@ pub struct Options {
     /// bytes to hand over where the colours come halved. Off: as pixels, like every
     /// other picture.
     pub planes: bool,
+    /// Where an H.264 picture is made pixels here (`planes` off), its halved colours
+    /// are made full size with the brightness as a guide
+    /// ([`remote::Planes::to_bgra_guided`]), as a GPU that is handed the planes may.
+    pub guided: bool,
     /// Decoders of H.264 ([`crate::video`]): with them Open H.264 is asked for, after
     /// Tight unless `encoding` says first, and its pictures drawn (as their planes
     /// where `planes` is on). `None`: it isn't asked for.
@@ -134,7 +138,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, audio: None, compress: None, follow: None, repair: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, guided: false, video: None, audio: None, compress: None, follow: None, repair: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

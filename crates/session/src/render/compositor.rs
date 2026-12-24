@@ -45,6 +45,9 @@ struct Mapping {
     target: (u32, u32),
 }
 
+/// What [`remote::halved`] makes of H.264's doubled colours.
+const SCREEN: remote::Planes = remote::Planes { across: 2, down: 2, colours: remote::Colours::Screen };
+
 /// One cache slot's contents.
 struct Slot {
     tex: glow::Texture,
@@ -106,6 +109,12 @@ void main() {
 /// samples stand, [`remote::Planes::shift`]), then
 /// [`remote::Planes::conversion`]'s matrix. The same arithmetic as
 /// [`remote::Planes::to_bgra`], which the tests and a session without a GPU use.
+/// With `guide` (not 0), the brightness guides the colours as in
+/// [`remote::Planes::to_bgra_guided`]: the four samples around the pixel are read one
+/// by one, and each counts by its distance times 1 / (1 + (d / guide)²), d being the
+/// pixel's brightness less the brightness where the sample stands (read between the
+/// pixels by the sampler; `edge` is the middle of the picture's last pixel, `pixel`
+/// one pixel of the brightness texture).
 const PLANES_FRAGMENT: &str = "#version 300 es
 precision highp float;
 uniform sampler2D ytex;
@@ -116,14 +125,33 @@ uniform vec2 samples;
 uniform vec2 shift;
 uniform vec2 last;
 uniform vec2 texel;
+uniform vec2 edge;
+uniform vec2 pixel;
+uniform float guide;
 uniform mat3 matrix;
 uniform vec3 offset;
 out vec4 color;
+vec3 weighed(ivec2 s, float near, float y) {
+    vec2 stands = clamp((vec2(s) + 0.5 - shift) / samples, vec2(0.5), edge);
+    float d = (y - texture(ytex, stands * pixel).r) / guide;
+    return near / (1.0 + d * d) * vec3(texelFetch(utex, s, 0).r, texelFetch(vtex, s, 0).r, 1.0);
+}
 void main() {
     vec2 p = gl_FragCoord.xy - vec2(origin);
     float y = texelFetch(ytex, ivec2(p), 0).r;
-    vec2 c = clamp(p * samples + shift, vec2(0.5), last) * texel;
-    vec3 rgb = clamp(matrix * (vec3(y, texture(utex, c).r, texture(vtex, c).r) - offset), 0.0, 1.0);
+    vec2 c = clamp(p * samples + shift, vec2(0.5), last);
+    vec2 uv;
+    if (guide > 0.0) {
+        vec2 f = fract(c - 0.5);
+        ivec2 a = ivec2(c - 0.5);
+        ivec2 b = min(a + 1, ivec2(last));
+        vec3 sum = weighed(a, (1.0 - f.x) * (1.0 - f.y), y) + weighed(ivec2(b.x, a.y), f.x * (1.0 - f.y), y)
+            + weighed(ivec2(a.x, b.y), (1.0 - f.x) * f.y, y) + weighed(b, f.x * f.y, y);
+        uv = sum.xy / sum.z;
+    } else {
+        uv = vec2(texture(utex, c * texel).r, texture(vtex, c * texel).r);
+    }
+    vec3 rgb = clamp(matrix * (vec3(y, uv) - offset), 0.0, 1.0);
     color = vec4(rgb.b, rgb.g, rgb.r, 1.0);
 }";
 
@@ -137,6 +165,26 @@ out vec4 color;
 void main() {
     color = vec4(0.0, 0.0, 0.0, texelFetch(atex, ivec2(gl_FragCoord.xy) - origin, 0).r);
 }";
+
+/// `--debug=frames`: how long the GPU takes to make a picture's colours, the draw alone
+/// (everything before it finished first, which a session otherwise never waits for).
+struct Timed(Option<std::time::Instant>);
+
+impl Timed {
+    unsafe fn start(gl: &glow::Context) -> Self {
+        Self(crate::flags::debug("frames").then(|| {
+            gl.finish();
+            std::time::Instant::now()
+        }))
+    }
+
+    unsafe fn end(self, gl: &glow::Context, r: Rect, how: &str) {
+        if let Some(began) = self.0 {
+            gl.finish();
+            eprintln!("frames: colours of {}x{} made in {} us, {how}", r.width, r.height, began.elapsed().as_micros());
+        }
+    }
+}
 
 /// The alpha pass: its program and a scratch texture for the values.
 struct AlphaPass {
@@ -157,8 +205,8 @@ struct Yuv {
 }
 
 /// The planes pass: its program, a scratch texture for the brightness and two for the
-/// colour values (those read between their samples), each as large as the largest
-/// picture so far.
+/// colour values (read between their samples, or one by one with the brightness
+/// between its own as a guide), each as large as the largest picture so far.
 struct PlanesPass {
     program: glow::Program,
     origin: Option<glow::UniformLocation>,
@@ -166,6 +214,9 @@ struct PlanesPass {
     shift: Option<glow::UniformLocation>,
     last: Option<glow::UniformLocation>,
     texel: Option<glow::UniformLocation>,
+    edge: Option<glow::UniformLocation>,
+    pixel: Option<glow::UniformLocation>,
+    guide: Option<glow::UniformLocation>,
     matrix: Option<glow::UniformLocation>,
     offset: Option<glow::UniformLocation>,
     luma: glow::Texture,
@@ -176,6 +227,9 @@ struct PlanesPass {
 
 /// Surfaces, cache slots and the framebuffers used to blit between them.
 pub struct Compositor {
+    /// Video's halved colours are made full size with the brightness as a guide
+    /// ([`Gpu::set_guided`]).
+    guided: bool,
     yuv: Option<Yuv>,
     planes: Option<PlanesPass>,
     alpha: Option<AlphaPass>,
@@ -226,7 +280,11 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, planes: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, guided: false, yuv: None, planes: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
+    }
+
+    pub(super) fn set_guided(&mut self, on: bool) {
+        self.guided = on;
     }
 
     /// Free every GL object.
@@ -338,14 +396,18 @@ impl Compositor {
         gl.uniform_2_i32(size_loc.as_ref(), r.width, r.height);
         gl.uniform_1_i32(filter_loc.as_ref(), i32::from(filter));
         gl.bind_vertex_array(Some(vao));
+        let timed = Timed::start(gl);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        timed.end(gl, r, if filter { "all there, the mean of four undone" } else { "as they came" });
         gl.active_texture(glow::TEXTURE0);
         Ok(())
     }
 
     /// Make pixels of a picture's planes (`yuv`: `r`'s brightness, then its two colour
-    /// planes at `kind`'s size, rows packed; checked by the caller) in `r` of `dst`.
+    /// planes at `kind`'s size, rows packed; checked by the caller) in `r` of `dst`,
+    /// guided by the brightness where that is asked for and they are video's, halved.
     unsafe fn draw_planes(&mut self, gl: &glow::Context, vao: glow::VertexArray, dst: glow::Texture, r: Rect, yuv: &[u8], kind: remote::Planes) -> Result<(), String> {
+        let guided = self.guided && kind.video_halved();
         let (w, h) = (r.width as u32, r.height as u32);
         let (cw, ch) = kind.chroma(w as usize, h as usize);
         let (cw, ch) = (cw as u32, ch as u32);
@@ -359,12 +421,14 @@ impl Compositor {
             }
             let at = |name: &str| gl.get_uniform_location(program, name);
             let (origin, samples, shift, last, texel, matrix, offset) = (at("origin"), at("samples"), at("shift"), at("last"), at("texel"), at("matrix"), at("offset"));
+            let (edge, pixel, guide) = (at("edge"), at("pixel"), at("guide"));
             let (luma, chroma) = (gl.create_texture()?, [gl.create_texture()?, gl.create_texture()?]);
-            self.planes = Some(PlanesPass { program, origin, samples, shift, last, texel, matrix, offset, luma, chroma, luma_size: (0, 0), chroma_size: (0, 0) });
+            self.planes = Some(PlanesPass { program, origin, samples, shift, last, texel, edge, pixel, guide, matrix, offset, luma, chroma, luma_size: (0, 0), chroma_size: (0, 0) });
         }
         let p = self.planes.as_mut().expect("just set");
         // Scratch planes big enough for this picture (they only grow). The brightness
-        // is read a pixel at a time; the colours between their samples.
+        // is read a pixel at a time, and for the guide between its pixels; the colours
+        // between their samples, or one at a time.
         let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| {
             if size.0 >= need.0 && size.1 >= need.1 {
                 return;
@@ -378,7 +442,7 @@ impl Compositor {
                 }
             }
         };
-        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::NEAREST);
+        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::LINEAR);
         grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR);
         let (luma, colour) = ((w * h) as usize, (cw * ch) as usize);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -391,8 +455,9 @@ impl Compositor {
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         let (m, off) = kind.conversion();
-        let (program, chroma_size) = (p.program, p.chroma_size);
+        let (program, chroma_size, luma_size) = (p.program, p.chroma_size, p.luma_size);
         let (origin, samples, shift, last, texel, matrix, offset) = (p.origin, p.samples, p.shift, p.last, p.texel, p.matrix, p.offset);
+        let (edge, pixel, guide) = (p.edge, p.pixel, p.guide);
         self.bind_draw(gl, dst);
         gl.viewport(r.x, r.y, r.width, r.height);
         gl.use_program(Some(program));
@@ -401,10 +466,15 @@ impl Compositor {
         gl.uniform_2_f32(shift.as_ref(), kind.shift(), 0.0);
         gl.uniform_2_f32(last.as_ref(), cw as f32 - 0.5, ch as f32 - 0.5);
         gl.uniform_2_f32(texel.as_ref(), 1.0 / chroma_size.0 as f32, 1.0 / chroma_size.1 as f32);
+        gl.uniform_2_f32(edge.as_ref(), w as f32 - 0.5, h as f32 - 0.5);
+        gl.uniform_2_f32(pixel.as_ref(), 1.0 / luma_size.0 as f32, 1.0 / luma_size.1 as f32);
+        gl.uniform_1_f32(guide.as_ref(), if guided { remote::GUIDE } else { 0.0 });
         gl.uniform_matrix_3_f32_slice(matrix.as_ref(), false, &m);
         gl.uniform_3_f32(offset.as_ref(), off[0], off[1], off[2]);
         gl.bind_vertex_array(Some(vao));
+        let timed = Timed::start(gl);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        timed.end(gl, r, if guided { "with the brightness as a guide" } else { "between their samples" });
         gl.active_texture(glow::TEXTURE0);
         Ok(())
     }
@@ -532,7 +602,9 @@ impl Gpu {
         self.make_current()?;
         let gl = &self.gl;
         if self.compositor.is_none() {
-            self.compositor = Some(unsafe { Compositor::new(gl)? });
+            let mut c = unsafe { Compositor::new(gl)? };
+            c.set_guided(self.guided);
+            self.compositor = Some(c);
         }
         let max = self.max_texture;
         let c = self.compositor.as_mut().expect("just set");
@@ -662,7 +734,14 @@ impl Gpu {
                             continue;
                         }
                         let tex = s.tex;
-                        c.draw_yuv(gl, self.vao, tex, r, yuv, *filter)?;
+                        // H.264 with halved colours, which came doubled: halved
+                        // again, for the brightness to guide them. (A rectangle
+                        // from an odd pixel on doesn't begin with a whole square.)
+                        let planes = (c.guided && !*filter && r.x % 2 == 0 && r.y % 2 == 0).then(|| remote::halved(r.width as usize, r.height as usize, yuv)).flatten();
+                        match planes {
+                            Some(planes) => c.draw_planes(gl, self.vao, tex, r, &planes, SCREEN)?,
+                            None => c.draw_yuv(gl, self.vao, tex, r, yuv, *filter)?,
+                        }
                         if let Some(s) = c.surfaces.get_mut(id) {
                             s.damage.push(r);
                         }

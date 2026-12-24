@@ -2199,7 +2199,8 @@ anything was said of it.
   against TigerVNC's server it buys the last 4 of 255, which nobody sees, for
   0.9 MB a picture. That is the price of knowing the picture is the server's, and
   the switch is there for a metered link.
-- **Making colour again with the brightness as a guide (measured, not built):**
+- **Making colour again with the brightness as a guide (measured here on the
+  processor; built since, see the next section):**
   JPEG at its lower qualities and H.264 4:2:0 carry colour at half the size each
   way; we make it full size with a linear filter, as everyone does.
   `scripts/compare-chroma.sh` (`tests/compare/chroma.c`) does that and a filter
@@ -2208,10 +2209,10 @@ anything was said of it.
 
   | Planes through | Text in colour: linear | guided | Fractal: linear | guided | Smooth colours: linear | guided |
   |---|---|---|---|---|---|---|
-  | nothing | 21.5 dB, 15.2 % far off | 24.4 dB, 7.3 % | 23.5 dB | 23.9 dB | 52.7 dB | 52.7 dB |
-  | H.264, crf 22 | 21.3 dB, 16.4 % | 23.6 dB, 9.5 % | 23.3 dB | 23.5 dB | 48.1 dB | 48.1 dB |
-  | H.264, crf 30 | 20.5 dB, 20.2 % | 21.9 dB, 16.8 % | 22.5 dB | 22.6 dB | 44.3 dB | 44.3 dB |
-  | JPEG, low quality | 19.3 dB, 26.5 % | 19.9 dB, 24.8 % | 21.4 dB | 21.4 dB | 40.5 dB | 40.3 dB |
+  | nothing | 21.5 dB, 15.2 % far off | 24.4 dB, 7.3 % | 23.5 dB | 23.9 dB | 53.9 dB | 53.9 dB |
+  | H.264, crf 22 | 21.3 dB, 16.4 % | 23.6 dB, 9.5 % | 23.3 dB | 23.5 dB | 48.6 dB | 48.6 dB |
+  | H.264, crf 30 | 20.5 dB, 20.2 % | 21.9 dB, 16.8 % | 22.5 dB | 22.6 dB | 44.8 dB | 44.8 dB |
+  | JPEG, low quality | 19.3 dB, 26.5 % | 19.9 dB, 24.8 % | 21.4 dB | 21.4 dB | 39.9 dB | 39.9 dB |
 
   ("Far off": a pixel with a colour more than 24 of 255 from the picture's.) So
   2 to 3 dB and half the far-off pixels on coloured text at good qualities, a
@@ -2223,7 +2224,8 @@ anything was said of it.
   colour only at its lower qualities, and a still picture is now repaired. A
   shader for the H.264 path is worth trying, behind a setting and measured on a
   real AVC420 session first; the figures here are a synthetic picture's, and PSNR
-  is not the eye. Not started.
+  is not the eye. (The "linear" columns are what VNC's H.264 got; RDP's AVC420
+  got less, as the next section found.)
 - **Not worth it, by what the codecs do** (not measured): removing banding or
   noise (the picture is a desktop's, exact where it stands still), a deblocking
   filter for JPEG (only the low qualities block, and those are now repaired once
@@ -2251,6 +2253,129 @@ anything was said of it.
 - **Not checked:** a server that answers the exact request with JPEG all the same
   (none here does: the wait and its doubling are unit-tested, the path through the
   session is not); live case V33 (group `vnc-still-exact`), not run.
+
+### After V6: H.264's halved colour, made full size with the brightness as a guide (2026-12-24; merged as 1.4.0)
+
+Asked for after the measurement above: try it on the GPU for H.264 4:2:0, and measure
+whether it is worth keeping. The branch starts from `vnc-repair`.
+
+- **What was there, and it was two things.** VNC's Open H.264 comes as the picture's
+  own planes (`GfxOp::UploadPlanes`), and the shader read each colour between its
+  samples (the linear filter), from where H.264 puts a sample: level with the left
+  pixel of a pair, between two rows. RDP's AVC420 comes through FreeRDP, which gives
+  every colour sample to its four pixels with no filter at all
+  (`general_LumaToYUV444`); the shader (`GfxOp::UploadYuv`) only made red, green and
+  blue of that. So RDP's AVC420 was shown the "nearest" way, not the linear one the
+  measurement above took for granted. An RDP server makes a colour sample from the
+  mean of its four pixels (MS-RDPEGFX says so for AVC444's main view; FreeRDP's
+  server and our test server do it), so its place is the middle of the four: a kind
+  of planes of its own, `Colours::Screen`.
+- **What was built.** "Sharper colour in H.264 video" (`rustytsc guided colour:i:1`;
+  the Codecs page, under "Drawing", with the advanced settings; off by default; for
+  every protocol).
+  - The planes' shader (`PLANES_FRAGMENT`, `crates/session/src/render/compositor.rs`)
+    has a second path. A pixel takes the four colour samples around it, each weighed
+    by its distance, as the linear filter does, times 1 / (1 + (d / 10)²), d being
+    how far the brightness at the sample's place is from the pixel's own, of 255
+    (`remote::GUIDE`; "guided 10" above). The brightness at a sample's place is read
+    by the sampler's filter: the mean of the two pixels above each other for VNC, of
+    the four for RDP. Thirteen texture reads a pixel where the plain path has three.
+  - RDP's AVC420 pictures, which arrive with their colours doubled, are halved again
+    on the processor (`remote::halved`) and go through the same shader.
+  - Without a GPU (`--renderer=shm`) the processor does the same sums for VNC
+    (`Planes::to_bgra_guided`; the connection makes the pixels there, so
+    `rfb::Options.guided`). RDP without a GPU is FreeRDP's own drawing, left alone.
+  - Left as they were: pictures with all their colour (AVC444, and its two halves),
+    JPEG (little to gain, measured above, and a still picture is repaired), and an
+    RDP rectangle that begins on an odd pixel (its first column is half a square).
+  - A rectangle is filtered by itself: at its edge a pixel has only the samples
+    inside it, as before.
+- **Measured in real sessions:** `scripts/compare-guided.sh` starts a
+  headless desktop and shows it the picture of `scripts/compare-chroma.sh` (a
+  fractal, smooth colours, coloured text on coloured grounds; 1280×720) as Open
+  H.264 from the strict VNC test server (`rfb`'s `film` example, x264) and as AVC420
+  from our RDP test server (`gfx picture FILE`, `gfx qp N`, new), the setting off and
+  on, software decoding, then compares a picture of the session's window with the
+  picture that was sent:
+
+  | The stream | The setting | Coloured text: PSNR | far off | Fractal: PSNR | Smooth colours: PSNR |
+  |---|---|---|---|---|---|
+  | VNC, 41 kB a frame (crf 14) | off (linear) | 21.5 dB | 15.2 % | 23.5 dB | 51.6 dB |
+  |  | on | 23.6 dB | 9.6 % | 23.8 dB | 51.6 dB |
+  | VNC, 27 kB (crf 22) | off (linear) | 21.5 dB | 15.4 % | 23.5 dB | 50.3 dB |
+  |  | on | 23.5 dB | 9.8 % | 23.7 dB | 50.3 dB |
+  | VNC, 16 kB (crf 30) | off (linear) | 21.3 dB | 16.3 % | 23.3 dB | 48.7 dB |
+  |  | on | 23.0 dB | 11.5 % | 23.4 dB | 48.7 dB |
+  | VNC, crf 22, the samples made from the middle | off (linear) | 21.2 dB | 15.5 % | 23.2 dB | 50.3 dB |
+  |  | on | 23.0 dB | 10.2 % | 23.4 dB | 50.3 dB |
+  | RDP's AVC420, quantizer 0 (nothing lost) | off (each sample for four pixels) | 21.9 dB | 11.9 % | 23.4 dB | 41.5 dB |
+  |  | on | 24.1 dB | 7.0 % | 23.6 dB | 43.8 dB |
+  | RDP's AVC420, quantizer 16 (the test server's usual one) | off | 21.9 dB | 12.0 % | 23.4 dB | 41.5 dB |
+  |  | on | 24.1 dB | 7.1 % | 23.6 dB | 43.6 dB |
+  | RDP's AVC420, quantizer 26 | off | 21.9 dB | 12.2 % | 23.3 dB | 40.4 dB |
+  |  | on | 23.9 dB | 7.4 % | 23.4 dB | 42.1 dB |
+  | RDP's AVC420, quantizer 34 | off | 21.5 dB | 13.7 % | 22.9 dB | 37.7 dB |
+  |  | on | 23.3 dB | 9.4 % | 23.0 dB | 39.1 dB |
+
+  ("Far off": a pixel with a colour more than 24 of 255 from the picture's.) On
+  coloured text 1.7 to 2.2 dB and three to four tenths fewer far-off pixels, for
+  both streams and at every quality tried; 0.1 to 0.3 dB on the fractal; smooth
+  colours the same for VNC and 1.4 to 2.2 dB better for RDP, where "off" is blocks
+  of four. A stream whose samples were made from the middle and read as if from the
+  left (what a VNC server's encoder may do, and says nowhere) loses 0.3 to 0.6 dB
+  either way and keeps the gain. Without a GPU the figures are the GPU's to 0.03 dB.
+- **The shader against the processor.** The script has `tests/compare/chroma.c`
+  make the guided picture from the decoded planes and holds the session's picture
+  against it: at most 1 of 255 apart everywhere, for each VNC film on the GPU and
+  without it, and for RDP with nothing lost. The plain pictures are checked the same
+  way, which shows the measuring itself adds nothing. Unit tests hold
+  `to_bgra_guided` to a second writing of chroma.c's sums in f64, for both places
+  of the samples.
+- **What it costs.** With `--debug=frames` a session now says how long the GPU took
+  for a picture's colours (the draw alone, between two `glFinish`). On this
+  machine's GPU (an RTX 4070 Ti, through D3D12 in WSL) a 3840×2160 picture took
+  0.52 ms off and 0.55 ms on (16 pictures each); at 1280×720, 0.35 to 0.54 ms off
+  and 0.37 to 0.45 ms on (4 or 5 pictures each): no difference to tell from the
+  noise. On the processor, where there is no GPU, it is not free
+  (`cargo test --release -p remote guided_speed -- --ignored --nocapture`): a
+  1280×720 picture's colours take 7.3 ms plain and 13.6 ms guided on one core, so
+  video at 30 pictures a second pays a fifth of a core more. Halving RDP's doubled
+  colours again takes 0.1 ms.
+- **Is it worth keeping:** yes, and off by default for now. The gain on coloured
+  text is the one the processor's measurement promised, it holds through a real
+  decoder and the real shader, nothing measured gets worse, and on a GPU it costs
+  nothing that shows. It stays off until someone has looked at it on Windows'
+  own AVC420 and on a moving picture (live case D11): every figure here is one made
+  picture's, standing still, and PSNR is not the eye. If that look finds nothing,
+  on by default where a GPU draws is the next step; without a GPU it should stay a
+  choice, for its cost.
+- **Found on the way, and put right:** the smooth third of the measured picture
+  was not the same from run to run (ffmpeg's `gradients` draws other colours each
+  time, whatever its seed); its colours and its line are now named
+  (`tests/compare/picture.sh`, shared by both scripts), two runs give the same
+  picture and the same table, and the smooth column of the table above is measured
+  again (the other columns did not move).
+- **Checked:** the sums by unit tests (5 new in `remote`, one in the session's
+  desktop); the catalogue's tip; `scripts/compare-guided.sh`, 11 checks of one
+  picture against another, all passing; 945 unit
+  tests (two more that only time something) and clippy; `scripts/gfx-smoke.sh`
+  (46 checks, the system build's one skipped) and `scripts/vnc-smoke.sh` (257),
+  with the setting off as everywhere: the plain path's brightness is still read
+  pixel by pixel, though its texture now has the sampler's filter for the guided
+  path, and the test server changed; `scripts/smoke.sh --check`.
+- **Not checked:** Windows' own AVC420 (where its encoder takes a colour sample
+  from, and how the result looks: live case D11, group `guided-colour`, not run);
+  wayvnc or any VNC server but our test server; a moving picture (a brightness
+  that flickers with the codec's noise could make the colour flicker with it: not
+  measured); hardware decoding (the decoded planes take the same path, but every
+  run here decoded in software); a GPU that isn't this one, an integrated one above
+  all; a picture that arrives in pieces (the seams between rectangles are as
+  before, not better).
+- **Checked again for the merge**, on the branch with main's 1.3.0 in it (the
+  work was built on the repair's branch before that merged): 945 unit tests and
+  clippy; `scripts/compare-guided.sh` once more; all twenty smoke scripts; the
+  catalogue's 178 cases in 114 groups (D11 new); the branch's CI, and CodeQL with
+  no open alert.
 
 ### V7. Later, each on its own
 

@@ -227,6 +227,9 @@ pub struct Gpu {
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
     /// composited from GFX surfaces, not uploaded from the CPU desktop).
     compositor: Option<compositor::Compositor>,
+    /// Make video's halved colours full size with the brightness as a guide
+    /// ([`Gpu::set_guided`]).
+    guided: bool,
     /// Draws a texture blended over the frame (the label).
     blend: glow::Program,
     /// As `program`, keeping the texture's alpha (premultiplied).
@@ -446,6 +449,7 @@ impl Gpu {
             max_texture,
             mips_stale: true,
             compositor: None,
+            guided: false,
             blend,
             blend_src,
             with_alpha,
@@ -458,6 +462,16 @@ impl Gpu {
             host: None,
             swap_damage: None,
         })
+    }
+
+    /// H.264 pictures that carry a colour for two pixels each way: make the colours
+    /// full size with the brightness as a guide (`on`), so that a pixel takes its
+    /// colour from its own side of an edge, or plainly. For the pictures still to come.
+    pub fn set_guided(&mut self, on: bool) {
+        self.guided = on;
+        if let Some(c) = self.compositor.as_mut() {
+            c.set_guided(on);
+        }
     }
 
     /// The GL driver's name, e.g. "D3D12 (NVIDIA ...)" on WSLg or "llvmpipe" for software.

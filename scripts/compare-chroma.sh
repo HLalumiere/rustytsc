@@ -14,6 +14,8 @@
 #
 #   scripts/compare-chroma.sh
 #
+# scripts/compare-guided.sh measures the filter as it was then built, in a session.
+#
 # Needs gcc and ffmpeg (with libx264). The table goes to local/compare/DATE-chroma
 # (not committed), or to COMPARE_OUT. A minute.
 set -u
@@ -21,28 +23,9 @@ cd "$(dirname "$0")/.."
 OUT="${COMPARE_OUT:-local/compare/$(date +%Y-%m-%d_%H%M%S)-chroma}"
 mkdir -p "$OUT" || exit 1
 W=1280 H=720
-FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-[ -r "$FONT" ] && FONT="fontfile=$FONT" || FONT="font=sans"
+source tests/compare/picture.sh
 gcc -O2 -Wall -o "$OUT/chroma" tests/compare/chroma.c -lm || exit 1
-
-# The picture: on the left a fractal over smooth colours, on the right text, in bands
-# of a ground and an ink each.
-printf '%s\n' \
-    'The quick brown fox jumps over the lazy dog. 0123456789 {}[]() <=> != && ||' \
-    'Sphinx of black quartz, judge my vow: il1| O0o rn m, 5S 2Z 8B; fn main() -> Result<()>' \
-    'Pack my box with five dozen liquor jugs! @#$^&* ~/.config/rustytsc/connections.toml' > "$OUT/text.txt"
-bands=("white black" "white red" "white 0x0000d0" "black 0x00ff00" "0x0000c0 yellow" "0xc00000 cyan" "0x808080 magenta" "0x202020 orange")
-filter="[1]format=yuv444p"
-for k in "${!bands[@]}"; do
-    read -r ground ink <<<"${bands[$k]}"
-    filter+=",drawbox=x=0:y=$((k * 90)):w=640:h=90:color=$ground:t=fill"
-    filter+=",drawtext=$FONT:textfile=$OUT/text.txt:fontsize=13:fontcolor=$ink:x=8:y=$((k * 90 + 6)):line_spacing=3"
-    filter+=",drawtext=$FONT:text='Small print 9 px - and large':fontsize=9:fontcolor=$ink:x=8:y=$((k * 90 + 62))"
-    filter+=",drawtext=$FONT:text='Large 22':fontsize=22:fontcolor=$ink:x=300:y=$((k * 90 + 58))"
-done
-filter+=",format=rgb24[t];[0]format=rgb24[f];[2]format=rgb24[g];[f][g]vstack[p];[p][t]hstack"
-ffmpeg -loglevel error -y -f lavfi -i "mandelbrot=size=640x$((H / 2)):rate=30" -f lavfi -i "color=c=white:s=640x$H:rate=30" \
-    -f lavfi -i "gradients=size=640x$((H / 2)):rate=30:n=6:seed=7" -filter_complex "$filter" -ss 3 -frames:v 1 "$OUT/picture.ppm" || exit 1
+chroma_picture "$OUT" || exit 1
 
 raw=(-f rawvideo -pix_fmt yuvj420p -s "${W}x$H")
 "$OUT/chroma" split "$OUT/picture.ppm" "$OUT/planes.yuv" || exit 1

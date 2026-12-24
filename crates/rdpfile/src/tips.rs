@@ -164,6 +164,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc renderer", "GPU (EGL/GLES), CPU if that fails: draw with the graphics card, smoother and lighter on the processor.\nCPU (shared memory): draw with the processor; try it if the picture flickers or shows wrong colours."),
     ("rustytsc decoder", "VA-API: decode video on Intel or AMD graphics.\nSoftware: decode with the processor, slowest but always works."),
     ("rustytsc graphics pipeline", "On: the remote computer can use its modern, smoother ways of sending the picture, such as video compression.\nOff: only the older picture formats, for computers that misbehave with the new ones."),
+    ("rustytsc guided colour", "On: where H.264 video carries one colour for every four pixels, each pixel takes its colour from the neighbours that are as bright as it is, so coloured text and thin lines keep their own colour. A little more work for the graphics card. Video with full colour is left as it is.\nOff: the colours are spread over their pixels the plain way, which leaves a fringe around coloured text."),
     ("rustytsc h264", "On: the remote computer may send the screen as video, which is smooth and light on bandwidth.\nOff: it sends pictures instead."),
     ("rustytsc avc444", "On: video keeps full colour detail, so small and coloured text stays crisp.\nOff: lighter video, with slightly softer colour edges."),
     ("rustytsc avc444v2", "On: the newer, more efficient form of full-colour video may be used."),

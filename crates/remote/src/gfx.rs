@@ -36,7 +36,16 @@ pub enum Colours {
     /// and colour from 16 to 240, unless `full`; a colour sample for two pixels across
     /// stands on the left one, not between them.
     Video { hd: bool, full: bool },
+    /// A screen's, as RDP's H.264 carries it (MS-RDPEGFX, and FreeRDP's sums): BT.709's
+    /// weights, every value from 0 to 255, and a colour sample the mean of the four
+    /// pixels it is for, so in their middle as JPEG's is.
+    Screen,
 }
+
+/// How near a colour sample's brightness must be to a pixel's own for the sample to
+/// count in full, where the colours are made with the brightness as a guide
+/// ([`Planes::to_bgra_guided`]): at this distance (10 of 255) it counts half.
+pub const GUIDE: f32 = 10.0 / 255.0;
 
 impl Planes {
     /// Both steps are 1 or 2.
@@ -64,6 +73,7 @@ impl Planes {
             Colours::Jpeg => (0.299_f32, 0.114_f32, true),
             Colours::Video { hd: false, full } => (0.299, 0.114, full),
             Colours::Video { hd: true, full } => (0.2126, 0.0722, full),
+            Colours::Screen => (0.2126, 0.0722, true),
         };
         let kg = 1.0 - kr - kb;
         // Video's narrower ranges, stretched to the whole: 219 steps of brightness from
@@ -88,6 +98,26 @@ impl Planes {
     /// samples is their mean by distance, and at the picture's edge the last sample's.
     /// `None`: the planes aren't those of a `width`×`height` picture.
     pub fn to_bgra(&self, width: usize, height: usize, yuv: &[u8]) -> Option<Vec<u8>> {
+        self.pixels(width, height, yuv, None)
+    }
+
+    /// Video with a colour sample to two pixels each way (4:2:0), not a still picture's
+    /// planes: what the brightness can guide ([`Planes::to_bgra_guided`]).
+    pub fn video_halved(&self) -> bool {
+        (self.across, self.down) == (2, 2) && !matches!(self.colours, Colours::Jpeg)
+    }
+
+    /// [`Planes::to_bgra`] with the brightness as a guide: each of the four samples
+    /// around a pixel counts by its distance as there, times 1 / (1 + (d / [`GUIDE`])²),
+    /// where d is how far the brightness at the sample's own place (among the pixels it
+    /// stands for, read between them as the colours are) is from the pixel's. Across an
+    /// edge of brightness a pixel so takes its colour from its own side; where the
+    /// brightness is even, the colours are [`Planes::to_bgra`]'s.
+    pub fn to_bgra_guided(&self, width: usize, height: usize, yuv: &[u8]) -> Option<Vec<u8>> {
+        self.pixels(width, height, yuv, Some(GUIDE))
+    }
+
+    fn pixels(&self, width: usize, height: usize, yuv: &[u8], guide: Option<f32>) -> Option<Vec<u8>> {
         if !self.valid() || width == 0 || height == 0 || yuv.len() != self.bytes(width, height) {
             return None;
         }
@@ -103,22 +133,75 @@ impl Planes {
             (first, (first + 1).min(count - 1), p - first as f32)
         };
         let columns: Vec<_> = (0..width).map(|x| place(x, self.across, cw, self.shift())).collect();
+        // A value between four of a plane's: `near` the second column, `under` the
+        // second row.
+        let between = |plane: &[u8], stride: usize, (top, bottom, under): (usize, usize, f32), (left, right, near): (usize, usize, f32)| {
+            let at = |r: usize, c: usize| f32::from(plane[r * stride + c]);
+            let (a, b) = (at(top, left) + (at(top, right) - at(top, left)) * near, at(bottom, left) + (at(bottom, right) - at(bottom, left)) * near);
+            (a + (b - a) * under) / 255.0
+        };
+        // For the guide: the brightness where each colour sample stands, which is
+        // `place` the other way round.
+        let low: Vec<f32> = match guide {
+            Some(_) => {
+                let stands = |sample: usize, step: u8, count: usize, shift: f32| {
+                    let p = ((sample as f32 + 0.5 - shift) * f32::from(step) - 0.5).clamp(0.0, (count - 1) as f32);
+                    let first = p.floor() as usize;
+                    (first, (first + 1).min(count - 1), p - first as f32)
+                };
+                let across: Vec<_> = (0..cw).map(|i| stands(i, self.across, width, self.shift())).collect();
+                (0..ch).flat_map(|j| across.iter().map(move |&c| (j, c))).map(|(j, c)| between(y, width, stands(j, self.down, height, 0.0), c)).collect()
+            }
+            None => Vec::new(),
+        };
         let mut bgra = Vec::with_capacity(width * height * 4);
         for row in 0..height {
-            let (top, bottom, down) = place(row, self.down, ch, 0.0);
+            let rows = place(row, self.down, ch, 0.0);
+            let (top, bottom, down) = rows;
             for (x, &(left, right, across)) in columns.iter().enumerate() {
-                let sample = |plane: &[u8]| {
-                    let at = |r: usize, c: usize| f32::from(plane[r * cw + c]);
-                    let (a, b) = (at(top, left) + (at(top, right) - at(top, left)) * across, at(bottom, left) + (at(bottom, right) - at(bottom, left)) * across);
-                    (a + (b - a) * down) / 255.0
+                let own = f32::from(y[row * width + x]) / 255.0;
+                let (cu, cv) = match guide {
+                    None => (between(u, cw, rows, (left, right, across)), between(v, cw, rows, (left, right, across))),
+                    Some(guide) => {
+                        let (mut sum, mut su, mut sv) = (0.0_f32, 0.0_f32, 0.0_f32);
+                        for (r, c, near) in [(top, left, (1.0 - across) * (1.0 - down)), (top, right, across * (1.0 - down)), (bottom, left, (1.0 - across) * down), (bottom, right, across * down)] {
+                            let d = (own - low[r * cw + c]) / guide;
+                            let w = near / (1.0 + d * d);
+                            sum += w;
+                            su += w * f32::from(u[r * cw + c]);
+                            sv += w * f32::from(v[r * cw + c]);
+                        }
+                        (su / sum / 255.0, sv / sum / 255.0)
+                    }
                 };
-                let yuv = [f32::from(y[row * width + x]) / 255.0 - offset[0], sample(u) - offset[1], sample(v) - offset[2]];
+                let yuv = [own - offset[0], cu - offset[1], cv - offset[2]];
                 let colour = |c: usize| ((m[c] * yuv[0] + m[3 + c] * yuv[1] + m[6 + c] * yuv[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 bgra.extend_from_slice(&[colour(2), colour(1), colour(0), 0xff]);
             }
         }
         Some(bgra)
     }
+}
+
+/// The planes of a `width`×`height` picture that holds a colour for every pixel, but
+/// one value to each two by two (`yuv`: three planes of `width`×`height`, as
+/// [`GfxOp::UploadYuv`] has them for H.264 with halved colours, which FreeRDP writes to
+/// all four pixels), as [`Planes`] with a sample to two pixels each way: each square's
+/// first value. `None`: `yuv` isn't three such planes.
+pub fn halved(width: usize, height: usize, yuv: &[u8]) -> Option<Vec<u8>> {
+    let plane = width * height;
+    if plane == 0 || yuv.len() != plane * 3 {
+        return None;
+    }
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let mut out = Vec::with_capacity(plane + 2 * cw * ch);
+    out.extend_from_slice(&yuv[..plane]);
+    for colour in [&yuv[plane..2 * plane], &yuv[2 * plane..]] {
+        for row in 0..ch {
+            out.extend(colour[2 * row * width..][..width].iter().step_by(2));
+        }
+    }
+    Some(out)
 }
 
 /// One step for the GPU, in the order the server sent them. Rectangles are in surface
@@ -353,5 +436,159 @@ mod tests {
         let yuv = [[128; 3].as_slice(), &[128, 228], &[128, 128]].concat();
         let odd = Planes { across: 2, down: 1, colours: Colours::Jpeg }.to_bgra(3, 1, &yuv).unwrap();
         assert_eq!(odd[8], expect(228.0));
+    }
+
+    const SCREEN: Planes = Planes { across: 2, down: 2, colours: Colours::Screen };
+    const VIDEO: Planes = Planes { across: 2, down: 2, colours: Colours::Video { hd: true, full: true } };
+
+    #[test]
+    fn a_screens_colours_are_bt709s_over_the_whole_range_from_the_middle() {
+        assert_eq!(SCREEN.conversion(), VIDEO.conversion());
+        assert_eq!((SCREEN.shift(), VIDEO.shift()), (0.0, 0.25));
+        // What the brightness can guide: video with halved colours, not a still
+        // picture's planes and not colours that are all there.
+        assert!(SCREEN.video_halved() && VIDEO.video_halved());
+        assert!(!Planes { colours: Colours::Jpeg, ..SCREEN }.video_halved());
+        assert!(!Planes { across: 1, ..VIDEO }.video_halved() && !Planes { down: 1, ..VIDEO }.video_halved());
+    }
+
+    #[test]
+    fn guided_by_an_even_brightness_the_colours_are_the_plain_ones() {
+        // One brightness everywhere, colours that differ from sample to sample: every
+        // sample counts alike, so nothing changes (to a rounding of the sums).
+        let (w, h) = (16, 8);
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        let yuv: Vec<u8> = std::iter::repeat_n(120, w * h).chain((0..w * h / 2).map(|_| next())).collect();
+        for kind in [SCREEN, VIDEO] {
+            let (plain, guided) = (kind.to_bgra(w, h, &yuv).unwrap(), kind.to_bgra_guided(w, h, &yuv).unwrap());
+            assert!(plain.iter().zip(&guided).all(|(a, b)| a.abs_diff(*b) <= 1), "{kind:?}");
+        }
+        // Not this picture's planes: nothing, as without the guide.
+        assert_eq!(SCREEN.to_bgra_guided(16, 8, &yuv[1..]), None);
+    }
+
+    #[test]
+    fn guided_a_pixel_takes_its_colour_from_its_own_side_of_an_edge() {
+        // Eight pixels by two: dark with a blue cast on the left, bright with a red one
+        // on the right, the edge between two colour samples. Plainly, the pixel on each
+        // side of the edge gets a quarter of the other side's colour; guided, almost none.
+        let yuv = [[40, 40, 40, 40, 220, 220, 220, 220].repeat(2).as_slice(), &[200, 200, 100, 100], &[100, 100, 200, 200]].concat();
+        let (plain, guided) = (SCREEN.to_bgra(8, 2, &yuv).unwrap(), SCREEN.to_bgra_guided(8, 2, &yuv).unwrap());
+        let pixel = |p: &[u8], x: usize| [p[x * 4], p[x * 4 + 1], p[x * 4 + 2]];
+        // Away from the edge both are the side's own colour.
+        assert_eq!((pixel(&plain, 0), pixel(&plain, 7)), (pixel(&guided, 0), pixel(&guided, 7)));
+        for (edge, side) in [(3, 0), (4, 7)] {
+            let off = |p: &[u8]| (0..3).map(|c| pixel(p, edge)[c].abs_diff(pixel(p, side)[c])).max().unwrap();
+            assert!(off(&plain) > 20, "plainly the colours run over the edge: {:?} beside {:?}", pixel(&plain, edge), pixel(&plain, side));
+            assert!(off(&guided) <= 1, "guided they don't: {:?} beside {:?}", pixel(&guided, edge), pixel(&guided, side));
+        }
+        // Video's samples stand on the left pixel of their two: the brightness there
+        // is that pixel's, not the mean of the two. With an edge inside a sample's two
+        // pixels (dark, then bright), the sample is the dark pixel's.
+        let yuv = [[40, 40, 40, 220, 220, 220, 220, 220].repeat(2).as_slice(), &[200, 200, 100, 100], &[128; 4]].concat();
+        let guided = VIDEO.to_bgra_guided(8, 2, &yuv).unwrap();
+        assert_eq!(pixel(&guided, 2), pixel(&guided, 0), "the dark pixel of the pair has the dark side's colour");
+        assert!(pixel(&guided, 3)[0].abs_diff(pixel(&guided, 7)[0]) <= 2, "the bright one the bright side's: {:?} beside {:?}", pixel(&guided, 3), pixel(&guided, 7));
+    }
+
+    /// The filter as tests/compare/chroma.c measured it ("guided 10"), written out
+    /// again from its text: the colour values at pixel (`x`, `y`). `left`: video's
+    /// siting, which chroma.c hasn't.
+    fn measured(w: usize, h: usize, yuv: &[u8], x: usize, y: usize, left: bool) -> (f64, f64) {
+        let (cw, ch) = (w / 2, h / 2);
+        let (luma, u, v) = (&yuv[..w * h], &yuv[w * h..w * h + cw * ch], &yuv[w * h + cw * ch..]);
+        let low = |i: usize, j: usize| {
+            let at = |dx: usize, dy: usize| f64::from(luma[(2 * j + dy) * w + 2 * i + dx]);
+            if left { (at(0, 0) + at(0, 1)) / 2.0 } else { (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0 }
+        };
+        let (cx, cy) = ((x as f64 + 0.5) / 2.0 - 0.5 + if left { 0.25 } else { 0.0 }, (y as f64 + 0.5) / 2.0 - 0.5);
+        let (i0, j0) = (cx.floor(), cy.floor());
+        let (fx, fy, mine) = (cx - i0, cy - j0, f64::from(luma[y * w + x]));
+        let (mut sum, mut su, mut sv) = (0.0, 0.0, 0.0);
+        for dj in 0..2 {
+            for di in 0..2 {
+                let (i, j) = ((i0 as i64 + di).clamp(0, cw as i64 - 1) as usize, (j0 as i64 + dj).clamp(0, ch as i64 - 1) as usize);
+                let d = (mine - low(i, j)) / 10.0;
+                let weight = (1.0 - (di as f64 - fx).abs()) * (1.0 - (dj as f64 - fy).abs()) / (1.0 + d * d);
+                sum += weight;
+                su += weight * f64::from(u[j * cw + i]);
+                sv += weight * f64::from(v[j * cw + i]);
+            }
+        }
+        (su / sum, sv / sum)
+    }
+
+    #[test]
+    fn the_guided_colours_are_the_measured_filters() {
+        // Planes of noise and of blocks with sharp edges, every pixel held against the
+        // filter that was measured.
+        let (w, h) = (64, 48);
+        let mut seed = 0x2468_ace1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        let mut yuv = Vec::with_capacity(w * h * 3 / 2);
+        for at in 0..w * h {
+            let (x, y) = (at % w, at / w);
+            yuv.push(if y < h / 2 { next() } else if (x / 5 + y / 3) % 2 == 0 { 30 + (next() & 7) } else { 200 + (next() & 15) });
+        }
+        yuv.extend((0..w * h / 2).map(|_| next()));
+        for (kind, left) in [(SCREEN, false), (VIDEO, true)] {
+            let ours = kind.to_bgra_guided(w, h, &yuv).unwrap();
+            let (m, offset) = kind.conversion();
+            let mut worst = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let (u, v) = measured(w, h, &yuv, x, y, left);
+                    let values = [f64::from(yuv[y * w + x]) / 255.0 - f64::from(offset[0]), u / 255.0 - f64::from(offset[1]), v / 255.0 - f64::from(offset[2])];
+                    for c in 0..3 {
+                        let exact = (0..3).map(|k| f64::from(m[3 * k + c]) * values[k]).sum::<f64>().clamp(0.0, 1.0) * 255.0;
+                        worst = worst.max((f64::from(ours[(y * w + x) * 4 + 2 - c]) - exact).abs().ceil() as u32);
+                    }
+                }
+            }
+            assert!(worst <= 1, "{kind:?}: {worst} of 255 from the measured filter");
+        }
+    }
+
+    /// What the processor pays where no GPU makes the colours:
+    /// `cargo test --release -p remote guided_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn guided_speed() {
+        let (w, h) = (1280, 720);
+        // Brightness and colours that change from pixel to pixel, as a picture's do.
+        let yuv: Vec<u8> = (0..VIDEO.bytes(w, h)).map(|i| (i * 31 % 251) as u8).collect();
+        let doubled: Vec<u8> = (0..w * h * 3).map(|i| (i * 31 % 251) as u8).collect();
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1e3 / 50.0
+        };
+        let plain = time(&mut || { std::hint::black_box(VIDEO.to_bgra(w, h, std::hint::black_box(&yuv))); });
+        let guided = time(&mut || { std::hint::black_box(VIDEO.to_bgra_guided(w, h, std::hint::black_box(&yuv))); });
+        let again = time(&mut || { std::hint::black_box(halved(w, h, std::hint::black_box(&doubled))); });
+        println!("a 1280x720 picture's colours on the processor: {plain:.2} ms between their samples, {guided:.2} ms guided; doubled colours halved again: {again:.2} ms");
+    }
+
+    #[test]
+    fn doubled_colours_are_halved_to_each_squares_first() {
+        // Five by three: the colour planes hold a value for every pixel, the same in
+        // each two by two (the last column and row have squares of their own).
+        let y: Vec<u8> = (0..15).collect();
+        let doubled = |a: u8| [a, a, a + 1, a + 1, a + 2, a, a, a + 1, a + 1, a + 2, a + 3, a + 3, a + 4, a + 4, a + 5];
+        let yuv = [y.as_slice(), &doubled(100), &doubled(200)].concat();
+        let planes = halved(5, 3, &yuv).unwrap();
+        assert_eq!(planes.len(), SCREEN.bytes(5, 3));
+        assert_eq!(planes[..15], y[..]);
+        assert_eq!(planes[15..], [100, 101, 102, 103, 104, 105, 200, 201, 202, 203, 204, 205]);
+        assert_eq!((halved(5, 3, &yuv[1..]), halved(0, 3, &[])), (None, None));
     }
 }

@@ -37,6 +37,12 @@
  *                                 (4:2:0, FreeRDP's RGB to YUV formula), its region
  *                                 rectangle the part that changed
  *   gfx image X Y W H [SEED]      a pattern of 32x32 squares of 8 colours (from SEED)
+ *   gfx picture FILE              a PPM picture (P6, 255 levels, no larger than the
+ *                                 surface) at the surface's corner, sent as "gfx image" is
+ *                                 (scripts/compare-guided.sh: coloured text through AVC420)
+ *   gfx qp N                      how hard H.264 squeezes from now on (x264's quantizer,
+ *                                 0 to 51; 16 at first, 0 loses nothing): the next
+ *                                 picture starts a new stream
  *   gfx redraw                    the whole reference again (after "gfx break")
  *   gfx play SECONDS [FPS]        frames for that long (30 a second unless FPS): a 64-pixel
  *                                 red bar moving 16 pixels a frame across a dark blue band
@@ -135,6 +141,7 @@ typedef struct
 	AVFrame* pic;
 	AVPacket* pkt;
 	UINT32 enc_w, enc_h;
+	UINT32 qp;    /* x264's quantizer, less 1; 0: the 16 it starts with */
 	INT64 pts;
 #endif
 } rtGfx;
@@ -463,7 +470,9 @@ static BOOL enc_ready(rtGfx* g)
 	g->enc->thread_count = 1;
 	(void)av_opt_set(g->enc->priv_data, "preset", "ultrafast", 0);
 	(void)av_opt_set(g->enc->priv_data, "tune", "zerolatency", 0);
-	(void)av_opt_set(g->enc->priv_data, "qp", "16", 0);
+	char qp[8];
+	(void)snprintf(qp, sizeof(qp), "%u", (unsigned)(g->qp ? g->qp - 1 : 16));
+	(void)av_opt_set(g->enc->priv_data, "qp", qp, 0);
 	if (avcodec_open2(g->enc, codec, NULL) < 0)
 	{
 		enc_free(g);
@@ -549,6 +558,33 @@ static BOOL send_avc420(rtGfx* g, const RECTANGLE_16* r)
 	return ok;
 }
 #endif
+
+/* The picture in FILE (P6, 255 levels) into the reference's corner; its size in *PW and
+ * *PH. FALSE when it can't be read or is larger than the surface. */
+static BOOL ref_picture(rtGfx* g, const char* file, unsigned* pw, unsigned* ph)
+{
+	FILE* f = fopen(file, "rb");
+	unsigned max = 0;
+	BOOL ok = f && fscanf(f, "P6 %u %u %u", pw, ph, &max) == 3 && max == 255 && fgetc(f) != EOF &&
+	          *pw > 0 && *ph > 0 && *pw <= g->w && *ph <= g->h;
+	BYTE* row = ok ? malloc(3ull * *pw) : NULL;
+	for (unsigned y = 0; ok && row && y < *ph; y++)
+	{
+		ok = fread(row, 3, *pw, f) == *pw;
+		BYTE* to = g->ref + 4 * ((size_t)y * g->w);
+		for (unsigned x = 0; ok && x < *pw; x++)
+		{
+			to[4 * x] = row[3 * x + 2];
+			to[4 * x + 1] = row[3 * x + 1];
+			to[4 * x + 2] = row[3 * x];
+		}
+	}
+	ok = ok && row;
+	free(row);
+	if (f)
+		(void)fclose(f);
+	return ok;
+}
 
 /* The reference's rectangle R sent with the codec now (inverted when broken). */
 static BOOL send_pixels(rtGfx* g, const RECTANGLE_16* r)
@@ -965,6 +1001,27 @@ static BOOL gfx_command(rtPeerContext* c, const char* line)
 		ref_image(g, x, y, w, h, n);
 		const RECTANGLE_16 r = { (UINT16)x, (UINT16)y, (UINT16)(x + w), (UINT16)(y + h) };
 		ok = start_frame(g) && send_pixels(g, &r) && end_frame(g);
+	}
+	else if (sscanf(what, "picture %899s %1s", path, extra) == 1)
+	{
+		if (!ref_picture(g, path, &w, &h))
+		{
+			rt_say("connection %u: gfx picture %s: no P6 picture that fits the %" PRIu32 "x%" PRIu32
+			       " surface",
+			       c->id, path, g->w, g->h);
+			return TRUE;
+		}
+		const RECTANGLE_16 r = { 0, 0, (UINT16)w, (UINT16)h };
+		ok = start_frame(g) && send_pixels(g, &r) && end_frame(g);
+	}
+	else if (sscanf(what, "qp %u %1s", &n, extra) == 1 && n <= 51)
+	{
+#ifdef RT_WITH_AVCODEC
+		g->qp = n + 1;
+		enc_free(g);
+#endif
+		rt_say("connection %u: %s", c->id, line);
+		return TRUE;
 	}
 	else if (strcmp(what, "redraw") == 0)
 	{

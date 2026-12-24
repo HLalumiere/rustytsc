@@ -126,12 +126,14 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.3.0**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.4.0**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory;
 - connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+
+New in 1.4.0: "Sharper colour in H.264 video" (Codecs, with the advanced settings; off by default). Where H.264 carries one colour for every four pixels (RDP's AVC420, a VNC server's H.264), each pixel takes its colour from the neighbours that are as bright as it is, so coloured text keeps less of a fringe. Measured on a made picture; not yet looked at on Windows' own video.
 
 New in 1.3.0: a VNC picture that stands still is made exact. What came as JPEG is asked for again once nothing moves, and shown as the remote computer has it; "Make a still picture exact" turns it off.
 

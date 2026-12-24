@@ -24,6 +24,9 @@ pub struct Desktop {
     damage: Vec<Rect>,
     /// The surface whose steps are drawn on `pixels` ([`Desktop::draw`]).
     surface: Option<u16>,
+    /// Video's halved colours are made full size with the brightness as a guide, as
+    /// the GPU does on [`crate::render::Gpu::set_guided`].
+    pub guided: bool,
 }
 
 impl Desktop {
@@ -123,7 +126,8 @@ impl Desktop {
             // A picture's planes, made pixels as the GPU would.
             GfxOp::UploadPlanes { id, rect, yuv, planes } if ours(id) => {
                 let (x, y, rw, rh) = inside(rect)?;
-                let Some(bgra) = planes.to_bgra(rw, rh, yuv) else {
+                let made = if self.guided && planes.video_halved() { planes.to_bgra_guided(rw, rh, yuv) } else { planes.to_bgra(rw, rh, yuv) };
+                let Some(bgra) = made else {
                     return Err(format!("{} bytes of planes for {rw}x{rh}", yuv.len()));
                 };
                 for row in 0..rh {
@@ -345,6 +349,26 @@ mod tests {
         assert_eq!(at(&d, 2, 1), remote::Planes::to_bgra(&planes, 1, 1, &[100, 178, 128]).unwrap());
         // Planes of another size than their rectangle's: the desktop is the GPU's.
         assert!(d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![0; 5], planes }])).is_err() || d.gpu_only());
+    }
+
+    #[test]
+    fn videos_halved_colours_are_guided_by_the_brightness_when_asked() {
+        // Four by two of video: dark on the left, bright on the right, a colour sample
+        // to each side.
+        let video = remote::Planes { across: 2, down: 2, colours: remote::Colours::Video { hd: true, full: true } };
+        let yuv = [[30, 30, 220, 220].repeat(2).as_slice(), &[200, 90], &[90, 200]].concat();
+        let drawn = |guided: bool, planes: remote::Planes| {
+            let mut d = made();
+            d.guided = guided;
+            d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(0, 0, 4, 2), yuv: yuv.clone(), planes }])).unwrap();
+            (0..2).flat_map(|y| d.pixels[y * 16..][..16].to_vec()).collect::<Vec<u8>>()
+        };
+        let (plain, guided) = (video.to_bgra(4, 2, &yuv).unwrap(), video.to_bgra_guided(4, 2, &yuv).unwrap());
+        assert_ne!(plain, guided);
+        assert_eq!((drawn(false, video), drawn(true, video)), (plain, guided));
+        // A still picture's planes, and colours that are all there, are left alone.
+        let jpeg = remote::Planes { colours: remote::Colours::Jpeg, ..video };
+        assert_eq!(drawn(true, jpeg), jpeg.to_bgra(4, 2, &yuv).unwrap());
     }
 
     #[test]

@@ -163,6 +163,9 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         encoding: encoding(&named),
         // H.264 from a server that has it (Open H.264), decoded as RDP's is.
         video: Some(video::VIDEO),
+        // Its halved colours guided by the brightness, where the file asks: here when
+        // there is no GPU to do it (the renderer has the same word from `main`).
+        guided: on(crate::GUIDED_KEY, false),
         // The remote computer's sound, from a server that sends it (QEMU's display),
         // unless the file leaves it there or wants none: RDP's key, and its default.
         audio: (named.get_int("audiomode").unwrap_or(0) == 0).then_some(rfb::audio::Format::STEREO),
