@@ -163,7 +163,7 @@ pub(crate) mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         attach(ours);
         drop(theirs);
-        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private });
+        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private, redirected: None });
         assert_eq!(a, None);
         detach();
         assert_eq!(ask(|_| ToLauncher::Status(Status::Connected)), None);

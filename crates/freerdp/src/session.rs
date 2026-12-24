@@ -6,7 +6,7 @@
 //! can be cast to `*mut Ctx`.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -347,6 +347,10 @@ pub(crate) struct State {
     auth_gave_up: AtomicBool,
     /// The connection got as far as post-connect at least once.
     connected_once: AtomicBool,
+    /// The remote computer the settings named at the start: what a sign-in is told of a
+    /// server redirection to another ([`AuthRequest::redirected`]).
+    chosen_host: Option<String>,
+    redirections: Redirections,
     /// The server's Close of a sound stream, noted as channel data comes in (see
     /// [`crate::sndclose`]).
     pub(crate) sound_close: crate::sndclose::Watch,
@@ -431,6 +435,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         logon_retry: AtomicBool::new(false),
         auth_gave_up: AtomicBool::new(false),
         connected_once: AtomicBool::new(false),
+        chosen_host: settings.server_hostname(),
+        redirections: Default::default(),
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
@@ -444,6 +450,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     let mut settings = settings;
     let mut attempt = 1;
     let reason = loop {
+        unsafe { &*state }.redirections.begin();
         let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
         let reason = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
@@ -636,6 +643,7 @@ unsafe fn session_loop(
             refresh(ctx);
         }
 
+        state(ctx).redirections.begin();
         if sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
@@ -660,6 +668,12 @@ unsafe fn session_loop(
             }
             continue;
         }
+        if state(ctx).redirections.any() {
+            // The server sent the running session to another computer, and that connection
+            // is up: as after the first, FreeRDP keeps no password.
+            forget_passwords(ctx);
+            guard((), || state(ctx).handler().redirected());
+        }
         state(ctx).stats.sample(ctx);
         state(ctx).display.flush();
     }
@@ -683,9 +697,59 @@ fn ended_here(st: &State) -> Option<DisconnectReason> {
         Some(DisconnectReason::Local)
     } else if st.auth_gave_up.load(Ordering::SeqCst) {
         Some(DisconnectReason::Error(Error::TooManyAttempts))
+    } else if st.redirections.too_many() {
+        Some(DisconnectReason::Error(Error::TooManyRedirections))
     } else {
         None
     }
+}
+
+/// How often the server (or the one it redirected to, and so on) may redirect one
+/// connection before it is up. A farm does so once, through a broker perhaps twice;
+/// FreeRDP follows any number, each a call deeper than the last.
+const MAX_REDIRECTIONS: u32 = 5;
+
+/// The server redirections of the connection being made.
+#[derive(Default)]
+struct Redirections {
+    count: AtomicU32,
+    /// One more came than [`MAX_REDIRECTIONS`]: the session ends.
+    too_many: AtomicBool,
+}
+
+impl Redirections {
+    /// Another connection is about to be made (or the running one carries on).
+    fn begin(&self) {
+        self.count.store(0, Ordering::SeqCst);
+    }
+
+    /// The server redirects: whether to follow.
+    fn follow(&self) -> bool {
+        if self.count.fetch_add(1, Ordering::SeqCst) >= MAX_REDIRECTIONS {
+            self.too_many.store(true, Ordering::SeqCst);
+        }
+        !self.too_many()
+    }
+
+    /// Whether there was a redirection since [`begin`](Self::begin).
+    fn any(&self) -> bool {
+        self.count.load(Ordering::SeqCst) > 0
+    }
+
+    fn too_many(&self) -> bool {
+        self.too_many.load(Ordering::SeqCst)
+    }
+}
+
+/// FreeRDP's `Redirect` (session thread), called with the settings already changed and
+/// before it connects to where the server sent us: 0 ends the connection there. A
+/// disconnect asked for meanwhile counts too, since FreeRDP has just reset its own sign
+/// of it.
+unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
+    guard(0, || {
+        let st = state_of(instance);
+        i32::from(!st.disconnect_requested() && st.redirections.follow())
+    })
 }
 
 /// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
@@ -850,6 +914,7 @@ unsafe extern "C" fn retry_dialog(
         if ended_here(st).is_some() {
             return -1;
         }
+        st.redirections.begin();
         let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
         // The live tests look for this line.
         // One write, so FreeRDP's output can't split the line (stderr writes each piece).
@@ -1025,6 +1090,7 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
     i.ChooseSmartcard = Some(choose_smartcard);
     i.LogonErrorInfo = Some(logon_error_info);
     i.RetryDialog = Some(retry_dialog);
+    i.Redirect = Some(redirect);
     // The token callback is variadic, which stable Rust can't define, and both of
     // FreeRDP's versions fall back to a stdin prompt. Leaving it unset makes Entra ID
     // (AAD) sign-in fail cleanly until the browser flow exists (milestone M5).
@@ -1480,6 +1546,13 @@ fn auth_reason(r: sys::rdp_auth_reason::Type) -> AuthReason {
     }
 }
 
+/// The server redirection that led from the host the user `chose` to the one connected
+/// to `now`, if they differ (a farm may also send the client back to the same name).
+fn redirection(chose: Option<&str>, now: Option<&str>) -> Option<Redirection> {
+    let (from, to) = (chose?, now?);
+    (!from.eq_ignore_ascii_case(to)).then(|| Redirection { from: from.into(), to: to.into() })
+}
+
 /// Credentials request (session thread). Replaces FreeRDP's malloc'ed strings with the
 /// handler's answer (the old password is wiped first) and returns 1. Returns 0 to cancel
 /// when the handler says no or panics.
@@ -1503,8 +1576,10 @@ unsafe extern "C" fn authenticate_ex(
         // gateway uses the computer's credentials (then it is the only request).
         let for_server = reason != AuthReason::Gateway
             || settings.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GatewayUseSameCredentials);
+        let redirected = redirection(state_of(instance).chosen_host.as_deref(), settings.server_hostname().as_deref()).filter(|_| for_server);
         let req = AuthRequest {
             reason,
+            redirected,
             host,
             username: read(username),
             domain: read(domain),
@@ -1712,6 +1787,29 @@ mod tests {
         assert!(!stop.load(Ordering::SeqCst));
         assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
         assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
+    }
+
+    #[test]
+    fn redirections_are_followed_a_few_times_for_each_connection() {
+        let r = Redirections::default();
+        for _ in 0..3 {
+            r.begin();
+            assert!(!r.any());
+            assert!((0..MAX_REDIRECTIONS).all(|_| r.follow()));
+            assert!(r.any() && !r.too_many());
+        }
+        // One too many ends the session for good, not only this attempt.
+        assert!(!r.follow() && r.too_many());
+        r.begin();
+        assert!(!r.follow() && r.too_many());
+    }
+
+    #[test]
+    fn a_redirection_is_to_a_host_other_than_the_one_chosen() {
+        let to = |now| redirection(Some("farm.example"), Some(now));
+        assert_eq!(to("host7.example"), Some(Redirection { from: "farm.example".into(), to: "host7.example".into() }));
+        assert_eq!(to("FARM.example"), None);
+        assert_eq!(redirection(None, Some("x")), None);
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub enum Error {
     /// The handler stopped asking for credentials after too many rejected sign-ins.
     #[error("the sign-in was rejected too many times")]
     TooManyAttempts,
+    /// One server sent the connection on to the next too many times.
+    #[error("the remote computer kept redirecting the connection to another one")]
+    TooManyRedirections,
 }
 
 impl Error {

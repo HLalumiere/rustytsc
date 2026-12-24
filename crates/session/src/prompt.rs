@@ -174,6 +174,8 @@ pub struct Request {
     /// The session won't be encrypted, or will be with a server nobody checked: the
     /// question says so, before anything is typed.
     pub privacy: promptproto::Privacy,
+    /// They sign in to a remote computer a server redirected to, which the question says.
+    pub redirected: Option<promptproto::Redirected>,
 }
 
 /// What the terminal says of a session that won't be encrypted (the app's dialog has
@@ -215,8 +217,8 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
-    let (retry, privacy) = (req.retry, req.privacy);
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy });
+    let (retry, privacy, redirected) = (req.retry, req.privacy, req.redirected.clone());
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -248,6 +250,9 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     // Say where the password goes: the host comes from the file or a server redirection.
     if let (false, Some(h)) = (pin, &req.host) {
         tell(&format!("Signing in to the {what} {}", clean(h, false)));
+    }
+    if let Some(r) = &req.redirected {
+        tell(&r.text());
     }
     match req.privacy {
         promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),

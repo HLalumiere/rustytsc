@@ -1295,17 +1295,18 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected } => {
                 // The directory's account, the first time each is asked for; asked again
-                // (refused), the dialog shows.
-                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| directory_account(&mut r.provided, kind, retry));
+                // (refused), the dialog shows. It is for the computer the user chose, not
+                // for one a server redirected to.
+                let given = self.sessions.borrow_mut().get_mut(&id).filter(|_| redirected.is_none()).and_then(|r| directory_account(&mut r.provided, kind, retry));
                 if let Some((user, password)) = given {
                     eprintln!("session {id}: signs in with the directory's account");
                     reply(ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
                     return;
                 }
                 eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                prompts::credentials(q, kind, &host, &user, retry, remember, privacy, reply)
+                prompts::credentials(q, kind, &host, &user, retry, remember, privacy, redirected.as_ref(), reply)
             }
             ToLauncher::Key { id: q, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 eprintln!("session {id}: asks about a remote computer's key");
