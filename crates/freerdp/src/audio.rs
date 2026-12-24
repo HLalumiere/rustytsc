@@ -27,6 +27,8 @@ pub use remote::AudioOutput;
 struct Device {
     base: sys::rdpsndDevicePlugin,
     output: Box<dyn AudioOutput>,
+    /// The block being played as samples, kept so each one needs no new memory.
+    samples: Vec<i16>,
     /// The format playing (rate, channels), if open.
     open: Option<(u32, u16)>,
     volume: u32,
@@ -95,7 +97,7 @@ pub(crate) unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENT
         base.Free = Some(free);
         let closes = state(ctx).sound_close.closes();
         let closes_told = closes.load(Ordering::Acquire);
-        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX, asked: None, told: None, closes, closes_told }));
+        let dev = Box::into_raw(Box::new(Device { base, output, samples: Vec::new(), open: None, volume: u32::MAX, asked: None, told: None, closes, closes_told }));
         // rdpsnd owns it from here and calls Free.
         register(ep.rdpsnd, dev.cast());
         OK
@@ -119,6 +121,11 @@ unsafe extern "C" fn format_supported(d: *mut sys::rdpsndDevicePlugin, f: *const
         }
         is_pcm16(f) as sys::BOOL
     })
+}
+
+/// A format's `nAvgBytesPerSec`, any number the server likes, in kbit/s.
+fn kbit_per_s(bytes: u32) -> u64 {
+    u64::from(bytes) * 8 / 1000
 }
 
 /// Open for `f`'s rate and channels (PCM after decoding), unless already open for them.
@@ -146,7 +153,7 @@ unsafe extern "C" fn open(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_
             if dev.asked != dev.told {
                 if let Some((tag, rate, ch, bytes)) = dev.asked {
                     let name = std::ffi::CStr::from_ptr(sys::audio_format_get_tag_string(tag)).to_string_lossy();
-                    eprintln!("audio: the server sends {name}, {rate} Hz, {ch} channel(s), {} kbit/s", bytes * 8 / 1000);
+                    eprintln!("audio: the server sends {name}, {rate} Hz, {ch} channel(s), {} kbit/s", kbit_per_s(bytes));
                 }
                 dev.told = dev.asked;
             }
@@ -178,8 +185,9 @@ unsafe extern "C" fn play_ex(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUD
         // 16-bit little-endian samples; copied out, since FreeRDP's buffer needn't be
         // aligned for i16.
         let bytes = std::slice::from_raw_parts(data, size);
-        let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-        dev.output.play(&samples)
+        dev.samples.clear();
+        dev.samples.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        dev.output.play(&dev.samples)
     })
 }
 
@@ -270,6 +278,7 @@ mod tests {
         let mut dev = Box::new(Device {
             base: unsafe { std::mem::zeroed() },
             output: Box::new(told.clone()),
+            samples: Vec::new(),
             open: None,
             volume: u32::MAX,
             asked: None,
@@ -292,6 +301,11 @@ mod tests {
         play();
         play();
         assert_eq!(*told.0.lock().unwrap(), ["open 48000 2", "play 8", "play 8", "close", "play 8", "play 8"]);
+    }
+
+    #[test]
+    fn a_formats_bit_rate_is_any_number_the_server_sends() {
+        assert_eq!((kbit_per_s(192_000), kbit_per_s(u32::MAX)), (1536, 34_359_738));
     }
 
     #[test]
