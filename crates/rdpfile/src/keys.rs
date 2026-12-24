@@ -1,4 +1,4 @@
-//! Known `.rdp` keys: those mstsc writes and those documented for RDS/AVD clients.
+//! Known `.rdp` keys: those mstsc writes and those documented for RDS clients.
 //!
 //! The table is used for validation, the editor UI and `--help`. Unknown keys are
 //! still preserved by [`crate::RdpFile`].
@@ -123,7 +123,7 @@ pub const KNOWN_KEYS: &[KeyInfo] = &[
     k("gatewaycredentialssource", Int, Gateway, "0 NTLM, 1 smartcard, 2 local, 3 basic, 4 ask, 5 cookie"),
     k("gatewayprofileusagemethod", Int, Gateway, "0 default profile, 1 explicit settings"),
     k("gatewaybrokeringtype", Int, Gateway, "Gateway brokering type"),
-    k("gatewayaccesstoken", Str, Gateway, "Gateway access token (AVD)"),
+    k("gatewayaccesstoken", Str, Gateway, "Gateway access token"),
     k("use redirection server name", Int, Gateway, "Use the redirection server name"),
     // RemoteApp
     k("remoteapplicationmode", Int, RemoteApp, "Start a RemoteApp instead of a desktop"),
