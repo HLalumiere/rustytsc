@@ -978,11 +978,21 @@ impl Manager {
         ask_name(&self.window(), &format!("New {what}"), "", move |name| {
             let Some(m) = me.upgrade() else { return };
             let Some(parent) = m.target_group() else { return };
+            let made = std::cell::Cell::new(None);
             // (A connection starts as the protocol its group gives its new ones.)
-            m.change(|d| d.add_new(parent, kind, &name).map(Some));
-            if kind == Kind::Connection {
-                // Straight to its settings.
-                glib::idle_add_local_once(move || m.edit_selected());
+            let changed = m.change(|d| {
+                let id = d.add_new(parent, kind, &name)?;
+                made.set(Some(id));
+                Ok(Some(id))
+            });
+            if let (true, Kind::Connection, Some(id)) = (changed, kind, made.get()) {
+                // Straight to its settings. By its id, not as the entry selected: with a
+                // search it may not be among the rows shown, and another one stays selected.
+                glib::idle_add_local_once(move || {
+                    if let Some(l) = m.launcher() {
+                        l.edit_node(id);
+                    }
+                });
             }
         });
     }
