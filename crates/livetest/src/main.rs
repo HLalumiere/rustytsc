@@ -702,6 +702,11 @@ impl Running {
         }
         let _ = self.child.wait();
         self.join();
+        // Its pipes close a moment before a killed process is gone.
+        let t0 = Instant::now();
+        while started.iter().any(Process::runs) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
