@@ -26,6 +26,10 @@ pub use remote::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 
 /// Largest surface side we accept (the protocol allows 65535).
 const MAX_SIDE: u32 = 8192;
+/// Largest side of the desktop, which may be many monitors wide, each with a surface of
+/// its own (as `layout::MAX_DESKTOP_DIM`, and FreeRDP's own limit). Its pixels are held
+/// to [`MAX_PIXELS`]. (Whether the GPU can hold it is the front end's to say.)
+const MAX_DESKTOP_SIDE: u32 = 32766;
 /// Largest total of surface pixels (staging buffers are 4 bytes per pixel, and the GPU
 /// keeps a texture per surface): enough for a few 8K desktops.
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
@@ -42,6 +46,10 @@ const MAX_COVER: u64 = 16;
 /// so this bounds what a server's streams can make us hold to about 2 GB, where the
 /// surface budget alone would allow several times that.
 const MAX_H264_PIXELS: u64 = 8192 * 8192;
+/// Most H.264 decoders at once, however small their surfaces: each is a codec context
+/// with buffers of its own, and a session of the GPU's decoder. Servers stream a desktop
+/// as one surface a monitor (at most 16), or one a RemoteApp window.
+const MAX_DECODERS: usize = 64;
 
 /// Win32 error codes rdpgfx expects.
 const OK: u32 = 0;
@@ -64,7 +72,9 @@ pub(crate) struct Pipeline {
     cache_pixels: u64,
     /// Pixels in all surfaces with an H.264 decoder (for [`MAX_H264_PIXELS`]).
     h264_pixels: u64,
-    /// A decoder was refused for [`MAX_H264_PIXELS`] (said once).
+    /// Those surfaces (for [`MAX_DECODERS`]).
+    decoders: usize,
+    /// A decoder was refused for [`MAX_H264_PIXELS`] or [`MAX_DECODERS`] (said once).
     h264_refused: bool,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
@@ -110,19 +120,20 @@ impl Pipeline {
         self.pixels -= px;
         if s.h264.is_some() {
             self.h264_pixels -= px;
+            self.decoders -= 1;
         }
     }
 
-    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`]. False
-    /// if it has none after all.
+    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`] and
+    /// [`MAX_DECODERS`]. False if it has none after all.
     fn decoder(&mut self, s: &mut Surface) -> bool {
         if s.h264.is_some() {
             return true;
         }
         let px = u64::from(s.width) * u64::from(s.height);
-        if self.h264_pixels + px > MAX_H264_PIXELS {
+        if self.h264_pixels + px > MAX_H264_PIXELS || self.decoders >= MAX_DECODERS {
             if !std::mem::replace(&mut self.h264_refused, true) {
-                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
+                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would be more than {MAX_DECODERS}, or hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
             }
             return false;
         }
@@ -130,6 +141,7 @@ impl Pipeline {
             Ok(d) => {
                 s.h264 = Some(d);
                 self.h264_pixels += px;
+                self.decoders += 1;
                 true
             }
             Err(e) => {
@@ -422,9 +434,14 @@ impl Surface {
 // ---------------------------------------------------------------------------------------
 // Frames and the desktop
 
+/// A desktop of this size is one we take.
+fn desktop_fits(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= MAX_DESKTOP_SIDE && h <= MAX_DESKTOP_SIDE && u64::from(w) * u64::from(h) <= MAX_PIXELS
+}
+
 unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_RESET_GRAPHICS_PDU) -> u32 {
     let (w, h) = ((*pdu).width, (*pdu).height);
-    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+    if !desktop_fits(w, h) {
         return ERROR_INVALID_DATA;
     }
     with_pipeline(gfx, |p| {
@@ -666,7 +683,7 @@ unsafe extern "C" fn map_surface_to_scaled_output(
 unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, target: Option<(u32, u32)>) -> u32 {
     with_pipeline(gfx, |p| {
         let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
-        if x > MAX_SIDE || y > MAX_SIDE {
+        if x > MAX_DESKTOP_SIDE || y > MAX_DESKTOP_SIDE {
             return ERROR_INVALID_DATA;
         }
         // The mapped size is what the server created (before rounding up to 16).
@@ -978,7 +995,8 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 if !s.alpha {
                     return OK;
                 }
-                let bytes = std::slice::from_raw_parts(data.0, if data.0.is_null() { 0 } else { data.1 as usize });
+                // (A command without data has a null pointer, which no slice may have.)
+                let bytes = if data.0.is_null() { &[][..] } else { std::slice::from_raw_parts(data.0, data.1 as usize) };
                 match decode_alpha(bytes, rect.width as usize, rect.height as usize) {
                     Some(alpha) => {
                         p.ops.push(GfxOp::UploadAlpha { id, rect, alpha });
@@ -1439,6 +1457,14 @@ mod tests {
         }
     }
 
+    /// Three 4K monitors side by side are wider than any one surface may be.
+    #[test]
+    fn a_desktop_may_be_many_monitors_wide() {
+        assert!(desktop_fits(3 * 3840, 2160) && desktop_fits(8 * 3840, 2160) && desktop_fits(2160, 4 * 3840));
+        assert!(desktop_fits(MAX_DESKTOP_SIDE, 200) && !desktop_fits(MAX_DESKTOP_SIDE + 1, 200));
+        assert!(!desktop_fits(0, 1) && !desktop_fits(1, 0) && !desktop_fits(MAX_DESKTOP_SIDE, MAX_DESKTOP_SIDE));
+    }
+
     /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
     /// and the deletes of its close go out at once instead of waiting for an EndFrame
     /// that never comes.
@@ -1584,6 +1610,19 @@ mod tests {
         p.pixels += 32 * 32;
         p.release(&c);
         assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+    }
+
+    /// Nor may tiny surfaces have a decoder each without end.
+    #[test]
+    fn decoders_are_bounded_by_their_number() {
+        let mut p = Pipeline { pixels: 2 * 64 * 64, decoders: MAX_DECODERS - 1, ..Default::default() };
+        let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
+        p.h264_pixels = 63 * 256;
+        assert!(p.decoder(&mut a) && p.decoder(&mut a));
+        assert_eq!(p.decoders, MAX_DECODERS);
+        assert!(!p.decoder(&mut b) && b.h264.is_none(), "one too many");
+        p.release(&a);
+        assert!(p.decoder(&mut b), "one was given back");
     }
 
     /// Copies in place and between surfaces give what copying the source out first gives,
