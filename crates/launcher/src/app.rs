@@ -37,7 +37,8 @@ struct Running {
     ended: Option<(bool, String)>,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
-    /// Accounts from the connections directory, given when it first asks for each.
+    /// Accounts from the connections directory, given when it first asks for each. Gone
+    /// once it is connected, and when the directory is locked.
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
@@ -214,8 +215,12 @@ impl Launcher {
         for d in editors {
             d.window().destroy();
         }
-        // Its decrypted contents are wiped as it drops.
+        // Its decrypted contents are wiped as it drops, and so are the accounts kept for
+        // sessions that haven't asked for them: the user is asked instead.
         drop(self.directory.borrow_mut().take());
+        for r in self.sessions.borrow_mut().values_mut() {
+            r.provided.clear();
+        }
         self.locked.set(true);
         eprintln!("directory: locked");
         let m = self.manager.borrow().clone();
@@ -1284,6 +1289,9 @@ impl Launcher {
                     Status::Connecting { host } => eprintln!("session {id}: connecting to {host}"),
                     Status::Connected => {
                         r.connected = true;
+                        // Signed in: an account it never asked for (a gateway it didn't
+                        // go through) isn't kept for the days it may run.
+                        r.provided.clear();
                         eprintln!("session {id}: connected");
                         drop(sessions);
                         self.notify_manager();

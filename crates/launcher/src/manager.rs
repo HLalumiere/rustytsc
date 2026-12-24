@@ -1665,24 +1665,25 @@ impl Manager {
     /// file protected by a password asked for here; saved passwords go with it.
     fn export(self: &Rc<Self>, id: Option<NodeId>) {
         let Some(l) = self.launcher() else { return };
-        let picked = {
+        // Only counted here. What goes into the file is taken from the directory at the
+        // end: held by the dialogs, it would outlast a lock, for whoever is at the
+        // keyboard then to export under a password of their own.
+        let counted = {
             let store = l.store();
             let Some(s) = store.as_ref() else {
                 drop(store);
                 return self.toast("There is no directory yet: add a connection first.");
             };
-            let r = match id {
-                None => Ok(s.dir.clone()),
-                Some(id) => directory::import::subtree(&s.dir, id),
-            };
-            r.map(|d| (d, id.and_then(|i| s.dir.get(i).map(|n| n.name.clone())).unwrap_or_else(|| "Connections".into())))
+            to_export(&s.dir, id).map(|d| {
+                let conns = d.nodes().filter(|n| n.kind == Kind::Connection).count();
+                let saved = d.nodes().filter(|n| [&n.server, &n.gateway].iter().any(|c| c.as_ref().is_some_and(|c| !c.password.is_empty()))).count();
+                (conns, saved, id.and_then(|i| s.dir.get(i).map(|n| n.name.clone())).unwrap_or_else(|| "Connections".into()))
+            })
         };
-        let (dir, name) = match picked {
-            Ok(p) => p,
+        let (conns, saved, name) = match counted {
+            Ok(c) => c,
             Err(e) => return self.toast(&e.to_string()),
         };
-        let conns = dir.nodes().filter(|n| n.kind == Kind::Connection).count();
-        let saved = dir.nodes().filter(|n| [&n.server, &n.gateway].iter().any(|c| c.as_ref().is_some_and(|c| !c.password.is_empty()))).count();
         let what = if id.is_none() { format!("All your connections ({conns})") } else { format!("“{name}” ({conns} connection{})", if conns == 1 { "" } else { "s" }) };
         let pw_note = match saved {
             0 => String::new(),
@@ -1704,6 +1705,12 @@ impl Manager {
                 if same_file(&path, &directory::default_path()) {
                     return m.toast("That is your connections directory itself: pick another file.");
                 }
+                let dir = m.launcher().and_then(|l| l.store().as_ref().map(|s| to_export(&s.dir, id)));
+                let dir = match dir {
+                    Some(Ok(dir)) => dir,
+                    Some(Err(e)) => return m.toast(&format!("Couldn't export: {e}")),
+                    None => return m.toast("The directory was locked meanwhile: nothing was exported."),
+                };
                 let me = m.me.clone();
                 glib::spawn_future_local(async move {
                     let target = path.clone();
@@ -1726,6 +1733,14 @@ impl Manager {
             });
         });
         d.present(Some(&self.win));
+    }
+}
+
+/// What an export of entry `id` holds, with what it inherits (`None`: the whole directory).
+fn to_export(dir: &directory::Directory, id: Option<NodeId>) -> Result<directory::Directory, directory::Error> {
+    match id {
+        None => Ok(dir.clone()),
+        Some(id) => directory::import::subtree(dir, id),
     }
 }
 
