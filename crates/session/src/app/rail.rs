@@ -341,6 +341,8 @@ pub(crate) struct Local {
 struct Resize {
     /// The compositor has sent a resizing configure.
     started: bool,
+    /// When it was asked for.
+    asked_at: std::time::Instant,
     /// The size limits (some compositors don't keep to them).
     min: (u32, u32),
     max: (u32, u32),
@@ -567,6 +569,16 @@ fn awaiting(awaiting_size: bool, sent_at: Option<std::time::Instant>, now: std::
 /// names more has the rest ignored.
 const MAX_WINDOWS: usize = 1024;
 
+/// How long a compositor has to start a resize asked of it. The pointer on the window
+/// after that shows it didn't: resizing, it keeps the pointer to itself.
+const RESIZE_START_MAX: Duration = Duration::from_millis(500);
+
+/// Whether a resize asked for at `asked_at` (`started`: the compositor said so) never
+/// began, now that the pointer is on its window.
+fn never_started(started: bool, asked_at: std::time::Instant, now: std::time::Instant) -> bool {
+    !started && now.saturating_duration_since(asked_at) >= RESIZE_START_MAX
+}
+
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
 
@@ -626,7 +638,6 @@ pub(crate) struct Rail {
 #[derive(Clone, Copy)]
 struct Held {
     id: u32,
-    kind: u16,
     /// Where the button went down, in window-order coordinates.
     at: (i32, i32),
 }
@@ -1069,7 +1080,7 @@ impl App {
         // 11's Snap Layouts bar, which shows as a drag starts, over the screen).
         let at = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
         if let Some(rail) = self.rail.as_mut() {
-            rail.held = Some(Held { id, kind, at });
+            rail.held = Some(Held { id, at });
             // The compositor takes the pointer for the move: the leave that follows
             // mustn't end Windows' loop, `rail_end_held` does.
             self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
@@ -1118,7 +1129,7 @@ impl App {
         w.set_max_size(Some(to_local(max_size, scale)));
         w.commit();
         w.resize(&seat, serial, edge);
-        l.resize = Some(Resize { started: false, min: min_size, max: max_size });
+        l.resize = Some(Resize { started: false, asked_at: std::time::Instant::now(), min: min_size, max: max_size });
         l.anchor = (drags_left(kind), drags_top(kind));
         true
     }
@@ -1127,20 +1138,23 @@ impl App {
     /// own border shows a resize cursor and starts a resize on a left click. True if the
     /// event was used here.
     pub(super) fn rail_pointer(&mut self, e: &PointerEvent) -> bool {
+        // A resize ends with its configure, unless the compositor never started it (the
+        // button was up again by then, say): the window follows the server again.
+        if !matches!(e.kind, PointerEventKind::Leave { .. }) {
+            let now = std::time::Instant::now();
+            let stuck = self.rail.as_ref().and_then(|rail| {
+                rail.windows.iter().find_map(|(&id, r)| r.local.as_ref().filter(|l| l.surface() == &e.surface && l.resize.as_ref().is_some_and(|rs| never_started(rs.started, rs.asked_at, now))).map(|_| id))
+            });
+            if let Some(id) = stuck {
+                self.rail_cancel_resize(id);
+                let qh = self.qh();
+                self.rail_sync(id, &qh);
+            }
+        }
         // A held server loop: the compositor's move is over when the pointer comes back
-        // (or a button shows it never grabbed it). A resize ends with its configure,
-        // unless the compositor never started it.
+        // (or a button shows it never grabbed it).
         if let Some(h) = self.rail.as_ref().and_then(|r| r.held) {
-            let resize_started = self.rail.as_ref().and_then(|r| r.windows.get(&h.id)).and_then(|r| r.local.as_ref()).and_then(|l| l.resize.as_ref()).is_some_and(|rs| rs.started);
-            let ends = match e.kind {
-                PointerEventKind::Enter { .. } => h.kind == RAIL_WMSZ_MOVE,
-                PointerEventKind::Press { .. } | PointerEventKind::Release { .. } => h.kind == RAIL_WMSZ_MOVE || !resize_started,
-                _ => false,
-            };
-            if ends {
-                if h.kind != RAIL_WMSZ_MOVE {
-                    self.rail_cancel_resize(h.id);
-                }
+            if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Press { .. } | PointerEventKind::Release { .. }) {
                 self.rail_end_held();
                 // Moved onto another screen: to that one's monitor now.
                 self.rail_place(h.id);
@@ -2267,6 +2281,15 @@ mod tests {
         assert!(rail.entry(5000).is_some() && rail.entry(5001).is_none());
         // New ones came with the server's windows: they are there.
         assert!(rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn a_resize_the_compositor_never_starts_is_over() {
+        let at = std::time::Instant::now();
+        // Events under way as it was asked say nothing yet.
+        assert!(!never_started(false, at, at + RESIZE_START_MAX / 2));
+        assert!(never_started(false, at, at + RESIZE_START_MAX));
+        assert!(!never_started(true, at, at + RESIZE_START_MAX * 10));
     }
 
     #[test]
