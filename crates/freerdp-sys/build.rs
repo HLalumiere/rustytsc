@@ -43,13 +43,13 @@ fn export_version(include_dirs: &[PathBuf]) {
     println!("cargo:version_minor={minor}");
 }
 
-/// Use the system FreeRDP via pkg-config (≥ 3.10) and return its include dirs. Panics
+/// Use the system FreeRDP via pkg-config (≥ 3.11) and return its include dirs. Panics
 /// (failing the build) if any of the three libraries is missing.
 fn system() -> Vec<PathBuf> {
     let mut includes = Vec::new();
     for lib in ["freerdp-client3", "freerdp3", "winpr3"] {
         let l = pkg_config::Config::new()
-            .atleast_version("3.10")
+            .atleast_version("3.11")
             .probe(lib)
             .unwrap_or_else(|e| panic!("pkg-config could not find {lib}: {e}"));
         includes.extend(l.include_paths);
