@@ -279,7 +279,7 @@ impl SettingsRef {
         for key in ["camerastoredirect", "usbdevicestoredirect", "full address", "alternate full address", "server port"] {
             file.remove(key);
         }
-        // Nor the keys rustytsc doesn't act on (`password`, `pcb`, Azure Virtual Desktop's),
+        // Nor the keys rustytsc doesn't act on (`password`, `pcb`, a cloud broker's),
         // whoever wrote the file: the docs say so, and the credentials come from the
         // keyring, a prompt or the app.
         for (key, _) in rdpfile::catalog::LEFT_OUT {
