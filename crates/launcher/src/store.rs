@@ -94,6 +94,18 @@ fn make_private(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
+/// The folder `dir` for the user's own files, made if there is none, and closed to others
+/// (0755 is the usual default): what is in it is named after the computers connected to.
+pub fn own_folder(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    make_private(dir)?;
+    let m = std::fs::symlink_metadata(dir)?;
+    if m.is_dir() && m.uid() == me() && m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Eight characters for a file name nothing else picks. Not the process's id: in a
 /// sandbox (the Flatpak) it is the same at every start, and two sandboxes share it.
 fn random_part() -> String {
@@ -814,6 +826,23 @@ mod tests {
             assert!(own_runtime_dir(Path::new("/usr")).is_err());
         }
         std::fs::remove_dir_all(&above).unwrap();
+    }
+
+    #[test]
+    fn the_logs_folder_is_closed_to_others() {
+        // Review 2026-12-24 R271: its file names tell the computers connected to, and when.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("logs");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        own_folder(&dir.join("state/logs")).unwrap();
+        assert_eq!((mode(&dir.join("state")), mode(&dir.join("state/logs"))), (0o700, 0o700));
+        // One an earlier release made; the folder above it is not ours to change.
+        for d in ["state", "state/logs"] {
+            std::fs::set_permissions(dir.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        own_folder(&dir.join("state/logs")).unwrap();
+        assert_eq!((mode(&dir.join("state")), mode(&dir.join("state/logs"))), (0o755, 0o700));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

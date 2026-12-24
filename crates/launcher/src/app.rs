@@ -543,7 +543,7 @@ impl Launcher {
         let id = self.next.get();
         self.next.set(id + 1);
         let log = store::log_dir().filter(|_| !self.inherit_output).and_then(|d| {
-            std::fs::DirBuilder::new().recursive(true).create(&d).ok()?;
+            store::own_folder(&d).ok()?;
             spawn::prune_logs(&d, 30);
             let stamp = glib::DateTime::now_local().ok()?.format("%Y%m%d-%H%M%S").ok()?;
             Some(d.join(spawn::log_name(&format!("{stamp}-{id}"), host)))
