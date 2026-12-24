@@ -1076,10 +1076,12 @@ impl Manager {
         }
     }
 
-    /// The tab showing entry `id`, if one does.
+    /// The tab showing entry `id`, if one does: the tab in front if that does (an entry
+    /// opened twice from the command line has two).
     fn tab_of(&self, id: NodeId) -> Option<adw::TabPage> {
         let name = id.to_string();
-        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
+        let front = self.tabs.selected_page().filter(|p| p.child().widget_name() == name.as_str());
+        front.or_else(|| (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str()))
     }
 
     /// The tab showing `widget` (a viewport's, or the tab's own holder of it), if one does.
