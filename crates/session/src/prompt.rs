@@ -99,22 +99,10 @@ fn read_line(mut tty: &std::fs::File, out: &mut Vec<u8>, cancel: Option<std::os:
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
     let res = loop {
-        if let Some(c) = cancel {
-            let mut fds = [
-                libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: c, events: libc::POLLIN, revents: 0 },
-            ];
-            // Safety: two valid pollfd entries.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break Err(e);
-            }
-            if fds[1].revents != 0 {
-                break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled: the session is ending"));
-            }
+        match crate::signals::readable_unless(tty.as_raw_fd(), cancel) {
+            Ok(true) => {}
+            Ok(false) => break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled: the session is ending")),
+            Err(e) => break Err(e),
         }
         match tty.read(&mut chunk) {
             Ok(0) => break Ok(out.len()),
