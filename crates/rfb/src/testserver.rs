@@ -76,6 +76,8 @@ pub enum Step {
     UntilOff,
     /// Nothing, until the client has sent this many SetEncodings.
     UntilEncodings(usize),
+    /// Nothing, until the client has asked for the clipboard this many times.
+    UntilClipboardRequests(usize),
     /// Nothing, until the client has sent this many messages of the pointer and of keys.
     UntilInput(usize),
     /// Nothing, for this long.
@@ -1378,6 +1380,12 @@ impl Server {
                 }
                 Step::UntilOff => {
                     while s.continuous {
+                        self.message(io, report, s)?;
+                    }
+                }
+                Step::UntilClipboardRequests(count) => {
+                    // ("request" is the action's bit 25.)
+                    while report.messages.iter().filter(|m| matches!(m, Message::Clipboard { flags, .. } if flags >> 24 == 2)).count() < *count {
                         self.message(io, report, s)?;
                     }
                 }
