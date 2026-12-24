@@ -284,11 +284,14 @@ fn drop_unconfirmed(to_save: &Mutex<Vec<(Target, keyring::Saved, Instant)>>, lim
 type Asked = (Target, bool);
 
 /// A sign-in's answer: the runner's credentials, else those held for this session (on a
-/// reconnect), else the keyring's saved ones (once per host and connection), else a
-/// prompt that offers to remember what was typed; given up after two rejected attempts.
+/// reconnect, and for the gateway of a session that was redirected), else the keyring's
+/// saved ones (once per host and connection), else a prompt that offers to remember what
+/// was typed; given up after two rejected attempts.
 /// For a computer a server redirected to, only what was typed for it in this session
 /// answers without a prompt: the server chose it, so it mustn't choose which saved
-/// password is sent where.
+/// password is sent where. That holds for what asks here. A redirection while a
+/// connection is being made doesn't: FreeRDP passes on what the first computer was given
+/// (farms need it), and forgets it once the connection is up.
 fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &AuthRequest) -> Option<Credentials> {
     // A security key's PIN is asked for by a program on the remote computer, whenever
     // it uses the key: no part of the sign-in, so not counted with its requests (the
@@ -303,8 +306,11 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
     let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| keyring.allowed);
     let asked = target.clone().map(|t| (t, req.reason == AuthReason::SmartcardPin));
-    // A reconnect: what the keyring holds for this session, unless it was turned down.
-    if let (true, false, Some(asked)) = (keyring.back, req.has_password || req.retry, &asked) {
+    // Signed in here before in this session: what the keyring holds for it, unless it was
+    // turned down. The gateway is the user's own choice, wherever a server redirects to,
+    // but not where what it is given goes to that computer too.
+    let known = keyring.back || (req.reason == AuthReason::Gateway && req.redirected.is_none());
+    if let (true, false, Some(asked)) = (known, req.has_password || req.retry, &asked) {
         if let Some(held) = keyring.held.iter().find(|(held, _)| held == asked).and_then(|(_, held)| held.read()) {
             let what = if asked.1 { "PIN" } else { "credentials" };
             eprintln!("keyring: signing in again to {} with the {what} held for this session", asked.0.describe());
@@ -403,6 +409,16 @@ impl KeyringState {
         self.to_hold.retain(|(held, _)| *held != asked);
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
         self.to_hold.push((asked, keyring::Saved { user, password: password.clone() }));
+    }
+
+    /// The connection is up: its sign-in is over, and the next one (a redirection's, a
+    /// reconnect's) is offered the saved credentials again. What was typed is held, and
+    /// what is to be saved waits for the server's word.
+    fn up(&mut self) {
+        self.back = false;
+        self.tried.clear();
+        self.hold();
+        self.await_word();
     }
 
     /// The connection is up: what it was signed in with is held in the keyring, in
@@ -512,8 +528,8 @@ impl Handler for Bridge {
     fn connected(&mut self, width: u32, height: u32) {
         // FreeRDP's settings forget the passwords now: the keyring holds them for the
         // session's length, for a reconnect to sign in with.
-        self.keyring.hold();
-        self.keyring.await_word();
+        self.keyring.up();
+        self.attempts = Attempts::default();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
@@ -583,10 +599,9 @@ impl Handler for Bridge {
     }
 
     fn reconnected(&mut self) {
-        self.keyring.back = false;
-        // (What was typed for this connection, if what was held didn't do.)
-        self.keyring.hold();
-        self.keyring.await_word();
+        // (Held: what was typed for this connection, if what was held didn't do.)
+        self.keyring.up();
+        self.attempts = Attempts::default();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Reconnected);
     }
@@ -594,7 +609,7 @@ impl Handler for Bridge {
     /// Signed in to another computer: what was typed for it goes to the keyring, as when
     /// the session began.
     fn redirected(&mut self) {
-        self.keyring.hold();
+        self.keyring.up();
         self.attempts = Attempts::default();
     }
 
@@ -883,6 +898,66 @@ mod tests {
         assert_eq!(gateway(&built(&["/v:h"], Some(&f))), ("file.example".into(), 8443, true));
         assert_eq!(gateway(&built(&["/v:h", "/g:gw.example"], Some(&f))), ("gw.example".into(), 443, true));
         assert!(cli::parse(["/v:h", "/g:gw.example:x"].map(String::from)).is_err());
+    }
+
+    /// A redirection of the running session is a sign-in of its own, however many tries
+    /// the one before took: the gateway gets what it got, the computer's is asked for.
+    #[test]
+    fn a_running_session_redirected_signs_in_afresh() {
+        use crate::launcher::tests::{alone, detach, fake_launcher};
+        use promptproto::{CredAnswer, Secret, ToLauncher, ToSession};
+        let _g = alone();
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, host, .. } => Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "ada".into(), password: Secret::new(format!("typed for {host}")), remember: false, always: false }) }),
+            _ => None,
+        });
+        let (gw, saved_gw, farm, pc) = ("gw.sent.example", "gw.saved.example", "farm.sent.example", "pc.sent.example");
+        keyring::save_in_tests(&Target::new(Kind::Gateway, saved_gw).unwrap(), "ada", "saved");
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
+        let sent_on = |reason, host: &str| AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: pc.into() }), ..req(reason, host) };
+        let password = |c: Option<Credentials>| c.expect("given up").password.clone().unwrap();
+        for (gateway, its) in [(gw, format!("typed for {gw}")), (saved_gw, "saved".to_string())] {
+            let (tx, _rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
+            let mut b = Bridge {
+                shared: Shared::for_tests(),
+                tx,
+                allow_store: false,
+                pinned: false,
+                authentication_level: 0,
+                attempts: Default::default(),
+                keyring: KeyringState { allowed: true, said_unavailable: true, ..Default::default() },
+                cursors: Default::default(),
+                audio: None,
+                audio_quality: 0,
+                location: None,
+                gateway: Default::default(),
+            };
+            // As many tries as there may be, the last one right.
+            assert_eq!(password(b.authenticate(&req(AuthReason::Gateway, gateway))), its);
+            for has_password in [false, true, true] {
+                password(b.authenticate(&AuthRequest { has_password, ..req(AuthReason::Nla, farm) }));
+            }
+            b.connected(800, 600);
+            for _ in 0..2 {
+                assert_eq!(password(b.authenticate(&req(AuthReason::Gateway, gateway))), its);
+                for has_password in [false, true, true] {
+                    assert_eq!(password(b.authenticate(&AuthRequest { has_password, ..sent_on(AuthReason::Nla, pc) })), format!("typed for {pc}"));
+                }
+                b.redirected();
+            }
+            // The same after a reconnect. A gateway given what the computer gets is asked
+            // about as the computer is.
+            b.reconnecting(1, 20);
+            password(b.authenticate(&AuthRequest { has_password: true, ..req(AuthReason::Nla, farm) }));
+            b.reconnected();
+            assert_eq!(password(b.authenticate(&req(AuthReason::Gateway, gateway))), its);
+            assert_eq!(password(b.authenticate(&sent_on(AuthReason::Gateway, gateway))), format!("typed for {gateway}"));
+            b.keyring.ended();
+        }
+        detach();
+        let asked: Vec<_> = launcher.join().unwrap().into_iter().filter_map(|m| if let ToLauncher::Credentials { host, .. } = m { Some(host) } else { None }).collect();
+        let of = |host: &str| asked.iter().filter(|h| *h == host).count();
+        assert_eq!((of(gw), of(saved_gw), of(farm), of(pc)), (2, 1, 8, 12));
     }
 
     #[test]

@@ -741,7 +741,7 @@ mod tests {
         // Each screen fits, the two together don't: at the sign-in, and when one grows.
         for grows in [false, true] {
             let (tx, rx) = smithay_client_toolkit::reexports::calloop::channel::channel();
-            let joint = Joint::new(shared(), tx, 2, true);
+            let joint = Joint::new(Shared::for_tests(), tx, 2, true);
             let (first, second) = (joint.head(0), joint.head(1));
             first.connected(16000, 100);
             second.connected(if grows { 100 } else { 16000 }, 100);
@@ -872,23 +872,6 @@ mod tests {
         assert_eq!(to(&mut d, key(false)).to, [(1, key(false))]);
     }
 
-    /// The session's shared state, as the start makes it.
-    fn shared() -> Arc<Shared> {
-        use std::sync::atomic::AtomicBool;
-        Arc::new(Shared {
-            desktop: Mutex::new(Default::default()),
-            paint_queued: AtomicBool::new(false),
-            frames: Default::default(),
-            gfx_queued: Default::default(),
-            gfx_bytes: Default::default(),
-            gfx_cover: Default::default(),
-            closing: AtomicBool::new(false),
-            audio: Default::default(),
-            times: Default::default(),
-            gpu_pipeline: AtomicBool::new(false),
-        })
-    }
-
     /// Two test servers, each one screen's, as one session: the desktop is theirs side
     /// by side to the pixel, drawn by steps that stay inside its one surface, and what
     /// the mouse and the keyboard do reaches the server it is for.
@@ -912,7 +895,7 @@ mod tests {
             let (left, served_left) = Server { script: vec![Step::UntilInput(to_left), update(7), copy(30, 20), last()], seed: 1, ..Server::default() }.spawn();
             let (right, served_right) = Server { width: 40, height: 60, script: vec![Step::UntilInput(to_right), update(9), copy(12, 45), last()], seed: 2, ..Server::default() }.spawn();
             let (tx, rx) = channel::channel();
-            let shared = shared();
+            let shared = Shared::for_tests();
             let joint = Joint::new(shared.clone(), tx.clone(), 2, own_tablets);
             let all = Heads::new(joint.clone());
             let glue = |i| super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in: Default::default(), sound: None, head: Some(joint.head(i)) };
