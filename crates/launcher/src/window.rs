@@ -1504,11 +1504,8 @@ Only when {}", why.join(" and "));
     fn load_default(&self) {
         let path = store::default_rdp();
         let doc = match path.as_ref().filter(|p| p.exists()) {
-            Some(p) => match RdpFile::read(p) {
-                Ok(file) => {
-                    let trust = store::trust_of_content(p, &file);
-                    Doc::default_rdp(file, trust)
-                }
+            Some(p) => match store::read_rdp(p) {
+                Ok((file, trust)) => Doc::default_rdp(file, trust),
                 Err(e) => {
                     eprintln!("rustytsc: {}: {e}; starting from mstsc's defaults", p.display());
                     Doc::default_rdp(RdpFile::new(), Trust::Own)
@@ -1527,9 +1524,8 @@ Only when {}", why.join(" and "));
         if rdpfile::foreign::kind(&abs).is_some() {
             return self.open_foreign(&abs);
         }
-        match RdpFile::read(&abs) {
-            Ok(file) => {
-                let trust = store::trust_of_content(&abs, &file);
+        match store::read_rdp(&abs) {
+            Ok((file, trust)) => {
                 *self.doc.borrow_mut() = Doc::of_file(file, abs, trust);
                 self.user_typed.set(true);
                 self.refresh();
@@ -1621,9 +1617,9 @@ Only when {}", why.join(" and "));
     /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
-        let (host, bytes, trust, from_default) = {
+        let (host, file, trust, from_default) = {
             let doc = self.doc.borrow();
-            (model::computer(&doc.file), doc.file.to_bytes(), doc.trust, doc.default)
+            (model::computer(&doc.file), doc.file.clone(), doc.trust, doc.default)
         };
         let Some(host) = host else {
             self.toast("Enter the name of the remote computer.");
@@ -1644,6 +1640,7 @@ Only when {}", why.join(" and "));
             });
             return;
         }
+        let bytes = file.to_bytes();
         if from_default {
             // Recorded as rustytsc's own only when it is: a Default.rdp written by
             // something else stays untrusted, and its next start asks again, until the
@@ -1658,7 +1655,7 @@ Only when {}", why.join(" and "));
             let mut r = self.recent.borrow_mut();
             // What the Computer field holds, as typed (with its protocol's name, where the
             // address alone doesn't say it): choosing it fills that field again.
-            let typed = model::recent_name(&self.doc.borrow().file);
+            let typed = model::recent_name(&file);
             r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
             if let Err(e) = r.save() {
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
@@ -1669,7 +1666,7 @@ Only when {}", why.join(" and "));
             Err(e) => return self.toast(&format!("Couldn't write the connection file: {e}")),
         };
         let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: trust.trusted(), switches: self.switches.clone() };
-        if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
+        if launcher.start(launch, &file, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
         self.fill_recent();

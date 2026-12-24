@@ -574,6 +574,14 @@ pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> 
     Ok((data, trust))
 }
 
+/// The connection file at `path`, and how far it is trusted: from one read, never by
+/// opening it again (it may be a FIFO, which would hang the launcher, or another file by then).
+pub fn read_rdp(path: &Path) -> Result<(rdpfile::RdpFile, Trust), String> {
+    let (data, trust) = read_trusted(path, RDP_MAX).map_err(|e| e.to_string())?;
+    let file = rdpfile::RdpFile::parse_bytes(&data).map_err(|e| e.to_string())?;
+    Ok((file, trust))
+}
+
 /// How far `file`, read from `path`, is trusted: as recorded when the bytes on disk are
 /// what rustytsc saved there and read as `file` does. A file swapped after it was read
 /// isn't trusted.

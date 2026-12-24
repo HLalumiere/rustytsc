@@ -381,11 +381,11 @@ impl Launcher {
     }
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
-    /// is a file that goes when it ends. Errors are shown (over the dialog when it shows).
+    /// is a file that goes when it ends, and `settings` what `launch`'s file holds. Errors are shown (over the dialog when it shows).
     /// It shows in a window of ours (or its own windows, for full screen, several
     /// monitors and RemoteApp).
-    pub fn start(&self, launch: Launch, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
-        let size = windowed_size(&launch);
+    pub fn start(&self, launch: Launch, settings: &rdpfile::RdpFile, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
+        let size = windowed_size(&launch.switches, Some(settings));
         let id = self.start_session(launch, host, temp, dialog, true)?;
         self.host_view(id, host, None, Place::Window(size));
         Some(id)
@@ -393,9 +393,9 @@ impl Launcher {
 
     /// As [`start`](Self::start), for a connection opened from a file or `/v:`: in a
     /// window or a tab of the manager, as the preferences say.
-    pub fn start_opened(&self, mut launch: Launch, host: &str, temp: Option<store::SessionFile>) -> Option<u32> {
-        let size = windowed_size(&launch);
-        let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch);
+    pub fn start_opened(&self, mut launch: Launch, settings: Option<&rdpfile::RdpFile>, host: &str, temp: Option<store::SessionFile>) -> Option<u32> {
+        let size = windowed_size(&launch.switches, settings);
+        let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch.switches, settings);
         if tab {
             launch.switches.push("--host-tab".into());
         }
@@ -1620,11 +1620,11 @@ fn account_name(c: &directory::Credentials) -> String {
     }
 }
 
-/// The desktop size a windowed connection asks for: `/w:` and `/h:`, else its file's
-/// `desktopwidth` and `desktopheight` (in windowed mode).
-fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
+/// The desktop size a windowed connection asks for: `/w:` and `/h:` among its `switches`,
+/// else its file's `desktopwidth` and `desktopheight` (in windowed mode).
+fn windowed_size(switches: &[String], file: Option<&rdpfile::RdpFile>) -> Option<(u32, u32)> {
     let switch = |name: &str| {
-        launch.switches.iter().rev().find_map(|s| {
+        switches.iter().rev().find_map(|s| {
             let (k, v) = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?.split_once(':')?;
             k.eq_ignore_ascii_case(name).then(|| v.parse::<u32>().ok()).flatten()
         })
@@ -1632,19 +1632,17 @@ fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
     if let (Some(w), Some(h)) = (switch("w"), switch("h")) {
         return Some((w, h));
     }
-    let file = rdpfile::RdpFile::read(launch.file.as_ref()?).ok()?;
-    file_size(&file)
+    file_size(file?)
 }
 
 /// Whether a connection shows in its own windows from the start (full screen, or
 /// RemoteApp), whatever the app would place it in.
-fn own_windows(launch: &Launch) -> bool {
-    let switch = |names: &[&str]| launch.switches.iter().any(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('-')).is_some_and(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n) || k.to_ascii_lowercase().starts_with(&format!("{n}:")))));
-    if switch(&["f", "app"]) || launch.switches.iter().any(|s| s.starts_with("--app=")) {
+fn own_windows(switches: &[String], file: Option<&rdpfile::RdpFile>) -> bool {
+    let switch = |names: &[&str]| switches.iter().any(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('-')).is_some_and(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n) || k.to_ascii_lowercase().starts_with(&format!("{n}:")))));
+    if switch(&["f", "app"]) || switches.iter().any(|s| s.starts_with("--app=")) {
         return true;
     }
-    let Some(file) = launch.file.as_ref().and_then(|f| rdpfile::RdpFile::read(f).ok()) else { return false };
-    file.get_int("screen mode id") == Some(2) || file.get_int("remoteapplicationmode") == Some(1)
+    file.is_some_and(|f| f.get_int("screen mode id") == Some(2) || f.get_int("remoteapplicationmode") == Some(1))
 }
 
 /// How much of a session's log the error dialog reads for its last lines.
@@ -1706,7 +1704,7 @@ fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, log_end, same_dialog, stand_in_for, Ending, Given, DISCONNECT_GRACE};
+    use super::{always_asks, directory_account, ending, first_open, log_end, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
     use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
 
@@ -1731,6 +1729,21 @@ mod tests {
         assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
         // A PIN is nobody's account.
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
+
+    #[test]
+    fn where_a_connection_shows_follows_its_settings_and_switches() {
+        let file = |t: &str| rdpfile::RdpFile::parse_str(t);
+        let s = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = file("screen mode id:i:1\ndesktopwidth:i:1600\ndesktopheight:i:900\n");
+        assert_eq!(windowed_size(&[], Some(&f)), Some((1600, 900)));
+        assert_eq!(windowed_size(&s(&["/w:800", "-H:600"]), Some(&f)), Some((800, 600)));
+        assert_eq!(windowed_size(&s(&["/w:800"]), None), None);
+        assert!(!own_windows(&[], Some(&f)) && !own_windows(&[], None));
+        assert!(own_windows(&s(&["/f"]), None) && own_windows(&s(&["--app=calc"]), Some(&f)));
+        let full = file("screen mode id:i:2\ndesktopwidth:i:1600\ndesktopheight:i:900\n");
+        assert!(own_windows(&[], Some(&full)) && windowed_size(&[], Some(&full)).is_none());
+        assert!(own_windows(&[], Some(&file("remoteapplicationmode:i:1\n"))));
     }
 
     #[test]
