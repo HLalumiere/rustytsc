@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 113 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 114 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/113: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/114: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -660,7 +660,13 @@ The whole live test in run order: 113 groups, one connection each. Each group li
 - Needs you, in order:
   1. **V33** A picture that stands still becomes exact
 
-## 113. `decoder-fallback`: the hardware decoder fails mid-stream
+## 113. `guided-colour`: sharper colour in H.264 video
+- Setup: a 1600×900 window, `--set=rustytsc avc444:i:0` (so that the H.264 is AVC420, one colour for every four pixels), `--set=rustytsc guided colour:i:1`, `--stats`, `--debug=frames`.
+- Without anyone: scripts/compare-guided.sh, on our own test server and a VNC server of ours: the window's picture against the picture sent, the setting off and on, and the shader's picture against the processor's. Windows' own encoder and the eye stay live.
+- Needs you, in order:
+  1. **D11** Sharper colour in H.264 video
+
+## 114. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

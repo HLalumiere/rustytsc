@@ -3077,6 +3077,27 @@ expect = [
     { see = "The same again: marks while it moves, exact once it stands.", do = ["Scroll once more, then stop."] },
 ]
 
+# H.264 that carries one colour for every four pixels (AVC420: AVC444 is turned off
+# here), its colours made full size with the brightness as a guide ("Sharper colour in
+# H.264 video", off by default). Unattended: the arithmetic by unit tests, and
+# scripts/compare-guided.sh (our test server's AVC420 and a VNC server's Open H.264 in
+# real sessions: the window's picture against the picture sent, the setting off and on,
+# and the shader's picture against the processor's). Here, Windows' own encoder and the
+# eye: the measured picture is a made one, and nobody has looked.
+[[case]]
+id = "D11"
+area = "graphics"
+title = "Sharper colour in H.264 video"
+group = "guided-colour"
+requires = ["gpu"]
+args = ["/w:1600", "/h:900", "--set=rustytsc avc444:i:0", "--set=rustytsc guided colour:i:1", "--stats", "--debug=frames"]
+expect = [
+    { see = "The overlay says Codec: H.264 AVC420.", do = ["Play a video in a window on the remote, one with coloured captions or a coloured logo if you can."] },
+    "The video's colours are right: faces, sky and grass as they should be, and nothing shifted to one side.",
+    { see = "Coloured letters and thin coloured lines keep their own colour to their edge, with no fringe of another colour around them.", do = ["Pause on a picture with coloured text on a coloured ground."] },
+]
+require_log = ["with the brightness as a guide"]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback
