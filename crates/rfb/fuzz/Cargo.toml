@@ -130,3 +130,10 @@ path = "fuzz_targets/clipboard_data.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rsa_aes"
+path = "fuzz_targets/rsa_aes.rs"
+test = false
+doc = false
+bench = false

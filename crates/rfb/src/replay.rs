@@ -79,7 +79,7 @@ impl<S: Write, W> Write for Tee<S, W> {
 /// The user of a replayed session: any password will do (nobody checks the answer),
 /// and nothing is trusted (a session inside TLS can't be replayed: its keys are new
 /// each time).
-struct Nobody;
+pub(crate) struct Nobody;
 
 impl Ask for Nobody {
     fn credentials(&mut self, _security: u8, _name: bool) -> Option<Credentials> {
@@ -248,15 +248,16 @@ pub mod fuzz {
     /// The desktop the prepared handshakes announce.
     pub const SIDE: u16 = 256;
 
-    fn options(planes: bool) -> Options {
+    fn options(planes: bool, guided: bool) -> Options {
         // Everything we can be made to read: no sign-in refused, JPEG asked for, as
-        // pixels or as its planes, H.264 through the stand-in for a decoder, and sound.
-        Options { allow_none: true, jpeg: Some(8), planes, video: Some(crate::video::fake::FAKE), audio: Some(crate::audio::Format::STEREO), ..Options::default() }
+        // pixels or as its planes, H.264 through the stand-in for a decoder (its colours
+        // made here either way), and sound.
+        Options { allow_none: true, jpeg: Some(8), planes, guided, video: Some(crate::video::fake::FAKE), audio: Some(crate::audio::Format::STEREO), ..Options::default() }
     }
 
     fn run(data: &[u8]) {
-        // (Half the inputs each way, by their length: the same input always the same.)
-        let Ok(mut c) = Connection::open(Feed(data), &options(data.len() % 2 == 1), &mut Nobody) else { return };
+        // (Some of the inputs each way, by their length: the same input always the same.)
+        let Ok(mut c) = Connection::open(Feed(data), &options(data.len() % 2 == 1, data.len() % 4 >= 2), &mut Nobody) else { return };
         let (width, height) = c.size();
         let mut bounds = Bounds { width: width.into(), height: height.into() };
         bounds.check(&c.desktop());
@@ -312,11 +313,12 @@ pub mod fuzz {
     }
 
     /// [`hello`], then a FramebufferUpdate of one rectangle of `encoding`, as far as
-    /// its header: `place` is x, y, and width and height less one, kept inside the
-    /// desktop, where a decoder is reached.
+    /// its header: `place` is x, y, width and height (none too, and 255 for all of the
+    /// desktop's 256), kept inside the desktop, where a decoder is reached.
     fn begun(encoding: i32, place: &[u8; 4]) -> Vec<u8> {
         let (x, y) = (u16::from(place[0]), u16::from(place[1]));
-        let (width, height) = ((u16::from(place[2]) + 1).min(SIDE - x), (u16::from(place[3]) + 1).min(SIDE - y));
+        let long = |byte: u8| if byte == 255 { SIDE } else { byte.into() };
+        let (width, height) = (long(place[2]).min(SIDE - x), long(place[3]).min(SIDE - y));
         let mut stream = hello();
         stream.extend_from_slice(&[0, 0, 0, 1]);
         [x, y, width, height].iter().for_each(|v| stream.extend_from_slice(&v.to_be_bytes()));
@@ -372,6 +374,48 @@ pub mod fuzz {
         stream.extend_from_slice(samples);
         stream.extend_from_slice(data);
         run(&stream);
+    }
+
+    /// The RSA-AES types after the exchange of keys, whose numbers no fuzzer can guess:
+    /// under keys known here, the server's proof and its side of the sign-in. The first
+    /// byte's bits: the type that encrypts the session too, or the sign-in alone; the
+    /// proof made right, before the rest; and the rest as it comes, or in messages that
+    /// pass their check, each a length of one byte and so many bytes. Returns whether the
+    /// sign-in went through.
+    pub fn rsa_aes(data: &[u8]) -> bool {
+        use crate::security::{eax::{Eax, Key}, ra2, RA2, RA2NE};
+        use crate::{stream::Stream, wire::Wire};
+        let Some((&how, mut rest)) = data.split_first() else { return false };
+        let (ours, theirs) = (Key::new([1; 16]), Key::new([2; 16]));
+        let (mut server, mut sent, mut bytes, mut room) = (Eax::new(&theirs), 0u128, Vec::new(), Vec::new());
+        let mut message = |plain: &[u8], bytes: &mut Vec<u8>| {
+            let length = (plain.len() as u16).to_be_bytes();
+            let tag = server.seal(&sent.to_le_bytes(), &length, plain, &mut room);
+            sent += 1;
+            [&length[..], &room, &tag].iter().for_each(|part| bytes.extend_from_slice(part));
+        };
+        let (our_key, their_key) = (ra2::key_message(1024, &[3; 128], &[4; 128]), ra2::key_message(1024, &[5; 128], &[6; 128]));
+        if how & 2 != 0 {
+            message(&openssl::sha::sha1(&[&their_key[..], &our_key].concat()), &mut bytes);
+        }
+        if how & 4 != 0 {
+            bytes.extend_from_slice(rest);
+        } else {
+            while let Some((&length, after)) = rest.split_first() {
+                let (plain, after) = after.split_at(usize::from(length).min(after.len()));
+                message(plain, &mut bytes);
+                rest = after;
+            }
+        }
+        let mut wire = Wire::new(Stream::Plain(Feed(&bytes)));
+        wire.stream_mut().start_aes(ours, theirs).expect("a stream as it is");
+        let security = if how & 1 == 0 { RA2 } else { RA2NE };
+        let signed_in = ra2::sign_in(&mut wire, security, &our_key, &their_key, &mut Nobody).is_ok();
+        if signed_in {
+            // What the session would read next.
+            while let Ok(Some(_)) = wire.first_u8() {}
+        }
+        signed_in
     }
 
     /// `data` as one zlib stream, flushed. A fuzzer finds its way through a parser

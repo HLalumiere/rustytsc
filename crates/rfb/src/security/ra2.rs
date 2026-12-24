@@ -115,12 +115,19 @@ pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, security: u8, opt
         _ => return protocol("a random number that our key doesn't open to 16 bytes"),
     };
 
-    // From here, AES-EAX. Each side proves it holds its key: a hash of both, its own first.
+    // From here, AES-EAX.
     let (sending, receiving) = session_keys(&server_random, &client_random);
     wire.stream_mut().start_aes(sending, receiving)?;
-    wire.send(&openssl::sha::sha1(&[&mine[..], &theirs].concat()))?;
+    sign_in(wire, security, &mine, &theirs, ask)
+}
+
+/// What follows the exchange of keys, each side's (`mine`, `theirs`) as its message: the
+/// proofs, and the sign-in itself.
+pub(crate) fn sign_in<S: Read + Write>(wire: &mut Wire<Stream<S>>, security: u8, mine: &[u8], theirs: &[u8], ask: &mut dyn Ask) -> Result<()> {
+    // Each side proves it holds its key: a hash of both, its own first.
+    wire.send(&openssl::sha::sha1(&[mine, theirs].concat()))?;
     let proof: [u8; 20] = wire.array("its proof of its key")?;
-    if !openssl::memcmp::eq(&proof, &openssl::sha::sha1(&[&theirs[..], &mine].concat())) {
+    if !openssl::memcmp::eq(&proof, &openssl::sha::sha1(&[theirs, mine].concat())) {
         return protocol("a proof of its key that isn't one");
     }
 

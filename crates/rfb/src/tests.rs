@@ -483,9 +483,11 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
         Step::Update(vec![sent(a, 0, b"K\x05\x80\x80", 5), sent(b, 2, b"", 35)]),
         Step::Update(vec![sent(b, 0, b"D\x01\0\0", 35)]),
     ];
-    for planes in [false, true] {
+    // As planes, or as pixels made here, with the brightness as a guide for the colours
+    // or without: one grey all over is the same each way.
+    for (planes, guided) in [(false, false), (false, true), (true, false)] {
         let ((canvas, said), report) = against(Server { width: 64, height: 32, script: script.clone(), ..Server::default() }, |stream| {
-            let mut c = Connection::open(stream, &Options { video: Some(FAKE), planes, ..OPEN }, &mut Nobody).unwrap();
+            let mut c = Connection::open(stream, &Options { video: Some(FAKE), planes, guided, ..OPEN }, &mut Nobody).unwrap();
             let mut canvas = Canvas::default();
             canvas.apply(&c.desktop()).unwrap();
             c.request_update(false).unwrap();
@@ -529,7 +531,7 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
         });
         let report = report.strict();
         assert!(report.played);
-        assert!(canvas.bgra == report.framebuffer, "planes {planes}");
+        assert!(canvas.bgra == report.framebuffer, "planes {planes}, guided {guided}");
         assert_eq!(said.len(), 2, "{said:?}");
         let whole = report.messages.iter().filter(|m| matches!(m, Message::UpdateRequest { incremental: false, .. })).count();
         assert_eq!(whole, 2, "the first picture, and the one after what wasn't decoded");
