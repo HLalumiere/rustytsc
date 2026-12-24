@@ -807,6 +807,65 @@ fn a_clipboard_request_the_server_never_answers_fails_and_blocks_no_other() {
     assert_eq!(asked, 4);
 }
 
+/// A session that asked for the text of a clipboard which then changed, and was told that
+/// the request failed; the new list is there, and the script goes on with `then`.
+fn asked_of_an_old_list(then: Vec<Step>) -> Running {
+    let list = Step::Sent(clipboard::notify(3, Formats::of(&[Format::Text, Format::Html])));
+    let s = start(with_clipboard([vec![Step::UntilClipboardRequests(1), list], then].concat()));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 1));
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    s
+}
+
+fn text_of(text: &str) -> Step {
+    Step::Sent(clipboard::provide(3, &Clip { text: Some(text.into()), ..Clip::default() }))
+}
+
+#[test]
+fn an_old_clipboards_late_text_isnt_given_as_the_new_ones() {
+    // It comes before the text is asked for again, which then waits for nothing.
+    let s = asked_of_an_old_list(vec![text_of("old"), Step::Update(vec![]), Step::UntilClipboardRequests(2), text_of("new")]);
+    assert_eq!(s.after(3), []);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+
+    // It comes after: the server is asked again only then.
+    let s = asked_of_an_old_list(vec![Step::Update(vec![]), text_of("old"), Step::UntilClipboardRequests(2), text_of("new")]);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.after(3), []);
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+
+    // It never comes: the server is asked again after a moment all the same.
+    let s = asked_of_an_old_list(vec![Step::UntilClipboardRequests(2), text_of("new")]);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("new")), 2));
+    s.end();
+}
+
+#[test]
+fn a_server_that_answers_without_what_was_asked_for_has_failed_the_request_at_once() {
+    let s = start(with_clipboard(vec![Step::UntilClipboardRequests(1), text_of("not that"), Step::Update(vec![])]));
+    s.begun();
+    assert!(matches!(s.next(), Seen::Caps(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    assert!(matches!(s.next(), Seen::Formats(_)));
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.after(2), []);
+    // Said before the frame that follows the answer: not when the request's time is up.
+    assert_eq!(s.after(3), [Seen::Data(HTML_ID, None, 1)]);
+    s.end();
+}
+
 #[test]
 fn an_answer_to_an_earlier_question_isnt_given_as_what_is_wanted_now() {
     let (both, html) = (Formats::of(&[Format::Text, Format::Html]), Formats::of(&[Format::Html]));
