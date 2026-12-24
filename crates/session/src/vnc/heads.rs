@@ -117,17 +117,32 @@ impl Desk {
         self.places.iter().all(|p| p.width > 0 && p.height > 0)
     }
 
+    /// What lies under the screens that are lower than the highest: no screen's part.
+    pub fn gaps(&self) -> Vec<Rect> {
+        let high = self.size().1;
+        self.places.iter().filter(|p| p.width > 0 && p.height < high).map(|p| Rect { x: p.x, y: p.height as i32, width: p.width as i32, height: (high - p.height) as i32 }).collect()
+    }
+
+    /// The step that draws what is no screen's part, black, if there is any. (A step
+    /// of its own: the window counts what was drawn anew after a desktop was made or
+    /// a connection came back, and shows the picture once that is about all of it.)
+    pub fn blanks(&self) -> Option<GfxOp> {
+        Some(self.gaps()).filter(|gaps| !gaps.is_empty()).map(|rects| GfxOp::Fill { id: SURFACE, rects, bgra: [0, 0, 0, 0xff] })
+    }
+
     /// The steps that make the desktop's one surface at its size now, black: from
     /// here on frames are passed on.
     pub fn made(&mut self) -> Vec<GfxOp> {
         self.live = true;
         let (width, height) = self.size();
-        vec![
+        let mut ops = vec![
             GfxOp::Reset { width, height },
             GfxOp::Create { id: SURFACE, width, height, alpha: false },
             GfxOp::Map { id: SURFACE, x: 0, y: 0, width, height, target: (width, height) },
             GfxOp::Fill { id: SURFACE, rects: vec![Rect { x: 0, y: 0, width: width as i32, height: height as i32 }], bgra: [0, 0, 0, 0xff] },
-        ]
+        ];
+        ops.extend(self.blanks());
+        ops
     }
 
     /// A frame of screen `head`, as a frame of the desktop: its steps moved to the
@@ -499,20 +514,29 @@ impl Head {
     }
 
     /// This screen's connection is back. Once all are, the session is: every screen
-    /// draws all of its picture again, which is what the window waits for.
+    /// draws all of its picture again, and what is no screen's part is drawn again
+    /// too, which is what the window waits for.
     pub fn reconnected(&self) {
-        let mut s = locked(&self.joint.state);
-        s.away[self.index] = false;
-        if !s.desk.live() || s.away.iter().any(|away| *away) {
-            return;
-        }
-        eprintln!("reconnected");
-        crate::launcher::status(promptproto::Status::Connected);
-        let _ = self.joint.tx.send(Event::Reconnected);
-        for (i, session) in s.sessions.iter().enumerate() {
-            if let Some(session) = session.as_ref().filter(|_| i != self.index) {
-                session.redraw();
+        let j = &self.joint;
+        let _order = locked(&j.order);
+        let blanks = {
+            let mut s = locked(&j.state);
+            s.away[self.index] = false;
+            if !s.desk.live() || s.away.iter().any(|away| *away) {
+                return;
             }
+            eprintln!("reconnected");
+            crate::launcher::status(promptproto::Status::Connected);
+            let _ = j.tx.send(Event::Reconnected);
+            for (i, session) in s.sessions.iter().enumerate() {
+                if let Some(session) = session.as_ref().filter(|_| i != self.index) {
+                    session.redraw();
+                }
+            }
+            s.desk.blanks()
+        };
+        if let Some(blanks) = blanks {
+            j.shared.queue_frame(&j.tx, GfxFrame { ops: vec![blanks], frame_id: None, started: None, whole: false });
         }
     }
 
@@ -679,9 +703,16 @@ mod tests {
         assert!(d.signed_in(2, 800, 600));
         assert_eq!(d.size(), (2160, 600));
         assert_eq!(d.screens(), [rect(0, 0, 720, 400), rect(720, 0, 640, 480), rect(1360, 0, 800, 600)]);
-        // One surface for all, black where no screen is.
-        assert_eq!(d.made(), [surface(2160, 600), vec![black(rect(0, 0, 2160, 600))]].concat());
-        assert!(d.live());
+        // One surface for all, black, and what is under the lower screens drawn again
+        // by a step of its own.
+        let under = GfxOp::Fill { id: 0, rects: vec![rect(0, 400, 720, 200), rect(720, 480, 640, 120)], bgra: [0, 0, 0, 0xff] };
+        assert_eq!(d.made(), [surface(2160, 600), vec![black(rect(0, 0, 2160, 600)), under.clone()]].concat());
+        assert_eq!((d.live(), d.blanks()), (true, Some(under)));
+        // Screens of one height leave nothing to draw.
+        let mut level = Desk::new(2, true);
+        level.signed_in(0, 800, 600);
+        level.signed_in(1, 1024, 600);
+        assert_eq!((level.gaps(), level.blanks(), level.made().len()), (vec![], None, 4));
     }
 
     #[test]
@@ -733,7 +764,7 @@ mod tests {
         assert!(anew);
         assert_eq!(d.size(), (1664, 768));
         assert_eq!(d.screens(), [rect(0, 0, 1024, 768), rect(1024, 0, 640, 480)]);
-        assert_eq!(f.unwrap().ops, [surface(1664, 768), vec![black(rect(0, 0, 1664, 768)), black(rect(1000, 700, 24, 68))]].concat());
+        assert_eq!(f.unwrap().ops, [surface(1664, 768), vec![black(rect(0, 0, 1664, 768)), black(rect(1024, 480, 640, 288)), black(rect(1000, 700, 24, 68))]].concat());
         // The other screen's steps go to its new place.
         let (f, anew) = d.frame(1, frame(vec![black(rect(0, 0, 640, 480))], Some(1)));
         assert_eq!((f.unwrap().ops, anew), (vec![black(rect(1024, 0, 640, 480))], false));
