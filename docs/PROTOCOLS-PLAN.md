@@ -2243,7 +2243,11 @@ anything was said of it.
 - **Checked:** the map and the pieces by unit tests; the exchange against the
   strict test server, with and without fences (what is asked for, the levels sent
   and put back, the picture then the server's); `scripts/rfb-servers.sh` against
-  Xvnc and x11vnc (the picture to the bit); the comparison above.
+  Xvnc and x11vnc (the picture to the bit); the comparison above. 939 unit tests
+  and clippy; the repair's tests 12 times under full load; all twenty smoke
+  scripts (`scripts/vnc-smoke.sh` with 257 checks, `scripts/rfb-servers.sh` with
+  152: the repair is on in every session they start); the catalogue's 177 cases
+  in 113 groups (V33 new); the branch's CI, and CodeQL with no open alert.
 - **Not checked:** a server that answers the exact request with JPEG all the same
   (none here does: the wait and its doubling are unit-tested, the path through the
   session is not); live case V33 (group `vnc-still-exact`), not run.
