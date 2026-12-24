@@ -194,8 +194,8 @@ pub fn forget(target: &Target) -> Result<bool, String> {
 /// It is in the keyring's "session" collection, which the keyring service keeps in
 /// memory and never writes to disk, under a name of this session's own, so no other
 /// session finds it and no search for a saved password does. Removed when dropped:
-/// when the session has ended. (A session that is killed leaves it in the keyring's
-/// memory until the user logs out.)
+/// when the session has ended. What a session that was killed left there is removed when
+/// the next one holds a password ([`sweep`]), or when the user logs out.
 pub struct Held {
     name: CString,
 }
@@ -213,14 +213,74 @@ pub fn hold(place: &Target, user: &str, password: &str) -> Result<Held, String> 
     if user.as_bytes().contains(&0) || password.as_bytes().contains(&0) {
         return Err("the name or the password holds a NUL".into());
     }
-    // A name no other running session has (not our process id: two sandboxes count
-    // theirs alike).
-    let mut random = [0u8; 8];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random)).map_err(|e| format!("no name of its own for it ({e})"))?;
-    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let name = CString::new(format!("{}:{}#{random}", place.kind.attr().to_string_lossy(), place.host)).map_err(|_| "the host name holds a NUL".to_string())?;
+    sweep();
+    // A name no other running session has, and whose it is.
+    let random = crate::kept::random_name().map_err(|e| format!("no name of its own for it ({e})"))?;
+    let owner = Owner::me().map_or(String::new(), |o| format!("@{o}"));
+    let name = CString::new(format!("{}:{}#{random}{owner}", place.kind.attr().to_string_lossy(), place.host)).map_err(|_| "the host name holds a NUL".to_string())?;
     held::put(&name, place, user, password)?;
     Ok(Held { name })
+}
+
+/// The process a held password belongs to. A process id is used again, and two sandboxes
+/// count theirs alike: with when it started, and in which numbering, it is one process.
+#[derive(Debug, PartialEq, Eq)]
+struct Owner {
+    /// The process id namespace, by its number.
+    space: u64,
+    pid: u32,
+    /// When it started, in clock ticks since the machine did.
+    started: u64,
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}-{}", self.space, self.pid, self.started)
+    }
+}
+
+impl Owner {
+    fn me() -> Option<Self> {
+        let pid = std::process::id();
+        let space = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata("/proc/self/ns/pid").ok()?);
+        Some(Self { space, pid, started: started(pid).ok()?? })
+    }
+
+    /// Whose a held password's name says it is; `None` from a build that didn't say.
+    fn of(name: &str) -> Option<Self> {
+        let mut parts = name.rsplit_once('@')?.1.split('-');
+        let owner = Self { space: parts.next()?.parse().ok()?, pid: parts.next()?.parse().ok()?, started: parts.next()?.parse().ok()? };
+        parts.next().is_none().then_some(owner)
+    }
+
+    /// Whether the process is known to have ended. Not for one of another sandbox, whose
+    /// processes can't be seen from here.
+    fn gone(&self, space: u64) -> bool {
+        self.space == space && matches!(started(self.pid), Ok(now) if now != Some(self.started))
+    }
+}
+
+/// When process `pid` started; `Ok(None)` when there is none.
+fn started(pid: u32) -> std::io::Result<Option<u64>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::path::Path::new("/proc/self/stat").exists() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The 22nd field; the second, the program's name in brackets, may hold anything.
+    let field = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok());
+    field.map(Some).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
+/// Remove what sessions that no longer run (killed, or ended before they could) left held.
+fn sweep() {
+    let Some(me) = Owner::me() else { return };
+    for name in held::names() {
+        if Owner::of(&name.to_string_lossy()).is_some_and(|o| o.gone(me.space)) {
+            eprintln!("keyring: removing a password held for a session that no longer runs");
+            held::remove(&name);
+        }
+    }
 }
 
 impl Held {
@@ -255,10 +315,16 @@ mod held {
 
     pub fn get(name: &CStr) -> Option<Saved> {
         let lib = lib().ok()?;
-        let user = lib.list(&SCHEMA, 0, HELD, name, true).ok()?.into_iter().next()?;
+        let user = lib.list(&SCHEMA, 0, HELD, Some(name), Some(c"user")).ok()?.into_iter().next()?;
         let account = CString::new(user.as_str()).ok()?;
         let password = lib.password(HELD, name, &account).ok()??;
         Some(Saved { user, password })
+    }
+
+    /// The names of all that is held, by any session.
+    pub fn names() -> Vec<CString> {
+        let names = lib().ok().and_then(|lib| lib.list(&SCHEMA, 0, HELD, None, Some(c"host")).ok());
+        names.into_iter().flatten().filter_map(|n| CString::new(n).ok()).collect()
     }
 
     pub fn remove(name: &CStr) {
@@ -290,6 +356,10 @@ mod held {
 
     pub fn remove(name: &CStr) {
         held().retain(|(n, ..)| n.as_c_str() != name);
+    }
+
+    pub fn names() -> Vec<CString> {
+        held().iter().map(|(n, ..)| n.clone()).collect()
     }
 
     /// The passwords held for `host` (as [`Target`] has it), by any session.
@@ -463,22 +533,25 @@ impl Lib {
     /// The accounts saved for this host and kind, the keyring unlocked first.
     fn accounts(&self, kind: &CStr, host: &CStr) -> Result<Vec<String>, String> {
         self.unlock(kind, host)?;
-        self.list(&SCHEMA, 0, kind, host, true)
+        self.list(&SCHEMA, 0, kind, Some(host), Some(c"user"))
     }
 
     /// Unlock what is saved for this host and kind (which may ask for the keyring's
     /// password). A locked entry shows only hashed attributes and a placeholder schema,
     /// so this finds it by kind and host, ignoring the schema (see SEARCH_SCHEMA).
     fn unlock(&self, kind: &CStr, host: &CStr) -> Result<(), String> {
-        self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, host, false).map(drop)
+        self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, Some(host), None).map(drop)
     }
 
-    /// Search by kind and host; with `users`, the `user` of every entry found.
-    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: &CStr, host: &CStr, users: bool) -> Result<Vec<String>, String> {
+    /// Search by kind, and host unless it is `None`; the attribute `wanted` of every
+    /// entry found (nothing without one).
+    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: &CStr, host: Option<&CStr>, wanted: Option<&CStr>) -> Result<Vec<String>, String> {
         let mut err: *mut GError = null_mut();
-        // Safety: NULL-terminated name/value pairs of C strings, as the schema declares.
+        // Safety: NULL-terminated name/value pairs of C strings, as the schema declares
+        // (without a host, its name is the NULL that ends them).
         let list = unsafe {
-            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
+            let (name, value) = host.map_or((null(), null()), |h| (c"host".as_ptr(), h.as_ptr()));
+            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), name, value, null::<c_char>())
         };
         if !err.is_null() {
             return Err(self.take_error(err));
@@ -491,9 +564,9 @@ impl Lib {
             while !node.is_null() {
                 let item = (*node).data;
                 if !item.is_null() {
-                    let attrs = if users { (self.get_attributes)(item) } else { null_mut() };
-                    if !attrs.is_null() {
-                        let v = (self.hash_lookup)(attrs, c"user".as_ptr().cast());
+                    let attrs = if wanted.is_some() { (self.get_attributes)(item) } else { null_mut() };
+                    if let (false, Some(wanted)) = (attrs.is_null(), wanted) {
+                        let v = (self.hash_lookup)(attrs, wanted.as_ptr().cast());
                         if !v.is_null() {
                             out.push(CStr::from_ptr(v.cast()).to_string_lossy().into_owned());
                         }
@@ -581,6 +654,32 @@ mod tests {
         drop(second);
         assert_eq!(super::held_for("held.example:5901"), 0);
         assert!(super::hold(&place, "a\0b", "x").is_err() && super::hold(&place, "a", "x\0").is_err());
+    }
+
+    #[test]
+    fn what_a_killed_session_held_is_removed_by_the_next() {
+        use super::{held, started, Owner};
+        let place = Target::at(Kind::Vnc, "swept.example", 5901).unwrap();
+        let me = Owner::me().unwrap();
+        assert_eq!((Owner::of(&format!("vnc:a@b:1#00@{me}")), started(me.pid).unwrap()), (Some(Owner { ..me }), Some(me.started)));
+        let me = Owner::me().unwrap();
+        // One of ours, still running; one whose number another process has now; one of a
+        // process that is gone (no number is that high); one of another sandbox, and one
+        // from a build that didn't say, neither of which can be told.
+        let owners = [
+            format!("@{me}"),
+            format!("@{}", Owner { started: me.started + 1, ..Owner::me().unwrap() }),
+            format!("@{}", Owner { pid: u32::MAX / 2, ..Owner::me().unwrap() }),
+            format!("@{}", Owner { space: me.space + 1, pid: u32::MAX / 2, started: 1 }),
+            String::new(),
+        ];
+        for (i, owner) in owners.iter().enumerate() {
+            held::put(&std::ffi::CString::new(format!("vnc:swept.example:5901#{i}{owner}")).unwrap(), &place, "", "x").unwrap();
+        }
+        let own = super::hold(&place, "", "mine").unwrap();
+        let left = |i: usize| held::names().iter().any(|n| n.to_string_lossy() == format!("vnc:swept.example:5901#{i}{}", owners[i]));
+        assert_eq!([left(0), left(1), left(2), left(3), left(4)], [true, false, false, true, true]);
+        assert_eq!(own.read().unwrap().password, "mine");
     }
 
     #[test]
