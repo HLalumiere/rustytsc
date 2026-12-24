@@ -176,6 +176,18 @@ mod tests {
     }
 
     #[test]
+    fn the_exchanges_make_the_keys_the_texts_say() {
+        let hex = |key: &[u8; 16]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // The first 16 bytes of `sha1sum` over the two numbers, the server's first in
+        // the key we send with.
+        let (sending, receiving) = ra2::session_keys(&[1; 16], &[2; 16]);
+        assert_eq!((hex(&sending), hex(&receiving)), ("ae08162f2a7989e6aeac927c2346c697".into(), "9de59bbcf26b5adee32983762561b933".into()));
+        // `md5sum` of the secret, zeros before it to the prime's length.
+        let secret = openssl::bn::BigNum::from_u32(0x1234).unwrap();
+        assert_eq!(hex(&dh::key(&secret, 128)), "41225cc3857bf56cdf265df9b9ae06bc");
+    }
+
+    #[test]
     fn settings_that_ask_for_encryption_leave_the_plain_types_out() {
         for require in [Require::Encrypted, Require::Checked] {
             assert_eq!(choose(&[1, 2, 30, 6, 5, 19], true, require), Some(VENCRYPT));

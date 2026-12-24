@@ -8,6 +8,8 @@ use super::{Ask, DIFFIE_HELLMAN};
 use crate::error::{protocol, Error, Result};
 use crate::wire::Wire;
 use openssl::bn::{BigNum, BigNumContext, MsbOption};
+use openssl::md::Md;
+use openssl::md_ctx::MdCtx;
 use openssl::symm::{Cipher, Crypter, Mode};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
@@ -24,7 +26,12 @@ fn bn<T>(r: std::result::Result<T, openssl::error::ErrorStack>) -> T {
 /// The key of the exchange: MD5 of the shared secret, at the prime's length.
 pub(crate) fn key(shared: &BigNum, size: usize) -> Zeroizing<[u8; 16]> {
     let bytes = Zeroizing::new(bn(shared.to_vec_padded(size as i32)));
-    Zeroizing::new(*openssl::hash::hash(openssl::hash::MessageDigest::md5(), &bytes).expect("OpenSSL has MD5").as_ref().first_chunk().expect("16 bytes"))
+    // (Straight into its place: `openssl::hash::hash` leaves a copy behind.)
+    let mut key = Zeroizing::new([0; 16]);
+    let mut md5 = MdCtx::new().expect("OpenSSL's digest context");
+    let done = md5.digest_init(Md::md5()).and_then(|()| md5.digest_update(&bytes)).and_then(|()| md5.digest_final(&mut key[..]));
+    assert_eq!(done.expect("OpenSSL has MD5"), key.len());
+    key
 }
 
 /// AES-128 over whole blocks, each on its own (ECB), either way.

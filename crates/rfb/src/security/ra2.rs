@@ -50,8 +50,13 @@ pub(crate) fn key_message(bits: u32, n: &[u8], e: &[u8]) -> Vec<u8> {
 /// two random numbers, the receiver's first.
 pub(crate) fn session_keys(server_random: &[u8; 16], client_random: &[u8; 16]) -> (Key, Key) {
     let half = |a: &[u8; 16], b: &[u8; 16]| {
-        let digest = Zeroizing::new(openssl::sha::sha1(&[&a[..], b].concat()));
-        Zeroizing::new(<[u8; 16]>::try_from(&digest[..16]).expect("16 bytes"))
+        let mut both = Zeroizing::new([0; 32]);
+        both[..16].copy_from_slice(a);
+        both[16..].copy_from_slice(b);
+        let digest = Zeroizing::new(openssl::sha::sha1(&both[..]));
+        let mut key = Zeroizing::new([0; 16]);
+        key.copy_from_slice(&digest[..16]);
+        key
     };
     (half(server_random, client_random), half(client_random, server_random))
 }
