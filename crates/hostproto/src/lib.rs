@@ -535,9 +535,12 @@ fn no_fds(fds: &[OwnedFd]) -> Result<(), Error> {
 /// Room in a message with an image for all but its pixels.
 const IMAGE_REST: usize = 64;
 
+/// The most an image may be a side.
+const IMAGE_SIDE: u32 = 4096;
+
 /// Whether an image of this size goes in one message: a larger one can't be sent.
 pub fn image_fits(width: u32, height: u32) -> bool {
-    u64::from(width) * u64::from(height) * 4 <= (MAX_MESSAGE - IMAGE_REST) as u64
+    width <= IMAGE_SIDE && height <= IMAGE_SIDE && width as usize * height as usize * 4 <= MAX_MESSAGE - IMAGE_REST
 }
 
 /// Image pixels: exactly `width * height * 4` bytes, within the limits.
@@ -1322,10 +1325,12 @@ mod tests {
         assert!(image_fits(1024, 1023) && !image_fits(1024, 1024) && !image_fits(u32::MAX, u32::MAX));
         assert!(matches!(round_app(cursor(1024, 1023)), ToApp::Cursor { height: 1023, .. }));
         assert!(frame(&cursor(1024, 1024)).is_err());
-        let widest = ((MAX_MESSAGE - IMAGE_REST) / 4) as u32;
-        assert!(image_fits(widest, 1));
-        assert!(frame(&ToApp::Overlay { x: 0, y: 0, width: widest, height: 1, pixels: vec![0; widest as usize * 4] }).is_ok());
-        assert!(frame(&ToApp::TestPanel { x: 0, y: 0, width: widest, height: 1, pixels: vec![0; widest as usize * 4] }).is_ok());
+        // The largest there can be, in the messages with an image.
+        let (width, height) = (4080, 257);
+        assert!(image_fits(width, height) && width as usize * height as usize * 4 == MAX_MESSAGE - IMAGE_REST);
+        let pixels = vec![0; (width * height * 4) as usize];
+        assert!(frame(&ToApp::Overlay { x: 0, y: 0, width, height, pixels: pixels.clone() }).is_ok());
+        assert!(frame(&ToApp::TestPanel { x: 0, y: 0, width, height, pixels }).is_ok());
     }
 
     /// A peer that doesn't read: queuing never blocks, the rest goes once it reads, in
