@@ -317,10 +317,11 @@ impl Launcher {
     }
 
     /// Show a connection dialog for `file` (else Default.rdp): the one showing it already,
-    /// else a new one. (A hidden dialog belongs to its session, and stays so.)
+    /// else a new one. (A dialog hidden otherwise than in the notification area belongs to
+    /// its session, and stays so.)
     fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
         let file = file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
-        let open = self.dialogs.borrow().iter().find(|d| d.node().is_none() && d.window().is_visible() && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.node().is_none() && (d.window().is_visible() || self.in_tray(d)) && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
         if let Some(d) = open {
             d.window().present();
             return;
@@ -343,6 +344,11 @@ impl Launcher {
         self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
+    }
+
+    /// `d` is hidden in the notification area: shown again, it leaves it.
+    fn in_tray(&self, d: &Dialog) -> bool {
+        self.tray.borrow().as_ref().is_some_and(|t| t.holds(&d.window()))
     }
 
     /// Where questions and errors go: over dialog `of` when that shows, else over any
@@ -686,9 +692,10 @@ impl Launcher {
     }
 
     /// Edit directory entry `id` (its settings and account): the editor open for it, else
-    /// a new one.
+    /// a new one. (Also one hidden in the notification area: a second editor's changes
+    /// would be lost to the first one's, or the first one's to the second's.)
     pub fn edit_node(self: &Rc<Self>, id: directory::NodeId) {
-        let open = self.dialogs.borrow().iter().find(|d| d.node() == Some(id) && d.window().is_visible()).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.node() == Some(id)).cloned();
         if let Some(d) = open {
             return d.window().present();
         }
@@ -1517,15 +1524,12 @@ impl Launcher {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
         // Hidden while the manager stands in for them.
         used.extend(self.manager_from.borrow().iter().map(Rc::downgrade));
-        let tray = self.tray.borrow();
-        let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
             let mut v = self.dialogs.borrow_mut();
-            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
+            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !self.in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
             *v = keep;
             gone
         };
-        drop(tray);
         // Not close(): GTK ignores it on a window without a surface, as surfaces::hide leaves
         // one. Out of `dialogs` already, all a close would still do.
         for d in gone {
