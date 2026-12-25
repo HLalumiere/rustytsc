@@ -551,7 +551,7 @@ group = "tabs"
 requires = ["launcher"]
 launcher = true
 no_connect = true
-rdp = { "redirectclipboard" = "i:1", "keyboardhook" = "i:1" }
+rdp = { "screen mode id" = "i:1", "redirectclipboard" = "i:1", "keyboardhook" = "i:1" }
 before = ["--import={file}", "--allow=clipboard"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_DEBUG = "host,frames" }
