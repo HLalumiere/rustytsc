@@ -1412,6 +1412,10 @@ impl Launcher {
                 eprintln!("session {id}: shows the RD Gateway's {}", if consent { "terms of use" } else { "message" });
                 prompts::gateway(q, consent, &text, ask, reply)
             }
+            ToLauncher::Screens { id: q, places, choose, remember, primary, screens } => {
+                eprintln!("session {id}: asks {}", if places { "where the monitors are" } else { "which monitor is the primary one" });
+                crate::screens::ask(q, places, choose, remember, primary, screens, reply)
+            }
         };
         let parent = self.session_parent(id);
         prompts::present(&dialog, parent.as_ref());

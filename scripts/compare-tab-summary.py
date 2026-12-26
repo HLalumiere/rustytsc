@@ -29,7 +29,9 @@ def read(path):
                 ("window", r"window " + NUM + "/s"),
                 ("tab", r"tab " + NUM + "/s"),
                 ("draw", r"drawing for it " + NUM + " ms avg"),
-                ("draw_max", r"avg " + NUM + " ms max, \\d+ waits"),
+                ("draw_max", r"drawing for it [0-9.]+ ms avg " + NUM + " ms max"),
+                ("ready", r"ready after " + NUM + " ms avg"),
+                ("ready_max", r"ready after [0-9.]+ ms avg " + NUM + " ms max"),
                 ("waits", r"(\d+) waits for a free buffer"),
             ]:
                 m = re.search(pat, line)
@@ -75,7 +77,8 @@ def report(name, path):
     print(f"  server updates   {mean([p['server'] for p in busy]):6.1f}/s")
     if any("tab" in p for p in perf):
         print(f"  sent to the tab  {mean([p.get('tab', 0) for p in busy]):6.1f}/s")
-        print(f"  read-back        {mean([p.get('draw', 0) for p in busy]):6.2f} ms avg, {max([p.get('draw_max', 0) for p in busy], default=0):.2f} ms worst")
+        print(f"  drawing for tab  {mean([p.get('draw', 0) for p in busy]):6.2f} ms avg, {max([p.get('draw_max', 0) for p in busy], default=0):.2f} ms worst")
+        print(f"  ready after      {mean([p.get('ready', 0) for p in busy]):6.2f} ms avg, {max([p.get('ready_max', 0) for p in busy], default=0):.2f} ms worst")
         print(f"  waits for buffer {sum(p.get('waits', 0) for p in busy):6.0f}")
     else:
         print(f"  shown in window  {mean([p['window'] for p in busy]):6.1f}/s")

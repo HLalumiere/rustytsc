@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 
 pub use remote::Capabilities;
 
@@ -107,6 +107,10 @@ pub mod fourcc {
     pub const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 }
 
+/// The modifier of a dmabuf whose driver doesn't say how it is laid out: imported without
+/// one (`DRM_FORMAT_MOD_INVALID`).
+pub const MODIFIER_UNKNOWN: u64 = 0x00ff_ffff_ffff_ffff;
+
 /// One buffer of a pool: its descriptor travels beside the message, in the same order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferInfo {
@@ -136,7 +140,9 @@ pub enum ToApp {
     /// (leaving it asks the app to take it back: [`ToApp::WantAttach`]; with several
     /// monitors the app then shows one at a time, [`ToApp::Monitor`]).
     Hello { version: u16, dmabuf: bool, own_window: bool, fullscreen: bool },
-    /// A new pool of buffers (2–3), replacing the last one; `serial` names it in frames.
+    /// A new pool of buffers (up to 4), replacing the last one; `serial` names it in frames.
+    /// Shared memory, or dmabufs (GPU memory, one plane each, the first row on top) once
+    /// the app has said it can draw them ([`ToSession::Dmabuf`]).
     Buffers { serial: u32, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<OwnedFd> },
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
     /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
@@ -164,8 +170,10 @@ pub enum ToApp {
     /// ends the request: no answer to it follows.
     ClipRequest { mime: String },
     Title(String),
-    /// The remote wants relative mouse motion (games, 3D), or no longer.
-    WantRelativePointer(bool),
+    /// Hold the pointer in the view (for games and 3D programs), or let it go. The app
+    /// answers with [`ToSession::PointerHeld`] once it does, or if it can't; letting it go
+    /// when asked has no answer.
+    HoldPointer(Hold),
     /// The session shows itself in its own windows now; frames stop.
     Detached,
     /// Back in the tab; frames come again (a new pool first).
@@ -260,6 +268,33 @@ pub enum Detach {
     Window,
 }
 
+/// How the pointer is held in the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hold {
+    /// Not at all.
+    #[default]
+    Free,
+    /// It moves as ever, and can't leave the picture.
+    Inside,
+    /// It stays where it is, unseen; only how far the mouse moved is told.
+    Locked,
+}
+
+impl Hold {
+    fn byte(self) -> u8 {
+        self as u8
+    }
+
+    fn from_byte(b: u8) -> Result<Self, Error> {
+        Ok(match b {
+            0 => Self::Free,
+            1 => Self::Inside,
+            2 => Self::Locked,
+            _ => return bad(format!("a pointer hold {b}")),
+        })
+    }
+}
+
 /// App → session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToSession {
@@ -278,7 +313,7 @@ pub enum ToSession {
     Button { button: u32, pressed: bool },
     /// Scrolling in 120ths of a wheel step (positive: down or right).
     Axis { horizontal: bool, value120: i32 },
-    /// Relative motion in device pixels (with the relative pointer).
+    /// The pointer moved by this while locked, as the mouse did (no acceleration).
     Relative { dx: f64, dy: f64 },
     Touch { id: i32, kind: TouchKind, x: f64, y: f64 },
     /// A pen: position, pressure 0–1, tilt in degrees, and whether it touches.
@@ -307,6 +342,14 @@ pub enum ToSession {
     Drawn { pool: u32, buffer: u8 },
     /// The lock keys changed while the viewport has the keyboard.
     Locks(Locks),
+    /// The app can draw a pool of dmabufs, sent once it knows and only to a session that
+    /// can export them ([`ToApp::Hello`]): a new pool follows. `false`: drawing one
+    /// failed, and the next pool is shared memory again.
+    Dmabuf(bool),
+    /// The pointer is held as [`ToApp::HoldPointer`] asked, or not any more, or can't be
+    /// ([`Hold::Free`]: the session must ask again). While it is locked, motion comes as
+    /// [`ToSession::Relative`], and buttons have no place.
+    PointerHeld(Hold),
 }
 
 /// The keyboard's lock keys: on or off.
@@ -631,8 +674,8 @@ impl Encode for ToApp {
                 w.str(t);
                 11
             }
-            ToApp::WantRelativePointer(on) => {
-                w.bool(*on);
+            ToApp::HoldPointer(hold) => {
+                w.u8(hold.byte());
                 12
             }
             ToApp::Detached => 13,
@@ -756,7 +799,7 @@ impl Message for ToApp {
             }
             10 => ToApp::ClipFailed { mime: r.str()? },
             11 => ToApp::Title(r.str()?),
-            12 => ToApp::WantRelativePointer(r.bool()?),
+            12 => ToApp::HoldPointer(Hold::from_byte(r.u8()?)?),
             13 => ToApp::Detached,
             14 => ToApp::Attached,
             15 => ToApp::WantAttach,
@@ -915,6 +958,14 @@ impl Encode for ToSession {
                 w.u8(l.toggle_flags());
                 23
             }
+            ToSession::Dmabuf(on) => {
+                w.bool(*on);
+                24
+            }
+            ToSession::PointerHeld(hold) => {
+                w.u8(hold.byte());
+                25
+            }
         };
         *out = w.buf;
         (tag, Vec::new())
@@ -995,6 +1046,8 @@ impl Message for ToSession {
             21 => ToSession::ClipFailed { mime: r.str()? },
             22 => ToSession::Drawn { pool: r.u32()?, buffer: r.u8()? },
             23 => ToSession::Locks(Locks::from_flags(r.u8()?)?),
+            24 => ToSession::Dmabuf(r.bool()?),
+            25 => ToSession::PointerHeld(Hold::from_byte(r.u8()?)?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1406,6 +1459,11 @@ mod tests {
             ToSession::Monitor { next: true },
             ToSession::Monitor { next: false },
             ToSession::Drawn { pool: 7, buffer: 3 },
+            ToSession::Dmabuf(true),
+            ToSession::Dmabuf(false),
+            ToSession::PointerHeld(Hold::Free),
+            ToSession::PointerHeld(Hold::Inside),
+            ToSession::PointerHeld(Hold::Locked),
         ] {
             round_session(m);
         }
@@ -1447,7 +1505,10 @@ mod tests {
             assert!(matches!(round_app(ToApp::Marks(marks)), ToApp::Marks(m) if m == marks));
         }
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
-        assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
+        for h in [Hold::Free, Hold::Inside, Hold::Locked] {
+            assert!(matches!(round_app(ToApp::HoldPointer(h)), ToApp::HoldPointer(got) if got == h));
+        }
+        assert!(Hold::from_byte(3).is_err());
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
         assert!(matches!(round_app(ToApp::WantAttach), ToApp::WantAttach));

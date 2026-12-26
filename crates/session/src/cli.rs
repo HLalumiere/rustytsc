@@ -84,7 +84,7 @@ pub struct Options {
     /// `--set`: `.rdp` lines that override the file (or make one), in order.
     pub set: Vec<String>,
     /// `--location=LAT,LON[,ALT]`: send this position when the remote asks (location
-    /// redirection on): degrees, and metres above sea level.
+    /// redirection on), not the system's: degrees, and metres above sea level.
     pub location: Option<(f64, f64, i32)>,
     /// `--check`: show what the file and switches would do, then exit.
     pub check: bool,
@@ -130,6 +130,8 @@ pub struct Options {
     /// `--list-devices`: print the monitors and USB devices the dialog's pickers offer, one
     /// per line, tab-separated, and exit.
     pub list_devices: bool,
+    /// `--arrange`: ask how the monitors lie, where the desktop doesn't say, and exit.
+    pub arrange: bool,
     // Ours: the live test runner's (not in the usage text).
     pub credentials_fd: Option<i32>,
     /// `--prompt-fd`: the launcher's socket (crate `promptproto`); prompts go there
@@ -151,7 +153,7 @@ impl Options {
 
     /// Prints something and exits without needing a target.
     pub fn exits_early(&self) -> bool {
-        self.help || self.version || self.list || self.list_devices || self.capabilities
+        self.help || self.version || self.list || self.list_devices || self.capabilities || self.arrange
     }
 }
 
@@ -185,8 +187,9 @@ The connection file:
                            A file can set this program's own options too, as
                            rustytsc keys (\"rustytsc renderer:s:shm\"); these win
   --check                  show what would be used and what the file asks for, then exit
-  --location=LAT,LON[,ALT] share this position with the remote (location redirection):
-                           degrees, and metres above sea level (\"45.50,-73.57,30\")
+  --location=LAT,LON[,ALT] share this position with the remote (location redirection),
+                           instead of where this computer's location service says it
+                           is: degrees, and metres above sea level (\"45.50,-73.57,30\")
 
 Sign-in:
   --user=NAME              the account (DOMAIN\\NAME and NAME@DOMAIN work too)
@@ -225,6 +228,8 @@ Diagnostics:
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
   --log-file=PATH          write the log to this file instead of the terminal
   --list-devices           list the monitors and USB devices to choose from, and exit
+  --arrange                say how the monitors lie and which is the primary one, where
+                           the desktop doesn't, and exit; kept for these monitors
   --version                print the version and exit
   --help                   this help";
 
@@ -232,7 +237,7 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" | "list-devices" | "host-tab" => false,
+        | "capabilities" | "list-devices" | "arrange" | "host-tab" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
@@ -470,6 +475,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "help" => &mut o.help,
         "capabilities" => &mut o.capabilities,
         "list-devices" => &mut o.list_devices,
+        "arrange" => &mut o.arrange,
         "host-tab" => &mut o.host_tab,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;

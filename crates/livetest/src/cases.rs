@@ -577,6 +577,11 @@ impl Case {
         !self.no_connect || !self.before.is_empty() || self.require_log.iter().any(|l| l.contains("connected"))
     }
 
+    /// Whether its session signs in to the remote computer with what you typed.
+    pub fn uses_typed_sign_in(&self) -> bool {
+        self.credentials == "normal" && !self.is_vnc() && !self.test_server && !self.no_connect
+    }
+
     /// Whether its connection is a VNC one.
     pub fn is_vnc(&self) -> bool {
         self.protocol == "vnc"

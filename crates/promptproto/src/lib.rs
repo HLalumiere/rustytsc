@@ -2,7 +2,7 @@
 //! line over a Unix socket the launcher hands down as `--prompt-fd=N`.
 //!
 //! The session asks ([`ToLauncher`]: credentials, a certificate, consent for an untrusted
-//! `.rdp` file, an RD Gateway's terms) and waits for the answer ([`ToSession`]), so its prompts show as GTK
+//! `.rdp` file, an RD Gateway's terms, where the monitors are) and waits for the answer ([`ToSession`]), so its prompts show as GTK
 //! dialogs while the session itself has no GTK dependency. It also reports how the
 //! connection goes ([`Status`]), so the launcher can show mstsc's error dialogs. Without
 //! `--prompt-fd` the session asks on the terminal, as before.
@@ -28,7 +28,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The session's first line: the protocol version it speaks.
 pub fn hello() -> Zeroizing<String> {
@@ -205,6 +205,22 @@ pub enum Status {
     Ended { ok: bool, message: String },
 }
 
+/// A local monitor, for [`ToLauncher::Screens`]: its place and size in logical pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// As `selectedmonitors` counts them.
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Its size in pixels, for the text.
+    pub pixels: (i32, i32),
+    /// Its connector (`DP-1`), and what the desktop calls it (may be empty).
+    pub name: String,
+    pub model: String,
+}
+
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
@@ -254,6 +270,10 @@ pub enum ToLauncher {
     /// `ask`: the gateway needs the user to agree before it connects; otherwise the
     /// message is only shown, and no answer is sent.
     Gateway { id: u32, consent: bool, text: String, ask: bool },
+    /// The desktop doesn't say how the monitors lie (`places`) or which is the primary
+    /// one (`choose`): the user is asked. The screens' places and `primary` are what is
+    /// used without an answer. `remember`: the answer is kept for these monitors.
+    Screens { id: u32, places: bool, choose: bool, remember: bool, primary: u32, screens: Vec<Screen> },
     Status(Status),
 }
 
@@ -267,13 +287,22 @@ pub enum ToSession {
     Consent { id: u32, allowed: Option<Vec<String>>, remember: bool },
     /// The answer to the gateway's message: `accepted` is false when its terms were declined.
     Gateway { id: u32, accepted: bool },
+    /// The primary monitor and each monitor's place (id, x, y); `None`: not now.
+    Screens { id: u32, answer: Option<ScreensAnswer> },
+}
+
+/// How the monitors lie, as the user says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreensAnswer {
+    pub primary: u32,
+    pub places: Vec<(u32, i32, i32)>,
 }
 
 impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } => *id,
         }
     }
 }
@@ -460,6 +489,15 @@ impl ToLauncher {
                 line_within(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
             }
             Self::Gateway { id, consent, text, ask } => line_within(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
+            Self::Screens { id, places, choose, remember, primary, screens } => {
+                let head = ["screens".into(), id.to_string(), b(*places).into(), b(*choose).into(), b(*remember).into(), primary.to_string()];
+                let each = screens.iter().flat_map(|s| {
+                    let numbers = [s.x, s.y, s.width, s.height, s.pixels.0, s.pixels.1].map(|n| n.to_string()).join(",");
+                    [format!("{},{numbers}", s.id), s.name.clone(), s.model.clone()]
+                });
+                let fields: Vec<String> = head.into_iter().chain(each).collect();
+                line_within(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+            }
             Self::Status(s) => match s {
                 Status::Connecting { host } => line_within(&["connecting", host]),
                 Status::Connected => line_within(&["connected"]),
@@ -529,6 +567,22 @@ impl ToLauncher {
                 host: f.take(4),
             },
             ("gateway", 5) => Self::Gateway { id: f.num(1)?, consent: f.flag(2)?, ask: f.flag(4)?, text: f.take(3) },
+            ("screens", n) if n > 6 && n % 3 == 0 => Self::Screens {
+                id: f.num(1)?,
+                places: f.flag(2)?,
+                choose: f.flag(3)?,
+                remember: f.flag(4)?,
+                primary: f.num(5)?,
+                screens: (6..n)
+                    .step_by(3)
+                    .map(|i| {
+                        let (id, rest) = f.0[i].split_once(',')?;
+                        let v: Vec<i32> = rest.split(',').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+                        let (id, &[x, y, width, height, pw, ph]) = (id.parse().ok()?, v.as_slice()) else { return None };
+                        Some(Screen { id, x, y, width, height, pixels: (pw, ph), name: f.take(i + 1), model: f.take(i + 2) })
+                    })
+                    .collect::<Option<_>>()?,
+            },
             ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
             ("connected", 1) => Self::Status(Status::Connected),
             ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
@@ -551,6 +605,11 @@ impl ToSession {
             Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
+            Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
+            Self::Screens { id, answer: Some(a) } => {
+                let places = a.places.iter().map(|(id, x, y)| format!("{id},{x},{y}")).collect::<Vec<_>>().join(";");
+                line(&["screens", &id.to_string(), "1", &a.primary.to_string(), &places])
+            }
         }
     }
 
@@ -566,6 +625,16 @@ impl ToSession {
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
+            ("screens", 3) if !f.flag(2)? => Self::Screens { id: f.num(1)?, answer: None },
+            ("screens", 5) if f.flag(2)? => {
+                let place = |p: &str| {
+                    let mut n = p.split(',');
+                    let place = (n.next()?.parse().ok()?, n.next()?.parse().ok()?, n.next()?.parse().ok()?);
+                    n.next().is_none().then_some(place)
+                };
+                let places = f.0[4].split(';').map(place).collect::<Option<_>>()?;
+                Self::Screens { id: f.num(1)?, answer: Some(ScreensAnswer { primary: f.num(3)?, places }) }
+            }
             _ => return None,
         })
     }
@@ -692,6 +761,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screens_and_their_answer_come_through() {
+        let one = Screen { id: 0, x: -1920, y: 40, width: 1920, height: 1080, pixels: (2880, 1620), name: "DP-1".into(), model: "A\tmodel, 27\"".into() };
+        let two = Screen { id: 1, x: 0, y: 0, name: String::new(), model: String::new(), ..one.clone() };
+        let ask = ToLauncher::Screens { id: 7, places: true, choose: false, remember: true, primary: 1, screens: vec![one, two] };
+        assert_eq!(ToLauncher::decode(&ask.encode()), Some(ask));
+        for answer in [None, Some(ScreensAnswer { primary: 1, places: vec![(0, -1920, 40), (1, 0, 0)] })] {
+            let m = ToSession::Screens { id: 7, answer };
+            assert_eq!(ToSession::decode(&m.encode()), Some(m));
+        }
+        for bad in ["screens\t7\t1\t1\t1\t0", "screens\t7\t1\t1\t1\t0\t0,1,2\tDP-1\t", "screens\t7\t1\t1\t1\t0\tx\tDP-1\t"] {
+            assert_eq!(ToLauncher::decode(bad), None, "{bad}");
+        }
+        for bad in ["screens\t7\t1\t0\t", "screens\t7\t1\t0\t0,1", "screens\t7\t1\t0\t0,1,2,3"] {
+            assert_eq!(ToSession::decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn wslg_is_told_by_its_socket() {
         let dir = std::env::temp_dir().join(format!("rustytsc-wslg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -814,7 +901,7 @@ mod tests {
         assert_eq!(from_session(&hello()), Ok(None));
         let m = ToLauncher::Status(Status::Connected);
         assert_eq!(from_session(&m.encode()), Ok(Some(m)));
-        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 3".into()));
+        assert_eq!(from_session("hello\t99\n"), Err(format!("it speaks prompt protocol 99, not {VERSION}")));
         assert!(from_session("certificate\t1\n").is_err());
     }
 

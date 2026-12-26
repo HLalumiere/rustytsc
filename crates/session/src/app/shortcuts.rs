@@ -6,6 +6,8 @@
 //! default) only in fullscreen. Uses `zwp_keyboard_shortcuts_inhibit_manager_v1`; the
 //! compositor may refuse or offer the user a way out, and without the protocol shortcuts
 //! stay local. Our own Ctrl+Alt shortcuts work either way, since we see the keys first.
+//! Where they stay local, a Windows key pressed alone isn't sent to the remote computer:
+//! compositors that act on it show it to the window too ([`App::key`]).
 
 use rdpfile::KeyboardHook;
 use wayland_client::globals::GlobalList;
@@ -28,7 +30,7 @@ pub(super) struct Shortcuts {
     pub seat: Option<WlSeat>,
     /// Our surface that has keyboard focus.
     pub focus: Option<WlSurface>,
-    /// Said once that the compositor can't do it.
+    /// Said once that the compositor can't do it, or that it asks for each window.
     told: bool,
 }
 
@@ -78,6 +80,11 @@ impl App {
         }
     }
 
+    /// Windows key combinations are the remote computer's in the window or view shown now.
+    pub(super) fn shortcuts_wanted(&self) -> bool {
+        wanted(self.shortcuts.mode, self.win.as_ref().is_some_and(|w| w.fullscreen))
+    }
+
     /// Capture or release the compositor's shortcuts after focus or fullscreen changes.
     pub(super) fn update_shortcuts(&mut self) {
         let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
@@ -96,6 +103,17 @@ impl App {
             }
             return;
         };
+        // GNOME asks before it passes them on, and keeps the answer for an app it knows by
+        // its desktop entry; for one without, it asks again for every window (a window for
+        // each monitor, and new ones each time full screen starts).
+        if !s.told {
+            s.told = true;
+            if super::caps::is_gnome() {
+                if let Err(e) = super::caps::desktop_entry() {
+                    eprintln!("note: GNOME will ask about shortcuts for every window: {e}");
+                }
+            }
+        }
         let i = m.inhibit_shortcuts(&surface, &seat, &qh, ());
         s.inhibitor = Some((i, surface));
     }

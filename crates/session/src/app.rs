@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
@@ -122,6 +123,19 @@ fn stopped_drawing(frame_pending: bool, drawn_at: Option<Instant>, now: Instant)
     frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) >= HIDDEN_AFTER)
 }
 
+/// Longest a new size waits for the window's frame: one that doesn't come (the window was
+/// hidden meanwhile) mustn't keep it.
+const RESIZE_FRAME_WAIT: Duration = Duration::from_millis(100);
+
+/// Whether a configure may wait for the window's next frame, where a newer one takes its
+/// place: only while an edge is dragged (`resizing`, nothing else having changed) and
+/// that frame is on its way. GNOME sends a size for every step of the pointer, whether or
+/// not we have drawn the last one, and each costs us a new title bar and new buffers:
+/// done one by one, they fall behind the pointer (B2 and B3 at 144 Hz).
+fn waits_for_frame(resizing: bool, frame_pending: bool, drawn_at: Option<Instant>, now: Instant) -> bool {
+    resizing && frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZE_FRAME_WAIT)
+}
+
 /// How many of `pending` frames to acknowledge on a turn while the picture isn't on
 /// screen: one, and any past [`ACK_HIDDEN_MAX`].
 fn hidden_acks(pending: usize) -> usize {
@@ -183,6 +197,8 @@ struct Win {
     /// The last configure left the window floating: not maximized, tiled or full
     /// screen, so its size is ours to choose.
     floating: bool,
+    /// The size a floating window had before its scale changed: see [`asked_size`].
+    outgrown: Option<(u32, u32)>,
     /// Current surface size in logical (compositor) pixels.
     size: (u32, u32),
     configured: bool,
@@ -193,6 +209,10 @@ struct Win {
     frame_pending: bool,
     /// When the frame it waits for was drawn.
     drawn_at: Option<Instant>,
+    /// The state in the last configure acted on.
+    state: Option<WindowState>,
+    /// The newest size of a drag of its edge, taken with the next frame: see [`waits_for_frame`].
+    resizing_to: Option<WindowConfigure>,
     bufs: Vec<Buf>,
     /// Desktop size the buffers were made for.
     buf_size: (u32, u32),
@@ -300,6 +320,14 @@ pub struct App {
     /// `release_timer` unless focus comes back to one of our surfaces with them held.
     held_on_leave: HashSet<u32>,
     release_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// The Alt that is down would go up with nothing pressed in between, as the server
+    /// sees it (one of our shortcuts took the other key): see [`let_go`].
+    alt_alone: bool,
+    /// The Windows key held where it is the local desktop's (its scancode and keysym):
+    /// told to the server only once another key comes with it (see [`App::key`]).
+    win_key: Option<(u32, u32)>,
+    /// Running while a size waits for a frame ([`App::resize_without_frame`]).
+    resize_wait: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
     /// The lock state the server was last told (num, caps, scroll), while we have
@@ -353,6 +381,8 @@ pub struct App {
     /// The session only looks (its module said so): the bar's title says it, as the
     /// window's does from the start.
     pub view_only: bool,
+    /// Relative mouse mode locks the pointer whatever the server shows (VNC).
+    pub always_lock: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
     notice: Option<notice::Notice>,
@@ -491,6 +521,9 @@ impl App {
             mods: Modifiers::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
+            alt_alone: false,
+            win_key: None,
+            resize_wait: None,
             held_on_leave: HashSet::new(),
             release_timer: None,
             sync_locks: false,
@@ -521,6 +554,7 @@ impl App {
             test: testpanel::TestPanel::default(),
             unencrypted: false,
             view_only: false,
+            always_lock: false,
             reconnecting: None,
             notice: None,
             hold_frames: false,
@@ -535,8 +569,8 @@ impl App {
         })
     }
 
-    /// The output a fullscreen start goes on, and is sized from: the primary one (at
-    /// 0,0, else the first), so the size and the place agree.
+    /// The output a fullscreen start goes on, and is sized from: the primary one
+    /// ([`crate::outputs::primary`]), so the size and the place agree.
     fn start_output(&self) -> Option<crate::outputs::LocalOutput> {
         let list = self.outputs();
         let id = crate::outputs::primary(&list);
@@ -676,6 +710,7 @@ impl App {
             Event::Clip(c) => self.clip_event(c),
             Event::Cursor(shape) => {
                 self.cursor = shape;
+                self.follow_remote_pointer();
                 self.apply_cursor(qh);
                 self.host_cursor();
             }
@@ -737,11 +772,14 @@ impl App {
             chosen: None,
             natural: None,
             floating: true,
+            outgrown: None,
             size: (0, 0),
             configured: false,
             fullscreen: fullscreen.is_some(),
             activated: false,
             frame_pending: false,
+            state: None,
+            resizing_to: None,
             drawn_at: None,
             bufs: Vec::new(),
             buf_size: (0, 0),
@@ -1296,7 +1334,7 @@ impl App {
             return;
         }
         // Relative mouse mode hides the local cursor while the pointer is locked.
-        let shape = if self.rel.locked { CursorShape::Hidden } else { self.cursor.clone() };
+        let shape = if self.rel.locked() { CursorShape::Hidden } else { self.cursor.clone() };
         let img = match &shape {
             CursorShape::Default => {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
@@ -1440,31 +1478,30 @@ impl App {
     /// keys by what they type goes by that, and the server makes characters of dead keys.
     fn key(&mut self, evdev: u32, keysym: u32, text: Option<&str>, down: bool, repeat: bool) {
         if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
-            self.swallowed.insert(evdev);
+            self.swallow(evdev);
             self.toggle_fullscreen();
             return;
         }
         if down && !repeat && evdev == KEY_M && self.mods.ctrl && self.mods.alt {
-            self.swallowed.insert(evdev);
-            let qh = self.qh();
-            self.toggle_relative_mouse(&qh);
+            self.swallow(evdev);
+            self.toggle_relative_mouse();
             return;
         }
         // Ctrl+Alt+Shift: Ctrl+Alt+F1 to F12 switch virtual terminals on a Linux desktop.
         if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt && self.mods.shift {
-            self.swallowed.insert(evdev);
+            self.swallow(evdev);
             self.toggle_overlay();
             self.draw_bar(); // its statistics button shows whether the overlay is open
             return;
         }
         if down && !repeat && evdev == KEY_F11 && self.mods.ctrl && self.mods.alt && self.mods.shift && self.test.active() {
-            self.swallowed.insert(evdev);
+            self.swallow(evdev);
             self.cycle_test_panel();
             return;
         }
         if down && self.mods.ctrl && self.mods.alt && (evdev == KEY_PAGEUP || evdev == KEY_PAGEDOWN) && self.plan.is_some() {
             // Windowed multi-monitor: step through the remote monitors.
-            self.swallowed.insert(evdev);
+            self.swallow(evdev);
             let step = if evdev == KEY_PAGEDOWN { 1 } else { -1 };
             if !self.host_switch_monitor(step) {
                 let qh = self.qh();
@@ -1489,14 +1526,37 @@ impl App {
         };
         if keymap::is_pause(sc) && !keymap::pause_as_key(down, self.mods.ctrl, self.pressed.contains(&sc)) {
             if down && !repeat {
+                self.press_win_key();
                 self.send(InputEvent::Pause);
             }
             return;
         }
+        if keymap::is_win(sc) && !self.pressed.contains(&sc) && !self.shortcuts_wanted() {
+            // The desktop acts on it (GNOME's overview), and still shows it to us: sent on
+            // as it came, the remote Start menu opened as well. A key that comes while it
+            // is held is one the desktop has no use for: the two go together then.
+            if !repeat {
+                self.win_key = down.then_some((sc, keysym));
+            }
+            return;
+        }
         if down {
+            if !keymap::is_modifier(sc) {
+                self.press_win_key();
+            }
+            if !keymap::is_modifier(sc) || keymap::is_alt(sc) {
+                self.alt_alone = false;
+            }
             self.pressed.insert(sc);
-        } else {
-            self.pressed.remove(&sc);
+        } else if !self.pressed.remove(&sc) {
+            // Its press went elsewhere, or it was let go there already (the focus moved
+            // with it held): to Windows, an Alt let go by itself opens a menu.
+            return;
+        } else if keymap::is_alt(sc) && std::mem::take(&mut self.alt_alone) {
+            for ev in let_go(&HashSet::from([sc]), self.pressed.iter().any(|&k| keymap::is_ctrl(k))) {
+                self.send(ev);
+            }
+            return;
         }
         self.send(InputEvent::Key { scancode: sc, down, repeat, keysym });
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
@@ -1513,6 +1573,34 @@ impl App {
         }
     }
 
+    /// A key of one of our shortcuts: the server hears nothing of it, until it is let go.
+    fn swallow(&mut self, evdev: u32) {
+        self.swallowed.insert(evdev);
+        self.alt_alone = self.alt_down();
+    }
+
+    /// An Alt is down on the server.
+    pub(super) fn alt_down(&self) -> bool {
+        self.pressed.iter().any(|&k| keymap::is_alt(k))
+    }
+
+    /// The Windows key kept back goes to the server, with the key that came while it was held.
+    fn press_win_key(&mut self) {
+        if let Some((win, keysym)) = self.win_key.take() {
+            self.pressed.insert(win);
+            self.send(InputEvent::Key { scancode: win, down: true, repeat: false, keysym });
+        }
+    }
+
+    /// The keys down on the server go up there.
+    fn let_go_all(&mut self, keys: HashSet<u32>) {
+        for ev in let_go(&keys, false) {
+            self.send(ev);
+        }
+        self.alt_alone = false;
+        self.win_key = None;
+    }
+
     /// Send the lock state when keyboard focus came in (`enter`), or when it differs
     /// from what the server was told (see [`lock_sync`]).
     fn send_locks(&mut self, enter: bool) {
@@ -1520,6 +1608,8 @@ impl App {
         let events = lock_sync(enter, locks, self.locks_sent, &self.pressed);
         if !events.is_empty() {
             self.locks_sent = Some(locks);
+            // An Alt among the keys pressed again hasn't had another with it yet.
+            self.alt_alone = self.alt_down();
         }
         for ev in events {
             self.send(ev);
@@ -1657,8 +1747,7 @@ impl CompositorHandler for App {
                 Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
             };
             let win = &mut self.extras[i];
-            win.scale = factor.max(1) as f64;
-            forget_floating_size(win);
+            set_scale(win, factor.max(1) as f64);
             win.damage = vec![win.view.unwrap_or(full)];
             self.apply_size();
             self.present_extra(i, qh);
@@ -1667,8 +1756,7 @@ impl CompositorHandler for App {
         let ours = self.win.as_ref().is_some_and(|w| w.window.wl_surface() == surface);
         if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
-                win.scale = factor.max(1) as f64;
-                forget_floating_size(win);
+                set_scale(win, factor.max(1) as f64);
             }
             self.apply_size();
             self.place_configured();
@@ -1700,7 +1788,9 @@ impl CompositorHandler for App {
         if let Some(win) = win {
             win.frame_pending = false;
         }
-        self.present(qh);
+        if !self.take_resize(qh) {
+            self.present(qh);
+        }
     }
 
     /// Which screen a RemoteApp window is on decides its remote monitor; the desktop
@@ -1746,17 +1836,60 @@ impl WindowHandler for App {
             self.extra_configure(i, &c, qh);
             return;
         }
+        if let Some(win) = self.win.as_mut() {
+            let resizing = c.state.contains(WindowState::RESIZING) && win.state == Some(c.state);
+            if waits_for_frame(resizing, win.frame_pending, win.drawn_at, Instant::now()) {
+                debug_window(|| format!("size {:?} waits for the frame", c.new_size));
+                win.resizing_to = Some(c);
+                self.resize_without_frame();
+                return;
+            }
+        }
+        self.configure_main(&c, qh);
+    }
+}
+
+impl App {
+    /// The newest size of a drag, if one waits: the window takes it (and draws). True if so.
+    fn take_resize(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let Some(c) = self.win.as_mut().filter(|w| !w.frame_pending).and_then(|w| w.resizing_to.take()) else { return false };
+        self.configure_main(&c, qh);
+        true
+    }
+
+    /// Take a size that waits for a frame after [`RESIZE_FRAME_WAIT`] at the latest.
+    fn resize_without_frame(&mut self) {
+        if self.resize_wait.is_some() {
+            return;
+        }
+        self.resize_wait = self
+            .loop_handle
+            .insert_source(Timer::from_duration(RESIZE_FRAME_WAIT), |_, _, app: &mut App| {
+                app.resize_wait = None;
+                if let Some(c) = app.win.as_mut().and_then(|w| w.resizing_to.take()) {
+                    let qh = app.qh();
+                    app.configure_main(&c, &qh);
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// The main window's configure `c`: take its state and size, and draw.
+    fn configure_main(&mut self, c: &WindowConfigure, qh: &QueueHandle<Self>) {
         // Shows or hides our own decorations; the suggestion is then for the content.
-        let suggested = self.frame_configure(&c);
+        let suggested = self.frame_configure(c);
         let Some(win) = self.win.as_mut() else { return };
         debug_window(|| format!("configure fullscreen={} state={:?} size={:?} (was fullscreen={}, {:?})", c.is_fullscreen(), c.state, c.new_size, win.fullscreen, win.size));
+        win.state = Some(c.state);
+        win.resizing_to = None;
         win.fullscreen = c.is_fullscreen();
         let activated = c.is_activated();
         // Coming back (restored after a minimize, or focused again) in fullscreen.
         let came_back = activated && !win.activated && win.configured && win.fullscreen;
         win.activated = activated;
-        win.suggested = suggested;
-        win.floating = floating(&c);
+        win.floating = floating(c);
+        win.suggested = asked_size(suggested, win.floating, &mut win.outgrown);
         let first = !win.configured;
         // A configure (for example leaving fullscreen) can come with the compositor dropping
         // the frame callback we wait for; never stay blocked on it.
@@ -1782,7 +1915,7 @@ impl WindowHandler for App {
         if came_back {
             self.bar_on_return();
         }
-        self.update_test_panel();
+        self.move_test_panel();
         self.update_notice();
         // And the desktop follows the window, once it settles.
         self.follow_window_size();
@@ -1864,9 +1997,7 @@ impl KeyboardHandler for App {
         let mut held = std::mem::take(&mut self.held_on_leave);
         held.extend(std::mem::take(&mut self.pressed));
         let (kept, released) = still_held(held, keys);
-        for sc in released {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
-        }
+        self.let_go_all(released);
         self.pressed = kept;
         self.swallowed.retain(|k| keys.contains(k));
         self.sync_locks = true;
@@ -1948,6 +2079,7 @@ impl App {
     /// has the keyboard by then with them still held.
     pub(super) fn keys_left(&mut self) {
         self.held_on_leave.extend(std::mem::take(&mut self.pressed));
+        self.win_key = None;
         if let Some(t) = self.release_timer.take() {
             self.loop_handle.remove(t);
         }
@@ -1965,9 +2097,8 @@ impl App {
 
     /// Release the keys held when focus left (it didn't come back to us).
     pub(super) fn release_held_on_leave(&mut self) {
-        for sc in std::mem::take(&mut self.held_on_leave) {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
-        }
+        let held = std::mem::take(&mut self.held_on_leave);
+        self.let_go_all(held);
         self.swallowed.clear();
     }
 }
@@ -1994,6 +2125,27 @@ impl App {
             }
         }
     }
+}
+
+/// The key-ups for `keys`, let go other than by the user's hand (the focus left with them
+/// held), or an Alt that nothing was pressed with as far as the server knows. Windows
+/// takes an Alt or a Windows key let go by itself for a tap of it, and opens a menu: so
+/// they go up while a Ctrl is down, one of `keys` or else one pressed for it (no
+/// shortcut is a Ctrl with either; AutoHotkey does the same). `ctrl_stays`: a Ctrl not
+/// among `keys` is down.
+fn let_go(keys: &HashSet<u32>, ctrl_stays: bool) -> Vec<InputEvent> {
+    let menu = |k: u32| keymap::is_alt(k) || keymap::is_win(k);
+    let up = |scancode| InputEvent::Key { scancode, down: false, repeat: false, keysym: 0 };
+    let mut order: Vec<u32> = keys.iter().copied().collect();
+    // Alt and the Windows keys late, a Ctrl last.
+    order.sort_unstable_by_key(|&k| (keymap::is_modifier(k), keymap::is_ctrl(k), menu(k), k));
+    let mut events: Vec<InputEvent> = order.iter().map(|&k| up(k)).collect();
+    let ctrl = ctrl_stays || keys.iter().any(|&k| keymap::is_ctrl(k));
+    if let Some(first) = order.iter().position(|&k| menu(k)).filter(|_| !ctrl) {
+        events.insert(first, InputEvent::Key { scancode: keymap::LEFT_CTRL, down: true, repeat: false, keysym: 0xffe3 });
+        events.push(up(keymap::LEFT_CTRL));
+    }
+    events
 }
 
 /// How long keys stay down on the server after keyboard focus leaves our surfaces.
@@ -2040,7 +2192,7 @@ impl PointerHandler for App {
                     self.rel.focus = Some(e.surface.clone());
                     self.apply_cursor(qh);
                     // Locked, the remote pointer belongs to the program, not to us.
-                    if !self.rel.locked {
+                    if !self.rel.locked() {
                         self.pointer_at = (x, y);
                         self.send(InputEvent::MouseMove { x, y });
                     }
@@ -2052,7 +2204,7 @@ impl PointerHandler for App {
                     self.pointer_serial = None;
                     self.rel.focus = None;
                 }
-                PointerEventKind::Motion { .. } if self.rel.locked => {}
+                PointerEventKind::Motion { .. } if self.rel.locked() => {}
                 PointerEventKind::Motion { .. } => {
                     self.pointer_at = (x, y);
                     self.send(InputEvent::MouseMove { x, y });
@@ -2070,8 +2222,8 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
-                    note_button(&mut self.buttons_down, button, down, self.rel.locked);
-                    if self.rel.locked {
+                    note_button(&mut self.buttons_down, button, down, self.rel.locked());
+                    if self.rel.locked() {
                         self.relative_button(button, down);
                     } else {
                         if down {
@@ -2175,8 +2327,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
             let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
             if let Some(win) = win {
-                win.scale = scale.max(1) as f64 / 120.0;
-                forget_floating_size(win);
+                set_scale(win, scale.max(1) as f64 / 120.0);
             }
             app.apply_size();
             app.place_configured();
@@ -2230,10 +2381,28 @@ pub(super) fn floating(c: &WindowConfigure) -> bool {
 /// A new scale: a floating window's last configured size was for the old one (sway
 /// keeps repeating the size it first mapped at), so the desktop's size over the new
 /// scale takes its place, 1:1 (issue #22). A window the compositor sizes keeps its size.
-fn forget_floating_size(win: &mut Win) {
+fn set_scale(win: &mut Win, scale: f64) {
     if win.floating && !win.fullscreen {
         win.suggested = None;
+        if win.scale != scale && win.size.0 > 0 && win.size.1 > 0 {
+            win.outgrown = Some(win.size);
+        }
     }
+    win.scale = scale;
+}
+
+/// The size a configure asks for, less one that only repeats the size a floating window
+/// had before its scale changed (`outgrown`): the compositor sent it before it knew the
+/// new one (sway 1.11 answers the window's first frame that way, after the scale).
+/// Nobody chose it, and taking it would undo [`set_scale`]. Any other size ends that.
+fn asked_size(suggested: Option<(u32, u32)>, floating: bool, outgrown: &mut Option<(u32, u32)>) -> Option<(u32, u32)> {
+    if floating && suggested.is_some() && suggested == *outgrown {
+        return None;
+    }
+    if suggested.is_some() || !floating {
+        *outgrown = None;
+    }
+    suggested
 }
 
 fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
@@ -2403,6 +2572,57 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sizes_of_a_drag_wait_for_the_frame_on_its_way() {
+        use super::{waits_for_frame, RESIZE_FRAME_WAIT};
+        use std::time::{Duration, Instant};
+        let drawn = Instant::now();
+        let soon = drawn + Duration::from_millis(3);
+        assert!(waits_for_frame(true, true, Some(drawn), soon));
+        // Maximized, restored, or the drag's start and end: at once.
+        assert!(!waits_for_frame(false, true, Some(drawn), soon));
+        // Nothing to wait for, or it isn't coming.
+        assert!(!waits_for_frame(true, false, Some(drawn), soon));
+        assert!(!waits_for_frame(true, true, None, soon));
+        assert!(!waits_for_frame(true, true, Some(drawn), drawn + RESIZE_FRAME_WAIT));
+    }
+
+    #[test]
+    fn alt_and_the_windows_key_go_up_under_a_ctrl() {
+        use super::let_go;
+        use remote::InputEvent;
+        use std::collections::HashSet;
+        let sent = |keys: &[u32], ctrl| -> Vec<(u32, bool)> {
+            let events = let_go(&keys.iter().copied().collect::<HashSet<u32>>(), ctrl);
+            events.iter().map(|e| if let InputEvent::Key { scancode, down, .. } = e { (*scancode, *down) } else { panic!("{e:?}") }).collect()
+        };
+        // Ctrl+Alt of Ctrl+Alt+Enter: Alt first, whatever order the set has.
+        assert_eq!(sent(&[0x1D, 0x38], false), [(0x38, false), (0x1D, false)]);
+        // Alt of a local Alt+Tab, or the Windows key: a Ctrl pressed for it.
+        assert_eq!(sent(&[0x38], false), [(0x1D, true), (0x38, false), (0x1D, false)]);
+        assert_eq!(sent(&[0x15B, 0x1E], false), [(0x1E, false), (0x1D, true), (0x15B, false), (0x1D, false)]);
+        // The user's own Ctrl is down still.
+        assert_eq!(sent(&[0x38], true), [(0x38, false)]);
+        assert_eq!(sent(&[0x1E, 0x2A], false), [(0x1E, false), (0x2A, false)]);
+        assert_eq!(sent(&[], false), []);
+    }
+
+    #[test]
+    fn a_size_from_before_a_new_scale_is_not_taken_for_a_choice() {
+        use super::asked_size;
+        // B9: a 1000x600 desktop, 800x480 once the scale is 1.25; sway repeats 1000x600.
+        let mut old = Some((1000, 600));
+        assert_eq!(asked_size(Some((1000, 600)), true, &mut old), None);
+        assert_eq!(asked_size(None, true, &mut old), None);
+        assert_eq!(asked_size(Some((1000, 600)), true, &mut old), None);
+        // Resized by hand, any size counts again, that one too.
+        assert_eq!(asked_size(Some((900, 600)), true, &mut old), Some((900, 600)));
+        assert_eq!(asked_size(Some((1000, 600)), true, &mut old), Some((1000, 600)));
+        // Maximized, tiled or full screen: the compositor's size, whatever it is.
+        let mut old = Some((1000, 600));
+        assert_eq!(asked_size(Some((1000, 600)), false, &mut old), Some((1000, 600)));
+        assert_eq!(old, None);
+    }
 
     #[test]
     fn only_the_parity_pixel_is_drawn_one_to_one() {

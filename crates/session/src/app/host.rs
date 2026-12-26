@@ -1,11 +1,16 @@
 //! Hosted mode (`--host-fd`, PLAN.md "The app" §5): the rustytsc app shows this session
-//! in a tab. No window of our own: each change is drawn into a pool of shared-memory
-//! buffers at the tab's size and the app is told which part changed; the tab's
-//! keyboard and mouse come back over the same socket and go the same way as a window's.
+//! in a tab. No window of our own: each change is drawn into a pool of shared buffers at
+//! the tab's size and the app is told which part changed; the tab's keyboard and mouse
+//! come back over the same socket and go the same way as a window's.
+//!
+//! The buffers are GPU memory (dmabufs, [`Gpu::share`](crate::render::Gpu::share)) where
+//! both sides can: drawn into and drawn from, never copied. Every tab starts with shared
+//! memory, which always works, and goes over once the app says it can draw them
+//! ([`ToSession::Dmabuf`]); it goes back if either side fails at it.
 //!
 //! Pacing: a buffer is drawn into only once the app has released it (it is shown), so
-//! frames follow the tab's real presentation; graphics frames are acknowledged once
-//! their picture has been sent.
+//! frames follow the tab's real presentation; the app is told of a picture once the GPU
+//! is done with it, and graphics frames are acknowledged once it has been sent.
 
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -18,6 +23,7 @@ use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
 
 use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 use crate::cursor::CursorShape;
+use crate::render::ReadInto;
 use crate::desktop::add_damage;
 
 /// Buffers in a pool: one on screen in the app, one waiting to be shown, and two being
@@ -60,10 +66,16 @@ pub struct Hosted {
     returns: bool,
     /// The app asked to disconnect: its end closing is then expected.
     bye: bool,
-    /// Pictures being read back from the GPU for the app, oldest first.
+    /// The app can draw dmabufs, and neither side has failed at it.
+    shares: bool,
+    /// The current pool is dmabufs (the GPU's shared pictures, in the same order).
+    shared: bool,
+    /// Pictures the GPU is drawing (or reading back) for the app, oldest first.
     reading: std::collections::VecDeque<Reading>,
     /// A timer checks on those reads.
     polling: bool,
+    /// How many of them wake us by a descriptor instead ([`App::host_wait_read`]).
+    fences: usize,
     /// Messages the socket hasn't taken yet go once it does (a source waits for that).
     flushing: std::cell::Cell<bool>,
     /// For `--debug=stats`: what drawing for the tab costs.
@@ -82,7 +94,7 @@ pub struct Hosted {
     scroll_led: bool,
 }
 
-/// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
+/// A picture being made for the app: into buffer `buffer` of pool `pool`, the
 /// rectangles `rects`; then the app is told `damage` changed.
 struct Reading {
     pool: u32,
@@ -103,7 +115,7 @@ struct Shown {
     gpu: bool,
 }
 
-/// How often a read-back in flight is checked on.
+/// How often a read-back in flight is checked on, where the driver gives nothing to wait on.
 const READ_POLL: Duration = Duration::from_millis(2);
 
 /// Counters of the tab's drawing, for `--debug=stats`.
@@ -130,9 +142,10 @@ fn same_cursor(a: &CursorShape, b: &CursorShape) -> bool {
     }
 }
 
-/// One shared buffer: its mapping, whether the app holds it, and what it lacks.
+/// One shared buffer: its mapping (none: it is the GPU's), whether the app holds it, and
+/// what it lacks.
 struct Buf {
-    map: shm::Mapping,
+    map: Option<shm::Mapping>,
     busy: bool,
     stale: Vec<Rect>,
 }
@@ -332,14 +345,15 @@ impl App {
     pub fn attach_host(&mut self, sock: UnixStream, own_window: bool, fullscreen: bool) -> Result<(), String> {
         let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
         let chan = Channel::new(sock);
-        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window, fullscreen }).map_err(|e| e.to_string())?;
+        let dmabuf = self.gpu.as_ref().is_some_and(|g| g.can_share());
+        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf, own_window, fullscreen }).map_err(|e| e.to_string())?;
         chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -381,6 +395,11 @@ impl App {
     /// screen, several monitors): a windowed start goes to the app's window.
     pub fn host_returns(&self) -> bool {
         self.hosted.as_ref().is_some_and(|h| h.detached && h.returns)
+    }
+
+    /// The tab's pictures are the GPU's own buffers, not copies in shared memory.
+    pub(super) fn host_zero_copy(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| h.shared && !h.detached)
     }
 
     /// The app's view size and scale, and frames sent so far, when it shows us.
@@ -567,6 +586,9 @@ impl App {
         // and Alt of Ctrl+Alt+Enter, most often).
         self.host_keys_left();
         self.release_buttons();
+        if self.rel.active() {
+            self.release_pointer();
+        }
         let Some(h) = self.hosted.as_mut() else { return };
         h.detached = true;
         h.returns = fullscreen;
@@ -603,9 +625,8 @@ impl App {
     /// to a window of its own or back): the keys down on the server go up there, and the
     /// lock keys wait for the next focus-in.
     fn host_keys_left(&mut self) {
-        for sc in std::mem::take(&mut self.pressed) {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
-        }
+        let held = std::mem::take(&mut self.pressed);
+        self.let_go_all(held);
         self.swallowed.clear();
         self.host_modifiers(None);
         if let Some(h) = self.hosted.as_mut() {
@@ -625,7 +646,7 @@ impl App {
         // In its own window: the tab's input and size no longer apply.
         // The clipboard still goes through the app (a paste there of a remote copy).
         if self.hosted.as_ref().is_some_and(|h| h.detached)
-            && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
         {
             return;
         }
@@ -645,7 +666,15 @@ impl App {
                 }
                 self.host_present();
             }
-            ToSession::Focus { focused: false, .. } => self.host_keys_left(),
+            ToSession::Focus { focused: false, .. } => {
+                self.host_keys_left();
+                // As in our own window: Ctrl+Alt+M, which ends it, needs the keyboard.
+                if self.rel.active() {
+                    self.release_pointer();
+                }
+            }
+            ToSession::PointerHeld(hold) => self.host_pointer_held(hold),
+            ToSession::Relative { dx, dy } => self.relative_motion((dx, dy)),
             ToSession::Focus { focused: true, locks, .. } => {
                 // Our shortcuts read the modifiers the app's keys left held (our own
                 // window's keyboard may have set others meanwhile).
@@ -690,8 +719,12 @@ impl App {
                 }
                 let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
                 let (x, y) = h.at;
+                super::note_button(&mut self.buttons_down, b, pressed, self.rel.locked());
+                if self.rel.locked() {
+                    self.relative_button(b, pressed);
+                    return;
+                }
                 self.pointer_at = (x, y);
-                super::note_button(&mut self.buttons_down, b, pressed, false);
                 self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
             }
             ToSession::Axis { horizontal, value120 } => {
@@ -726,6 +759,7 @@ impl App {
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
             ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
+            ToSession::Dmabuf(on) => self.host_shares(on),
             ToSession::Attach => self.host_attach(),
             m @ (ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. }) => self.clip_from_app(m),
             ToSession::Stats(on) => {
@@ -747,9 +781,56 @@ impl App {
 
     /// The tab is `size` now: a new pool at that size, all of it to draw.
     fn host_resize(&mut self, size: (u32, u32)) {
+        if self.hosted.as_ref().is_some_and(|h| h.size != Some(size) || h.bufs.is_empty()) {
+            self.host_new_pool(size);
+        }
+    }
+
+    /// The app can draw dmabufs from now on, or couldn't (then shared memory again): a new
+    /// pool, if the tab has one.
+    fn host_shares(&mut self, on: bool) {
+        let can = on && self.gpu.as_ref().is_some_and(|g| g.can_share());
         let Some(h) = self.hosted.as_mut() else { return };
-        if h.size == Some(size) && !h.bufs.is_empty() {
+        if std::mem::replace(&mut h.shares, can) == can {
             return;
+        }
+        if !on {
+            eprintln!("host: the app can't draw from our buffers; the tab's pictures go through shared memory");
+        }
+        if let Some(size) = h.size.filter(|_| !h.detached && !h.bufs.is_empty()) {
+            self.host_new_pool(size);
+            self.host_present();
+        }
+    }
+
+    /// A new pool of `size` buffers for the app, all of them to draw: the GPU's, if both
+    /// sides can share those, else shared memory.
+    fn host_new_pool(&mut self, size: (u32, u32)) {
+        let Self { hosted, gpu, .. } = self;
+        let Some(h) = hosted.as_mut() else { return };
+        if h.shares && !h.detached {
+            if let Some(g) = gpu.as_mut() {
+                match g.share(size, POOL) {
+                    Ok(made) => {
+                        let (infos, fds): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+                        if !h.shared {
+                            eprintln!("host: the app draws from our own buffers, nothing is copied");
+                        }
+                        h.shared = true;
+                        let bufs = infos.iter().map(|_| Buf { map: None, busy: false, stale: Vec::new() }).collect();
+                        self.host_use_pool(size, bufs, BufferKind::Dmabuf, infos, fds);
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("host: {e}; the tab's pictures go through shared memory");
+                        h.shares = false;
+                    }
+                }
+            }
+        }
+        h.shared = false;
+        if let Some(g) = gpu.as_mut() {
+            g.unshare();
         }
         let stride = size.0 as usize * 4;
         let len = stride * size.1 as usize;
@@ -763,7 +844,7 @@ impl App {
             match made {
                 Ok((fd, map)) => {
                     fds.push(fd);
-                    bufs.push(Buf { map, busy: false, stale: Vec::new() });
+                    bufs.push(Buf { map: Some(map), busy: false, stale: Vec::new() });
                 }
                 Err(e) => {
                     eprintln!("host: a {}x{} buffer: {e}", size.0, size.1);
@@ -772,6 +853,12 @@ impl App {
             }
         }
         let info = BufferInfo { width: size.0, height: size.1, stride: stride as u32, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
+        self.host_use_pool(size, bufs, BufferKind::Shm, vec![info; POOL], fds);
+    }
+
+    /// Give the app the pool `bufs` (`infos` and `fds` say what each is), nothing drawn yet.
+    fn host_use_pool(&mut self, size: (u32, u32), bufs: Vec<Buf>, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<std::os::fd::OwnedFd>) {
+        let Some(h) = self.hosted.as_mut() else { return };
         h.pool += 1;
         h.size = Some(size);
         h.bufs = bufs;
@@ -785,7 +872,7 @@ impl App {
         h.unsent.push(full);
         // Its descriptors can't be queued: this waits for the app, which has just sent
         // the size.
-        if let Err(e) = h.chan.send(&ToApp::Buffers { serial: h.pool, kind: BufferKind::Shm, buffers: vec![info; POOL], fds }) {
+        if let Err(e) = h.chan.send(&ToApp::Buffers { serial: h.pool, kind, buffers, fds }) {
             eprintln!("host: {e}");
         }
     }
@@ -874,6 +961,7 @@ impl App {
         let events = host_lock_events(std::mem::take(&mut h.focus_in), locks, h.locks_sent, &self.pressed);
         if !events.is_empty() {
             h.locks_sent = Some(locks);
+            self.alt_alone = self.alt_down();
         }
         for ev in events {
             self.send(ev);
@@ -1069,6 +1157,12 @@ impl App {
     /// back without waiting: the frame goes once the GPU is done (see
     /// [`host_finish_read`](Self::host_finish_read)).
     pub(super) fn host_present(&mut self) {
+        // The GPU was lost, and the pool with it.
+        if self.gpu.is_none() {
+            if let Some(size) = self.hosted.as_ref().filter(|h| h.shared && !h.detached && !h.bufs.is_empty()).and_then(|h| h.size) {
+                self.host_new_pool(size);
+            }
+        }
         if !self.host_finish_read(false) {
             return;
         }
@@ -1103,10 +1197,12 @@ impl App {
             drop(desk);
             // A Reading only for a read that started, so that each GPU read stays paired
             // with its own buffer and damage (host_finish_one takes the oldest of each).
-            let started_read = g.start_read(src, size, place, &rects);
+            let into = if h.shared { ReadInto::Shared(i) } else { ReadInto::Memory };
+            let started_read = g.start_read(src, size, place, &rects, into);
             if let Ok(true) = started_read {
                 h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
-                self.host_poll_soon();
+                let fence = g.take_read_fence();
+                self.host_wait_read(fence);
                 return;
             }
             // Nothing in flight (no desktop texture yet, or a failure): the buffer and
@@ -1131,7 +1227,8 @@ impl App {
             h.bufs[i].stale = rects;
             return;
         }
-        let dst = h.bufs[i].map.as_mut_slice();
+        let Some(map) = h.bufs[i].map.as_mut() else { return };
+        let dst = map.as_mut_slice();
         copy_scaled(&desk.pixels, (dw, dh), src, dst, size, stride, place, &rects);
         drop(desk);
         let took = started.elapsed().as_nanos() as u64;
@@ -1200,7 +1297,7 @@ impl App {
                 return None;
             }
             let stride = h.size?.0 as usize * 4;
-            Some((h.bufs.get_mut(r.buffer)?.map.as_mut_slice(), stride))
+            Some((h.bufs.get_mut(r.buffer)?.map.as_mut()?.as_mut_slice(), stride))
         });
         let stride = target.as_ref().map_or(0, |t| t.1);
         let done = g.finish_read(target.map(|t| t.0), stride, wait);
@@ -1227,6 +1324,32 @@ impl App {
         h.perf.ready_max_ns = h.perf.ready_max_ns.max(ready);
         self.host_send_frame(r.buffer, r.damage);
         true
+    }
+
+    /// Send the picture just started once the GPU is done with it, and the next one if
+    /// there is more to show: when `fence` says so, else by looking every little while.
+    fn host_wait_read(&mut self, fence: Option<std::os::fd::OwnedFd>) {
+        let waits = fence.is_some_and(|fd| {
+            self.loop_handle
+                .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, app: &mut App| {
+                    if let Some(h) = app.hosted.as_mut() {
+                        h.fences = h.fences.saturating_sub(1);
+                    }
+                    if app.host_finish_read(false) {
+                        app.host_present();
+                    }
+                    // Not seen as done yet, and nothing else would look again.
+                    if app.gpu.as_ref().is_some_and(|g| g.reading()) && app.hosted.as_ref().is_some_and(|h| h.fences == 0) {
+                        app.host_poll_soon();
+                    }
+                    Ok(PostAction::Remove)
+                })
+                .is_ok()
+        });
+        match self.hosted.as_mut() {
+            Some(h) if waits => h.fences += 1,
+            _ => self.host_poll_soon(),
+        }
     }
 
     /// Check the read-back in flight every little while until it is done, then send
@@ -1258,10 +1381,12 @@ impl App {
             return;
         }
         let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
-        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
+        // Relative mouse mode hides the local cursor while the pointer is locked.
+        let shape = if self.rel.locked() { CursorShape::Hidden } else { self.cursor.clone() };
+        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &shape)) {
             return;
         }
-        let m = match &self.cursor {
+        let m = match &shape {
             CursorShape::Default => ToApp::CursorNamed("default".into()),
             CursorShape::Hidden => ToApp::CursorHidden,
             CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
@@ -1271,7 +1396,7 @@ impl App {
         };
         if self.host_send(m) {
             if let Some(h) = self.hosted.as_mut() {
-                h.cursor = Some(self.cursor.clone());
+                h.cursor = Some(shape);
             }
         }
     }

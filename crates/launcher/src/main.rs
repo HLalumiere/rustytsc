@@ -27,6 +27,7 @@ mod clipboard;
 mod args;
 mod devices;
 mod dircli;
+mod dmabuf;
 mod manager;
 mod session_window;
 mod viewport;
@@ -34,7 +35,9 @@ mod share;
 mod model;
 mod prefs;
 mod prompts;
+mod ptrlock;
 mod resize;
+mod screens;
 mod spawn;
 mod tray;
 mod store;
@@ -83,6 +86,7 @@ fn main() -> ExitCode {
         _ => {}
     }
     quiet_driver_probing();
+    prefer_gl();
     let binary = spawn::session_binary(a.session_binary.as_deref());
     // One app per user: a later start hands its command line (and folder) to this one,
     // which opens its dialog or connects; `--new-instance` runs apart.
@@ -157,6 +161,19 @@ fn quiet_driver_probing() {
     }
     if std::env::var_os("GALLIUM_DRIVER").is_none() && promptproto::has_dxg() {
         std::env::set_var("GALLIUM_DRIVER", "d3d12");
+    }
+}
+
+/// GTK draws its windows with OpenGL here, unless `GSK_RENDERER` says otherwise. A tab's
+/// picture is drawn with GL (GtkGLArea), and GTK's own choice, Vulkan where the GPU has
+/// it, takes each one over from GL: about 4 ms of CPU a frame with NVIDIA's driver, six
+/// times what the rest of a tab costs. Where there is no GL, GTK goes on to its other
+/// renderers. Called before any thread exists.
+fn prefer_gl() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // GTK 4.18 has the one GL renderer, "gl"; before, that was the old one's name.
+        let gl = if (gtk::major_version(), gtk::minor_version()) >= (4, 18) { "gl" } else { "ngl" };
+        std::env::set_var("GSK_RENDERER", gl);
     }
 }
 

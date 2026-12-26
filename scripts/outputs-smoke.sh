@@ -22,6 +22,10 @@
 #   C4   span: one remote monitor over both outputs;
 #   C3   selectedmonitors: only the two chosen of three outputs (and 1,2: the primary
 #        falls back, a monitor left of it);
+#   U29  the desktop (sway) doesn't say which monitor is the primary one: the app asks,
+#        the answer is used and kept, and isn't asked for again; with monitors reported
+#        over each other it asks where they are too, and one is dragged across; without
+#        the app, a session asks on its terminal, and so does --arrange;
 #   U16  the app's window with several monitors at mixed scales: one monitor at a time,
 #        Next/Previous Monitor, edge clicks where they point (the 125 % bug), the
 #        statistics' state, full screen on both and back; closing ends it.
@@ -621,6 +625,148 @@ fi
 smoke_unplug OUT3
 fi
 
+# --- U29: which monitor is the primary one, and where they are, asked for ------------------
+if run U29; then
+section U29
+Q=$W/U29
+LOG=$Q/app.log
+mkdir -p "$Q/config" "$Q/data"
+: > "$LOG"
+smoke_trust_server "$Q/config"
+u29() { env XDG_CONFIG_HOME="$Q/config" XDG_DATA_HOME="$Q/data" GDK_BACKEND=wayland "$@"; }
+# u29_start: the app, connecting to its one connection over all the monitors.
+u29_start() {
+    # (Its window opens on the output in focus, which an earlier case may have moved; the
+    # pictures are of this one.)
+    swaymsg "focus output HEADLESS-1" > /dev/null
+    u29_mark=$(mark "$LOG")
+    env XDG_CONFIG_HOME="$Q/config" XDG_DATA_HOME="$Q/data" GDK_BACKEND=wayland \
+        setsid "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit --connect=U29 \
+        --credentials-fd=3 3< <(printf '%s\n%s\n' "$SAMPLE_USER" "$SAMPLE_PASSWORD") >> "$LOG" 2>&1 < /dev/null &
+    APP=$!
+}
+app_titles_u29() { wins_out | cut -d'|' -f2 | tr '\n' ';'; }
+u29_said() { until_ok "$1" log_has "$u29_mark" "$2"; }
+# u29_stop: the app's windows closed, as by their close button (killed, it would leave its
+# session a window of its own).
+u29_stop() {
+    local i
+    for i in $(seq 50); do
+        # (Again now and then: its window may not have been there yet.)
+        [ $(( i % 10 )) = 1 ] && swaymsg "[pid=$APP] kill" > /dev/null 2>&1
+        [ -z "$(smoke_mine "^$BIN/rustytsc")" ] && return 0
+        sleep 0.2
+    done
+    fail "U29: the app or its session still runs: $(app_titles_u29)"
+    smoke_kill KILL "^$BIN/rustytsc"
+}
+# u29_blue: bx0 by0 bx1 by1, the primary monitor in the question's picture (its blue).
+u29_blue() {
+    smoke_shot u29 HEADLESS-1 1
+    read -r bx0 by0 bx1 by1 <<< "$(python3 "$ROOT/tests/smoke/pix.py" "$W/u29.ppm" find 400 100 1200 900 28 112 217 10)"
+    [ -n "$by1" ]
+}
+# u29_type_y N: N typed as the last monitor's top edge. Its field is found from the "Use
+# This" button, filled with the accent colour, the lowest thing in the question: the
+# field is some 68 above the button's middle, over its middle.
+u29_type_y() {
+    local x0 y0 x1 y1 c
+    smoke_shot u29 HEADLESS-1 1
+    read -r x0 y0 x1 y1 <<< "$(python3 "$ROOT/tests/smoke/pix.py" "$W/u29.ppm" find 400 700 1200 900 $(python3 "$ROOT/tests/smoke/pix.py" "$W/u29.ppm" at 820 788) 4)"
+    click $(( x0 + 78 )) $(( (y0 + y1) / 2 - 68 )) 3
+    type_text "$1"
+}
+smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x720@1600,0 || fail "U29: the outputs"
+printf 'full address:s:%s\r\nusername:s:%s\r\nuse multimon:i:1\r\nscreen mode id:i:1\r\nsmart sizing:i:1\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$Q/U29.rdp"
+u29 timeout 20 "$BIN/rustytsc" --import="$Q/U29.rdp" < /dev/null > "$Q/import.log" 2>&1
+grep -aq "1 connection added." "$Q/import.log" || fail "U29: the import: $(tail -1 "$Q/import.log")"
+u29 "$BIN/rustytsc-session" --list-devices < /dev/null 2> /dev/null | grep -qP '^arrangement\tguess$' && pass "U29: the primary monitor is a guess" || fail "U29: --list-devices doesn't say it guesses"
+
+u29_start
+if u29_said 15 "session 1: asks which monitor is the primary one" && until_ok 5 u29_blue; then
+    pass "U29: the app asks which monitor is the primary one"
+    # The other monitor in the picture, right of the blue one.
+    click $(( bx1 + 40 )) $(( by0 + 20 ))
+    old=$bx0
+    until_ok 5 u29_blue && [ "$bx0" -gt "$old" ] && pass "U29: a click on the other one in the picture chooses it" || fail "U29: the blue one is at '$bx0', it was at $old"
+    alt 22                              # Use This
+    u29_said 5 "monitors: $OUT2 is the primary one, as you say" && pass "U29: the answer is used" || fail "U29: no 'monitors: $OUT2 is the primary one'"
+    u29_said 30 "session 1: connected" && pass "U29: then it connects" || fail "U29: no connection"
+    KEY="HEADLESS-1:1600x1000@0,0 $OUT2:1280x720@1600,0"
+    printf '%s\t1\t-\n' "$KEY" | cmp -s - "$Q/config/rustytsc/monitors" && pass "U29: the answer is kept" || fail "U29: kept: $(cat -A "$Q/config/rustytsc/monitors" 2> /dev/null)"
+else
+    fail "U29: no question"; tail -5 "$LOG"
+fi
+u29_stop
+u29 "$BIN/rustytsc-session" /l < /dev/null 2> /dev/null | grep -q " primary $OUT2\$" && pass "U29: /l has $OUT2 as the primary one" || fail "U29: /l doesn't have $OUT2 as the primary one"
+u29_start
+u29_said 30 "session 1: connected" && ! log_has "$u29_mark" "session 1: asks" && pass "U29: connecting again asks nothing" || fail "U29: the second connection: $(since "$LOG" "$u29_mark" | grep -a '^session 1' | tr '\n' ';')"
+u29_stop
+
+# Over each other (below the question), as no two monitors are: their places are asked
+# for too.
+smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x720@0,900 || fail "U29: the outputs over each other"
+u29_start
+if u29_said 15 "session 1: asks where the monitors are" && until_ok 5 u29_blue; then
+    pass "U29: with monitors over each other, the app asks where they are"
+    # The second one, shown right of the first (its width 0.8 of it): dragged to its left.
+    x=$(( bx1 + 40 )) y=$(( by0 + 20 ))
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" @$x,$y s100 d272 s100 "~$(( x - (bx1 - bx0) * 9 / 5 )),$(( y + 3 ))" s100 u272
+    sleep 0.5
+    old=$bx0
+    until_ok 5 u29_blue && [ "$bx0" -gt "$old" ] && pass "U29: dragged to the left, it stays there" || fail "U29: after the drag the primary one is at '$bx0', it was at $old"
+    # And 100 higher than the other: its Y, typed (where the field was measured, in
+    # libadwaita 1.9; an older one lays the question out differently).
+    top=0 high=1000
+    if [ "$(python3 -c 'import ctypes; print(ctypes.CDLL("libadwaita-1.so.0").adw_get_minor_version())' 2> /dev/null || echo 5)" -gt 5 ]; then
+        top=-100 high=1100
+        u29_type_y $top
+    else
+        skip "U29: a typed position (this libadwaita's layout isn't measured)"
+    fi
+    alt 22
+    u29_said 5 "monitors: HEADLESS-1 is the primary one, as you say, and they lie as you say" && pass "U29: both answers are used" || fail "U29: the answer: $(since "$LOG" "$u29_mark" | grep -a '^monitors: ' | tail -1)"
+    u29_said 30 "connecting to 127.0.0.1 (2880x$high)" && pass "U29: the desktop covers both, side by side (2880x$high)" || fail "U29: $(since "$LOG" "$u29_mark" | grep -a '^connecting to' | tail -1)"
+    tail -1 "$Q/config/rustytsc/monitors" | grep -qP "\\t0\\t1280,0 0,$top\$" && pass "U29: the places are kept" || fail "U29: kept: $(tail -1 "$Q/config/rustytsc/monitors" | cat -A)"
+else
+    fail "U29: no question where the monitors are"; tail -5 "$LOG"
+fi
+u29_stop
+# On a terminal: the other way round.
+u29 python3 "$ROOT/tests/smoke/pty-run.py" "$Q/arrange.log" 20 --answer "Positions" "0,0 1700,-200" --answer "primary monitor's number" 1 -- "$BIN/rustytsc-session" --arrange \
+    && tail -1 "$Q/config/rustytsc/monitors" | grep -qP '\t1\t0,0 1700,-200$' && [ "$(wc -l < "$Q/config/rustytsc/monitors")" = 2 ] \
+    && pass "U29: --arrange asks for exact positions on a terminal, and replaces the answer" || { fail "U29: --arrange:"; tail -5 "$Q/arrange.log"; cat -A "$Q/config/rustytsc/monitors"; }
+# A session without the app, on a terminal: asked there, once. (Without a terminal it is
+# only a note: C2 to C5 connect so.)
+rm "$Q/config/rustytsc/monitors"
+u29_direct() {
+    u29_mark=$(mark "$LOG")
+    u29 python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 40 --answer "primary monitor's number" 1 -- \
+        "$BIN/rustytsc-session" "$Q/U29.rdp" --trust-file --cert-fingerprint="$SAMPLE_FP" --credentials-fd=9 \
+        9< <(printf '%s\n%s\n' "$SAMPLE_USER" "$SAMPLE_PASSWORD") < /dev/null > /dev/null 2>&1 &
+    APP=$!
+    u29_said 30 "signed in to the remote computer"
+}
+u29_direct_stop() {
+    local i
+    for i in $(seq 50); do
+        [ $(( i % 10 )) = 1 ] && swaymsg "[app_id=$APP_ID] kill" > /dev/null 2>&1
+        kill -0 "$APP" 2> /dev/null || return 0
+        sleep 0.2
+    done
+    fail "U29: the session on a terminal still runs"
+    smoke_kill KILL "^$BIN/rustytsc"
+}
+smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x720@1600,0 || fail "U29: the outputs side by side again"
+u29_direct && log_has "$u29_mark" "monitors: $OUT2 is the primary one, as you say" && pass "U29: without the app, a session asks on its terminal" \
+    || fail "U29: the session on a terminal: $(since "$LOG" "$u29_mark" | grep -a 'monitor\|pty-run' | tail -3 | tr '\n' ';')"
+u29_direct_stop
+u29_direct && ! log_has "$u29_mark" "primary monitor's number" && pass "U29: and only once" || fail "U29: the session on a terminal asked again"
+u29_direct_stop
+grep -aq panicked "$LOG" && fail "U29: a panic (see $LOG)"
+LOG=/dev/null
+fi
+
 # --- U16: the app's window with two monitors at mixed scales ------------------------------
 # The app's helpers, as launcher-smoke.sh has them (a few lines repeated, to keep the
 # scripts apart).
@@ -685,6 +831,9 @@ click_server() {
 
 U16_OK=
 smoke_outputs MAIN:2000x1250@0,0*1.25 OUT2:1600x1000@1600,0 && U16_OK=1 || fail "U16: the outputs"
+# (Which one is primary, said before, as U29 keeps it: sway doesn't tell.)
+mkdir -p "$U/config/rustytsc"
+printf 'HEADLESS-1:1600x1000@0,0 %s:1600x1000@1600,0\t0\t-\n' "$OUT2" > "$U/config/rustytsc/monitors"
 printf 'full address:s:%s\r\nusername:s:%s\r\nuse multimon:i:1\r\nselectedmonitors:s:0,1\r\nscreen mode id:i:1\r\nsmart sizing:i:1\r\n' \
     "$SAMPLE_HOST" "$SAMPLE_USER" > "$U/U16.rdp"
 in_case timeout 20 "$BIN/rustytsc" --import="$U/U16.rdp" < /dev/null > "$U/import.log" 2>&1

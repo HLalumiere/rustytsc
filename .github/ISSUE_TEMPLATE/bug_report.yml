@@ -5,8 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying rustytsc. A few details about your system help a lot: most of the
-        testing so far ran on WSLg, so your desktop may behave differently.
+        Thanks for trying rustytsc. A few details about your system help a lot: it is tested
+        on GNOME with an NVIDIA GPU, and on WSLg, so another desktop or GPU may behave
+        differently.
 
         **Security problems:** please don't open an issue; see [SECURITY.md](https://github.com/HLalumiere/rustytsc/blob/main/SECURITY.md).
         **Before posting a log:** it can hold host names, user names and IP addresses. Replace

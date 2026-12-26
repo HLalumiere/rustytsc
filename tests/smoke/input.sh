@@ -8,11 +8,12 @@
 SAMPLE_WLOG=${SAMPLE_WLOG:-com.freerdp.server.sample:DEBUG,com.freerdp.channels.audin.server:DEBUG}
 
 # server_mark: the server log's length now; what comes after is since the mark.
-server_mark() { wc -l < "$W/server.log"; }
+# (SERVER_LOG: another server's log.)
+server_mark() { wc -l < "${SERVER_LOG:-$W/server.log}"; }
 # sevents MARK ARG...: the server's events since MARK (serverlog.py events ARG...).
-sevents() { python3 "$ROOT/tests/smoke/serverlog.py" "$W/server.log" "$1" events "${@:2}"; }
+sevents() { python3 "$ROOT/tests/smoke/serverlog.py" "${SERVER_LOG:-$W/server.log}" "$1" events "${@:2}"; }
 # sheld MARK: what is still down on the server (printed; status 1 if anything).
-sheld() { python3 "$ROOT/tests/smoke/serverlog.py" "$W/server.log" "$1" held; }
+sheld() { python3 "$ROOT/tests/smoke/serverlog.py" "${SERVER_LOG:-$W/server.log}" "$1" held; }
 # settled SECS COMMAND...: COMMAND again every 0.2 s until it holds or SECS have passed;
 # its last status. vk and vp return once the compositor has the input: the session and
 # the server may still be passing the last of it on (later on a slow machine).

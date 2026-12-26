@@ -344,7 +344,8 @@ if [ "$BY" = server ]; then
     rt_command "@$C1 drop" "^rt-server: connection $C1: drop$" 5 \
         && pass "A24: the server ends connection $C1 (drop: no PDU)" || fail "A24: the server didn't drop connection $C1"
 else
-    expect "A24: 'test: cut 1 TCP socket(s) to the server'" log_wait "^test: cut 1 TCP socket\(s\) to the server$" $(( DROP_AFTER + 10 ))
+    # Not from the start of a line: another thread's may be half written.
+    expect "A24: 'test: cut 1 TCP socket(s) to the server'" log_wait "test: cut 1 TCP socket\(s\) to the server$" $(( DROP_AFTER + 10 ))
 fi
 expect "A24: it tries to reconnect ('reconnecting: attempt 1 of 20')" log_wait "^reconnecting: attempt 1 of 20$" 30 "$LMARK"
 if log_wait "^reconnected$" 30 "$LMARK"; then

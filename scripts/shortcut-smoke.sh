@@ -125,7 +125,7 @@ check() {
 }
 
 # 1. The app's window.
-grep -aq "tab: shortcuts asked for the remote computer" "$W/app.log" && grep -aqE "zwp_keyboard_shortcuts_inhibitor_v1@[0-9]+\.active\(\)" "$W/app.log" \
+grep -aq "tab: shortcuts asked for the remote computer" "$W/app.log" && grep -aqE "zwp_keyboard_shortcuts_inhibitor_v1[@#][0-9]+\.active\(\)" "$W/app.log" \
     && pass "the window asked for the shortcuts and the compositor gave them" \
     || fail "no shortcut hold in the window"
 n=$(keys_count); click 800 500; type_keys; check remote "window, desktop focused" $(( $(keys_count) - n ))

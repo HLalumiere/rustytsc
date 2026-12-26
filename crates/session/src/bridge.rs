@@ -200,7 +200,7 @@ pub struct Bridge {
     pub audio: Option<(u32, Arc<audio::Stats>)>,
     /// The file's `audioqualitymode` (0 adjust to the connection, 1 medium, 2 high).
     pub audio_quality: u16,
-    /// `--location`: the position sent when the remote asks.
+    /// `--location`: the position sent when the remote asks, instead of the system's.
     pub location: Option<freerdp::Position>,
     /// The RD Gateway's messages answered so far.
     pub gateway: crate::gateway::Seen,
@@ -443,8 +443,14 @@ impl KeyringState {
 
 impl Handler for Bridge {
     /// Graphics as GPU ops when the client draws with EGL.
-    fn location(&mut self) -> Option<freerdp::Position> {
-        self.location
+    fn location(&mut self, tell: freerdp::TellPosition) -> Option<Box<dyn Send>> {
+        match self.location {
+            Some(p) => {
+                tell(p);
+                Some(Box::new(()))
+            }
+            None => crate::whereabouts::follow(tell),
+        }
     }
 
     fn gpu_pipeline(&self) -> bool {

@@ -436,7 +436,7 @@ if [ $# = 2 ]; then
     list_check three
     swaymsg "output $1 transform 90" > /dev/null; sleep 1
     list_check rotated
-    for o in $NEW; do swaymsg "output $o unplug" > /dev/null 2>&1 || swaymsg "output $o disable" > /dev/null; done
+    for o in $NEW; do swaymsg "output $o disable" > /dev/null; done  # (not unplug: see smoke_remove_output)
 else
     fail "C1: sway made no new outputs ($NEW)"
 fi

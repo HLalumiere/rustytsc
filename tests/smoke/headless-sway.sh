@@ -96,6 +96,9 @@ smoke_build_helpers() {
 }
 
 # Start sway with the config lines given on stdin added; exports WAYLAND_DISPLAY.
+# It draws in software, so that the runs are the same everywhere. SMOKE_RENDERER=gles2 has
+# it use this machine's GPU, and the programs in it with it: what they share as dmabufs
+# (a tab's pictures) can only be tried there.
 smoke_start_sway() {
     pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null && sleep 0.5
     {
@@ -105,8 +108,9 @@ smoke_start_sway() {
     } > "$W/sway.cfg"
     (
         unset WAYLAND_DISPLAY DISPLAY
-        export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
-        setsid nohup sway -d -c "$W/sway.cfg" > "$W/sway.log" 2>&1 < /dev/null &
+        export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=${SMOKE_RENDERER:-pixman}
+        # (--unsupported-gpu: sway won't start with NVIDIA's driver without it.)
+        setsid nohup sway -d -c "$W/sway.cfg" --unsupported-gpu > "$W/sway.log" 2>&1 < /dev/null &
     )
     for _ in $(seq 50); do grep -q "Running compositor on wayland display" "$W/sway.log" && break; sleep 0.2; done
     WAYLAND_DISPLAY=$(grep -o "Running compositor on wayland display '[^']*'" "$W/sway.log" | grep -o "wayland-[0-9]*")

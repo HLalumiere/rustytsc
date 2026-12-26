@@ -4,13 +4,14 @@
 //! it calls the client's `LocationStart` (meant to start a position source), then sends
 //! its "client ready" PDU, and positions go out through `LocationSend`. A position sent
 //! from inside `LocationStart` would reach the server before "client ready", so ours is
-//! sent a moment later from a thread of its own.
+//! sent a moment later from a thread of its own. The handler may tell more of them for as
+//! long as the channel is open; those go out as they come.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::session::{guard, state};
-use crate::sys;
+use crate::{sys, Position};
 
 /// How long after `LocationStart` returns the position goes out: FreeRDP sends "client
 /// ready" right after it returns. Nothing tells us when it has, so the position is sent
@@ -36,6 +37,14 @@ struct Run {
     /// A thread is sending on this channel. A server can say it is ready as often as it
     /// likes; one thread answers.
     sending: bool,
+    /// "Client ready" is out as far as we know: positions may go.
+    open: bool,
+    /// The last position the handler told.
+    latest: Option<Position>,
+    /// Sending one, or failing to, was said in the log.
+    said: bool,
+    /// What the handler tells positions from, for as long as this is kept.
+    source: Option<Box<dyn Send>>,
 }
 
 struct Ptr(*mut sys::LocationClientContext);
@@ -58,8 +67,12 @@ impl Channel {
     /// The channel closed: whatever sends on it stops.
     fn stop(&self) {
         let mut run = self.lock();
-        *run = Run { number: run.number + 1, ..Run::default() };
+        let next = Run { number: run.number + 1, ..Run::default() };
+        let old = std::mem::replace(&mut *run, next);
         self.closed.notify_all();
+        // Its source may be telling a position now, and wait for the lock.
+        drop(run);
+        drop(old);
     }
 
     /// The thread for run `number` is done (or couldn't be started).
@@ -77,18 +90,49 @@ impl Channel {
         run.number == number
     }
 
-    /// Send `p` as the base location, if run `number` of the channel still goes on.
-    fn send(&self, number: u64, p: crate::Position, version: u32, again: bool) {
-        let run = self.lock();
-        let Some(Ptr(loc)) = run.loc.as_ref().filter(|_| run.number == number) else { return };
+    /// Keep what the handler tells positions from until run `number` is over.
+    fn keep(&self, number: u64, source: Box<dyn Send>) {
+        let mut run = self.lock();
+        let unused = if run.number == number { run.source.replace(source) } else { Some(source) };
+        drop(run);
+        drop(unused);
+    }
+
+    /// The handler told a position for run `number`: it goes out now, or once it may.
+    fn tell(&self, number: u64, p: Position, version: u32) {
+        let mut run = self.lock();
+        if run.number != number || !p.is_valid() {
+            return;
+        }
+        run.latest = Some(p);
+        if run.open {
+            run.send(version);
+        }
+    }
+
+    /// "Client ready" is out by now: what was told, if anything, goes.
+    fn ready(&self, number: u64, version: u32) {
+        let mut run = self.lock();
+        if run.number == number {
+            run.open = true;
+            run.send(version);
+        }
+    }
+}
+
+impl Run {
+    /// Send the last position told as the base location, if there is one.
+    fn send(&mut self, version: u32) {
+        let (Some(p), Some(Ptr(loc))) = (self.latest, self.loc.as_ref()) else { return };
         let loc = *loc;
         let Some(send) = (unsafe { (*loc).LocationSend }) else { return };
         // Base location: latitude and longitude (double), altitude (INT32).
         let rc = unsafe { send(loc, sys::LOCATION_PDUTYPE::PDUTYPE_BASE_LOCATION3D, 3, p.latitude, p.longitude, p.altitude) };
+        if std::mem::replace(&mut self.said, true) {
+            return;
+        }
         if rc == sys::CHANNEL_RC_OK {
-            if !again {
-                eprintln!("location: sent this computer's position (protocol version {version:#x})");
-            }
+            eprintln!("location: sent this computer's position (protocol version {version:#x})");
         } else {
             eprintln!("location: sending the position failed ({rc:#x})");
         }
@@ -117,19 +161,22 @@ unsafe extern "C" fn start(loc: *mut sys::LocationClientContext, version: u32, _
         }
         let st = state(ctx);
         let Some(number) = st.location.start(loc) else { return sys::CHANNEL_RC_OK };
-        let Some(p) = st.handler().location().filter(crate::Position::is_valid) else {
+        let channel = Arc::clone(&st.location);
+        let source = st.handler().location(Box::new(move |p| channel.tell(number, p, version)));
+        let Some(source) = source else {
             // (Said once a channel: it stays marked as answered.)
             eprintln!("location: the remote asked where this computer is; no position to send (--location sets one)");
             return sys::CHANNEL_RC_OK;
         };
+        st.location.keep(number, source);
         let channel = Arc::clone(&st.location);
         let ready = Instant::now();
         let spawned = std::thread::Builder::new().name("rdp-location".into()).spawn(move || {
-            for (n, after) in AFTER_READY.into_iter().enumerate() {
+            for after in AFTER_READY {
                 if !channel.wait(number, ready + after) {
                     return;
                 }
-                channel.send(number, p, version, n > 0);
+                channel.ready(number, version);
             }
             channel.done(number);
         });
@@ -170,7 +217,44 @@ mod tests {
     #[test]
     fn nothing_is_sent_on_a_closed_channel() {
         // No channel (never opened, or stopped): returns without touching anything.
-        Channel::default().send(0, crate::Position { latitude: 1.0, longitude: 2.0, altitude: 3 }, 0x20000, false);
+        let c = Channel::default();
+        c.tell(0, SOMEWHERE, 0x20000);
+        c.ready(0, 0x20000);
+        assert!(!c.lock().said);
+    }
+
+    const SOMEWHERE: Position = Position { latitude: 1.0, longitude: 2.0, altitude: 3 };
+
+    static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "C" fn count(_: *mut sys::LocationClientContext, _: sys::LOCATION_PDUTYPE::Type, _: usize, _: ...) -> u32 {
+        SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        sys::CHANNEL_RC_OK
+    }
+
+    #[test]
+    fn positions_wait_for_client_ready_then_go_as_they_come() {
+        let sent = || SENT.load(std::sync::atomic::Ordering::Relaxed);
+        let mut loc: sys::LocationClientContext = unsafe { std::mem::zeroed() };
+        loc.LocationSend = Some(count);
+        let c = Channel::default();
+        let run = c.start(&mut loc).unwrap();
+        c.tell(run, SOMEWHERE, 0x20000);
+        assert_eq!(sent(), 0, "before client ready");
+        c.ready(run, 0x20000);
+        assert_eq!(sent(), 1);
+        c.tell(run, Position { latitude: 2.0, ..SOMEWHERE }, 0x20000);
+        assert_eq!(sent(), 2);
+        c.tell(run, Position { latitude: 200.0, ..SOMEWHERE }, 0x20000);
+        assert_eq!(sent(), 2, "out of range");
+        // The handler's source is let go with the channel; one that comes too late, at once.
+        let kept = Arc::new(());
+        c.keep(run, Box::new(Arc::clone(&kept)));
+        assert_eq!(Arc::strong_count(&kept), 2);
+        c.stop();
+        c.keep(run, Box::new(Arc::clone(&kept)));
+        assert_eq!(Arc::strong_count(&kept), 1);
+        c.tell(run, SOMEWHERE, 0x20000);
+        assert_eq!(sent(), 2, "closed");
     }
 
     #[test]
@@ -190,7 +274,8 @@ mod tests {
         });
         let second = c.start(loc).unwrap();
         // The old thread neither sends on the new channel nor ends its turn.
-        c.send(first, crate::Position { latitude: 1.0, longitude: 2.0, altitude: 3 }, 0x20000, false);
+        c.tell(first, SOMEWHERE, 0x20000);
+        assert_eq!(c.lock().latest, None);
         c.done(first);
         assert!(c.start(loc).is_none());
         c.done(second);

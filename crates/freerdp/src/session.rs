@@ -360,7 +360,9 @@ pub(crate) struct State {
     /// A graphics decoder lost its reference pictures: the session loop asks the server
     /// to draw the desktop afresh ([`State::request_refresh`]).
     refresh: AtomicBool,
-    /// The session loop's command event, to wake it for that.
+    /// A graphics surface we couldn't take: the session ends with it.
+    refused_surface: Mutex<Option<(u16, u16)>>,
+    /// The session loop's command event, to wake it for those.
     wake: Handle,
 }
 
@@ -370,6 +372,17 @@ impl State {
     pub(crate) fn request_refresh(&self) {
         self.refresh.store(true, Ordering::SeqCst);
         unsafe { sys::SetEvent(self.wake.0) };
+    }
+
+    /// End the session: the server draws on a surface of this size, which we can't take
+    /// (from any thread).
+    pub(crate) fn refuse_surface(&self, width: u16, height: u16) {
+        *self.refused_surface.lock().unwrap_or_else(PoisonError::into_inner) = Some((width, height));
+        unsafe { sys::SetEvent(self.wake.0) };
+    }
+
+    fn refused_surface(&self) -> Option<(u16, u16)> {
+        *self.refused_surface.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lock the handler. A panic in an earlier callback must not wedge the session.
@@ -440,6 +453,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
+        refused_surface: Mutex::new(None),
         wake: Handle(shared.wake.0),
     }));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
@@ -639,6 +653,9 @@ unsafe fn session_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        if state(ctx).refused_surface().is_some() {
+            break;
+        }
         if state(ctx).refresh.swap(false, Ordering::SeqCst) && !redrawn_when_shown(hidden, suppresses_output(ctx)) {
             refresh(ctx);
         }
@@ -700,7 +717,7 @@ fn ended_here(st: &State) -> Option<DisconnectReason> {
     } else if st.redirections.too_many() {
         Some(DisconnectReason::Error(Error::TooManyRedirections))
     } else {
-        None
+        st.refused_surface().map(|(width, height)| DisconnectReason::Error(Error::PictureTooLarge { width, height }))
     }
 }
 

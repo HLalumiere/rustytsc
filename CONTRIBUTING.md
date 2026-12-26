@@ -23,8 +23,10 @@ Open an issue with the **Bug report** form. It asks for:
 - how you installed rustytsc;
 - a log.
 
-Most testing so far ran on WSLg (Windows' Linux GUI layer), so reports from bare-metal
-GNOME, KDE Plasma, sway, Hyprland and others are especially valuable.
+It is tested on GNOME with an NVIDIA GPU and several monitors, and earlier on WSLg
+(Windows' Linux GUI layer); the automated tests run in a sway without a screen. So reports
+from KDE Plasma, sway, Hyprland and others, and from Intel and AMD GPUs, are especially
+valuable.
 
 Security problems go privately, not in issues: see [SECURITY.md](SECURITY.md).
 
@@ -35,7 +37,7 @@ For a feature, check the wiki's [Roadmap](https://github.com/HLalumiere/rustytsc
 
 ## Working on the code
 
-The wiki's [Development](https://github.com/HLalumiere/rustytsc/wiki/Development) page covers the build (Ubuntu 24.04, natively or in WSL2):
+The wiki's [Development](https://github.com/HLalumiere/rustytsc/wiki/Development) page covers the build (Ubuntu 24.04 or 26.04, natively or in WSL2):
 `scripts/setup-wsl.sh` installs the dependencies, and `scripts/cargo.sh` runs cargo with
 the target directory on the Linux file system. Before sending a change:
 

@@ -18,6 +18,9 @@
 #        server's picture, pixel for pixel: no garbage, black or stale area. The control:
 #        a fill the server keeps but doesn't send ("gfx break on"): the check sees the
 #        stale area;
+#   C4   "span monitors" over two outputs, 9600 pixels wide in all: the server draws it on
+#        one surface, wider than the 8192 a single monitor may be, as Windows does for
+#        RemoteApp over several monitors: every pixel shows, planar ones across it too;
 #   D3   software H.264 (--decoder=software): AVC420 pictures, a key frame then a P frame,
 #        shown in the right colours (within 24, 99 %); the statistics say "Decode: H.264
 #        software (libavcodec)" (--stats, --debug=stats), no decoding error in the log. The
@@ -349,6 +352,41 @@ d1_case() {
 }
 if want D1; then
     if [ -z "$GPU" ]; then required SMOKE_REQUIRE_GPU D1 "$NO_GPU"; else d1_case D1; fi
+fi
+
+# --- C4: one surface wider than 8192 ------------------------------------------------------
+# wide WHAT NAME: both outputs together are the server's picture, pixel for pixel.
+wide() {
+    local i
+    cmd "gfx dump $W/$CASE-$2-ref.ppm" "gfx dump .*: 9600x1000 written$" || return
+    for i in 1 2 3 4; do
+        grim -t ppm "$W/$CASE-$2.ppm"
+        SHOWN_OUT=$($GRID "$W/$CASE-$2.ppm" same 0 0 "$W/$CASE-$2-ref.ppm" 0 0 9600 1000) && { pass "$1 ($SHOWN_OUT)"; return; }
+        sleep 0.5
+    done
+    fail "$1: $SHOWN_OUT"
+}
+if want C4; then
+    if [ -z "$GPU" ]; then
+        required SMOKE_REQUIRE_GPU C4 "$NO_GPU"
+    elif smoke_outputs MAIN:4800x1000@0,0 OUT2:4800x1000@4800,0; then
+        session C4 "screen mode id:i:2" "span monitors:i:1" "displayconnectionbar:i:0" "dynamic resolution:i:0"
+        if rt_wait "$LOG" "signed in to the remote computer" 40 && wait_wins 2 . 10 "$APP_ID"; then
+            CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
+            if gfx_up; then
+                [ "$D" = 9600x1000 ] && pass "C4: the desktop is $D on one surface" || fail "C4: the desktop is $D, not 9600x1000"
+                wide "C4: the desktop across both outputs" base
+                cmd "gfx codec planar" "gfx codec planar$" && gfx "image 4600 100 4400 240 3" \
+                    && wide "C4: planar pixels across the outputs and past 8192" planar
+            fi
+        else
+            fail "C4: no session over both outputs: $(tail -3 "$LOG" | tr '\n' ';')"
+        fi
+        [ -n "$CONN" ] && end_session || stop_session
+    else
+        fail "C4: no second output"
+    fi
+    smoke_one_output > /dev/null
 fi
 
 # --- D3: software H.264 -------------------------------------------------------------------

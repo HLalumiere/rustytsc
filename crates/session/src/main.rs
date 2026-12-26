@@ -29,6 +29,7 @@ macro_rules! rail_log {
 }
 
 pub(crate) mod app;
+mod arrange;
 mod bridge;
 mod cli;
 mod clipformat;
@@ -56,6 +57,7 @@ mod sound;
 mod testdrop;
 mod ui;
 mod vnc;
+mod whereabouts;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,7 +254,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
-    let connects = !opts.list && !opts.list_devices && !opts.capabilities;
+    let connects = !opts.list && !opts.list_devices && !opts.capabilities && !opts.arrange;
     // A file from a rustytsc with more protocols than this one must not connect as RDP.
     if let Some(other) = Protocol::unknown(&named).filter(|_| connects) {
         return Err(format!("the file is for a protocol this rustytsc doesn't have ({}). Not connecting", prompt::clean(other, false)));
@@ -335,7 +337,15 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         }
     }
     if opts.list {
-        print!("{}", outputs::listing(&app.outputs()));
+        let outs = app.outputs();
+        print!("{}", outputs::listing(&outs));
+        if outputs::source(&outs) == outputs::Source::Guess {
+            eprintln!("({})", arrange::GUESSED);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.arrange {
+        arrange::set(&app.outputs(), !opts.public)?;
         return Ok(ExitCode::SUCCESS);
     }
     if opts.list_devices {
@@ -373,6 +383,16 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.
     let fullscreen = hosted.is_none() && cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
+    // Where the local monitors are or which is the primary one, asked for when it counts
+    // and the desktop doesn't say. (Not of the live test runner, which has no hands.)
+    let covers = cfg.remote_app.is_some() && opts.width.is_none() && !flags::shm();
+    let several = hosted.is_none() && (covers || cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span) && cfg.display.selected_monitors.len() != 1;
+    if (several || fullscreen) && opts.test_fd.is_none() && arrange::ask_if_unsure(&app.outputs(), several, !opts.public) {
+        // The monitors may have changed while the question was up.
+        for _ in 0..2 {
+            queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
+        }
+    }
     let (width, height) = match hosted {
         Some(size) => size,
         None => desktop_size(&opts, &cfg, fullscreen, app.output_pixels()),
@@ -411,7 +431,8 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
                 );
                 let rects: Vec<(i32, i32, i32, i32)> = m.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
                 eprintln!("remoteapp: the remote desktop covers {} screen(s), from ({}, {}) to ({}, {}): {rects:?}", p.layout.outputs.len(), bounds.0, bounds.1, bounds.2, bounds.3);
-                app.set_remote_app_layout(p.layout, cfg.display.selected_monitors.clone());
+                let selected = app::multi::Selected::new(&cfg.display.selected_monitors, &app.outputs());
+                app.set_remote_app_layout(p.layout, selected);
             }
             Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
         }
@@ -424,7 +445,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
                 eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
                 app.plan = Some(p);
                 // Follow monitor changes, as dynamic resolution follows the window.
-                app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone(), follow: cfg.display.dynamic_resolution });
+                app.hotplug = Some(app::multi::Hotplug { span, selected: app::multi::Selected::new(&cfg.display.selected_monitors, &app.outputs()), follow: cfg.display.dynamic_resolution });
             }
             Err(why) => eprintln!("note: {why}; using one window"),
         }
@@ -442,6 +463,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         app.title = prompt::title(&format!("{} - {}", app::VIEW_ONLY, app.title));
         app.host_send_marks();
     }
+    app.always_lock = protocol == Protocol::Vnc;
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;

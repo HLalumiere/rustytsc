@@ -49,13 +49,15 @@
 #   U20  two tabs on the same server, each its own desktop; closing one leaves the other;
 #   R7   two buttons held together in a manager's tab both reach the server, each
 #        released, at one place; one wheel notch is one notch;
+#   U17  Ctrl+Alt+Enter from a tab to full screen and back leaves no key down on the
+#        server, and no Alt let go alone (Windows opens a menu for one);
 #   U10  Connections… puts the manager in the dialog's place; a connection dragged onto a
 #        group takes the group's account; Active sessions' Disconnect ends it; closing
 #        the manager brings the dialog back;
 #   U28  a second dialog, opened from the manager, opens Connections… too: closing the
 #        manager brings the first back and closes the second;
 #   U7   one rustytsc: later starts hand their command lines to the running one.
-# R7 and U10 read what reached the server from its debug log (tests/smoke/input.sh): the
+# R7, U17 and U10 read what reached the server from its debug log (tests/smoke/input.sh): the
 # first of them starts the server again with the debug filter (server_debug_on), with a
 # new certificate, before its case's folders are made.
 # Each case has settings and data folders of its own ($W/ID), and starts only once the
@@ -190,6 +192,9 @@ picture() { grim -s 0.5 "$W/$ID/$1.png" 2> /dev/null; }
 # ppm NAME: a full-size picture for pix.py.
 ppm() { grim -t ppm "$W/$ID/$1.ppm" 2> /dev/null; }
 PIX="python3 $ROOT/tests/smoke/pix.py"
+# libadwaita's minor version (1.x): its questions are laid out differently since some
+# version after 1.5 (Ubuntu 24.04's, and CI's); the places below were measured in 1.5 and 1.9.
+ADW=$(python3 -c 'import ctypes; print(ctypes.CDLL("libadwaita-1.so.0").adw_get_minor_version())' 2> /dev/null || echo 5)
 check() {
     local what=$1 out
     shift
@@ -1173,7 +1178,11 @@ case_U24() {
 # --- On the server -----------------------------------------------------------------------
 
 # U2: the consent dialog, Clipboard allowed, don't ask again.
-U2_SWITCH_X=412 U2_CLIPBOARD_Y=262 U2_BOX_X=42 U2_BOX_Y=370
+if [ "$ADW" -gt 5 ]; then
+    U2_SWITCH_X=361 U2_CLIPBOARD_Y=292 U2_BOX_X=38 U2_BOX_Y=400
+else
+    U2_SWITCH_X=412 U2_CLIPBOARD_Y=262 U2_BOX_X=42 U2_BOX_Y=370
+fi
 case_U2() {
     case_dirs U2
     rdp "$W/U2/U2.rdp" "full address:s:$SAMPLE_HOST" "desktopheight:i:900" "desktopwidth:i:1600" "redirectclipboard:i:1" \
@@ -1193,8 +1202,8 @@ case_U2() {
     click $(( x + U2_SWITCH_X )) $(( y + U2_CLIPBOARD_Y )); sleep 0.3
     click $(( x + U2_BOX_X )) $(( y + U2_BOX_Y )); sleep 0.5
     ppm 1-chosen; picture 1-chosen
-    check "U2: Clipboard switched on" $PIX "$W/U2/1-chosen.ppm" near $(( x + U2_SWITCH_X - 20 )) $(( y + U2_CLIPBOARD_Y - 6 )) \
-        $(( x + U2_SWITCH_X )) $(( y + U2_CLIPBOARD_Y + 6 )) 53 132 228 50 0.3
+    check "U2: Clipboard switched on" $PIX "$W/U2/1-chosen.ppm" vivid $(( x + U2_SWITCH_X - 20 )) $(( y + U2_CLIPBOARD_Y - 6 )) \
+        $(( x + U2_SWITCH_X )) $(( y + U2_CLIPBOARD_Y + 6 )) 80 0.3
     alt 24
     if wait_line "signed in to the remote computer" 60 && wait_line "session 1: connected" 10; then
         pass "U2: Connect connects"
@@ -1248,20 +1257,20 @@ case_U3() {
 # elsewhere untrusted), the certificate and the account asked in the window.
 # The box's place from the question's middle (no line on a name that doesn't match: the
 # certificate names 127.0.0.1).
-U1_BOX_DX=-232 U1_BOX_DY=54
+if [ "$ADW" -gt 5 ]; then U1_BOX_DX=-168 U1_BOX_DY=84; else U1_BOX_DX=-232 U1_BOX_DY=54; fi
 # banner_above NAME: the banner of U1's dialog ends above its rows, in a full-size
 # picture NAME of the output. The banner's band is looked for in the dialog's left edge,
 # which nothing else of it reaches (its content keeps 18 px off, the header's icon 10):
-# the blue pixels there, as pix.py finds the test server's icon (B - R > 40). The strip
-# right under the band is the content's top margin: the window's background from side to
+# the rows under the header bar in one colour that isn't the content's (blue in
+# libadwaita 1.5, grey in 1.9). The strip right under the band is the content's top margin: the window's background from side to
 # side. With the banner drawn over the rows (it took three lines and was given the room
 # of one) the "Protocol" and "Computer" boxes lay in that strip.
 banner_above() {
-    local x y w h n by0 by1 bg
+    local x y w h by0 by1 bg
     read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
     ppm "$1"
-    read -r n _ by0 _ by1 <<< "$($PIX "$W/$ID/$1.ppm" icon $(( x + 2 )) "$y" $(( x + 6 )) $(( y + h )))"
-    if [ "${n:-0}" = 0 ]; then fail "$ID: $1: no banner in the ${w}x$h dialog at $x,$y"; return; fi
+    read -r by0 by1 <<< "$($PIX "$W/$ID/$1.ppm" band $(( x + 3 )) $(( y + 70 )))"
+    if [ -z "$by1" ] || [ "$by1" -ge $(( y + h * 3 / 4 )) ]; then fail "$ID: $1: no banner in the ${w}x$h dialog at $x,$y"; return; fi
     echo "  ($1: the dialog is ${w}x$h, its banner $(( by1 - by0 + 1 )) high from $(( by0 - y )))"
     bg=$($PIX "$W/$ID/$1.ppm" at $(( x + 3 )) $(( by1 + 5 )))
     # shellcheck disable=SC2086
@@ -1711,12 +1720,9 @@ case_U10() {
     bg=$($PIX "$W/U10/2-connected.ppm" at 600 180)
     check "U10: a button where Active sessions' row goes" $PIX "$W/U10/2-connected.ppm" far 640 100 760 128 $bg 6 3000
     check "U10: with a label in it" $PIX "$W/U10/2-connected.ppm" far 650 104 750 126 $($PIX "$W/U10/2-connected.ppm" at 643 115) 60 40
-    # The dot is libadwaita's success green, which depends on the style the app is drawn
-    # in (dark here, light on GitHub's runner): the pane's background says which.
-    local dot style r g b
-    read -r r g b <<< "$bg"
-    if [ $(( (r + g + b) / 3 )) -lt 128 ]; then dot="143 240 164"; style=dark; else dot="27 133 83"; style=light; fi
-    check "U10: the tree marks U10 connected (the $style style's green)" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 $dot 12 0.9
+    # The dot is libadwaita's success green: which one depends on the style (dark or
+    # light), libadwaita's version and the desktop's theme (Ubuntu has its own).
+    check "U10: the tree marks U10 connected (green)" $PIX "$W/U10/2-connected.ppm" green 298 151 304 157 40 0.9
     click 698 114                       # its Disconnect
     if wait_line "session 1: exited" 15; then
         # The app asks the session over its host socket, as closing its tab does
@@ -1733,7 +1739,7 @@ case_U10() {
     # pane at the top (from 344; "In Lab" is under 400): the band right of that is the
     # background, as below the details (1500,440 is background with or without a row).
     check "U10: and empties the list" $PIX "$W/U10/3-disconnected.ppm" near 420 96 1560 132 $($PIX "$W/U10/3-disconnected.ppm" at 1500 440) 4 0.98
-    check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' near 298 151 304 157 $dot 12 0.9; [ \$? = 1 ]"
+    check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' green 298 151 304 157 40 0.9; [ \$? = 1 ]"
     swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
     wait_title '^rustytsc - Remote Desktop Connection$' 10 && wait_gone '^rustytsc - Connection Manager$' 5 \
         && pass "U10: closing the manager brings the dialog back" || fail "U10: after closing the manager: $(titles | tr '\n' ';')"
@@ -1744,7 +1750,82 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 R22 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 V4 U7; do
+# U17: Ctrl+Alt+Enter from a manager's tab to full screen and back, the keys let go one
+# after the other once the picture has moved, as by hand. What the server got must leave
+# no key down, and no Alt pressed and let go alone (Windows opens a program's menu then).
+case_U17() {
+    source "$ROOT/tests/smoke/input.sh"
+    server_debug_on || { fail "U17: the server didn't start again"; return; }
+    case_dirs U17
+    printf 'full address:s:%s\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$W/U17/U17.rdp"
+    in_case timeout 20 "$BIN/rustytsc" --import="$W/U17/U17.rdp" < /dev/null > "$W/U17/import.log" 2>&1
+    grep -aq "1 connection added." "$W/U17/import.log" || { fail "U17: the import:"; cat "$W/U17/import.log"; return; }
+    start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "U17: no manager"; return; fi
+    sleep 1
+    click 100 114 2
+    if ! wait_line "session 1: asks for credentials (an account)" 30; then fail "U17: the session doesn't ask"; return; fi
+    sleep 0.5; type_text pw; key 28
+    wait_line "session 1: connected" 30 || { fail "U17: the session didn't connect"; return; }
+    sleep 1
+    kb_start || { fail "U17: no keyboard"; return; }
+    keep_pointer
+    click 800 500 1
+    kb s500
+    cat > "$W/U17/check.py" <<'PY'
+import sys
+down, bad = [], []
+for l in open(sys.argv[1]):
+    kind, *f = l.split()
+    if kind == "sync":
+        down = []
+        continue
+    up, k = int(f[0], 16) & 0x8000, f[1]
+    if not up:
+        down.append(k)
+    elif k not in down:
+        bad.append(f"{k} let go without a press")
+    else:
+        down.remove(k)
+        if k == "0038" and "001D" not in down:
+            bad.append("Alt let go alone")
+if down:
+    bad.append("still down: " + " ".join(down))
+typed = [l for l in open(sys.argv[1]) if l.split()[-1] == "0030"]
+if len(typed) != 2:
+    bad.append(f"b: {len(typed)} events, not 2")
+print("; ".join(bad))
+sys.exit(1 if bad else 0)
+PY
+    local m way order up n=0
+    for order in "-29 m8 s60 -56 m0" "-56 m4 s60 -29 m0"; do
+        for way in "moved to a full screen of its own" "back in the app"; do
+            n=$((n + 1))
+            m=$(server_mark)
+            up=$(grep -ac "host: $way" "$LOG")
+            kb +29 m4 s60 +56 m12 s60 +28 s80 -28
+            for _ in $(seq 50); do [ "$(grep -ac "host: $way" "$LOG")" -gt "$up" ] && break; sleep 0.1; done
+            [ "$(grep -ac "host: $way" "$LOG")" -gt "$up" ] || { fail "U17: not $way"; kb_stop; return; }
+            kb s400 $order s400 +48 s50 -48 s300
+            sevents "$m" key sync > "$W/U17/got$n"
+            python3 "$W/U17/check.py" "$W/U17/got$n" > "$W/U17/out" \
+                && pass "U17: $way, keys let go ($order): no key left, no Alt let go alone, b as typed" \
+                || fail "U17: $way, keys let go ($order): $(cat "$W/U17/out"): $(tr '\n' ';' < "$W/U17/got$n")"
+        done
+    done
+    kb_stop
+    drop_pointer
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    if wait_line "manager: closing with 1 tab(s) open asks first" 5; then
+        sleep 0.5; alt 32
+        wait_line "session 1: exited" 15
+    fi
+    ends 15
+    never "error shown:"
+    clean_log
+}
+
+for c in U13 R21 U28 U11 R15 R22 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U17 U10 V4 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

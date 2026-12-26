@@ -81,10 +81,78 @@ impl Plan {
 /// How the session's layout was chosen, to choose it again when monitors change.
 pub struct Hotplug {
     pub span: bool,
-    /// `selectedmonitors` (empty: all).
-    pub selected: Vec<u32>,
+    pub selected: Selected,
     /// Lay out again when monitors come and go (dynamic resolution).
     pub follow: bool,
+}
+
+/// `selectedmonitors` during a session: the monitors themselves. Their IDs are their
+/// places in reading order, so one that comes or goes renumbers the others.
+#[derive(Debug, Clone, Default)]
+pub struct Selected {
+    /// As the file has them (empty: all).
+    ids: Vec<u32>,
+    /// The chosen ones, in the same order.
+    chosen: Vec<Known>,
+}
+
+/// What tells a monitor from the others: its connector (`DP-1`), and its make, model and
+/// serial number as the desktop describes it (empty: not said), for a dock that names its
+/// connectors anew when it's plugged in again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Known {
+    id: u32,
+    name: String,
+    model: String,
+}
+
+impl Known {
+    fn all(outs: &[LocalOutput]) -> Vec<Self> {
+        outs.iter().map(|o| Self { id: o.info.id, name: o.info.name.clone(), model: o.model.clone() }).collect()
+    }
+}
+
+impl Selected {
+    /// The monitors `ids` stand for among the outputs there are at the start.
+    pub fn new(ids: &[u32], outs: &[LocalOutput]) -> Self {
+        Self::of(ids, &Known::all(outs))
+    }
+
+    fn of(ids: &[u32], outs: &[Known]) -> Self {
+        let known = |id: &u32| outs.iter().find(|o| o.id == *id).cloned().unwrap_or(Known { id: *id, ..Known::default() });
+        Self { ids: ids.to_vec(), chosen: ids.iter().map(known).collect() }
+    }
+
+    /// The IDs the chosen monitors have now, those that are still there; empty (all of
+    /// them) if none is, which is said.
+    pub(super) fn now(&self, outs: &[LocalOutput]) -> Vec<u32> {
+        let ids = self.among(&Known::all(outs));
+        if ids.is_empty() && !self.ids.is_empty() {
+            eprintln!("monitors changed: none of the selected ones is there; using all monitors");
+        }
+        ids
+    }
+
+    fn among(&self, outs: &[Known]) -> Vec<u32> {
+        // Without names (an old compositor), the IDs are all there is.
+        if self.chosen.iter().any(|c| c.name.is_empty()) {
+            return self.ids.iter().copied().filter(|id| outs.iter().any(|o| o.id == *id)).collect();
+        }
+        let one = |c: &Known| {
+            // By its description only if that is one monitor's: two of a kind may have no
+            // serial number to tell them apart.
+            let mut alike = outs.iter().filter(|o| !c.model.is_empty() && o.model == c.model);
+            let same = outs.iter().find(|o| o.name == c.name);
+            same.or_else(|| alike.next().filter(|_| alike.next().is_none())).map(|o| o.id)
+        };
+        let mut ids: Vec<u32> = Vec::new();
+        for id in self.chosen.iter().filter_map(one) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
 }
 
 /// Quiet time after the last output event before re-laying out (a monitor coming or
@@ -341,14 +409,8 @@ impl App {
     fn plan_now(&self) -> Option<Result<Plan, String>> {
         let h = self.hotplug.as_ref()?;
         let outs = self.outputs();
-        Some(build_plan(outs.clone(), h.span, &h.selected).or_else(|e| {
-            if h.selected.is_empty() {
-                return Err(e);
-            }
-            // A selected monitor went away: use the ones there are.
-            eprintln!("monitors changed: {e}; using all monitors");
-            build_plan(outs, h.span, &[])
-        }))
+        let selected = h.selected.now(&outs);
+        Some(build_plan(outs, h.span, &selected))
     }
 
     /// The connection takes a layout of monitors from now on, having said so during the
@@ -482,7 +544,9 @@ impl App {
             let d = self.shared.desktop();
             (d.width, d.height)
         };
-        match fixed_plan(self.outputs(), h.span, &h.selected, desktop, &self.remote_screens) {
+        let outs = self.outputs();
+        let selected = h.selected.now(&outs);
+        match fixed_plan(outs, h.span, &selected, desktop, &self.remote_screens) {
             Ok(plan) => {
                 if self.plan.as_ref().is_some_and(|old| old.layout == plan.layout && old.outputs == plan.outputs) {
                     return;
@@ -779,6 +843,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chosen monitors keep being the chosen ones when the IDs move.
+    #[test]
+    fn the_selection_follows_its_monitors() {
+        // "A", or "A=model".
+        let outs = |names: &[&str]| -> Vec<Known> {
+            let known = |(i, n): (usize, &&str)| {
+                let (name, model) = n.split_once('=').unwrap_or((n, ""));
+                Known { id: i as u32, name: name.into(), model: model.into() }
+            };
+            names.iter().enumerate().map(known).collect()
+        };
+        let s = Selected::of(&[3, 1], &outs(&["A", "B", "C", "D"]));
+        let now = |s: &Selected, names: &[&str]| s.among(&outs(names));
+        assert_eq!(now(&s, &["A", "B", "C", "D"]), [3, 1]);
+        assert_eq!(now(&s, &["B", "C", "D"]), [2, 0], "A, not chosen, went: the same two");
+        assert_eq!(now(&s, &["A", "B", "C"]), [1], "D went: B alone, not C");
+        assert!(now(&s, &["A", "C"]).is_empty());
+        assert!(now(&Selected::of(&[], &outs(&["A"])), &["A"]).is_empty());
+        // A dock that names its connectors anew: by the monitor's description.
+        let s = Selected::of(&[0, 1], &outs(&["A=x", "B=y", "C=z"]));
+        assert_eq!(now(&s, &["A=x", "C=z", "E=y"]), [0, 2]);
+        // Not where two are alike, nor one monitor twice.
+        assert_eq!(now(&s, &["A=x", "E=y", "F=y"]), [0]);
+        assert_eq!(now(&s, &["B=x"]), [0]);
+        // Without names, by ID.
+        assert_eq!(now(&Selected::of(&[0, 2], &outs(&["", "", ""])), &["", ""]), [0]);
+    }
 
     fn output(id: u32, x: i32, width: i32, height: i32) -> layout::Output {
         layout::Output {

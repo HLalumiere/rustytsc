@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time dev environment setup for Ubuntu 24.04 (WSL2 or bare metal).
+# One-time dev environment setup for Ubuntu 24.04 or 26.04 (WSL2 or bare metal).
 set -euo pipefail
 
 echo "==> Installing build dependencies (sudo)"

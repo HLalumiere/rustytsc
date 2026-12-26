@@ -270,12 +270,13 @@ impl App {
             let d = self.shared.desktop();
             (d.width, d.height)
         };
+        let shared = self.host_zero_copy();
         let o = self.overlay.as_mut()?;
         o.samples.push(sample);
         let r = o.samples.rates();
         let window = match (self.win.as_ref(), self.host_shown()) {
             (Some(win), _) => format!("Window     {}×{} at scale {:.2}{}", win.size.0, win.size.1, win.scale, if win.fullscreen { ", fullscreen" } else { "" }),
-            (None, Some(((w, h), scale, _))) => format!("Window     {w}×{h} device pixels in the rustytsc window, scale {scale:.2}"),
+            (None, Some(((w, h), scale, _))) => format!("Window     {w}×{h} device pixels in the rustytsc window, scale {scale:.2}, {}", if shared { "shared on the GPU" } else { "copied through memory" }),
             (None, None) => return None,
         };
 
@@ -344,61 +345,6 @@ impl App {
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
         o.buffer = Some(buffer);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A sample `secs` after `t0` with every counter at `n`.
-    fn at(t0: Instant, secs: u64, n: u64) -> Sample {
-        Sample {
-            at: t0 + Duration::from_secs(secs),
-            updates: n,
-            presented: n,
-            bytes_in: n * 1000,
-            gfx_commands: n,
-            gfx_bytes: n * 500,
-        }
-    }
-
-    #[test]
-    fn rates_average_over_the_window() {
-        let t0 = Instant::now();
-        let mut s = Samples::default();
-        assert_eq!(s.rates(), Rates::default());
-        s.push(at(t0, 0, 0));
-        assert_eq!(s.rates(), Rates::default());
-        // 30 per second for 10 s, then a burst: the 5 s window still averages it out.
-        for i in 1..=10 {
-            s.push(at(t0, i, i * 30));
-        }
-        let r = s.rates();
-        assert!((r.span - 5.0).abs() < 1e-9, "span {}", r.span);
-        assert!((r.updates - 30.0).abs() < 1e-9);
-        assert!((r.bits - 30.0 * 1000.0 * 8.0).abs() < 1e-6);
-        assert!((r.gfx_bits - 30.0 * 500.0 * 8.0).abs() < 1e-6);
-        assert!((r.bytes_per_command - 500.0).abs() < 1e-9);
-        s.push(at(t0, 11, 300 + 100));
-        assert!((s.rates().updates - (400.0 - 180.0) / 5.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn link_speeds() {
-        assert_eq!(link(0), "");
-        assert_eq!(link(95_000), ", link 95.0 Mbit/s");
-        assert_eq!(link(MAX_LINK_KBPS), ", link 100000.0 Mbit/s");
-        // Seen live: the measurement fit in one millisecond.
-        assert_eq!(link(2_100_654_100), ", link too fast to measure");
-    }
-
-    #[test]
-    fn units() {
-        assert_eq!(bitrate(12_340_000.0), "12.3 Mbit/s");
-        assert_eq!(bitrate(850_000.0), "850 kbit/s");
-        assert_eq!(size(14_540.0), "14.2 KB");
-        assert_eq!(size(830.0), "830 B");
     }
 }
 
@@ -480,5 +426,60 @@ impl App {
         }
         eprintln!("{line}");
         self.perf = PerfMark { at: Some(now), updates, presented, host: super::host::HostPerf { draw_max_ns: 0, ..host } };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sample `secs` after `t0` with every counter at `n`.
+    fn at(t0: Instant, secs: u64, n: u64) -> Sample {
+        Sample {
+            at: t0 + Duration::from_secs(secs),
+            updates: n,
+            presented: n,
+            bytes_in: n * 1000,
+            gfx_commands: n,
+            gfx_bytes: n * 500,
+        }
+    }
+
+    #[test]
+    fn rates_average_over_the_window() {
+        let t0 = Instant::now();
+        let mut s = Samples::default();
+        assert_eq!(s.rates(), Rates::default());
+        s.push(at(t0, 0, 0));
+        assert_eq!(s.rates(), Rates::default());
+        // 30 per second for 10 s, then a burst: the 5 s window still averages it out.
+        for i in 1..=10 {
+            s.push(at(t0, i, i * 30));
+        }
+        let r = s.rates();
+        assert!((r.span - 5.0).abs() < 1e-9, "span {}", r.span);
+        assert!((r.updates - 30.0).abs() < 1e-9);
+        assert!((r.bits - 30.0 * 1000.0 * 8.0).abs() < 1e-6);
+        assert!((r.gfx_bits - 30.0 * 500.0 * 8.0).abs() < 1e-6);
+        assert!((r.bytes_per_command - 500.0).abs() < 1e-9);
+        s.push(at(t0, 11, 300 + 100));
+        assert!((s.rates().updates - (400.0 - 180.0) / 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn link_speeds() {
+        assert_eq!(link(0), "");
+        assert_eq!(link(95_000), ", link 95.0 Mbit/s");
+        assert_eq!(link(MAX_LINK_KBPS), ", link 100000.0 Mbit/s");
+        // Seen live: the measurement fit in one millisecond.
+        assert_eq!(link(2_100_654_100), ", link too fast to measure");
+    }
+
+    #[test]
+    fn units() {
+        assert_eq!(bitrate(12_340_000.0), "12.3 Mbit/s");
+        assert_eq!(bitrate(850_000.0), "850 kbit/s");
+        assert_eq!(size(14_540.0), "14.2 KB");
+        assert_eq!(size(830.0), "830 B");
     }
 }

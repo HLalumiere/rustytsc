@@ -50,6 +50,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.0" date="2026-12-26" type="stable">
+      <description>
+        <p>Tabs without copies, relative mouse in tabs, and the first round of checks on a real GNOME desktop with several monitors.</p>
+        <ul>
+          <li>A tab's picture is shared with the app on the GPU where the driver can, for a fraction of the processor time.</li>
+          <li>Relative mouse (Ctrl+Alt+M) works in tabs and the app's windows, and holds the pointer only as far as the remote program asks.</li>
+          <li>With Location on, the remote computer gets this computer's position from the desktop's location service.</li>
+          <li>The primary monitor is the one the desktop says; where it doesn't, rustytsc asks once.</li>
+          <li>On GNOME, RemoteApp windows can be maximized and tiled as local ones, and they work over very wide desktops.</li>
+          <li>Resizing a session's window keeps up with the pointer on GNOME.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.5.1" date="2026-12-24" type="stable">
       <description>
         <p>Newer versions of the libraries for encryption, drawing and error messages. Nothing works differently. It replaces 1.5.0, released earlier the same day.</p>

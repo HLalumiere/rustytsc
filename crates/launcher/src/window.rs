@@ -1049,7 +1049,7 @@ impl Dialog {
     }
 
     /// A choice dialog over the window: `body` holds the rows; Apply calls `apply`.
-    fn choose(&self, heading: &str, body: &str, content: &gtk::Widget, apply: impl Fn() + 'static) {
+    fn choose(&self, heading: &str, body: &str, content: &gtk::Widget, apply: impl Fn() + 'static) -> adw::AlertDialog {
         let dialog = adw::AlertDialog::new(Some(heading), Some(body));
         dialog.add_responses(&[("cancel", "_Cancel"), ("apply", "_Apply")]);
         dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
@@ -1063,6 +1063,7 @@ impl Dialog {
             }
         });
         dialog.present(Some(&self.win));
+        dialog
     }
 
     fn check_row(title: &str, subtitle: &str, active: bool) -> (adw::ActionRow, gtk::CheckButton) {
@@ -1192,8 +1193,15 @@ impl Dialog {
         if found.monitors.is_empty() {
             list.append(&adw::ActionRow::builder().title("No monitors found").build());
         }
+        // Where the desktop doesn't say how they lie, the user can (and change it here).
+        let arrange = found.arrangeable.then(|| {
+            let row = adw::ActionRow::builder().title("Arrange Monitors…").subtitle("Which is the primary one, and where they are").activatable(true).build();
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            list.append(&row);
+            row
+        });
         let me = Rc::downgrade(self);
-        self.choose("Monitors", "The monitors the remote desktop uses (none ticked: all of them)", list.upcast_ref(), move || {
+        let picker = self.choose("Monitors", "The monitors the remote desktop uses (none ticked: all of them)", list.upcast_ref(), move || {
             let Some(d) = me.upgrade() else { return };
             let items: Vec<String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(id, _)| id.to_string()).collect();
             d.edit(|f| {
@@ -1205,6 +1213,20 @@ impl Dialog {
             });
             d.refresh();
         });
+        if let Some(row) = arrange {
+            let (me, picker) = (Rc::downgrade(self), picker.downgrade());
+            row.connect_activated(move |_| {
+                if let Some(p) = picker.upgrade() {
+                    p.close();
+                }
+                let Some(d) = me.upgrade() else { return };
+                if let Some(l) = d.launcher.upgrade() {
+                    // The session reads the monitors, asks through us and keeps the answer.
+                    let launch = Launch { file: None, trusted: false, switches: vec!["--arrange".into()] };
+                    l.start_session(launch, "monitors", None, Some(&d), false);
+                }
+            });
+        }
     }
 
     /// The chosen folders, each with a button to drop it.

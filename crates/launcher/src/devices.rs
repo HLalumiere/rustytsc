@@ -29,6 +29,9 @@ pub struct Usb {
 pub struct Devices {
     pub monitors: Vec<Monitor>,
     pub usb: Vec<Usb>,
+    /// The desktop doesn't say where the monitors are or which is the primary one: the
+    /// user can (`rustytsc-session --arrange`).
+    pub arrangeable: bool,
 }
 
 impl Devices {
@@ -43,6 +46,7 @@ impl Devices {
                         out.monitors.push(Monitor { id, size: size.to_string(), primary: *primary == "primary", name: name.to_string() });
                     }
                 }
+                ["arrangement", who] => out.arrangeable = *who != "desktop",
                 ["usb", id, local, name] if is_vid_pid(id) => out.usb.push(Usb { id: id.to_ascii_lowercase(), local: *local == "local", name: name.to_string() }),
                 _ => {}
             }
@@ -121,6 +125,8 @@ mod tests {
     fn listing_parses_and_skips_junk() {
         let d = Devices::parse("monitor\t0\t2560x1440\tprimary\trdp-0\nmonitor\t1\t1920x1080\t-\tDELL U2720Q\nusb\t046D:0825\tshared\tLogitech Webcam C270\nusb\tzz:yy\tshared\tbad\nsomething else\n");
         assert_eq!(d.monitors.len(), 2);
+        assert!(!d.arrangeable && !Devices::parse("arrangement\tdesktop\n").arrangeable);
+        assert!(Devices::parse("arrangement\tguess\n").arrangeable && Devices::parse("arrangement\tuser\n").arrangeable);
         assert!(d.monitors[0].primary && !d.monitors[1].primary);
         assert_eq!(d.monitors[1].name, "DELL U2720Q");
         assert_eq!(d.usb, [Usb { id: "046d:0825".into(), local: false, name: "Logitech Webcam C270".into() }]);

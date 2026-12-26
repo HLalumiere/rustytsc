@@ -422,14 +422,21 @@ fn capabilities(monitors: usize, gateway: bool, usb: Option<&str>) -> Result<Vec
 }
 
 /// USB classes L3 must never take from you: HID (keyboards, mice), storage, hubs, smart
-/// cards. A device named by its ID is shared whatever its class.
-const NOT_FOR_L3: [&str; 4] = ["03", "08", "09", "0b"];
+/// cards, wireless adapters (Bluetooth). A device named by its ID is shared whatever its
+/// class.
+const NOT_FOR_L3: [&str; 5] = ["03", "08", "09", "0b", "e0"];
 
-/// `vid:pid` of the first USB device here (sysfs) with none of [`NOT_FOR_L3`]'s classes,
-/// on the device or any interface, for `{usb_device}`.
+/// `vid:pid` of the first USB device here with none of [`NOT_FOR_L3`]'s classes, on the
+/// device or any interface, for `{usb_device}`.
 fn usb_device() -> Option<String> {
-    let mut found: Vec<(String, String)> = std::fs::read_dir("/sys/bus/usb/devices")
-        .ok()?
+    usb_devices().into_iter().find(|(_, classes)| !classes.iter().any(|c| NOT_FOR_L3.contains(&c.as_str()))).map(|(id, _)| id)
+}
+
+/// Every USB device here (sysfs), by its place: `vid:pid`, and the classes of the device
+/// and its interfaces.
+fn usb_devices() -> Vec<(String, Vec<String>)> {
+    let Ok(dir) = std::fs::read_dir("/sys/bus/usb/devices") else { return Vec::new() };
+    let mut found: Vec<(String, String, Vec<String>)> = dir
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -441,12 +448,11 @@ fn usb_device() -> Option<String> {
                     classes.extend(read(&i.path(), "bInterfaceClass"));
                 }
             }
-            (!classes.iter().any(|c| NOT_FOR_L3.contains(&c.as_str()))).then_some(())?;
-            Some((name, format!("{}:{}", read(&p, "idVendor")?, read(&p, "idProduct")?)))
+            Some((name, format!("{}:{}", read(&p, "idVendor")?, read(&p, "idProduct")?), classes))
         })
         .collect();
     found.sort();
-    found.into_iter().next().map(|(_, id)| id)
+    found.into_iter().map(|(_, id, classes)| (id, classes)).collect()
 }
 
 /// `/l`'s lines.
@@ -853,12 +859,20 @@ fn settings_folder(case: &Case) -> Option<PathBuf> {
     Some(std::env::current_dir().map(|d| d.join(&rel)).unwrap_or(rel))
 }
 
+/// The case's extra environment. A folder it names for the XDG variables is written
+/// relative to the repository and passed absolute: the launcher ignores a relative one
+/// (the XDG specification says to) and would use the user's own connections instead.
+fn environment(case: &Case) -> Vec<(String, PathBuf)> {
+    let here = std::env::current_dir().unwrap_or_default();
+    case.env.iter().map(|(k, v)| (k.clone(), if k.starts_with("XDG_") && !v.is_empty() { here.join(v) } else { PathBuf::from(v) })).collect()
+}
+
 /// Run a launcher case's `before` command, its output added to the case's log.
 fn prepare(case: &Case, target: &Target, file: &Path, log: &Path) -> Result<(), String> {
     use std::io::Write;
     let args: Vec<String> = case.before.iter().map(|a| target.fill(a).replace("{file}", &file.to_string_lossy())).collect();
     let config = settings_folder(case).ok_or("a preparation is for launcher cases")?;
-    let out = Command::new(launcher_binary()).args(&args).envs(&case.env).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
+    let out = Command::new(launcher_binary()).args(&args).envs(environment(case)).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "before: rustytsc {}", args.join(" "));
         let _ = f.write_all(&out.stdout);
@@ -915,7 +929,7 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             cmd.arg(format!("--cert-fingerprint={fingerprint}"));
         }
     }
-    cmd.envs(&case.env).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.envs(environment(case)).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The runner answers the session's terminal questions: a terminal of its own.
     let tty = if case.answers.is_empty() { None } else { Some(pty()?) };
     if tty.is_none() && unattended() {
@@ -1141,8 +1155,15 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
     }
     let panic = window.lines().find(|l| l.contains("panicked"));
     out.push(Check { name: "no panic".into(), ok: panic.is_none(), detail: panic.unwrap_or_default().to_string() });
+    // A refusal of what you typed, before saved credentials signed in, is reported by
+    // itself (SignIn::heard) and says nothing of the case.
+    let mistyped = case.uses_typed_sign_in() && typed_sign_in(window) == Some(false) && window.contains(SIGNED_IN);
+    let before = window.lines().position(|l| l.contains(SIGNED_IN)).filter(|_| mistyped).unwrap_or(0);
     let errors: Vec<&str> = window
         .lines()
+        .enumerate()
+        .filter(|(i, l)| *i >= before || !sign_in_error(l))
+        .map(|(_, l)| l)
         .filter(|l| l.contains("[ERROR]"))
         .filter(|l| !case.allow_errors.iter().any(|a| l.contains(a.as_str())))
         // FreeRDP's own certificate banners and transport retries are expected noise.
@@ -1179,14 +1200,6 @@ fn run(args: &[String]) -> Result<usize, String> {
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
     let state = work.join("state.json");
-    // The settings folders hold what a case leaves for those after it (U2's consent for
-    // U3, A33's "don't ask again" for A34): a resumed run keeps them, as its cases done
-    // aren't run again.
-    if !(opts.resume && state.exists()) {
-        let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
-        let _ = std::fs::remove_dir_all(CASE_CONFIGS);
-    }
-    forget_directory();
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
     // the share buttons) need no computer, account or monitors.
@@ -1218,6 +1231,27 @@ fn run(args: &[String]) -> Result<usize, String> {
         return Err("no case to run (check --only and --area; --unattended runs only automatic cases that need no remote computer)".into());
     }
 
+    // The verdicts of the latest unfinished run: a resumed run goes on with them, and any
+    // other asks before it replaces them, so running one case again after stopping a run
+    // doesn't lose the rest.
+    let mut done = if opts.unattended { Vec::new() } else { unfinished(&state) };
+    if !opts.resume && !done.is_empty() {
+        let ids = done.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
+        say(&format!("The last run was stopped before its end, with verdicts for {ids}."));
+        if ask("Keep them in this run's report? [Y/n] ", true)?.trim().to_ascii_lowercase().starts_with('n') {
+            done.clear();
+        }
+        done = without(done, &picked);
+    }
+    // The settings folders hold what a case leaves for those after it (U2's consent for
+    // U3, A33's "don't ask again" for A34): a run that keeps verdicts keeps them too, as
+    // those cases aren't run again.
+    if done.is_empty() {
+        let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+        let _ = std::fs::remove_dir_all(CASE_CONFIGS);
+    }
+    forget_directory();
+
     say(if opts.unattended { "rustytsc live test, unattended.\n" } else { "rustytsc live test. Nothing you type here is stored or shown to Claude.\n" });
     let (host, gateway, account, password) = if remote {
         let host = ask("Remote computer (host or host:port): ", true)?;
@@ -1225,11 +1259,7 @@ fn run(args: &[String]) -> Result<usize, String> {
             return Err("no remote computer".into());
         }
         let gateway = Some(ask("RD Gateway (Enter for none): ", true)?).filter(|g| !g.is_empty());
-        let account = ask("Username (DOMAIN\\user): ", true)?;
-        let password = ask_wiped("Password: ", false)?;
-        if account.is_empty() || password.is_empty() {
-            return Err("username and password are needed".into());
-        }
+        let (account, password) = ask_account()?;
         (host, gateway, account, password)
     } else {
         if !vnc {
@@ -1344,8 +1374,6 @@ fn run(args: &[String]) -> Result<usize, String> {
         ..target.clone()
     };
 
-    // Resume: keep the verdicts of the latest unfinished run.
-    let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c)).count();
     let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
     say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md).{cert}\n", units.len()));
@@ -1356,14 +1384,14 @@ fn run(args: &[String]) -> Result<usize, String> {
 
     let vnc_target = Target { host: vnc_server.as_ref().map(|s| s.host.clone()).unwrap_or_default(), gateway: None, ..target.clone() };
     let xvnc_target = Target { host: testserver::Xvnc::host(), gateway: None, ..target.clone() };
+    let sign_in = SignIn::new(account, password);
     let ctx = Ctx {
         target: &target,
         local_target: &local_target,
         vnc: vnc_server.as_ref().map(|s| (&vnc_target, s.user.as_str(), s.password.as_str())),
         xvnc: xvnc_server.as_ref().ok().map(|_| &xvnc_target),
         work: &work,
-        account: &account,
-        password: &password,
+        sign_in: &sign_in,
         state: &state,
         total,
         launch,
@@ -1444,15 +1472,17 @@ fn run(args: &[String]) -> Result<usize, String> {
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
     // The committed copy, without host, gateway, account or this machine's names, and
     // never with the password.
-    let secrets = with_addresses(secrets).with_password(&password);
+    let SignIn { account, password, old, .. } = sign_in.into_inner();
+    let mut secrets = with_addresses(secrets).with_password(&password).with_account(&account);
+    for (account, password) in &old {
+        secrets = secrets.with_password(password).with_account(account);
+    }
     let secrets = match &vnc_server {
         Some(s) => secrets.with_password(&s.password),
         None => secrets,
     };
-    let secrets = match &usb {
-        Some(id) => secrets.with_usb_device(id),
-        None => secrets,
-    };
+    // Every device here: a session that shares them all names others than L3's.
+    let secrets = usb.iter().cloned().chain(usb_devices().into_iter().map(|(id, _)| id)).fold(secrets, |s, id| s.with_usb_device(&id));
     let (json, md) = published(&run, &secrets).map_err(|e| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp))?;
     std::fs::create_dir_all(PUBLISHED).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.json", run.stamp)), json).map_err(|e| e.to_string())?;
@@ -1541,8 +1571,7 @@ struct Ctx<'a> {
     /// For the VNC cases marked `test_server`: the Xvnc on this machine, if it runs.
     xvnc: Option<&'a Target>,
     work: &'a Path,
-    account: &'a str,
-    password: &'a str,
+    sign_in: &'a std::cell::RefCell<SignIn>,
     state: &'a Path,
     total: usize,
     /// How a group's session starts: [`launch`] (the tests give one that fails).
@@ -1560,19 +1589,97 @@ struct Limits {
 
 impl Ctx<'_> {
     /// Where `case` connects, and the account and password it signs in with.
-    fn endpoint(&self, case: &Case) -> Result<(&Target, &str, &str), String> {
+    fn endpoint(&self, case: &Case) -> Result<(&Target, String, Zeroizing<String>), String> {
         // The session's pipe takes a name and a password; a server that asks for a
         // password alone never sees the name.
         fn named(user: &str) -> &str {
             if user.is_empty() { "vnc" } else { user }
         }
-        match (case.is_vnc(), case.test_server) {
-            (false, false) => Ok((self.target, self.account, self.password)),
+        let (target, user, password) = match (case.is_vnc(), case.test_server) {
+            (false, false) => {
+                let s = self.sign_in.borrow();
+                return Ok((self.target, s.account.clone(), s.password.clone()));
+            }
             (false, true) => Ok((self.local_target, testserver::ACCOUNT, testserver::PASSWORD)),
             (true, false) => self.vnc.map(|(t, user, password)| (t, named(user), password)).ok_or_else(|| "no VNC server was entered".to_string()),
             (true, true) => self.xvnc.map(|t| (t, named(""), testserver::VNC_PASSWORD)).ok_or_else(|| "the VNC test server isn't running".to_string()),
+        }?;
+        Ok((target, user.to_string(), Zeroizing::new(password.to_string())))
+    }
+
+    /// Before a session: ask again for a sign-in that was refused.
+    fn sign_in_again(&self, case: &Case) -> Result<(), String> {
+        if !case.uses_typed_sign_in() || !self.sign_in.borrow().refused {
+            return Ok(());
+        }
+        say("The remote computer refused what you typed before.");
+        let (account, password) = ask_account()?;
+        let mut s = self.sign_in.borrow_mut();
+        let old = (std::mem::replace(&mut s.account, account), std::mem::replace(&mut s.password, password));
+        s.old.push(old);
+        s.refused = false;
+        Ok(())
+    }
+}
+
+/// What you sign in to the remote computer with, as typed.
+struct SignIn {
+    account: String,
+    password: Zeroizing<String>,
+    /// The remote computer refused it: asked again before the next session, so a mistyped
+    /// password isn't offered case after case (an account is locked after a few).
+    refused: bool,
+    /// It signed a session in: a refusal after that is the case's own.
+    proven: bool,
+    /// What was typed before and refused, which no result may hold either.
+    old: Vec<(String, Zeroizing<String>)>,
+}
+
+impl SignIn {
+    fn new(account: String, password: Zeroizing<String>) -> std::cell::RefCell<Self> {
+        std::cell::RefCell::new(Self { account, password, refused: false, proven: false, old: Vec::new() })
+    }
+
+    /// What a session's log says of it.
+    fn heard(&mut self, log: &str) {
+        match typed_sign_in(log) {
+            Some(false) if !self.proven && !self.refused => {
+                self.refused = true;
+                say("  The remote computer refused the user name or password you typed. You are asked for them again before the next session.");
+            }
+            Some(true) => self.proven = true,
+            _ => {}
         }
     }
+}
+
+
+/// Whether the remote computer took what the runner gave the session first (`None`: the
+/// log doesn't say). Signed in after a refusal, it was with saved credentials or with
+/// what was typed in the session.
+fn typed_sign_in(log: &str) -> Option<bool> {
+    log.lines().find_map(|l| {
+        if l.contains("ERRCONNECT_LOGON_FAILURE") {
+            Some(false)
+        } else {
+            l.contains(SIGNED_IN).then_some(true)
+        }
+    })
+}
+
+/// FreeRDP's error lines for a refused sign-in.
+fn sign_in_error(line: &str) -> bool {
+    ["ERRCONNECT_LOGON_FAILURE", "nla_recv_pdu() fail", "CONNECTION_STATE_NLA status STATE_RUN_FAILED", "transport->ReceiveCallback() - STATE_RUN_FAILED"].iter().any(|m| line.contains(m))
+}
+
+/// Ask for the remote computer's user name and password.
+fn ask_account() -> Result<(String, Zeroizing<String>), String> {
+    let account = ask("Username (DOMAIN\\user): ", true)?;
+    let password = ask_wiped("Password: ", false)?;
+    if account.is_empty() || password.is_empty() {
+        return Err("username and password are needed".into());
+    }
+    Ok((account, password))
 }
 
 /// The VNC server asked for: its address, what it was said to be (one of
@@ -1673,7 +1780,8 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             if launched {
                 say("  (The session had ended: connecting again for the rest of the group.)");
             }
-            match ctx.endpoint(case).and_then(|(target, account, password)| case.write(target, ctx.work).and_then(|file| (ctx.launch)(case, target, &file, &log, account, password))) {
+            ctx.sign_in_again(case)?;
+            match ctx.endpoint(case).and_then(|(target, account, password)| case.write(target, ctx.work).and_then(|file| (ctx.launch)(case, target, &file, &log, &account, &password))) {
                 Ok(r) => {
                     running = Some(r);
                     launched = true;
@@ -1782,6 +1890,15 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         };
         let (text, window) = read(start);
         report(&status, &window);
+        if case.uses_typed_sign_in() {
+            ctx.sign_in.borrow_mut().heard(&window);
+            // It never got in: nothing of the case was tested.
+            if ctx.sign_in.borrow().refused && status.is_some() && typed_sign_in(&window) == Some(false) && !window.contains(SIGNED_IN) {
+                say("  This case again.\n");
+                running = None;
+                continue;
+            }
+        }
         let mut checks = self::checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
         if let Some((name, ok)) = survived {
             checks.push(Check { name: name.into(), ok, detail: if ok { String::new() } else { "it had ended".into() } });
@@ -1898,6 +2015,17 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         i += 1;
     }
     Ok(())
+}
+
+/// The verdicts a run that didn't reach its end left ([`save`]).
+fn unfinished(state: &Path) -> Vec<CaseResult> {
+    std::fs::read_to_string(state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// `done` without the cases `picked` runs again.
+fn without(mut done: Vec<CaseResult>, picked: &[&Case]) -> Vec<CaseResult> {
+    done.retain(|r| !picked.iter().any(|c| c.id == r.id));
+    done
 }
 
 /// Write the verdicts so far (for `--resume`). Not in an unattended run: it can't be
@@ -2057,6 +2185,41 @@ mod tests {
         assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
     }
 
+    /// The launcher ignores a relative XDG folder and would open the user's own
+    /// connections: every case's is passed absolute, the throwaway one.
+    #[test]
+    fn a_case_never_gets_the_users_own_directory() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(super::CATALOGUE);
+        let c = super::cases::Catalogue::load(&path).unwrap();
+        let here = std::env::current_dir().unwrap();
+        let mut seen = 0;
+        for case in &c.cases {
+            for (k, v) in super::environment(case).into_iter().filter(|(k, _)| k.starts_with("XDG_")) {
+                assert!(v.is_absolute(), "{} {k}", case.id);
+                assert!(k != "XDG_DATA_HOME" || v == here.join(super::DIRECTORY_DATA), "{} {}", case.id, v.display());
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+        let stats = c.cases.iter().find(|c| c.env.contains_key("RUSTYTSC_TAB_STATS")).unwrap();
+        assert!(super::environment(stats).contains(&("RUSTYTSC_TAB_STATS".to_string(), "1".into())));
+    }
+
+    /// Verdicts of a run that was stopped stay, but for the cases run again.
+    #[test]
+    fn verdicts_of_a_stopped_run_are_kept() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nexpect=[\"p\"]\n[[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let result = |id: &str| super::CaseResult { id: id.into(), area: "a".into(), title: "t".into(), session: None, test_server: false, status: "pass".into(), reason: None, note: None, checks: Vec::new(), seconds: 0, cpu_percent: None };
+        let state = std::env::temp_dir().join(format!("livetest-state-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&state);
+        assert!(super::unfinished(&state).is_empty());
+        super::save(&state, &[result("A"), result("B")]).unwrap();
+        let kept = super::without(super::unfinished(&state), &[&c.cases[1]]);
+        assert_eq!(kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["A"]);
+        let _ = std::fs::remove_file(&state);
+    }
+
     /// A case whose session doesn't start (its file not written, its `before` command
     /// failed) fails with the reason, is saved for --resume, and the group and the run go on.
     #[test]
@@ -2084,8 +2247,8 @@ mod tests {
         let kinds = super::cases::Catalogue::parse(kinds).unwrap();
         let at = |host: &str| super::cases::Target { host: host.into(), ..Default::default() };
         let (sample, mac, xvnc) = (at("127.0.0.1:33890"), at("mac.invalid:5901"), at("127.0.0.1:5975"));
-        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
-        let ends = |ctx: &super::Ctx| kinds.cases.iter().map(|c| ctx.endpoint(c).map(|(t, user, password)| format!("{} {user} {password}", t.host))).collect::<Vec<_>>();
+        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, sign_in: &super::SignIn::new("CORP\\alice".into(), "pc-pw".to_string().into()), state: &state, total: 4, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
+        let ends = |ctx: &super::Ctx| kinds.cases.iter().map(|c| ctx.endpoint(c).map(|(t, user, password)| format!("{} {user} {}", t.host, password.as_str()))).collect::<Vec<_>>();
         // A VNC server asked for with no name gets the pipe's stand-in for one.
         assert_eq!(
             ends(&ctx),
@@ -2098,7 +2261,7 @@ mod tests {
         (ctx.vnc, ctx.xvnc) = (None, None);
         assert!(ends(&ctx)[2].is_err() && ends(&ctx)[3].is_err() && ends(&ctx)[0].is_ok());
 
-        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, sign_in: &super::SignIn::new(String::new(), String::new().into()), state: &state, total: 3, launch: failing, limits: super::Limits { lines: std::time::Duration::ZERO, close: std::time::Duration::ZERO } };
         let mut done = Vec::new();
         for unit in catalogue.units() {
             let todo: Vec<(usize, &super::Case)> = unit.cases.iter().enumerate().map(|(i, c)| (i + 1, *c)).collect();
@@ -2113,6 +2276,35 @@ mod tests {
         // The shared session's cases have their own logs, as when they run.
         assert!(work.join("logs/A.log").exists() && work.join("logs/B.log").exists());
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A refused sign-in is heard once, from the log's first word on it, and isn't an
+    /// error of the case that saved credentials then signed in; a later one is.
+    #[test]
+    fn a_refused_sign_in_is_not_the_cases_failure() {
+        let refused = "[1] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014]\n\
+                       [1] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7]: CONNECTION_STATE_NLA - nla_recv_pdu() fail\n\
+                       [1] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]\n\
+                       [1] [ERROR][com.freerdp.core.transport] - [transport_check_fds]: transport_check_fds: transport->ReceiveCallback() - STATE_RUN_FAILED [-1]\n";
+        let signed_in = "signed in to the remote computer\n";
+        let case = |more: &str| super::cases::Catalogue::parse(&format!("[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nauto=true\nexpect=[\"p\"]\n{more}")).unwrap();
+        let clean = |more: &str, log: &str| super::checks(&case(more).cases[0], log, log, None, false, false, None).iter().find(|c| c.name.contains("ERROR")).unwrap().ok;
+        assert!(clean("", &format!("{refused}{signed_in}")));
+        assert!(!clean("", refused), "it never signed in");
+        assert!(!clean("", &format!("{signed_in}{refused}")), "refused when it reconnected");
+        assert!(!clean("", &format!("[1] [ERROR][com.x] - other\n{refused}{signed_in}")));
+        assert!(!clean("test_server=true\n", &format!("{refused}{signed_in}")), "not what you typed");
+
+        let s = super::SignIn::new("CORP\\alice".into(), "x".to_string().into());
+        let heard = |log: &str| {
+            s.borrow_mut().heard(log);
+            s.borrow().refused
+        };
+        assert!(!heard("nothing of it"));
+        assert!(heard(&format!("{refused}{signed_in}")));
+        s.borrow_mut().refused = false;
+        assert!(!heard(signed_in));
+        assert!(!heard(refused), "it had signed in before: the case's own refusal");
     }
 
     /// `script` in bash, once it has written `up`.
@@ -2163,7 +2355,7 @@ mod tests {
             Ok(running("echo up; sleep 60"))
         }
         let limit = std::time::Duration::from_millis(1);
-        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 2, launch: hanging, limits: super::Limits { lines: limit, close: limit } };
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, sign_in: &super::SignIn::new(String::new(), String::new().into()), state: &state, total: 2, launch: hanging, limits: super::Limits { lines: limit, close: limit } };
         let t0 = std::time::Instant::now();
         let mut done = Vec::new();
         for unit in catalogue.units() {

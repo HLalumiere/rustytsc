@@ -198,6 +198,15 @@ const NOT_ENCRYPTED: &str = "This connection is not encrypted: what you see and 
 /// And of one that is encrypted with a server nobody checked.
 const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't show who it is: someone on the network who takes its place can read, and change, what you see and type.";
 
+/// Whether a question on the terminal can be answered: there is one, and it is ours to
+/// read (a session started in the background, with `&`, would be stopped by asking).
+pub fn attended() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(tty) = std::fs::File::open("/dev/tty") else { return false };
+    // Safety: a descriptor we hold open, and our own process group.
+    unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() }
+}
+
 /// Show `text` on the terminal the prompts use, so it stays with its question even when
 /// stderr goes to a log (the live test runner); stderr without a terminal.
 pub(crate) fn tell(text: &str) {

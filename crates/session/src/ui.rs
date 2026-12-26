@@ -359,10 +359,11 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
         gap: f64,
     }
     let block = |text: String, font, color, gap| Block { mark: "", text, font, color, gap };
-    let mut blocks: Vec<Block> = vec![
-        block(look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0),
-        block("Do (–), then check (→)".into(), &label_font, (0.75, 0.82, 0.90), 3.0),
-    ];
+    let mut blocks: Vec<Block> = vec![block(look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0)];
+    // (Steps alone, as scripts/profile-session.sh has them, need no key.)
+    if look.expect.iter().flatten().any(|(see, _)| *see) {
+        blocks.push(block("Do (–), then check (→)".into(), &label_font, (0.75, 0.82, 0.90), 3.0));
+    }
     for check in look.expect {
         for (see, text) in check {
             blocks.push(if *see {

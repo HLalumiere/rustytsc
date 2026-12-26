@@ -96,6 +96,24 @@ pub fn is_modifier(scancode: u32) -> bool {
     matches!(scancode, 0x2A | 0x36 | 0x1D | 0x38 | 0x11D | 0x138 | 0x15B | 0x15C)
 }
 
+/// Left Ctrl's scancode.
+pub const LEFT_CTRL: u32 = 0x1D;
+
+/// Either Ctrl.
+pub fn is_ctrl(scancode: u32) -> bool {
+    matches!(scancode, LEFT_CTRL | 0x11D)
+}
+
+/// Either Alt (AltGr is the right one).
+pub fn is_alt(scancode: u32) -> bool {
+    matches!(scancode, 0x38 | 0x138)
+}
+
+/// Either Windows key.
+pub fn is_win(scancode: u32) -> bool {
+    matches!(scancode, 0x15B | 0x15C)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
