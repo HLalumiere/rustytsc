@@ -50,7 +50,7 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "I1", "I2", "G1", "D2", "D6", "D7", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
@@ -633,16 +633,6 @@ area = "graphics"
 title = "Hidden cursor over idle video"
 expect = [
     { see = "The cursor disappears, no black square.", do = ["Play a YouTube video; keep the mouse still until its controls hide."] },
-]
-
-[[case]]
-id = "D8"
-area = "graphics"
-title = "Zero-copy H.264 (issue #2)"
-requires = ["bare-metal", "not-built"]
-expect = [
-    { see = "The overlay says Decode: zero-copy.", do = ["Play the video; Ctrl+Alt+Shift+F12."] },
-    "No copy back in the profile.",
 ]
 
 # --- E. Input ----------------------------------------------------------------------------
@@ -1351,7 +1341,7 @@ forbid_log = ["signed in to the remote computer"]
 id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
 cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K14", "K15", "K1"]
-args = ["--app=notepad", "--debug=rail"]
+args = ["--app=notepad", "--debug=rail,frames"]
 
 [[case]]
 id = "K2"
@@ -3156,26 +3146,48 @@ expect = [
 ]
 require_log = ["with the brightness as a guide"]
 
-# --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
-# GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
-# hardware decoder starts the fallback, and only Windows' answer matters. The fallback
-# replays the stream since its last keyframe in software when it can; past what it keeps
-# (about 1500 pictures at 1600×900, 1800 at most, 32 MB) it asks the server to draw the
-# desktop afresh instead (Suppress Output off and on, or Refresh Rect), which is what this
-# checks: that Windows answers with a keyframe (an IDR), not a frame that only patches
-# what changed, so the parts that stay still come back right too.
+# --- The hardware decoder failing mid-stream (review 2026-12-20 #74). The fallback replays
+# the stream since its last keyframe in software when it can; past what it keeps (about
+# 1500 pictures at 1600×900, 1800 at most, 32 MB) it needs a keyframe from the server.
+# Asked to draw the desktop afresh, Windows sends none: the picture froze for good
+# (2026-12-26). So the client has it start the graphics pipeline anew (the capabilities
+# sent again), then asks for the fresh desktop, then connects again, 3 seconds apart, and
+# this checks which of them Windows takes: the first, if "connecting again" isn't in the
+# log (so on 2026-12-26: about 5 updates lost, nothing to see). The new pipeline starts on
+# the GPU's decoder again, so the overlay may never say software. --test-decoder-fail has the
+# decoder fail once, some seconds into a video (crates/media, fail_hardware_once): two
+# resets asked of AMD's driver gave no failure (2026-12-26). gfx-smoke's D10 checks the
+# client's part against our own server; Windows' answer needs this.
 [[case]]
 id = "D10"
 area = "graphics"
 title = "The picture recovers when the hardware decoder fails"
 group = "decoder-fallback"
-requires = ["gpu", "decode-vaapi", "bare-metal"]
-args = ["/w:1600", "/h:900", "--decoder=vaapi", "--stats"]
+requires = ["gpu", "gpu-decode"]
+args = ["/w:1600", "/h:900", "--stats", "--debug=stats", "--test-decoder-fail"]
 expect = [
-    { see = "The overlay says Decode: H.264 GPU (VA-API).", do = ["Open Notepad and type a line; beside it, play a YouTube video in a window."] },
-    { see = "The log says \"decoding in software\", then \"asking for a fresh picture\".", do = ["Let the video play 2 minutes (past what the fallback can replay).", "Reset the GPU (the desktop may flicker; if your compositor restarts, Skip):", "$ sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover  # AMD", "$ echo 0xffffffff | sudo tee /sys/kernel/debug/dri/0/i915_wedged  # Intel", "(dri/0 is the first GPU; use the one the session decodes on.)"] },
-    "Within a second or two the whole desktop is right again, the video going on.",
+    { see = "The overlay says Decode: H.264 GPU (...).", do = ["Open Notepad and type a line; beside it, play a YouTube video in a window."] },
+    { see = "The video goes on, with one short stop or flash at most (often nothing to see).", do = ["Let the video play a full minute; the decoder is made to fail once."] },
+    { see = "Any stop is shorter than about 2 seconds, with no 'reconnecting' message.", do = ["If the picture stays frozen for 15 seconds, fail this."] },
     { see = "The still parts are right too, with nothing moved over them.", do = ["Look at Notepad, the taskbar and the wallpaper: not grey, smeared or old."] },
-    "The overlay now says Decode: H.264 software (libavcodec).",
 ]
-require_log = ["decoding in software", "graphics: asking the server to draw the desktop afresh"]
+require_log = ["H.264 GPU (", "decoding in software", "graphics: asking the server to start the graphics anew"]
+
+# The GPU's own pictures drawn from the decoder's memory, the AVC444 combine in shaders
+# (crates/session/src/render/video.rs). Its tests hold both to FreeRDP's combine and to
+# the copied pictures, on this machine's GPUs; Windows' encoder and the eye need this.
+[[case]]
+id = "D8"
+area = "graphics"
+title = "Zero-copy H.264 (issue #2)"
+group = "zero-copy"
+requires = ["gpu", "gpu-decode", "bare-metal"]
+args = ["/w:1600", "/h:900", "--stats", "--debug=stats"]
+expect = [
+    { see = "The overlay says Decode: H.264 GPU (...), drawn from the decoder's memory.", do = ["Play a YouTube video in a window."] },
+    { see = "The video is smooth, its colours right.", do = ["Play it full screen on the remote for 30 s, then in its window again."] },
+    { see = "Small coloured text stays sharp and in its own colour, with no fringe.", do = ["Beside the video, open Notepad and a page of coloured links or code."] },
+    { see = "Nothing stale or in wrong colours is left behind.", do = ["Drag Notepad over the playing video, scroll the page, then maximize the session and restore it."] },
+]
+require_log = ["drawn from the decoder's memory"]
+forbid_log = ["can't be drawn from its memory", "decoding in software"]

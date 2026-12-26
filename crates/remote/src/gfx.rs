@@ -198,25 +198,46 @@ impl Planes {
     }
 }
 
-/// The planes of a `width`×`height` picture that holds a colour for every pixel, but
-/// one value to each two by two (`yuv`: three planes of `width`×`height`, as
-/// [`GfxOp::UploadYuv`] has them for H.264 with halved colours, which FreeRDP writes to
-/// all four pixels), as [`Planes`] with a sample to two pixels each way: each square's
-/// first value. `None`: `yuv` isn't three such planes.
-pub fn halved(width: usize, height: usize, yuv: &[u8]) -> Option<Vec<u8>> {
-    let plane = width * height;
-    if plane == 0 || yuv.len() != plane * 3 {
-        return None;
+/// A decoded picture held where its decoder left it (`media::Kept`; nothing here knows more
+/// of it), which may be the GPU's memory: a queue of steps then carries no pixels.
+#[derive(Clone)]
+pub struct Held {
+    pub picture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// The bytes it holds, wherever they are.
+    pub bytes: usize,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Held({} bytes)", self.bytes)
     }
-    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let mut out = Vec::with_capacity(plane + 2 * cw * ch);
-    out.extend_from_slice(&yuv[..plane]);
-    for colour in [&yuv[plane..2 * plane], &yuv[2 * plane..]] {
-        for row in 0..ch {
-            out.extend(colour[2 * row * width..][..width].iter().step_by(2));
-        }
+}
+
+/// The same picture, not an equal one.
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.picture, &other.picture)
     }
-    Some(out)
+}
+
+/// What a video picture (4:2:0) holds of its surface's 4:4:4 one (MS-RDPEGFX 3.3.8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The brightness, and one colour for each two by two pixels.
+    Luma,
+    /// AVC444: the other three's colours, laid out the first way.
+    ChromaV1,
+    /// AVC444v2: the same, laid out the second way, for a surface `wide` pixels wide (a
+    /// multiple of 32).
+    ChromaV2 { wide: u32 },
+}
+
+/// One picture of a [`GfxOp::Video`]: what it holds, for which rectangles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoPart {
+    pub held: Held,
+    pub part: Part,
+    pub rects: Vec<Rect>,
 }
 
 /// One step for the GPU, in the order the server sent them. Rectangles are in surface
@@ -239,14 +260,16 @@ pub enum GfxOp {
     MapWindow { id: u16, window: u64, width: u32, height: u32, target: (u32, u32), surface: (u32, u32) },
     /// New pixels: `bgra` holds `rect.width`×`rect.height` BGRA pixels, rows packed.
     Upload { id: u16, rect: Rect, bgra: Vec<u8> },
-    /// New pixels as YUV 4:4:4: `yuv` holds the Y, U and V planes of `rect`, one after
-    /// the other, rows packed; the GPU converts them (FreeRDP's YUV to RGB formula).
-    /// `filter`: undo AVC444's chroma averaging as FreeRDP does (not for AVC420).
-    UploadYuv { id: u16, rect: Rect, yuv: Vec<u8>, filter: bool },
+    /// New pixels as decoded video: each of `parts` in turn goes into the YUV 4:4:4 planes
+    /// the GPU keeps for the surface (all 0 at first; a part may leave out what an earlier
+    /// step brought), as FreeRDP combines them, and then `rects` of those are converted to
+    /// pixels (FreeRDP's YUV to RGB formula). `rects` don't overlap. `filter`: undo
+    /// AVC444's chroma averaging as FreeRDP does (not for AVC420).
+    Video { id: u16, parts: Vec<VideoPart>, rects: Vec<Rect>, filter: bool },
     /// New pixels as a picture's own planes: `yuv` holds the brightness of every pixel
     /// of `rect`, then the two colour planes at the size `planes` gives them
     /// ([`Planes::chroma`]), rows packed. The GPU fills in and converts. (Not
-    /// [`GfxOp::UploadYuv`]'s arithmetic, which is FreeRDP's to the bit.)
+    /// [`GfxOp::Video`]'s arithmetic, which is FreeRDP's to the bit.)
     UploadPlanes { id: u16, rect: Rect, yuv: Vec<u8>, planes: Planes },
     /// Fill `rects` with one colour (B, G, R, A; A is 255 on surfaces without alpha).
     Fill { id: u16, rects: Vec<Rect>, bgra: [u8; 4] },
@@ -271,7 +294,8 @@ impl GfxOp {
         let held = match self {
             Self::Upload { bgra, .. } => bgra.len(),
             Self::UploadAlpha { alpha, .. } => alpha.len(),
-            Self::UploadYuv { yuv, .. } | Self::UploadPlanes { yuv, .. } => yuv.len(),
+            Self::Video { parts, rects, .. } => parts.iter().map(|p| size_of::<VideoPart>() + p.held.bytes + p.rects.len() * size_of::<Rect>()).sum::<usize>() + rects.len() * size_of::<Rect>(),
+            Self::UploadPlanes { yuv, .. } => yuv.len(),
             Self::Fill { rects, .. } => rects.len() * size_of::<Rect>(),
             Self::Copy { to, .. } | Self::FromCache { to, .. } => to.len() * size_of::<(i32, i32)>(),
             Self::Reset { .. }
@@ -297,8 +321,9 @@ impl GfxOp {
             Self::Map { target, .. } => area(target.0, target.1),
             // Cleared, and the window's picture copied in.
             Self::MapWindow { surface, .. } => 2 * area(surface.0, surface.1),
-            Self::Upload { rect, .. } | Self::UploadYuv { rect, .. } | Self::UploadPlanes { rect, .. } | Self::UploadAlpha { rect, .. } | Self::ToCache { rect, .. } => of(rect),
+            Self::Upload { rect, .. } | Self::UploadPlanes { rect, .. } | Self::UploadAlpha { rect, .. } | Self::ToCache { rect, .. } => of(rect),
             Self::Fill { rects, .. } => rects.iter().map(of).sum::<u64>().max(LEAST_COVER),
+            Self::Video { parts, rects, .. } => parts.iter().flat_map(|p| &p.rects).chain(rects).map(of).sum::<u64>().max(LEAST_COVER),
             // Within one surface: once more, by way of another texture.
             Self::Copy { src, dst, rect, to } => of(rect) * (to.len() as u64 + u64::from(src == dst)).max(1),
             Self::FromCache { width, height, to, .. } => area(*width, *height) * (to.len() as u64).max(1),
@@ -360,7 +385,8 @@ mod tests {
         // Pixels, as before.
         assert_eq!(GfxOp::Upload { id: 1, rect: r, bgra: vec![0; 64] }.bytes(), op + 64);
         assert_eq!(GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![0; 16] }.bytes(), op + 16);
-        assert_eq!(GfxOp::UploadYuv { id: 1, rect: r, yuv: vec![0; 48], filter: false }.bytes(), op + 48);
+        let part = |rects| VideoPart { held: Held { picture: std::sync::Arc::new(()), bytes: 48 }, part: Part::Luma, rects: vec![r; rects] };
+        assert_eq!(GfxOp::Video { id: 1, parts: vec![part(2), part(1)], rects: vec![r], filter: false }.bytes(), op + 2 * (size_of::<VideoPart>() + 48) + 4 * 16);
         let planes = Planes { across: 2, down: 2, colours: Colours::Jpeg };
         assert_eq!(GfxOp::UploadPlanes { id: 1, rect: r, yuv: vec![0; 24], planes }.bytes(), op + 24);
         // Fill rectangles and copy points: a server can send 65535 of them per PDU.
@@ -392,6 +418,7 @@ mod tests {
             (GfxOp::ToCache { id: 1, rect: r, slot: 2 }, px),
             (GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![] }, px),
             (GfxOp::Fill { id: 1, rects: vec![r; 3], bgra: [0; 4] }, 3 * px),
+            (GfxOp::Video { id: 1, parts: vec![VideoPart { held: Held { picture: std::sync::Arc::new(()), bytes: 0 }, part: Part::ChromaV1, rects: vec![r; 2] }], rects: vec![r], filter: true }, 3 * px),
             (copy(2, 5), 5 * px),
             (copy(1, 1), 2 * px),
             (GfxOp::FromCache { slot: 2, id: 1, width: 1000, height: 500, to: vec![(0, 0); 7] }, 7 * px),
@@ -638,7 +665,6 @@ mod tests {
         let (w, h) = (1280, 720);
         // Brightness and colours that change from pixel to pixel, as a picture's do.
         let yuv: Vec<u8> = (0..VIDEO.bytes(w, h)).map(|i| (i * 31 % 251) as u8).collect();
-        let doubled: Vec<u8> = (0..w * h * 3).map(|i| (i * 31 % 251) as u8).collect();
         let time = |f: &mut dyn FnMut()| {
             let t = std::time::Instant::now();
             for _ in 0..50 {
@@ -648,21 +674,6 @@ mod tests {
         };
         let plain = time(&mut || { std::hint::black_box(VIDEO.to_bgra(w, h, std::hint::black_box(&yuv))); });
         let guided = time(&mut || { std::hint::black_box(VIDEO.to_bgra_guided(w, h, std::hint::black_box(&yuv))); });
-        let again = time(&mut || { std::hint::black_box(halved(w, h, std::hint::black_box(&doubled))); });
-        println!("a 1280x720 picture's colours on the processor: {plain:.2} ms between their samples, {guided:.2} ms guided; doubled colours halved again: {again:.2} ms");
-    }
-
-    #[test]
-    fn doubled_colours_are_halved_to_each_squares_first() {
-        // Five by three: the colour planes hold a value for every pixel, the same in
-        // each two by two (the last column and row have squares of their own).
-        let y: Vec<u8> = (0..15).collect();
-        let doubled = |a: u8| [a, a, a + 1, a + 1, a + 2, a, a, a + 1, a + 1, a + 2, a + 3, a + 3, a + 4, a + 4, a + 5];
-        let yuv = [y.as_slice(), &doubled(100), &doubled(200)].concat();
-        let planes = halved(5, 3, &yuv).unwrap();
-        assert_eq!(planes.len(), SCREEN.bytes(5, 3));
-        assert_eq!(planes[..15], y[..]);
-        assert_eq!(planes[15..], [100, 101, 102, 103, 104, 105, 200, 201, 202, 203, 204, 205]);
-        assert_eq!((halved(5, 3, &yuv[1..]), halved(0, 3, &[])), (None, None));
+        println!("a 1280x720 picture's colours on the processor: {plain:.2} ms between their samples, {guided:.2} ms guided");
     }
 }

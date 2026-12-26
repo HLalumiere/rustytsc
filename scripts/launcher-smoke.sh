@@ -1199,11 +1199,12 @@ case_U2() {
     # Clipboard's switch, then "Don't ask me again…": clicked (the keyboard's way through
     # the dialog depends on where libadwaita puts the first focus). A picture checks them
     # before Connect: the switch's track and the box take the accent colour.
+    # (The desktop's font moves the switch some 17 pixels: Kubuntu's Noto Sans, for one.)
     click $(( x + U2_SWITCH_X )) $(( y + U2_CLIPBOARD_Y )); sleep 0.3
     click $(( x + U2_BOX_X )) $(( y + U2_BOX_Y )); sleep 0.5
     ppm 1-chosen; picture 1-chosen
     check "U2: Clipboard switched on" $PIX "$W/U2/1-chosen.ppm" vivid $(( x + U2_SWITCH_X - 20 )) $(( y + U2_CLIPBOARD_Y - 6 )) \
-        $(( x + U2_SWITCH_X )) $(( y + U2_CLIPBOARD_Y + 6 )) 80 0.3
+        $(( x + U2_SWITCH_X + 20 )) $(( y + U2_CLIPBOARD_Y + 6 )) 80 0.3
     alt 24
     if wait_line "signed in to the remote computer" 60 && wait_line "session 1: connected" 10; then
         pass "U2: Connect connects"

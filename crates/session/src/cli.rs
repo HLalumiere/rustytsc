@@ -111,6 +111,9 @@ pub struct Options {
     pub renderer: Renderer,
     /// `--decoder`: `None` tries NVDEC, VA-API, then software.
     pub decoder: Option<media::Backend>,
+    /// `--copy-video`: the hardware decoder's pictures aren't drawn from where they are
+    /// ([`media::copy_always`]).
+    pub copy_video: bool,
     // Ours: the window.
     pub title: Option<String>,
     /// `--app`: start this RemoteApp program instead of a desktop, with `--app-args`.
@@ -143,6 +146,8 @@ pub struct Options {
     pub test_fd: Option<(i32, i32)>,
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
+    /// `--test-decoder-fail`: a hardware H.264 decoder fails once ([`media::fail_hardware_once`]).
+    pub test_decoder_fail: bool,
 }
 
 impl Options {
@@ -212,6 +217,8 @@ Connection, sound and picture:
   --renderer=gpu|shm       draw with the GPU (default) or on the CPU
   --decoder=auto|cuda|vaapi|software
                            H.264 decoder (auto: NVDEC, then VA-API, then software)
+  --copy-video             copy what the GPU decodes through memory, instead of drawing
+                           it from the decoder's own
 
 Window:
   --title=TEXT             the window title
@@ -237,7 +244,7 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" | "list-devices" | "arrange" | "host-tab" => false,
+        | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "test-decoder-fail" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
@@ -477,6 +484,8 @@ fn ours_flag(o: &mut Options, name: &str) {
         "list-devices" => &mut o.list_devices,
         "arrange" => &mut o.arrange,
         "host-tab" => &mut o.host_tab,
+        "copy-video" => &mut o.copy_video,
+        "test-decoder-fail" => &mut o.test_decoder_fail,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;
 }
@@ -795,6 +804,9 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("/v:h --test-fd=4").is_err());
         assert!(p("/v:h --test-drop=tcp:0").is_err());
         assert!(p("/v:h --test-drop=silent:9").is_ok());
+        assert!(p("/v:h --test-decoder-fail").unwrap().test_decoder_fail);
+        assert!(p("/v:h --copy-video").unwrap().copy_video && !p("/v:h").unwrap().copy_video);
+        assert!(p("/v:h --test-decoder-fail=1").is_err());
     }
 
     #[test]

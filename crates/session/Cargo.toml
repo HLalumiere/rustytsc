@@ -40,6 +40,9 @@ smithay-client-toolkit = { version = "0.19", default-features = false, features 
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-egl = "0.32"
+# KWin's order of the monitors (src/outputs/kde.rs).
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
 khronos-egl = { version = "6", features = ["dynamic"] }
 glow = "0.18"
 libc = "0.2"

@@ -61,9 +61,15 @@ fn with_min_max(layout: &str) -> String {
     with_buttons(layout, &["minimize", "maximize"])
 }
 
-/// As [`with_min_max`], with minimize only (the connection dialog, as mstsc's).
+/// As [`with_min_max`], with minimize only (as mstsc's) and no icon: the connection
+/// dialog's.
 pub fn with_minimize(layout: &str) -> String {
-    with_buttons(layout, &["minimize"])
+    without_icon(&with_buttons(layout, &["minimize"]))
+}
+
+/// `layout` without the window's icon (KDE's has it), for a header bar that shows its own.
+fn without_icon(layout: &str) -> String {
+    layout.split(':').map(|s| s.split(',').filter(|b| *b != "icon").collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(":")
 }
 
 fn with_buttons(layout: &str, buttons: &[&'static str]) -> String {
@@ -170,7 +176,11 @@ impl Manager {
 
     fn build(self: &Rc<Self>) {
         let header = header_bar();
-        let icon = gtk::Image::from_icon_name(promptproto::APP_ID);
+        // Its own icon on every desktop, also where rustytsc isn't installed.
+        if let Some(layout) = header.decoration_layout() {
+            header.set_decoration_layout(Some(&without_icon(&layout)));
+        }
+        let icon = gtk::Image::from_paintable(Some(&crate::window::app_icon()));
         icon.set_pixel_size(20);
         icon.set_margin_start(4);
         header.pack_start(&icon);
@@ -2009,6 +2019,9 @@ mod tests {
         assert_eq!(with_minimize("appmenu:close"), "appmenu:minimize,close");
         assert_eq!(with_minimize("close:"), "close,minimize:");
         assert_eq!(with_minimize("menu:minimize,maximize,close"), "menu:minimize,close");
+        // KDE's, for a window with an icon of its own.
+        assert_eq!(with_minimize("icon:minimize,maximize,close"), ":minimize,close");
+        assert_eq!(without_icon("menu,icon:minimize,maximize,close"), "menu:minimize,maximize,close");
     }
     use super::*;
 

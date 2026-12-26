@@ -60,7 +60,7 @@ The plan as written: each of the 127 cases in tests/live/cases.toml (and the che
 - **D5** needs_real_desktop: A CPU budget on a real GPU; CI numbers are noise.
 - **D6** smoke_with_addition (needs: rt-server stage 3 continuous frames, scratchpad as minimize)
 - **D7** smoke_with_addition (needs: rt-server stage 2 pointer PDUs/cursor channel)
-- **D8** needs_real_desktop: Not built; needs dmabuf and hardware decode.
+- **D8** needs_real_desktop: Needs hardware decode on the GPU that draws, and Windows' own encoder (the drawing itself: tests in `crates/session/src/render/video.rs`).
 - **D9** smoke_with_addition (needs: rt-server classic planar/interleaved bitmaps + DesktopResize): The Sample's 'g' reactivation is a useful extra check today.
 - **E1** smoke_with_addition (needs: server debug log, one vk process holding Shift across the focus switch): Skip g/x/r/i/c; ignore focus-in Tab releases; codes are logged as 0x%04X. Layouts and AltGr stay a Windows spot check.
 - **E2** smoke_with_addition (needs: vk locked modifiers, server debug log)

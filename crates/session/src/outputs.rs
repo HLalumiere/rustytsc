@@ -4,14 +4,16 @@
 //! position), so they stay the same from run to run as long as the arrangement does.
 //! These are the IDs `selectedmonitors` uses.
 //!
-//! Wayland doesn't say which monitor is the primary one, and a compositor may leave out
-//! where they are. What can't be found out ([`Source`]) the user is asked once for
+//! Wayland itself doesn't say which monitor is the primary one (GNOME and KDE Plasma each
+//! have a way of their own), and a compositor may leave out where they are. What can't be found out ([`Source`]) the user is asked once for
 //! ([`crate::arrange`]).
 
 use gio::glib::Variant;
 use layout::{Orientation, Output};
 use smithay_client_toolkit::output::{OutputInfo, OutputState};
 use wayland_client::protocol::wl_output::WlOutput;
+
+mod kde;
 
 /// One output and the Wayland object it came from.
 #[derive(Clone)]
@@ -126,6 +128,9 @@ fn known_primary(list: &[LocalOutput]) -> Option<u32> {
     let id = |name: &str| list.iter().find(|o| o.info.name == name).map(|o| o.info.id);
     if let Some(named) = gnome_primary().and_then(|n| id(&n)) {
         return Some(named);
+    }
+    if let Some(first) = kde::primary().and_then(|n| id(&n)) {
+        return Some(first);
     }
     // GNOME, out of reach (the Flatpak's sandbox): the arrangement it saved.
     if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "GNOME")) {

@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't), and for a **VNC server**, if a chosen case is a VNC one;
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 181 cases in **115 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 181 cases in **116 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file (`.rustytsc` for a VNC group) from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -134,7 +134,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 | Session | Setup | Cases |
 |---|---|---|
-| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B2, B7, B9, D1, E1–E3, E6, E7, F1, F2, F4–F6, I1, I2, G1, D2, D6–D8, G6, G5, A14 |
+| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B2, B7, B9, D1, E1–E3, E6, E7, F1, F2, F4–F6, I1, I2, G1, D2, D6, D7, G6, G5, A14 |
 | `test-server-window` | *test server*; as `windowed-desktop`, without the clipboard log | B8, B10, H2, G8, A10 |
 | `fixed-size-utf8-file` | *test server*; UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1 |
 | `untrusted-file` | every redirection asked for, none allowed, audio off | F3 |
@@ -257,9 +257,9 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | D5 performance | release build, D2 setup | Runner samples CPU for 15 s | ≤ 15% of one core here (baseline 11.5% on the dev machine); the figure is shown before your verdict | numeric | gpu |
 | D6 frame pacing | D2 setup | Minimise for 5 s, restore (a tab not shown: U27) | Catches up at once; overlay Frames near 0 | | gpu |
 | D7 hidden cursor | D2 setup | Stay idle until YouTube hides its UI | Cursor vanishes, no black square | | |
-| D8 zero-copy | D2 setup | | Overlay Decode shows zero-copy; no copy-back in the profile (issue #2) | | bare-metal, not built yet |
+| D8 zero-copy | 1600×900 window, `--stats` (group `zero-copy`) | Play a YouTube video in a window and full screen; coloured small text beside it; drag Notepad over the video, scroll, maximize and restore the session | Overlay Decode "drawn from the decoder's memory"; right colours, sharp coloured text, nothing stale | `drawn from the decoder's memory`; no falling back to copies or software | gpu, gpu-decode, bare-metal |
 | D9 classic drawing | 1600×900 window, `--set=rustytsc graphics pipeline:i:0` | Use the desktop; resize the window and use it again | Correct before and after the resize (classic bitmaps; the planar decoder grows with the pictures) | no `graphics: GPU pipeline`, no `decompress_planar failed` | |
-| D10 decoder fallback | 1600×900 window, `--decoder=vaapi`, `--stats`; runs last (group `decoder-fallback`) | Notepad beside a YouTube video in a window; after 2 minutes of video, reset the GPU (`sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover` on AMD, `echo 0xffffffff \| sudo tee /sys/kernel/debug/dri/0/i915_wedged` on Intel) | Decode goes from GPU (VA-API) to software; within a second or two the whole desktop is right again, the still parts (Notepad, taskbar, wallpaper) too with nothing moved over them: Windows answered the refresh with a keyframe (review 2026-12-20 #74) | `decoding in software`, `graphics: asking the server to draw the desktop afresh` | gpu, decode-vaapi, bare-metal |
+| D10 decoder fallback | 1600×900 window, `--stats`, `--test-decoder-fail` (group `decoder-fallback`) | Notepad beside a YouTube video in a window; let it play a full minute; the GPU's decoder is made to fail once, some seconds in | The video goes on, with at most one stop of about 2 seconds (often nothing to see; the overlay may never say software), and the whole desktop is right, the still parts (Notepad, taskbar, wallpaper) too with nothing moved over them, and no reconnecting: Windows started the graphics pipeline anew when asked (review 2026-12-20 #74) | `H.264 GPU (`, `decoding in software`, `graphics: asking the server to start the graphics anew` | gpu, gpu-decode |
 | D11 sharper colour in H.264 | 1600×900 window, `--set=rustytsc avc444:i:0`, `--set=rustytsc guided colour:i:1`, `--stats`, `--debug=frames` (group `guided-colour`) | A video in a window, with coloured captions or a logo; pause on coloured text on a coloured ground | Overlay Codec "H.264 AVC420"; the video's colours right, nothing shifted; coloured letters and thin lines keep their colour to the edge, no fringe | `with the brightness as a guide` | gpu |
 
 ### E. Input
@@ -436,7 +436,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | V33 a still picture becomes exact | `vnc quality:i:2`, `--trust-file`, `--debug=vnc` | A page with photos and text, scrolled for a few seconds, then left alone; once more | JPEG's marks while it moves; within a second or two the picture clears from the top down and is as sharp as on the server | `a still picture: asked for`, `nothing on screen is as JPEG left it` | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 181 cases in 115 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 181 cases in 116 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

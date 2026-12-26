@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- KWin's kde_output_order_v1, version 1, as far as rustytsc uses it: the messages'
+     names, order and arguments (plasma-wayland-protocols describes it in full). -->
+<protocol name="kde_output_order_v1">
+  <interface name="kde_output_order_v1" version="1">
+    <event name="output">
+      <description summary="the next output, the primary one first"/>
+      <arg name="output_name" type="string" summary="as wl_output's name"/>
+    </event>
+    <event name="done">
+      <description summary="the list is complete; a new one follows each change"/>
+    </event>
+    <request name="destroy" type="destructor">
+      <description summary="no more events"/>
+    </request>
+  </interface>
+</protocol>

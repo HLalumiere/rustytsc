@@ -335,7 +335,7 @@ fn globe() -> gtk::DrawingArea {
 }
 
 /// The app's icon, built in.
-fn app_icon() -> gdk::Texture {
+pub fn app_icon() -> gdk::Texture {
     let png = include_bytes!("../../../data/icons/hicolor/64x64/apps/io.github.hlalumiere.rustytsc.png");
     gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).expect("the built-in icon is a PNG")
 }

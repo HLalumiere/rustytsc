@@ -50,6 +50,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.1" date="2026-12-26" type="stable">
+      <description>
+        <p>H.264 video without copies, and the first round of checks on KDE Plasma.</p>
+        <ul>
+          <li>H.264 video is drawn straight from the graphics card's video decoder (NVDEC or VA-API), for less processor time.</li>
+          <li>When the graphics card's decoder fails during a session, the picture comes back within seconds instead of staying frozen.</li>
+          <li>VA-API is found on computers with two graphics cards, whichever comes first.</li>
+          <li>On KDE Plasma, the primary monitor is the one Plasma says, and a RemoteApp window has its program's icon in the taskbar.</li>
+          <li>The app no longer asks GTK before 4.16 (Ubuntu 24.04) for a renderer it has trouble with.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.6.0" date="2026-12-26" type="stable">
       <description>
         <p>Tabs without copies, relative mouse in tabs, and the first round of checks on a real GNOME desktop with several monitors.</p>

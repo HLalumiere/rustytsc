@@ -218,6 +218,9 @@ fn apply_process_options(o: &cli::Options) -> Result<(), String> {
     if let Some(b) = o.decoder {
         media::prefer(b);
     }
+    if o.copy_video {
+        media::copy_always();
+    }
     Ok(())
 }
 
@@ -364,7 +367,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     }
 
     if let Some(r) = &cfg.remote_app {
-        app.enable_remote_app()?;
+        app.enable_remote_app(&r.program)?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
     // Shown by the app (in a tab or a window of its own): it gets our pictures, we get
@@ -498,6 +501,9 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     if app.under_test() {
         let port = module.port();
         app.test_drop = opts.test_drop.as_deref().and_then(|v| testdrop::parse(v, port));
+        if opts.test_decoder_fail {
+            media::fail_hardware_once();
+        }
     }
     shared.gpu_pipeline.store(app.gpu.is_some(), std::sync::atomic::Ordering::Release);
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);

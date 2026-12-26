@@ -26,6 +26,7 @@ use crate::desktop::Desktop;
 
 mod compositor;
 mod dmabuf;
+mod video;
 
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
 
@@ -257,6 +258,8 @@ pub struct Gpu {
     export: Option<dmabuf::Export>,
     /// What gives a descriptor that is readable once the GPU is done, likewise.
     fences: Option<dmabuf::Fences>,
+    /// What draws from a decoder's memory shared as dmabufs, likewise.
+    import: Option<video::Import>,
     /// The last read's descriptor (see [`Gpu::take_read_fence`]).
     read_fence: Option<std::os::fd::OwnedFd>,
 }
@@ -417,6 +420,8 @@ impl Gpu {
         });
         gpu.export = dmabuf::Export::load(&egl, &exts);
         gpu.fences = dmabuf::Fences::load(&egl, &exts);
+        gpu.import = video::Import::load(&egl, display, &exts, &gpu.gl);
+        video::offer(&gpu.gl, gpu.import.is_some());
         Ok(gpu)
     }
 
@@ -487,6 +492,7 @@ impl Gpu {
             swap_damage: None,
             export: None,
             fences: None,
+            import: None,
             read_fence: None,
         })
     }

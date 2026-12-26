@@ -27,6 +27,12 @@
 #        controls: before any H.264 the statistics say otherwise; inverted colours fail the
 #        comparison; with H.264 and AVC444 off in the file the server isn't allowed
 #        AVC420 (H.264 alone off: a SKIP naming the issue, the 10.x sets still allow it);
+#   D10  the GPU's decoder made to fail mid-stream (--test-decoder-fail), too late in the
+#        stream to replay it: the client asks for the pipeline anew, and the picture is the
+#        server's again within 2 seconds, the play going on. D10b, the server not answering
+#        that ("gfx caps ignore") nor sending a key frame when asked to draw afresh, as
+#        Windows doesn't: the client connects again within 12 seconds, and shows the new
+#        connection's desktop. Needs a GPU that decodes H.264 (a SKIP without);
 #   D6   frame pacing: 30 frames a second for 34 s; the client acknowledges them, 3 at
 #        most in flight, none held, its own queues ("waiting", "unacknowledged" in --debug=stats) near 0; the
 #        window hidden 5 s (sway's scratchpad): the client sends Suppress Output within
@@ -170,6 +176,10 @@ gfx() {
 }
 WIN_RE='127\.0\.0\.1 - Remote Desktop Connection'
 
+# The live runner's panel's pipes (--test-fd=4,5 in SESSION_ARGS, which the --test-...
+# options need): opened read-write, they never end and need no process at the other end.
+mkfifo "$W/panel-in" "$W/panel-out"
+
 # session ID [RDP LINE...]: a session on rt-server, the account on descriptor 9, in the
 # background, with SESSION_BIN (else the debug build) and SESSION_ARGS. Sets SPID, LOG,
 # CASE and SERVER_MARK.
@@ -181,7 +191,7 @@ session() {
     rt_rdp "$W/$CASE.rdp" "$@"
     SERVER_MARK=$(mark "$W/rt-server.log")
     "${SESSION_BIN:-$BIN}/rustytsc-session" "$W/$CASE.rdp" --trust-file --cert-fingerprint="$RT_FP" ${SESSION_ARGS:-} \
-        --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
+        --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") 4<> "$W/panel-in" 5<> "$W/panel-out" < /dev/null > "$LOG" 2>&1 &
     SPID=$!
 }
 # stop_session: a case's session that didn't come up, ended (one that signs in late would
@@ -469,6 +479,51 @@ if want D3; then
                 pass "D3d: AVC444 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
             else
                 fail "D3d: AVC444 off in the file: $(mine | grep -a '^graphics: the client advertises ') / $(mine | grep -a 'confirmed')"
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+    fi
+fi
+
+# --- D10: the GPU's decoder fails mid-stream ----------------------------------------------
+# d10 ID: a session whose decoder fails some seconds into a play. Sets M, the log's mark
+# before the play.
+d10() {
+    SESSION_ARGS="--test-fd=4,5 --test-decoder-fail" session "$1" "screen mode id:i:1" "autoreconnection enabled:i:1"
+    connected && gfx_up resize && cmd "gfx codec avc420" "gfx codec avc420$" || return 1
+}
+d10_fails() {
+    M=$(mark "$LOG")
+    cmd "gfx play $1 60" "gfx play $1 60: playing" || return 1
+    log_wait "$M" "^H.264 on the GPU .* failed \(made to, for a test\); decoding in software" 20 || { fail "$CASE: the decoder wasn't made to fail"; return 1; }
+    T0=$(now_ms)
+    log_wait "$M" "^graphics: asking the server to start the graphics anew" 2 && pass "$CASE: the decoder failed; the client asks for the graphics anew" \
+        || { fail "$CASE: $(since "$LOG" "$M" | grep -aE 'H.264|graphics:' | tail -3 | tr '\n' ';')"; return 1; }
+}
+if want D10; then
+    if [ -z "$GPU" ] || [ -z "$H264" ] || ! grep -aqE "capability decode-(cuda|vaapi): yes" "$W/capabilities.txt"; then
+        skip "D10 (no GPU that decodes H.264 here, or rt-server without libavcodec)"
+    else
+        if d10 D10 && d10_fails 12; then
+            if srv_wait "^graphics: advertised again: starting anew" 2 && srv_wait "^graphics: play done" 15; then
+                pass "D10: the server started the graphics anew"
+                same "D10: after the play the window is the server's picture (within 24, 99 %)" after 0 0 "${D%x*}" "${D#*x}" 24 0.99
+                gfx "image 100 100 320 192 3" && same "D10: H.264 goes on on the new surface" image 0 0 "${D%x*}" "${D#*x}" 24 0.99
+                since "$LOG" "$M" | grep -aqE "drawing? the desktop afresh|connecting again" && fail "D10: asked further, though the picture was back" || pass "D10: nothing more was asked for"
+            else
+                fail "D10: $(mine | grep -a graphics | tail -3 | tr '\n' ';')"
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+        if d10 D10b && cmd "gfx caps ignore" "gfx caps ignore$" && d10_fails 25; then
+            old=$CONN
+            if log_wait "$M" "^reconnected" 15; then
+                pass "D10b: no answer: connected again after $(( $(now_ms) - T0 )) ms"
+                since "$LOG" "$M" | grep -aq "draw the desktop afresh" && pass "D10b: the desktop asked for afresh first" || fail "D10b: no fresh desktop asked for"
+                CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
+                [ "$CONN" != "$old" ] && gfx_up && same "D10b: the new connection's desktop shows" again
+            else
+                fail "D10b: not connected again: $(since "$LOG" "$M" | grep -aE 'H.264|graphics:|econnect' | tail -4 | tr '\n' ';')"
             fi
         fi
         [ -n "$CONN" ] && end_session
