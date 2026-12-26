@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't), and for a **VNC server**, if a chosen case is a VNC one;
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 179 cases in **114 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 181 cases in **115 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file (`.rustytsc` for a VNC group) from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -29,7 +29,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
   - `DOMAIN\user` and the password (`read -s`).
 
   It keeps the answers in shell variables for the run only. Nothing is written to disk or to the log, except the host in the generated files under `local/`.
-- **How each session gets them:** a new test-only switch, `--credentials-fd=3`. When it's set, the session's first authentication request reads `DOMAIN\user` and the password from that file descriptor instead of `/dev/tty`. Later requests, such as a wrong password, fall back to the normal terminal prompt. A session that signs in again by itself (after a reconnect) does it with what the keyring holds for it since the first sign-in.
+- **How each session gets them:** a new test-only switch, `--credentials-fd=3`. When it's set, the session's first authentication request reads `DOMAIN\user` and the password from that file descriptor instead of `/dev/tty`. A sign-in the remote computer refuses is asked for again before the next session (since 2026-12-25), and isn't the case's failure if saved credentials then signed in. Later requests, such as a wrong password, fall back to the normal terminal prompt. A session that signs in again by itself (after a reconnect) does it with what the keyring holds for it since the first sign-in.
 - **How the runner passes them:** it feeds the descriptor through a pipe from a shell builtin (`3< <(printf '%s\n%s\n' "$user" "$pass")`), so they never appear in a command line, the environment or a temporary file.
 - **Claude only starts the runner** and reads the results file. The credentials travel only inside the runner's shell and the session process, which the existing credential handling then zeroizes.
 - **Certificate:** the first case asks the usual certificate question. Answer `a` (always) once and later cases connect without asking.
@@ -66,15 +66,15 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/launcher-smoke.sh` | U1, U2, U3, U4, U5, U7, U9, U10, U11 (and U8's link), U13, U18, U20, U24, U28 (but the drag), R7, R15, R16, R21 (a tooltip closing under the pointer) |
 | `scripts/tabs-smoke.sh`, `scripts/prefs-smoke.sh` | the manager's tabs (R17); the app's preferences: U24's start mode, files in a tab and the notification area (R18) |
 | `scripts/shortcut-smoke.sh` | U19, E4, E5 |
-| `scripts/input-smoke.sh` | E1, E2, E3, E6, G6 (in part), B5, R5 |
-| `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, R6 |
+| `scripts/input-smoke.sh` | E1, E2, E3, E6 (in a window, and in the app: U14), G6 (in part), B5, R5 |
+| `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, U29 (which monitor is primary, and where they are, asked for), R6 |
 | `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14 |
 | `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30); V31 against our own RFB test server, playing a tone as QEMU's display sends sound |
-| `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer) |
+| `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer; the picture shared on the GPU, and falling back to copies) |
 | `scripts/gfx-smoke.sh` | A1, D1, D3, D6 and H4 (the graphics pipeline on our own test server: EGL, drawing compared with the server's picture, software H.264, frame pacing, the system build) |
 | `scripts/classic-smoke.sh` | D9 (classic drawing at 32, 24 and 16 bpp, resizes, the planar fix), R8 (a hidden tab with video: the switch back, memory, the app answering) |
-| `scripts/devices-smoke.sh` | I1, I2, L4, and the server's half of A9 and A10 |
+| `scripts/devices-smoke.sh` | I1, I2, L4, L5 (with a stand-in for the desktop's portal), and the server's half of A9 and A10 |
 | `scripts/reconnect-smoke.sh` | A24 (sound, the clipboard both ways and the home drive, before the cut and on the connection that comes back) |
 | `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (on rt-server without NLA: saved only once the server says the user is signed in; the keyring unlocked through its prompt) |
 | `scripts/vnc-smoke.sh`, `scripts/rfb-servers.sh` | V2 to V13 against TigerVNC's Xvnc (and x11vnc, for the crate): each way to sign in that Xvnc has, a wrong password, the picture by pixel, keys by what they type and by scancode, the clipboard, sizes, the pointer's shapes, view only, monitors, a server that goes away |
@@ -104,7 +104,8 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `system-freerdp` | `pkg-config freerdp3` finds FreeRDP 3 and the `--features system` build succeeds | (only if not installed) |
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
 | `toplevel-icon` | the compositor offers `xdg_toplevel_icon_manager_v1` (window icons from pixels) | not offered |
-| `desktop-entry` | rustytsc's desktop entry is installed where the compositor reads it (`scripts/install-desktop.sh`) | (until installed with sudo; WSLg reads only `/usr/share` and `/usr/local/share`) |
+| `gnome` | the desktop is GNOME or built on its shell (`XDG_CURRENT_DESKTOP`) | another desktop: RemoteApp windows are held at the remote window's size there |
+| `desktop-entry` | rustytsc's desktop entry is installed where the compositor reads it, and its program is there (`scripts/install-desktop.sh`, with `--user` on a desktop other than WSLg; without it GNOME asks about shortcuts for every window) | (until installed with sudo; WSLg reads only `/usr/share` and `/usr/local/share`) |
 | `launcher` | the `rustytsc` launcher is built next to the debug session (`scripts/cargo.sh build -p rustytsc`) | (until built) |
 | `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
 | `camera` | a `/dev/video*` device | (until a camera is attached: `usbipd attach --wsl`) |
@@ -146,7 +147,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `auto-reconnect` | clipboard and drives allowed, `--test-drop=tcp:45` | A15, A24 |
 | `remember-credentials` | `/prompt`, the file names `someone-else`; you type the account and `y` to remember it (not the test server: credentials are saved only after NLA or the server's logon notice, and the Sample has neither) | A3, A25 |
 | `public-computer` | *test server*; `/public`; the runner says `y` to the certificate question and types an account | A5, A27 |
-| `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K10, K11, K2–K8, K12, K14, K1 |
+| `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K10, K11, K2–K8, K12, K14, K15, K1 |
 | `cameras-usb-location` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`, `--location=48.8584,2.2945,35` | L1, L4 |
 | `classic-drawing` | the graphics pipeline off | D9 |
 
@@ -175,7 +176,7 @@ Ctrl+Alt+Shift+F11 moves it to the bottom right or hides it. After the verdict o
 5. **Your verdict:** `[p]ass / [f]ail / [s]kip (with a reason) / [r]etry`, plus a one-line note. A failed automatic check doesn't decide the case: the runner shows which check failed and the matching log lines first, then still asks you.
 6. **Results** are written per case (with its `session`), then the next case starts. If the session ended before the group's last case, the runner connects again for the rest. `r` (retry) repeats the case in the same session, or reconnects.
 
-You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh --only A1,D2`). Host and credentials are asked again on each run, since they are never stored.
+You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh --only A1,D2`). Host and credentials are asked again on each run, since they are never stored. A run started without `--resume` after one that was stopped asks whether to keep that run's verdicts in its report; the cases it runs again get new ones.
 
 ## Test catalogue
 
@@ -240,7 +241,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | C1 listing | the runner's `/l` step | Check the list against your screens | Ids, sizes, positions and scales match reality | `/l` exits 0 | |
-| C2 multimon | `use multimon:i:1`, `selectedmonitors:s:<chosen>`, fullscreen | Drag a window across monitors | One fullscreen window per chosen monitor, a remote taskbar on each, seamless drag | `multi-monitor across N monitors` | multi-monitor |
+| C2 multimon | `use multimon:i:1`, `selectedmonitors:s:<chosen>`, fullscreen | Drag a window across monitors, then a video on each | One fullscreen window per chosen monitor, a remote taskbar on each, the clock and tray on the primary one, seamless drag, smooth on each | `multi-monitor across N monitors` | multi-monitor |
 | C3 subset | `selectedmonitors:s:<two of the chosen>` (only when three or more were chosen) | | Only those monitors are used | | 3 monitors chosen |
 | C4 span | `span monitors:i:1`, `selectedmonitors:s:<chosen>` | | One remote monitor stretched over them; one taskbar | `spanning across` | multi-monitor |
 | C5 windowed multimon | C2, then Ctrl+Alt+Enter, Ctrl+Alt+PgUp/PgDn | | The window shows one remote monitor; PgUp/PgDn switch, and the title says which; back to fullscreen restores all | | multi-monitor |
@@ -269,7 +270,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | E3 mouse | | Left, right and middle click; vertical and horizontal wheel; back and forward buttons | All work in the remote (Explorer back and forward too) | | |
 | E4 shortcuts local | `keyboardhook:i:0` | Alt+Tab | Goes to the local desktop | | |
 | E5 shortcuts remote | `keyboardhook:i:1`, then `:2` in fullscreen | Alt+Tab, the Windows key | They reach the remote; with `:2` only in fullscreen | | shortcut-inhibit |
-| E6 relative mouse | | Ctrl+Alt+M, move, click, Ctrl+Alt+M | Pointer locked, the remote moves by deltas, local cursor hidden; released again | `relative mouse on` | pointer-lock |
+| E6 relative mouse | | Ctrl+Alt+M, move, click; a page that takes the mouse (mdn.github.io/dom-examples/pointer-lock), Esc; Ctrl+Alt+M | While Windows shows a pointer ours shows and clicks but can't leave the window; while the page hides it ours is locked and the ball follows the mouse; released again | `relative mouse on`, `relative mouse: locked, its motion goes as deltas` | pointer-lock |
 | E7 cursor channel | windowed | Point at the desktop, text, a window edge, a link; open an app | Shapes as on Windows (arrow, I-beam, resize, hand, busy); no lag, never missing | `mouse cursor channel: open` | |
 
 ### F. Clipboard
@@ -310,9 +311,10 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | L1 every camera | session `cameras-usb-location` | Settings, Privacy & security, Camera; then the Camera app | The local camera is listed, with a live preview (on WSL, the Camera app may stay black: USB/IP cuts frames from about 1280×720 up) | `cameras: sharing all`, `Loaded v4l HAL for ecam` | camera |
-| L2 cameras stay local as USB | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb` (test server) | | USB `*` shares devices now and later, keeping input, sound, storage, hubs, smart cards and cameras local | the hot-plug note naming cameras (auto) | |
+| L2 cameras stay local as USB | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb` (test server) | | USB `*` shares devices now and later, keeping input, sound, storage, hubs, smart cards, wireless adapters and cameras local | the hot-plug note naming cameras (auto) | |
 | L3 one USB device by ID | `usbdevicestoredirect:s:{usb_device}` (never an input, storage, hub or smart-card device), `--allow=usb` | Device Manager on the remote | The device shows on the remote and works; back locally afterwards | `usb: sharing `; never `usb: can't open` | usb-device |
 | L4 a fixed location | session `cameras-usb-location` (`--location=48.8584,2.2945,35`) | PowerShell's GeoCoordinateWatcher on the remote, or Maps | The remote reports the Eiffel Tower's position | `location: sent this computer's position` | |
+| L5 where this computer is | `redirectlocation:i:1`, `--allow=location`, no `--location`; location on in this computer's privacy settings | PowerShell's GeoCoordinateWatcher on the remote | The remote reports a place near you (skip it if the host's location services are off by policy: the log's line is then the check); keep the coordinates out of the note | `location: sent this computer's position` | |
 
 **USB devices need write access:** libusb opens `/dev/bus/usb/BBB/DDD`, which is root's by default. A udev rule gives it to your group, for example for the device `0bda:5856`, in `/etc/udev/rules.d/70-rustytsc-usb.rules`: `SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5856", GROUP="plugdev", MODE="0664"`, then `sudo udevadm control --reload && sudo udevadm trigger` (or re-attach the device). The session says `usb: can't open ...` when it lacks access.
 
@@ -348,7 +350,8 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | K11 RemoteApp window icons | session `remoteapp-notepad` (terminal) | Look at Notepad in the taskbar and window switcher | Notepad's own icon, from the host | | toplevel-icon |
 | K12 two windows of the program | session `remoteapp-notepad` (terminal) | File › New window; overlap them and type in each; Ctrl held while clicking the other, then A; one on another screen; close it | Each shows its own text; Ctrl+A selects in the window clicked; menus and maximize right on the other screen; the first carries on | | |
 | K13 maximized after a reconnect | `--app=notepad`, `--test-drop=tcp:60` (terminal) | Maximize Notepad within a minute; after the reconnect, type, restore, maximize; close | It ends above the taskbar before and after | `test: cut 1 TCP socket`, `reconnected` | |
-| K14 menus without a flash, refused sizes | session `remoteapp-notepad` (terminal) | Open the menus several times; drag the corner to less than Notepad allows; click an edge without dragging, then Alt+Space, x and r; drag an edge slowly | No menu shows black first; Notepad comes back to its smallest size within about a second; maximize and restore fill and come back whole after the click; a slow drag still resizes | | |
+| K14 menus without a flash, refused sizes | session `remoteapp-notepad` (terminal) | Open the menus several times; drag the corner to less than Notepad allows; click an edge without dragging, then maximize and restore it with its button (GNOME keeps Alt+Space for its own window menu); drag an edge slowly | No menu shows black first; Notepad comes back to its smallest size within about a second; maximize and restore fill and come back whole after the click; a slow drag still resizes | | |
+| K15 GNOME's own maximize and tiling | session `remoteapp-notepad` (terminal) | Super+Up and Down; Super+Left and Right; drag it off the side, to the top edge and back; drag and click a corner | Windows takes each size GNOME gives: the picture fills the window, and Notepad's own maximize button follows | `command: 61488` (SC_MAXIMIZE), `the desktop sized it` | gnome |
 
 ### U. The launcher and its dialogs
 Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--session-output=inherit`, so the session's output lands in the case's log, and with its own settings folder (`XDG_CONFIG_HOME=local/livetest/launcher-config`, emptied at the start of each run): FreeRDP's certificate store, the remembered consent answers, the recent computers, Default.rdp and the list of files rustytsc saved start empty, and your own `~/.config` is never touched. The runner's switches (`--test-fd`, `--credentials-fd`, `--connect-untrusted`) go through the launcher to the session.
@@ -368,7 +371,7 @@ Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--ses
 | U11 share | a plain `rustytsc` | Click each logo in the footer; Mastodon asks for your server; Light and Dark; Connections… | Each opens its share page with the text and link; the server is remembered; the logos follow the appearance; the manager has them too |
 | U12 export | a plain `rustytsc`, throwaway `XDG_DATA_HOME` | Group Lab (1280 × 720) holding U12 with a saved password; export U12 and the whole directory; change U12's computer and Lab's size; with Lab selected, ☰ import `All.rtd` (wrong password, then right; Use Imported; Replace); right-click Lab › Import Files Here… `U12.rtd` (Keep Both); `All.rtd` again | ☰ imports at the top, Import Files Here… into the group; the wrong password refused; Lab's size difference listed, the imported one applied; U12 restored; U12 (2) kept beside; identical groups join without a question |
 | U13 manager-cli | `rustytsc --manager`, throwaway `XDG_DATA_HOME` | Close the manager | Only the manager opened; closing it ends rustytsc, no connection dialog |
-| U14 tabs | `rustytsc --manager`, the case's file imported into a throwaway `XDG_DATA_HOME` | Double-click U14: it opens in a tab; mouse, keys (Notepad), wheel; resize the manager; double-click again; Connect in Own Window; ☰ › Move to Tab in that window; the tab bar's Move to its own window button; close the window; a new tab, closed with ×; the tab bar buttons: Statistics, each scaling, Full screen and back, Ctrl+Alt+Del; close a tab while pointing at it | The desktop fills the tab and follows resizing; input and cursor right; a second Connect brings the tab forward; Connect in Own Window moves the same session (no reconnect) to a window like the manager's and the tab closes; Move to Tab and Move to Own Window go back and forth; closing the window or tab ends the session, the manager stays |; the tab bar buttons work, each scaling as named; full screen comes back to the tab; the pointer stays after closing a tab
+| U14 tabs | `rustytsc --manager`, the case's file imported into a throwaway `XDG_DATA_HOME` | Double-click U14: it opens in a tab; mouse, keys (Notepad), wheel; resize the manager; double-click again; Connect in Own Window; ☰ › Move to Tab in that window; the tab bar's Move to its own window button; close the window; a new tab, closed with ×; the tab bar buttons: Statistics (with a video playing), each scaling, Full screen and back, Ctrl+Alt+Del; Ctrl+Alt+M, move, click, Ctrl+Alt+M; close a tab while pointing at it | The desktop fills the tab and follows resizing; input and cursor right; a second Connect brings the tab forward; Connect in Own Window moves the same session (no reconnect) to a window like the manager's and the tab closes; Move to Tab and Move to Own Window go back and forth; closing the window or tab ends the session, the manager stays |; the tab bar buttons work, each scaling as named; full screen comes back to the tab; the pointer stays after closing a tab; the statistics say the picture is shared on the GPU (copied where the driver can't) and it shows no tearing; the pointer locks and is let go
 | U15 session window | `rustytsc --connect=U15`, the case's file imported into a throwaway `XDG_DATA_HOME` | Look at the title bar; mouse, keys, wheel; resize; a video or window drags; ☰ › Send Ctrl+Alt+Del (Cancel); ☰ › Statistics twice; ☰ › Full Screen, Restore on its connection bar; Ctrl+Alt+Enter both ways; ☰ › Move to Tab; another entry in the tree, then U15; the tab bar's Move to its own window; close the window, then the manager; ☰ › each scaling | The manager's title bar and ☰ menu, no strip; picture, input and resizing right and smooth; full screen is the session's own as before, and leaving it brings the same session back to the window; Move to Tab and back keep the session; the manager shows details or the tab by the selection; closing the window ends it; the ☰ scalings work and the menu marks the one chosen | |
 | U16 monitors in a window | `rustytsc --connect=U16`, windowed with `use multimon` on your chosen monitors, imported into a throwaway `XDG_DATA_HOME` | Look at the title; ☰ › Next and Previous Monitor, Ctrl+Alt+PgDn and PgUp; click on another monitor; ☰ › Statistics, Ctrl+Alt+Shift+F12, ☰ › Statistics; resize; ☰ › Full Screen, Ctrl+Alt+Enter; ☰ › Move to Tab, the tab bar's Next and Previous remote monitor; Move to Own Window; close | One window showing one remote monitor, the title says which; menu and keys switch it, the pointer lands right; the statistics panel shows over the picture, its check follows, and it stays through full screen; full screen covers all monitors as before and comes back to the window; the monitor shown takes the window's or tab's size, sharp, and full screen gives the monitors their own sizes back; the tab bar's buttons switch monitors and its title says which | monitors2 |
 | U17 the clipboard in a tab and a window | `rustytsc --manager` with the case's file imported (`--allow=clipboard`) into a throwaway `XDG_DATA_HOME` | Copy locally, paste in the tab's remote Notepad; copy there, paste locally and in the manager's search field; a remote picture to a local app; the same in a window like the manager's; copy in the session's own full screen, paste locally after coming back; type after each switch | Text goes both ways in the tab and the window, the manager's own fields take the remote copy, a picture comes if tried, and full screen and back keep it working, with no Ctrl or Alt left held | |
@@ -433,14 +436,14 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | V33 a still picture becomes exact | `vnc quality:i:2`, `--trust-file`, `--debug=vnc` | A page with photos and text, scrolled for a few seconds, then left alone; once more | JPEG's marks while it moves; within a second or two the picture clears from the top down and is as sharp as on the server | `a still picture: asked for`, `nothing on screen is as JPEG left it` | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 179 cases in 114 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 181 cases in 115 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);
    - `scripts/cargo.sh test -p livetest` (the catalogue still generates).
-3. Start the runner in a new Terminal tab:
+3. Give the user the command to start the runner in a new Terminal tab, from the repository:
 
-   `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
+   `bash tests/live/run.sh`
 
    Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (the run order and what to have ready; the runner shows each case's steps). It asks there for the host, gateway, account, password and monitors (only those the chosen cases need); never ask for or handle these in chat.
 4. When the user says it's finished:

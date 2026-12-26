@@ -43,6 +43,8 @@
  *   cursor idle              hidden until the client's next pointer motion, then the
  *                            last shape again (as a video player does when the pointer
  *                            rests): "cursor: motion at X,Y: back (cached SLOT)"
+ *   cursor watch             from now on each mouse event of the client's in the log, in
+ *                            the Sample server's words (tests/smoke/serverlog.py)
  *   cursor channel new|hide|default|cached SLOT   the same on the mouse cursor channel
  *
  * The option --display-grid draws a pattern over the desktop after each activation, in
@@ -81,8 +83,10 @@ typedef struct
 	BOOL mc_confirmed, mc_refused;
 	BOOL hold;
 	BOOL idle;         /* hidden until a motion */
+	BOOL watch;        /* the mouse events go in the log */
 	UINT16 last_slot;  /* the last main-channel shape shown */
-	pMouseEvent mouse; /* the handler there was before ours (or none) */
+	pMouseEvent mouse; /* the handlers there were before ours (or none) */
+	pRelMouseEvent rel;
 } rtDisplay;
 
 static rtDisplay* of(rtPeerContext* c)
@@ -111,6 +115,9 @@ static BOOL on_mouse(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
 {
 	rtPeerContext* c = (rtPeerContext*)input->context;
 	rtDisplay* d = of(c);
+	if (d && d->watch)
+		rt_say("connection %u: Client sent a mouse event (flags:0x%04" PRIX16 " pos:%" PRIu16
+		       ",%" PRIu16 ")", c->id, flags, x, y);
 	if (d && d->idle && (flags & PTR_FLAGS_MOVE))
 	{
 		d->idle = FALSE;
@@ -120,6 +127,16 @@ static BOOL on_mouse(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
 			rt_say("connection %u: cursor cached %u: sending failed", c->id, (unsigned)d->last_slot);
 	}
 	return (d && d->mouse) ? d->mouse(input, flags, x, y) : TRUE;
+}
+
+static BOOL on_rel_mouse(rdpInput* input, UINT16 flags, INT16 dx, INT16 dy)
+{
+	rtPeerContext* c = (rtPeerContext*)input->context;
+	rtDisplay* d = of(c);
+	if (d && d->watch)
+		rt_say("connection %u: Client sent a relative mouse event (flags:0x%04" PRIX16
+		       " pos:%" PRId16 ",%" PRId16 ")", c->id, flags, dx, dy);
+	return (d && d->rel) ? d->rel(input, flags, dx, dy) : TRUE;
 }
 
 static BOOL display_init(rtPeerContext* c)
@@ -135,10 +152,11 @@ static BOOL display_init(rtPeerContext* c)
 static BOOL display_settings(rtPeerContext* c, rdpSettings* s)
 {
 	rtDisplay* d = of(c);
-	WINPR_UNUSED(s);
 	d->mouse = c->_p.input->MouseEvent;
 	c->_p.input->MouseEvent = on_mouse;
-	return TRUE;
+	d->rel = c->_p.input->RelMouseEvent;
+	c->_p.input->RelMouseEvent = on_rel_mouse;
+	return freerdp_settings_set_bool(s, FreeRDP_HasRelativeMouseEvent, TRUE);
 }
 
 static BOOL display_post_connect(rtPeerContext* c)
@@ -633,6 +651,12 @@ static BOOL display_command(rtPeerContext* c, const char* line)
 			rt_say("connection %u: disp resize: %ux%u is out of range", c->id, w, h);
 		else
 			resize(c, w, h);
+		return TRUE;
+	}
+	if (strcmp(line, "cursor watch") == 0)
+	{
+		d->watch = TRUE;
+		rt_say("connection %u: cursor watch on", c->id);
 		return TRUE;
 	}
 	if (strncmp(line, "cursor channel ", 15) == 0)

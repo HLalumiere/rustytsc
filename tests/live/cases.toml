@@ -107,6 +107,7 @@ test_server = true
 [[session]]
 id = "multi-monitor"
 title = "Fullscreen on the chosen monitors"
+args = ["--debug=stats"]
 cases = ["C2", "C5", "C6"]
 rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 
@@ -129,7 +130,7 @@ title = "The connection cut 45 s in: the session, sound, clipboard and drives co
 cases = ["A15", "A24"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip,frames", "--log-filter=com.freerdp.channels.rdpsnd.client:DEBUG", "--test-drop=tcp:45"]
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "BIO_read returned an error: error:800000", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 [[session]]
 id = "remember-credentials"
@@ -342,8 +343,10 @@ area = "display"
 title = "Smart sizing scales the desktop"
 group = "smart-sizing"
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1280", "desktopheight" = "i:720", "dynamic resolution" = "i:0", "smart sizing" = "i:1" }
+args = ["--debug=window"]
 expect = [
     { see = "The desktop scales smoothly; text stays readable, not blocky.", do = ["Resize the window to about half, then larger."] },
+    "The window keeps up with the pointer while you drag its edge.",
     "The remote size stays the same.",
 ]
 
@@ -471,7 +474,9 @@ title = "Multi-monitor fullscreen"
 requires = ["monitors2"]
 expect = [
     "One full-screen window per chosen monitor, each with a remote taskbar.",
-    "Dragging a remote window across monitors is seamless.",
+    "The remote's clock and tray are on your primary monitor (Windows 10: on it alone).",
+    { see = "It moves as one, straight across, on every monitor.", do = ["Drag a remote window over all of them, in circles for 20 s."] },
+    { see = "Smooth on each, whatever its refresh rate.", do = ["Play a video in a window; move it to each monitor."] },
 ]
 require_log = ["multi-monitor across"]
 
@@ -499,9 +504,11 @@ title = "Span"
 group = "span-monitors"
 rdp = { "span monitors" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 requires = ["monitors2"]
-auto = true
+args = ["--debug=stats"]
 expect = [
-    "One remote monitor spans the chosen ones.",
+    "One desktop with a single taskbar is stretched over the chosen monitors.",
+    "Every monitor shows its part: none is black, none repeats another.",
+    { see = "It moves from one monitor to the next without a jump.", do = ["Drag a window across all of them."] },
 ]
 require_log = ["spanning across", "signed in to the remote computer"]
 
@@ -699,10 +706,11 @@ rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnection
 requires = ["shortcut-inhibit"]
 expect = [
     "In full screen, Alt+Tab and the Windows key reach the remote.",
-    { see = "In a window they stay local (mode 2).", do = ["Ctrl+Alt+Enter; try them again."] },
+    { see = "In a window they stay local (mode 2): the Windows key opens nothing on the remote.", do = ["Ctrl+Alt+Enter; try them again."] },
 ]
 
-# In part unattended: Ctrl+Alt+M on sway: deltas at the server, then released:
+# In part unattended: Ctrl+Alt+M on sway: held while the server shows its pointer, locked
+# (deltas at the server) while it hides it, then released:
 # scripts/input-smoke.sh.
 [[case]]
 id = "E6"
@@ -710,11 +718,12 @@ area = "input"
 title = "Relative mouse mode"
 requires = ["pointer-lock"]
 expect = [
-    { see = "The pointer locks and the local cursor hides.", do = ["Pointer over the window: Ctrl+Alt+M."] },
-    "The remote cursor moves by deltas; clicks work.",
-    { see = "The pointer is released.", do = ["Ctrl+Alt+M again."] },
+    { see = "The pointer still shows and clicks, but can't leave the window.", do = ["Pointer over the window: Ctrl+Alt+M.", "Click a few things; push it past each edge."] },
+    { see = "The pointer goes, and the ball follows the mouse without end.", do = ["Remote browser: mdn.github.io/dom-examples/pointer-lock", "Click the picture; move a long way one way."] },
+    { see = "The pointer shows again, still kept in the window.", do = ["Esc."] },
+    { see = "The pointer can leave the window.", do = ["Ctrl+Alt+M again."] },
 ]
-require_log = ["relative mouse on"]
+require_log = ["relative mouse on", "relative mouse: locked, its motion goes as deltas"]
 
 # In part unattended: the mouse cursor channel opens and rt-server confirms version 1;
 # its shapes and the main channel's (32 and 24 bpp, cached) reach the local pointer and
@@ -1111,7 +1120,7 @@ expect = [
 ]
 require_log = ["test: cut 1 TCP socket", "Connection failed"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "BIO_read returned an error: error:800000", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 forbid_log = ["reconnecting: attempt"]
 exit = "nonzero"
 
@@ -1185,7 +1194,7 @@ expect = [
     "When the connection is cut, the session ends with an error (as A17, from --set).",
 ]
 require_log = ["test: cut 1 TCP socket", "Connection failed"]
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "BIO_read returned an error: error:800000", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 forbid_log = ["reconnecting: attempt"]
 exit = "nonzero"
 
@@ -1341,8 +1350,8 @@ forbid_log = ["signed in to the remote computer"]
 [[session]]
 id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
-cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K14", "K1"]
-args = ["--app=notepad"]
+cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K14", "K15", "K1"]
+args = ["--app=notepad", "--debug=rail"]
 
 [[case]]
 id = "K2"
@@ -1444,9 +1453,24 @@ terminal = true
 expect = [
     { see = "No menu shows black first, not even for a moment.", do = ["Open File, Edit and View in turn, a few times each; Esc."] },
     { see = "Within about a second Notepad is back at its smallest size, and its picture fits its window.", do = ["Drag the bottom-right corner as far up and left as it goes; let go."] },
-    { see = "It fills the screen, then comes back whole.", do = ["Click an edge quickly, without dragging it.", "Then Alt+Space, x (maximize), and Alt+Space, r (restore)."] },
+    { see = "It fills the screen, then comes back whole.", do = ["Click an edge quickly, without dragging it.", "Then maximize it with its button, and restore it."] },
     "Dragging an edge slowly still resizes it.",
 ]
+
+[[case]]
+id = "K15"
+area = "remoteapp"
+title = "GNOME's own maximize and tiling"
+terminal = true
+requires = ["gnome"]
+expect = [
+    { see = "Notepad fills the screen, then comes back; its own button follows.", do = ["Super+Up, then Super+Down."] },
+    { see = "It fills that half, its text and status bar whole.", do = ["Super+Left, then Super+Right."] },
+    { see = "It goes back to the size it had.", do = ["Drag it by its title bar, away from the side."] },
+    { see = "It maximizes, then comes off the top under the pointer.", do = ["Drag it to the top edge, let go; drag it back down."] },
+    { see = "Its corners still resize it, with no black band left.", do = ["Drag a corner, then click it without dragging."] },
+]
+require_log = ["command: 61488", "the desktop sized it"]
 
 [[case]]
 id = "K1"
@@ -1467,7 +1491,7 @@ area = "remoteapp"
 title = "RemoteApp on a screen at 200 %"
 group = "remoteapp-200-percent"
 terminal = true
-args = ["--app=notepad"]
+args = ["--app=notepad", "--debug=rail"]
 expect = [
     { see = "Notepad's text is sharp and as big as a local window's.", do = ["Before: set the largest screen to 200 % (Skip if you can't)."] },
     { see = "Menus show where they open, with one thin grey border, no black band.", do = ["Open File › Recent."], then = ["Esc."] },
@@ -1538,6 +1562,22 @@ forbid_log = ["usb: can't open"]
 # FreeRDP also opens the root hub, only to read a port's status; root's by default, and optional.
 # A device may stall a control request it doesn't support (LIBUSB_ERROR_PIPE), as USB allows.
 allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
+
+# In part unattended: scripts/devices-smoke.sh: a position from a stand-in for the desktop's
+# portal reaches our own test server, and the next as it changes; refused, or with no
+# portal, the log says why. The real portal and GeoClue, and Windows' use of it, stay live.
+[[case]]
+id = "L5"
+area = "devices"
+title = "Where this computer is"
+group = "own-location"
+rdp = { "redirectlocation" = "i:1" }
+args = ["/w:1600", "/h:900", "--allow=location"]
+expect = [
+    { see = "It connects as usual; this desktop may show that location is in use.", do = ["Before: turn location on in this computer's privacy settings."] },
+    { see = "The remote reports a place near you (from Wi-Fi or the network: maybe only the town).", do = ["Turn location on: Settings › Privacy & security › Location (greyed out: skip this check).", "In PowerShell on the remote:", "$ Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location", "Don't put the coordinates in the note: the results are committed."] },
+]
+require_log = ["location: sent this computer's position"]
 
 # In part unattended: scripts/devices-smoke.sh: our own test server gets the client's
 # ready, then 48.8584, 2.2945 at 35 m (twice), and the client says it sent it; without
@@ -1782,7 +1822,7 @@ args = ["--connect=U9"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
     "U9 connects without the connection dialog.",
-    { see = "--list prints U9 and its computer, asking no password.", do = ["In a terminal:", "$ cd '{repo}'", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list"] },
+    { see = "--list prints U9 and its computer, asking no password.", do = ["In a terminal:", "$ cd '{repo}'", "$ XDG_DATA_HOME='{repo}/local/livetest/directory-data' ~/.cache/rustytsc/target/debug/rustytsc --list"] },
     { see = "An error says nothing is called \"Nope\".", do = ["The same with --connect=Nope."], then = ["Close the error, then the session."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
@@ -1878,7 +1918,7 @@ expect = [
 # In part unattended on rt-server: the tab at its size, sharp; the manager resized:
 # stretched while the server keeps its size, then sharp at the new one; the server's
 # shapes at the pointer, following it and changing; hidden while it rests, back on
-# motion: scripts/display-smoke.sh.
+# motion: scripts/display-smoke.sh. The pointer locked there: scripts/input-smoke.sh (E6T).
 [[case]]
 id = "U14"
 area = "launcher"
@@ -1903,7 +1943,8 @@ expect = [
     { see = "It comes back to a tab, Notepad still open, no new sign-in.", do = ["In that window: ☰ › Move to Tab."] },
     { see = "The tab has no menu; the tab shown has its own ✕.", do = ["Right-click the tab."] },
     "Buttons, with tooltips: window, scaling, full screen, monitors (greyed), Ctrl+Alt+Del, Statistics.",
-    "Statistics (three bars) shows the panel and stays pressed; clicked again, both go.",
+    { see = "The Window line ends \"shared on the GPU\" (WSLg: \"copied through memory\"); no tearing or flicker.", do = ["Statistics (three bars; it stays pressed).", "Play a video; drag a window."], then = ["Statistics again: the panel goes."] },
+    { see = "The pointer still shows and clicks, but can't leave the picture (not on WSLg).", do = ["Pointer over the desktop: Ctrl+Alt+M; push it past each edge."], then = ["Ctrl+Alt+M again."] },
     { see = "Smart Sizing stretches; Keep Aspect Ratio adds bars; Resize fits the tab again.", do = ["Scaling: each of the three, resizing the manager each time."] },
     "Full screen is the session's own; Ctrl+Alt+Enter comes back to the tab.",
     { see = "Ctrl+Alt+Del shows the security screen.", then = ["Cancel."] },
@@ -2225,7 +2266,9 @@ expect = [
     "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
     "Devices plugged in later that combine functions (class EF, webcams) stay local.",
 ]
-require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
+require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, wireless adapters, cameras and devices combining several functions stay local)"]
+# A real computer has devices its user may not open (a wireless adapter): FreeRDP says so.
+allow_errors = ["log_libusb_result_"]
 
 [[case]]
 id = "A30"
@@ -2240,7 +2283,7 @@ expect = [
 ]
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "BIO_read returned an error: error:800000", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 [[case]]
 id = "A31"
@@ -2448,14 +2491,14 @@ area = "remoteapp"
 title = "A maximized RemoteApp window after a reconnect"
 group = "remoteapp-reconnect"
 terminal = true
-args = ["--app=notepad", "--test-drop=tcp:60"]
+args = ["--app=notepad", "--test-drop=tcp:60", "--debug=rail"]
 expect = [
     { see = "Maximized, Notepad ends above the taskbar, its status bar whole.", do = ["Maximize it within a minute; the connection is cut 60 s in."] },
     "After the reconnect it comes back with its text, still ending above the taskbar.",
     { see = "Typing, menus, restore and maximize work.", then = ["Close Notepad (×, Don't save)."] },
 ]
 require_log = ["test: cut 1 TCP socket", "reconnected"]
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT", "ERRINFO_LOGOFF_BY_USER"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "BIO_read returned an error: error:800000", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT", "ERRINFO_LOGOFF_BY_USER", "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION", "STATE_RUN_QUIT_SESSION"]
 
 # Review 2026-12-19 #112. Dynamic resolution off, so that a start sized from another
 # monitor stays wrong instead of being put right.
@@ -2506,7 +2549,7 @@ before = ["--import={file}"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
-    { see = "It says the directory's password is set.", do = ["With the manager open, in another terminal (any password, twice):", "$ cd '{repo}'", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --directory-password"] },
+    { see = "It says the directory's password is set.", do = ["With the manager open, in another terminal (any password, twice):", "$ cd '{repo}'", "$ XDG_DATA_HOME='{repo}/local/livetest/directory-data' ~/.cache/rustytsc/target/debug/rustytsc --directory-password"] },
     { see = "\"The directory's password changed meanwhile\": Save a Copy… or Reload, no Keep Mine.", do = ["In the manager: + › New Group \"Mine\"."] },
     { see = "It names the copy, which only your desktop keyring opens; Mine is gone from the tree.", do = ["Save a Copy…"] },
     { see = "The copy comes in without asking a password: Mine is back.", do = ["☰ › Import Files… › the copy (in local/livetest/directory-data/rustytsc); Keep Both."], then = ["Close the manager."] },

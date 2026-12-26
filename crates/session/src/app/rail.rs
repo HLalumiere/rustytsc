@@ -38,6 +38,8 @@ const SW_MINIMIZE: u32 = 2;
 const SC_CLOSE: u16 = 0xF060;
 /// `SC_RESTORE`: back from minimized or maximized.
 const SC_RESTORE: u16 = 0xF120;
+/// `SC_MAXIMIZE`.
+const SC_MAXIMIZE: u16 = 0xF030;
 /// `SW_MAXIMIZE`.
 const SW_MAXIMIZE: u32 = 3;
 
@@ -116,6 +118,15 @@ impl Remote {
     fn resizable(&self) -> bool {
         const WS_THICKFRAME: u32 = 0x0004_0000;
         self.style & WS_THICKFRAME != 0 && self.show != SW_MAXIMIZE
+    }
+
+    /// Whether the desktop may size its Wayland window (maximize it, tile it): one with a
+    /// sizing border and a maximize button, on GNOME (`gnome`). Any other is held at the
+    /// remote window's size, by its smallest and largest size.
+    fn sized_by_desktop(&self, gnome: bool) -> bool {
+        const WS_THICKFRAME: u32 = 0x0004_0000;
+        const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+        gnome && self.style & WS_THICKFRAME != 0 && self.style & WS_MAXIMIZEBOX != 0 && !self.is_popup()
     }
 
     /// A popup without a caption (menus, tooltips, drop-downs) goes on top of another
@@ -238,8 +249,30 @@ fn resize_limits(kind: u16, offset: (i32, i32), size: (u32, u32), area: Edges, e
     let max_w = if horizontal { room(area.2 - offset.0) } else { size.0 };
     let max_h = if vertical { room(area.3 - offset.1) } else { size.1 };
     let max_size = (max_w.min(max.0).max(1), max_h.min(max.1).max(1));
-    let min_size = (min.0.clamp(1, max_size.0), min.1.clamp(1, max_size.1));
+    // Never above the size it has: Windows' smallest size counts the invisible borders, so
+    // a window at its smallest would grow by them at a click on its edge.
+    let min_size = (min.0.min(size.0).clamp(1, max_size.0), min.1.min(size.1).clamp(1, max_size.1));
     (min_size, max_size)
+}
+
+/// Hold `window` at `size` (logical pixels), or, `free`, let the desktop size it
+/// ([`Remote::sized_by_desktop`]). Takes effect with the next commit.
+fn hold(window: &Window, free: bool, size: (u32, u32)) {
+    let size = (!free).then_some(size);
+    window.set_min_size(size);
+    window.set_max_size(size);
+}
+
+/// How long after a window took a size of the server's a size the compositor gives may
+/// still be from before that.
+const SIZE_SETTLES: Duration = Duration::from_millis(500);
+
+/// Whether the size a configure gives (`given`, logical pixels) is a new one of the
+/// desktop's own choice (tiled, or resized by its shortcuts), for a window at `size`: not
+/// the one the last configure gave (`before`), nor one that crossed a size of the
+/// server's, taken `since` ago.
+fn desktop_sized(given: Option<(u32, u32)>, before: Option<(u32, u32)>, size: (u32, u32), since: Option<Duration>) -> bool {
+    given.is_some() && before.is_some() && given != before && given != Some(size) && since.is_none_or(|t| t >= SIZE_SETTLES)
 }
 
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
@@ -332,7 +365,7 @@ pub(crate) struct Local {
     opened_in: u64,
     opened_at: std::time::Instant,
     /// Popups: since when it is black and held back (see POPUP_BLACK_MAX), and whether it
-    /// had its own picture since it opened (it isn't looked at for black any more).
+    /// isn't looked at for black any more (see [`popup_settled`], or black for too long).
     black_since: Option<std::time::Instant>,
     painted: bool,
     /// The buffers of the icons given to its Wayland window (`icons::ToplevelIcons`).
@@ -341,6 +374,10 @@ pub(crate) struct Local {
     /// gave one.
     maximized: bool,
     maximized_size: Option<(u32, u32)>,
+    /// The size the last configure gave (logical pixels), and when the window last took a
+    /// size of the server's (see [`desktop_sized`]).
+    given: Option<(u32, u32)>,
+    sized_at: Option<std::time::Instant>,
     /// Toplevels: the local screens it is on, and the one it was last on alone (see
     /// `on_screens`).
     outputs: Vec<WlOutput>,
@@ -353,6 +390,8 @@ struct Resize {
     started: bool,
     /// When it was asked for.
     asked_at: std::time::Instant,
+    /// The pointer came back to the window since it started: the compositor let go of it.
+    pointer_back: bool,
     /// The size limits (some compositors don't keep to them).
     min: (u32, u32),
     max: (u32, u32),
@@ -578,6 +617,29 @@ fn awaiting(awaiting_size: bool, sent_at: Option<std::time::Instant>, now: std::
     awaiting_size && sent_at.is_none_or(|t| now.saturating_duration_since(t) < AWAIT_SIZE_MAX)
 }
 
+/// What a window waits for the server to answer ([`Local::awaiting`]), and whether the
+/// server's window is that way already.
+#[derive(Clone, Copy)]
+enum Awaited {
+    /// A size (and place) sent.
+    Size { done: bool },
+    /// A maximize asked for, the desktop having maximized the window here.
+    Maximize { done: bool },
+}
+
+/// Whether a window order that names its size (`sized`), place (`placed`) or show state
+/// (`shown`) answers what the window waits for. Windows tells these one by one: a place
+/// alone, as its move loop ends, doesn't answer a new size, nor a size a maximize; taken
+/// for a refusal, the window would go back to how it was. (A real refusal is told by the
+/// time, [`AWAIT_SIZE_MAX`].)
+fn answers(waits: Option<Awaited>, sized: bool, placed: bool, shown: bool) -> bool {
+    match waits {
+        Some(Awaited::Maximize { done }) => done && (sized || placed || shown),
+        Some(Awaited::Size { done: false }) => sized,
+        Some(Awaited::Size { done: true }) | None => sized || placed,
+    }
+}
+
 /// Most remote windows known at a time, well past what a session has: a server that
 /// names more has the rest ignored.
 const MAX_WINDOWS: usize = 1024;
@@ -592,9 +654,38 @@ fn never_started(started: bool, asked_at: std::time::Instant, now: std::time::In
     !started && now.saturating_duration_since(asked_at) >= RESIZE_START_MAX
 }
 
+/// How long after the pointer comes back to a window being resized its resize ends, if the
+/// compositor hasn't said so by then: a last size may still be on its way.
+const RESIZE_END_WAIT: Duration = Duration::from_millis(100);
+
+/// Whether a resize is over: the compositor began it (`started`), and says it no longer
+/// resizes, or gave the pointer back (all GNOME 50.1 does: its last
+/// configure still says resizing).
+fn resize_over(started: bool, resizing: bool, pointer_back: bool) -> bool {
+    started && (!resizing || pointer_back)
+}
+
+/// Where the button went down for a server move or resize loop of `kind`, in window-order
+/// coordinates (0,0 is the primary monitor's corner): the server gives `at` relative to the
+/// window (at `offset`) for a move, and from the desktop's corner (`origin`) for a resize.
+fn loop_point(kind: u16, at: (i16, i16), offset: (i32, i32), origin: (i32, i32)) -> (i32, i32) {
+    let from = if kind == RAIL_WMSZ_MOVE { offset } else { origin };
+    (from.0 + i32::from(at.0), from.1 + i32::from(at.1))
+}
+
 /// How long a popup that came black is held back for its picture: one still black then
 /// is black.
-const POPUP_BLACK_MAX: Duration = Duration::from_millis(150);
+const POPUP_BLACK_MAX: Duration = Duration::from_millis(400);
+/// How long after a popup opens its pictures are looked at for black: the first one can
+/// come before Windows paints it black (Windows 11's Notepad, the first menu opened after
+/// a click in its text).
+const POPUP_SETTLES: Duration = Duration::from_millis(1000);
+
+/// Whether a popup opened `open` ago, whose picture isn't black (`painted`: drawn by the
+/// server since it opened), is past being painted black.
+fn popup_settled(painted: bool, open: Duration) -> bool {
+    painted && open >= POPUP_SETTLES
+}
 
 /// Whether the difference between a rectangle sent and the one that came back (left, top,
 /// right, bottom) is a window's invisible borders: a few pixels, the same (to a pixel's
@@ -653,7 +744,7 @@ pub(crate) struct Rail {
     screen: Option<(u32, u32)>,
     /// The monitor layout sent, when the remote desktop covers the local screens, and
     /// `selectedmonitors`: it follows them as they change.
-    layout: Option<(layout::Layout, Vec<u32>)>,
+    layout: Option<(layout::Layout, super::multi::Selected)>,
     /// Remote pixels per local logical pixel: the scale of the screen remote windows are
     /// placed on (`Rail::place`), whose DPI Windows draws them at. 0 until known (1).
     scale: f64,
@@ -848,7 +939,7 @@ impl App {
 
     /// The remote desktop covers the local screens with `layout` (from `selected`, as
     /// `selectedmonitors`): remember it, to follow the screens as they change.
-    pub fn set_remote_app_layout(&mut self, layout: layout::Layout, selected: Vec<u32>) {
+    pub fn set_remote_app_layout(&mut self, layout: layout::Layout, selected: super::multi::Selected) {
         let rects = layout.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
         self.set_remote_app_monitors(rects);
         // Windows draws the windows at the DPI of the screen they are placed on, the
@@ -856,6 +947,7 @@ impl App {
         let big = layout.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
         let scale = big.map_or(1.0, |m| f64::from(m.desktop_scale_factor) / 100.0);
         let mut rescaled = Vec::new();
+        let gnome = super::caps::is_gnome();
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         if let Some(r) = self.rail.as_mut() {
             let extent = r.extent(desk);
@@ -867,17 +959,18 @@ impl App {
                 // The windows already shown take the new scale: their pictures, sizes and
                 // places (a popup's, with its next sync).
                 for (id, w) in r.windows.iter_mut() {
+                    let free = w.sized_by_desktop(gnome);
                     let Some(l) = w.local.as_mut() else { continue };
                     if let Some(t) = l.gl.as_mut() {
                         t.set_scale(s);
                     }
                     if let Role::Toplevel(win) = &l.role {
                         if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE {
-                            win.set_min_size(Some(held_local(l.size, extent, s)));
-                            win.set_max_size(Some(held_local(l.size, extent, s)));
+                            hold(win, free, held_local(l.size, extent, s));
                             win.commit();
                         }
                     }
+                    l.sized_at = Some(std::time::Instant::now());
                     l.shown = (0, 0);
                     l.position = None;
                     l.dirty = true;
@@ -917,14 +1010,8 @@ impl App {
         if crate::flags::debug("rail") {
             rail_log!("local screens changed:\n{}", crate::outputs::listing(&outs).trim_end());
         }
-        let plan = super::multi::build_plan(outs.clone(), false, &selected).or_else(|e| {
-            if selected.is_empty() {
-                return Err(e);
-            }
-            eprintln!("monitors changed: {e}; using all monitors");
-            super::multi::build_plan(outs, false, &[])
-        });
-        let plan = match plan {
+        let ids = selected.now(&outs);
+        let plan = match super::multi::build_plan(outs, false, &ids) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("monitors changed: {e}; keeping the old layout");
@@ -967,7 +1054,21 @@ impl App {
                 let id = window.id;
                 let Some(r) = rail.entry(id) else { return };
                 let was_maximized = r.show == SW_MAXIMIZE;
+                let old_size = r.size;
                 r.merge(&window);
+                // Its picture at this size may have come before the size did, and been
+                // drawn cut to the old one: drawn again, whole, whoever set the local size.
+                if let (Some(l), true) = (r.local.as_mut(), r.size != old_size) {
+                    l.dirty = true;
+                    if let Some(t) = l.gl.as_mut() {
+                        t.damage_all();
+                    }
+                }
+                let (sized, placed, shown) = (window.size.is_some(), window.offset.is_some(), window.show.is_some());
+                let waits = r.local.as_ref().filter(|l| l.awaiting()).map(|l| {
+                    if l.show == SW_MAXIMIZE { Awaited::Maximize { done: r.show == SW_MAXIMIZE } } else { Awaited::Size { done: l.size == r.size } }
+                });
+                let answered = answers(waits, sized, placed, shown);
                 // Dragged out of maximized: Windows restores it under the pointer, partly
                 // off the screen (drawn white there). Its move ends here, and the window
                 // goes back to its place; the local move carries on.
@@ -975,7 +1076,6 @@ impl App {
                 if restored && rail.held.is_some_and(|h| h.id == id) {
                     self.rail_end_held();
                 }
-                let answered = window.size.is_some() || window.offset.is_some();
                 if answered && self.rail_learn_margins(id) {
                     // Sent again with them; the answer to that one is the size to show.
                     return;
@@ -1040,7 +1140,14 @@ impl App {
                     w.commit();
                 }
             }
-            RailEvent::Rehooked => self.rail_relearn_work_areas(),
+            RailEvent::Rehooked => {
+                // Asked for while the connection was down, the logoff never got there.
+                if rail.logging_off {
+                    eprintln!("remoteapp: logging off again, after the reconnect");
+                    self.rail_log_off();
+                }
+                self.rail_relearn_work_areas();
+            }
             _ => {}
         }
     }
@@ -1084,7 +1191,7 @@ impl App {
         self.rail_end_held();
         let Some(rail) = self.rail.as_ref() else { return };
         let Some(r) = rail.windows.get(&id) else { return };
-        let offset = r.offset;
+        let at = loop_point(kind, at, r.offset, rail.origin());
         let maximized = r.show == SW_MAXIMIZE;
         if kind == RAIL_WMSZ_MOVE {
             if let (Some(Local { role: Role::Toplevel(w), .. }), Some(seat)) = (&r.local, self.seat_state.seats().next()) {
@@ -1094,7 +1201,6 @@ impl App {
                 // Windows restores a dragged maximized window only once the pointer moves
                 // in its loop, and here the compositor has the pointer: its loop ends, and
                 // the window is restored outright (then resized here, rail_sync).
-                let at = (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1));
                 self.rail_release(at);
                 self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
                 return;
@@ -1105,14 +1211,13 @@ impl App {
             // A keyboard move or size (Alt+Space, then Move or Size) has no edge and no
             // button down: nothing to release, Windows' keyboard loop runs as it is.
             if self.rail_start_resize(id, kind) {
-                self.rail_release((i32::from(at.0), i32::from(at.1)));
+                self.rail_release(at);
             }
             return;
         }
-        // For a move, (x, y) is the pointer relative to the window. Windows' own loop
-        // keeps running until the local one is over (ending it at once leaves Windows
-        // 11's Snap Layouts bar, which shows as a drag starts, over the screen).
-        let at = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
+        // Windows' own loop keeps running until the local one is over (ending it at once
+        // leaves Windows 11's Snap Layouts bar, which shows as a drag starts, over the
+        // screen).
         if let Some(rail) = self.rail.as_mut() {
             rail.held = Some(Held { id, at });
             // The compositor takes the pointer for the move: the leave that follows
@@ -1147,15 +1252,11 @@ impl App {
     /// when it is over. False if it can't be resized.
     fn rail_start_resize(&mut self, id: u32, kind: u16) -> bool {
         let Some(edge) = resize_edge(kind) else { return false };
-        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-        let on = self.rail_monitor(id);
-        let Some((_, area)) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id).map(|r| rail.place(desk, on, r.offset, r.size))) else { return false };
+        let Some((min_size, max_size)) = self.rail_limits(id, kind) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, Rail::scale);
-        let extent = self.rail.as_ref().map_or(desk, |rail| rail.extent(desk));
         let seat = self.seat_state.seats().next();
         let serial = self.last_serial;
         let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return false };
-        let (min_size, max_size) = resize_limits(kind, r.offset, r.size, area, extent, r.min_max);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return false };
         let Role::Toplevel(w) = &l.role else { return false };
         let Some(seat) = seat else { return false };
@@ -1163,9 +1264,48 @@ impl App {
         w.set_max_size(Some(to_local(max_size, scale)));
         w.commit();
         w.resize(&seat, serial, edge);
-        l.resize = Some(Resize { started: false, asked_at: std::time::Instant::now(), min: min_size, max: max_size });
+        l.resize = Some(Resize { started: false, asked_at: std::time::Instant::now(), pointer_back: false, min: min_size, max: max_size });
         l.anchor = (drags_left(kind), drags_top(kind));
+        // The server has this one.
+        l.sent_size = Some(l.size);
         true
+    }
+
+    /// The smallest and largest size a resize of window `id` from edge `kind` may give it
+    /// ([`resize_limits`]).
+    fn rail_limits(&self, id: u32, kind: u16) -> Option<((u32, u32), (u32, u32))> {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
+        let on = self.rail_monitor(id);
+        let rail = self.rail.as_ref()?;
+        let r = rail.windows.get(&id)?;
+        let (_, area) = rail.place(desk, on, r.offset, r.size);
+        Some(resize_limits(kind, r.offset, r.size, area, rail.extent(desk), r.min_max))
+    }
+
+    /// The desktop gave toplevel `id` a size of its own (tiled it, or resizes it by its own
+    /// shortcuts: `resizing`): the remote window takes it, as after a resize from its edge.
+    fn rail_take_size(&mut self, id: u32, given: (u32, u32), resizing: bool) {
+        const BOTTOM_RIGHT: u16 = 8;
+        // Dropped at the screen's edge: the server's move loop is over, and would put the
+        // window back.
+        self.rail_end_held();
+        let limits = self.rail_limits(id, BOTTOM_RIGHT);
+        let Some(rail) = self.rail.as_mut() else { return };
+        let size = to_remote(given, rail.scale());
+        let Some(l) = rail.windows.get_mut(&id).and_then(|r| r.local.as_mut()) else { return };
+        if crate::flags::debug("rail") {
+            rail_log!("window {id}: the desktop sized it {given:?}, resizing {resizing}");
+        }
+        l.anchor = (false, false);
+        if let (true, Some((min, max))) = (resizing, limits) {
+            // The configure under way, and those that follow, are this resize's.
+            l.resize = Some(Resize { started: true, asked_at: std::time::Instant::now(), pointer_back: false, min, max });
+            l.sent_size = Some(l.size);
+            return;
+        }
+        l.size = size;
+        l.awaiting_size = true;
+        self.rail_send_size(id);
     }
 
     /// Pointer events on a RemoteApp window's edge: a band wider than the remote frame's
@@ -1184,6 +1324,7 @@ impl App {
                 let qh = self.qh();
                 self.rail_sync(id, &qh);
             }
+            self.rail_pointer_back(&e.surface);
         }
         // A held server loop: the compositor's move is over when the pointer comes back
         // (or a button shows it never grabbed it).
@@ -1314,6 +1455,61 @@ impl App {
         self.rail_await_answer(id);
     }
 
+    /// The pointer is on toplevel `surface`: a resize the compositor began on it is over,
+    /// since it keeps the pointer to itself while it resizes. It ends with the configure
+    /// that says so, or a moment from now.
+    fn rail_pointer_back(&mut self, surface: &WlSurface) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let found = rail.windows.iter_mut().find_map(|(&id, r)| r.local.as_mut().filter(|l| l.surface() == surface).and_then(|l| l.resize.as_mut()).map(|rs| (id, rs)));
+        let Some((id, rs)) = found.filter(|(_, rs)| rs.started && !rs.pointer_back) else { return };
+        rs.pointer_back = true;
+        let asked_at = rs.asked_at;
+        let _ = self.loop_handle.insert_source(Timer::from_duration(RESIZE_END_WAIT), move |_, _, app: &mut App| {
+            // Still that resize.
+            let same = app.rail.as_ref().and_then(|rail| rail.windows.get(&id)?.local.as_ref()?.resize.as_ref()).is_some_and(|rs| rs.asked_at == asked_at);
+            if same {
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id}: the pointer is back, its resize ends");
+                }
+                let qh = app.qh();
+                app.rail_end_resize(id, &qh);
+                app.rail_present(&qh);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// The compositor's resize of window `id` is over: held at its size again, which the
+    /// server hears if it changed.
+    fn rail_end_resize(&mut self, id: u32, qh: &QueueHandle<Self>) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
+        let Some(rail) = self.rail.as_mut() else { return };
+        let (scale, extent) = (rail.scale(), rail.extent(desk));
+        let held = rail.held.take_if(|h| h.id == id);
+        let Some(r) = rail.windows.get_mut(&id) else { return };
+        let free = r.sized_by_desktop(super::caps::is_gnome());
+        let Some(l) = r.local.as_mut() else { return };
+        l.resize = None;
+        l.dirty = true;
+        l.awaiting_size = l.size != r.size;
+        // The server's answer may still change it.
+        if let Role::Toplevel(w) = &l.role {
+            hold(w, free, held_local(l.size, extent, scale));
+            w.commit();
+        }
+        // A click on the edge: the size it had, which the server needn't hear.
+        let changed = l.size != r.size || l.sent_size != Some(l.size);
+        if let Some(h) = held {
+            self.rail_release(h.at);
+        }
+        if changed {
+            self.rail_send_size(id);
+        } else {
+            // No answer comes: what the server changed meanwhile is taken now.
+            self.rail_sync(id, qh);
+        }
+    }
+
     /// A resize the compositor never started: back to the window's own size.
     fn rail_cancel_resize(&mut self, id: u32) {
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
@@ -1322,11 +1518,11 @@ impl App {
         let extent = rail.extent(desk);
         let Some(r) = rail.windows.get_mut(&id) else { return };
         let size = held_local(r.size, extent, scale);
+        let free = r.sized_by_desktop(super::caps::is_gnome());
         let Some(l) = r.local.as_mut() else { return };
         l.resize = None;
         if let Role::Toplevel(w) = &l.role {
-            w.set_min_size(Some(size));
-            w.set_max_size(Some(size));
+            hold(w, free, size);
             w.commit();
         }
     }
@@ -1383,6 +1579,7 @@ impl App {
             let scale = rail.scale();
             let Some(r) = rail.windows.get(&id) else { return };
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
+            let free = r.sized_by_desktop(super::caps::is_gnome());
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
             // The local window's limits and viewport, kept about the remote desktop.
             let held = cap_size(size, rail.extent(desk));
@@ -1470,9 +1667,9 @@ impl App {
                             window.set_title(title.clone());
                             window.set_app_id(super::caps::app_id());
                             // Remote windows resize themselves (from their own frames),
-                            // so the compositor keeps them at the server's size.
-                            window.set_min_size(Some(to_local(held, scale)));
-                            window.set_max_size(Some(to_local(held, scale)));
+                            // so the compositor keeps them at the server's size, but for
+                            // those it may maximize and tile.
+                            hold(&window, free, to_local(held, scale));
                             icon_buffers = toplevel_icons.set(&window, &icons, pool, qh);
                             window.commit();
                             made_toplevel = true;
@@ -1504,7 +1701,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1536,6 +1733,11 @@ impl App {
                     SW_MAXIMIZE => {
                         w.set_min_size(None);
                         w.set_max_size(None);
+                        // The limits go with a commit, the maximize at once: asked for in
+                        // one, GNOME would still hold it to the old limits, and not
+                        // maximize a window whose smallest size is larger than what its
+                        // bars leave.
+                        w.commit();
                         w.set_maximized();
                         l.maximizing = !l.maximized;
                         l.anchor = (false, false);
@@ -1550,13 +1752,12 @@ impl App {
             // minimized (Windows parks it, tiny, far off-screen).
             if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE && !l.unmaximizing && l.size != size {
                 if let Role::Toplevel(w) = &l.role {
-                    w.set_min_size(Some(to_local(held, scale)));
-                    w.set_max_size(Some(to_local(held, scale)));
+                    hold(w, free, to_local(held, scale));
                     w.commit();
                 }
                 l.size = size;
+                l.sized_at = Some(std::time::Instant::now());
                 l.dirty = true;
-
             }
             if let Role::Popup { sub, parent: p, .. } = &l.role {
                 // Placed relative to the toplevel it is on (applies with that one's next
@@ -1698,7 +1899,8 @@ impl App {
                     }
                     l.painted = true;
                 } else {
-                    l.painted = g.painted_since(u64::from(*id), l.opened_in);
+                    l.black_since = None;
+                    l.painted = popup_settled(g.painted_since(u64::from(*id), l.opened_in), l.opened_at.elapsed());
                 }
             }
 
@@ -1920,7 +2122,11 @@ impl App {
         let extent = rail.extent(desk);
         let found = rail.windows.iter_mut().find(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(w), .. }) if w == window));
         let Some((&id, r)) = found else { return false };
+        let free = r.sized_by_desktop(super::caps::is_gnome());
         let Some(l) = r.local.as_mut() else { return false };
+        if crate::flags::debug("rail") {
+            rail_log!("window {id} configured: {:?}, maximized {}, resizing {}, active {}; resize {:?}", c.new_size, c.is_maximized(), c.is_resizing(), c.is_activated(), l.resize.as_ref().map(|rs| (rs.started, rs.pointer_back)));
+        }
         l.configured = true;
         l.frame_pending = false;
         l.dirty = true;
@@ -1940,6 +2146,25 @@ impl App {
         } else if was && !l.maximized && l.show == SW_MAXIMIZE && !l.maximizing {
             restore_remote = true;
         }
+        // Maximized here (the compositor's shortcut, a drag to the top) while the remote
+        // window isn't: maximized there too, or its menu and buttons would still offer it.
+        let maximize_remote = l.maximized && !was && !l.unmaximizing && l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE;
+        if maximize_remote {
+            l.show = SW_MAXIMIZE;
+            l.resize = None;
+            l.anchor = (false, false);
+            // Unless the server follows, it goes back (`rail_await_answer`).
+            l.awaiting_size = true;
+            l.sent = None;
+            l.sent_at = Some(std::time::Instant::now());
+            window.set_min_size(None);
+            window.set_max_size(None);
+            window.commit();
+        }
+        let given = c.new_size.0.zip(c.new_size.1).map(|(w, h)| (w.get(), h.get()));
+        let before = std::mem::replace(&mut l.given, given);
+        let normal = !l.maximized && !was && !unmaximized && !l.unmaximizing && l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE;
+        let own = free && normal && l.resize.is_none() && desktop_sized(given, before, held_local(l.size, extent, scale), l.sized_at.map(|t| t.elapsed()));
         // Maximized, the compositor's size; the remote picture shows from the corner.
         if !l.maximized {
             l.maximized_size = None;
@@ -1952,6 +2177,15 @@ impl App {
             if l.maximized {
                 l.maximized_size = Some(size);
             }
+        }
+        if let (true, Some(given)) = (own, given) {
+            self.rail_take_size(id, given, c.is_resizing());
+        }
+        if maximize_remote {
+            // Dropped at the top of the screen: the server's move loop is over.
+            self.rail_end_held();
+            self.rail_send(RailCommand::SysCommand { id, command: SC_MAXIMIZE });
+            self.rail_await_answer(id);
         }
         self.rail_learn_work_area(id);
         let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return true };
@@ -1970,29 +2204,14 @@ impl App {
             }
             if c.is_resizing() {
                 rs.started = true;
-            } else if rs.started {
-                done = true;
             }
+            done = resize_over(rs.started, c.is_resizing(), rs.pointer_back);
         }
         if live && !done {
             self.rail_send_size(id);
         }
         if done {
-            let held = self.rail.as_mut().and_then(|rail| rail.held.take_if(|h| h.id == id));
-            let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return true };
-            let Some(l) = r.local.as_mut() else { return true };
-            l.resize = None;
-            l.awaiting_size = l.size != r.size;
-            // Held at this size again; the server's answer may still change it.
-            if let Role::Toplevel(w) = &l.role {
-                w.set_min_size(Some(held_local(l.size, extent, scale)));
-                w.set_max_size(Some(held_local(l.size, extent, scale)));
-                w.commit();
-            }
-            if let Some(h) = held {
-                self.rail_release(h.at);
-            }
-            self.rail_send_size(id);
+            self.rail_end_resize(id, qh);
         }
         if restore_remote {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
@@ -2002,8 +2221,7 @@ impl App {
             // size, and a maximize taken back before it was confirmed changed none.
             if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
                 if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
-                    w.set_min_size(Some(held_local(r.size, extent, scale)));
-                    w.set_max_size(Some(held_local(r.size, extent, scale)));
+                    hold(w, r.sized_by_desktop(super::caps::is_gnome()), held_local(r.size, extent, scale));
                     w.commit();
                 }
             }
@@ -2132,8 +2350,7 @@ impl App {
             rail.logoff_round = rail.logoff_round.wrapping_add(1);
             let round = rail.logoff_round;
             eprintln!("remoteapp: the last window closed; logging off the remote session");
-            let (program, arguments) = LOGOFF_COMMAND;
-            app.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into() });
+            app.rail_log_off();
             let timer = Timer::from_duration(LOGOFF_WAIT);
             let _ = app.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
                 // Still this logoff: not one a window held up, then started again.
@@ -2146,6 +2363,12 @@ impl App {
             });
             TimeoutAction::Drop
         });
+    }
+
+    /// Log the remote session off ([`LOGOFF_COMMAND`]).
+    fn rail_log_off(&self) {
+        let (program, arguments) = LOGOFF_COMMAND;
+        self.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into() });
     }
 
     /// The user closed a toplevel: ask the remote window to close, as its own close
@@ -2462,6 +2685,86 @@ mod tests {
         assert_eq!(resize_limits(2, (0, 0), (800, 16384), area, (1920, 1080), tall), ((100, high), (1920, high)));
         // A window within the desktop is held at its own size.
         assert_eq!(resize_limits(6, (100, 100), (800, 600), area, (1920, 1080), None), ((1, 1), (800, 980)));
+    }
+
+    /// Windows' smallest size counts the invisible borders (7 pixels at the left, right and
+    /// bottom), a window's size doesn't: at its smallest, a resize begins at that size.
+    #[test]
+    fn a_resize_never_begins_by_growing_the_window() {
+        let area = (0, 0, 1920, 1080);
+        let min = Some(((414, 207), (1920, 1080)));
+        assert_eq!(resize_limits(8, (0, 0), (400, 200), area, (1920, 1080), min), ((400, 200), (1920, 1080)));
+        assert_eq!(resize_limits(8, (0, 0), (800, 600), area, (1920, 1080), min), ((414, 207), (1920, 1080)));
+    }
+
+    /// The button goes up where it went down, on a desktop with monitors left of and above
+    /// the primary one too: elsewhere, Windows sizes the window to there.
+    #[test]
+    fn a_server_loop_ends_where_it_began() {
+        let (origin, offset) = ((-4560, -367), (-3840, -367));
+        // The corner of a 332x202 window, 1051,201 from the desktop's corner.
+        assert_eq!(loop_point(8, (1051, 201), offset, origin), (-3509, -166));
+        assert_eq!(loop_point(8, (1051, 201), (720, 0), (0, 0)), (1051, 201));
+        // A move's point counts from the window.
+        assert_eq!(loop_point(RAIL_WMSZ_MOVE, (425, 29), offset, origin), (-3415, -338));
+    }
+
+    /// Dragged off a tile, the place comes before the size; maximized by GNOME, the size
+    /// before the show state (both seen from Windows 11, 2026-12-25).
+    #[test]
+    fn an_order_for_something_else_is_no_answer() {
+        let (size, max) = (|done| Some(Awaited::Size { done }), |done| Some(Awaited::Maximize { done }));
+        assert!(!answers(size(false), false, true, false));
+        assert!(answers(size(false), true, false, false));
+        // Only its place was sent.
+        assert!(answers(size(true), false, true, false));
+        assert!(!answers(max(false), true, true, false));
+        assert!(answers(max(true), false, false, true));
+        // Nothing waited for.
+        assert!(answers(None, false, true, false) && !answers(None, false, false, true));
+    }
+
+    /// GNOME may size a window that can be resized and maximized remotely, no other.
+    #[test]
+    fn the_desktop_sizes_only_windows_that_can_be_maximized() {
+        let window = |style| Remote { style, ..Remote::default() };
+        // Notepad's, a dialog's (no sizing border), one with no maximize button.
+        assert!(window(0x00CF_0000).sized_by_desktop(true));
+        assert!(!window(0x00CF_0000).sized_by_desktop(false));
+        assert!(!window(0x00C8_0000).sized_by_desktop(true));
+        assert!(!window(0x00CE_0000).sized_by_desktop(true));
+    }
+
+    #[test]
+    fn a_tiled_windows_size_is_taken_and_a_late_one_isnt() {
+        let (size, tile) = (Some((800, 600)), Some((1247, 1408)));
+        let at = (800, 600);
+        assert!(desktop_sized(tile, size, at, None));
+        assert!(desktop_sized(tile, size, at, Some(SIZE_SETTLES)));
+        // No size given, the first one, the window's own.
+        assert!(!desktop_sized(None, size, at, None));
+        assert!(!desktop_sized(tile, None, at, None));
+        assert!(!desktop_sized(size, tile, at, None));
+        // The program refused the tile's size: it isn't asked for again and again.
+        assert!(!desktop_sized(tile, tile, (1300, 1408), None));
+        // From before the size the server just gave.
+        assert!(!desktop_sized(size, tile, (900, 700), Some(Duration::from_millis(20))));
+    }
+
+    #[test]
+    fn a_resize_ends_when_the_pointer_comes_back() {
+        assert!(!resize_over(false, false, false));
+        assert!(!resize_over(true, true, false));
+        assert!(resize_over(true, false, false));
+        assert!(resize_over(true, true, true));
+    }
+
+    /// A menu's first picture doesn't end the watch for black: black can follow it.
+    #[test]
+    fn a_menu_is_watched_for_black_past_its_first_picture() {
+        assert!(!popup_settled(true, Duration::from_millis(50)));
+        assert!(!popup_settled(false, POPUP_SETTLES));
+        assert!(popup_settled(true, POPUP_SETTLES));
     }
 
     #[test]

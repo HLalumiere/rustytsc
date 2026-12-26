@@ -1,0 +1,200 @@
+{
+  "stamp": "2026-12-26_122254",
+  "utc_offset": "-05:00",
+  "commit": "059d9e9",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "gnome",
+      true,
+      "GNOME's shell"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-1",
+    "1: 2560x1440 at 4560,367 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,542 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x576 at 0,812 (logical 720x576, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "L1",
+      "area": "devices",
+      "title": "Every camera, mstsc style",
+      "session": "cameras-usb-location",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"cameras: sharing all\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Loaded v4l HAL for ecam\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[12:20:46:389] [21191:000052cf] [ERROR][com.freerdp.channels.urbdrc.client] - [log_libusb_result_]: [udev_get_device_handle:1867]: libusb_open: error LIBUSB_ERROR_ACCESS[-3] | [12:20:46:389] [21191:000052cf] [ERROR][com.freerdp.channels.urbdrc.client] - [log_libusb_result_]: [udev_init:1955]: libusb_open [b=0x01,p=0x07,a=0x03,<usb-device>]: error LIBUSB_ERROR_IO[-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 93,
+      "cpu_percent": null
+    },
+    {
+      "id": "L3",
+      "area": "devices",
+      "title": "One USB device by its ID",
+      "status": "skip",
+      "reason": "skipped by you",
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"usb: sharing \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"usb: can't open\"",
+          "ok": false,
+          "detail": "usb: can't open Generic USB Camera (<usb-device>) (/dev/bus/usb/001/006); give your user write access to it (a udev rule, see docs/LIVE-TESTS.md)"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[12:22:20:199] [21289:00005331] [ERROR][com.freerdp.channels.urbdrc.client] - [log_libusb_result_]: [udev_get_device_handle:1867]: libusb_open: error LIBUSB_ERROR_ACCESS[-3] | [12:22:20:199] [21289:00005331] [ERROR][com.freerdp.channels.urbdrc.client] - [log_libusb_result_]: [udev_init:1955]: libusb_open [b=0x01,p=0x03,a=0x06,<usb-device>]: error LIBUSB_ERROR_IO[-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 35,
+      "cpu_percent": null
+    }
+  ]
+}

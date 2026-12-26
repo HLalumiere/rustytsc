@@ -237,10 +237,11 @@ look() {
 }
 # exact WHAT NAME TOL [MODE]: within 3 s, a picture whose frame is the desktop's size, in
 # the window's content rect, and every pixel the pattern within TOL (classic.py). MODE
-# "control": passes when the pixels were compared and aren't the pattern (after 3 s). Its
+# "control": passes when the pixels were compared and aren't the pattern (within 3 s). Its
 # picture has no green frame to be found by: it is looked at where the window is.
 exact() {
-    local t0 rc=2 rect
+    local t0 rc=2 rect done=0
+    [ "${4:-}" = control ] && done=1
     t0=$(now_ms)
     while :; do
         look "$2"
@@ -248,7 +249,9 @@ exact() {
         [ "${4:-}" != control ] || { BOX=${rect:-none}; read -r BX BY BW BH <<< "$BOX"; }
         if [ "$BOX" != none ] && [ -n "$D" ] && [ "${BW}x${BH}" = "$D" ] && [ "$BOX" = "$rect" ]; then
             OUT=$($CLASSIC "$W/$CASE-$2.ppm" check "$BX" "$BY" "$BW" "$BH" "${D%x*}" "${D#*x}" "$3"); rc=$?
-            [ $rc = 0 ] && break
+            # What ends the wait: the pattern, or for the control another picture (the
+            # pattern may still be on the screen when it first looks).
+            [ $rc = "$done" ] && break
         else
             rc=2 OUT="the frame at ${BOX}, the window's content at ${rect:-?}, the desktop ${D:-?}"
         fi

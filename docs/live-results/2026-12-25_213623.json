@@ -1,0 +1,385 @@
+{
+  "stamp": "2026-12-25_213623",
+  "utc_offset": "-05:00",
+  "commit": "059d9e9",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      false,
+      "rustytsc's desktop entry isn't installed (sudo bash scripts/install-desktop.sh)"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-1",
+    "1: 2560x1440 at 4560,367 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,542 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x576 at 0,735 (logical 720x576, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "C1",
+      "area": "multimon",
+      "title": "Monitor list (/l)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"0:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 37,
+      "cpu_percent": null
+    },
+    {
+      "id": "C2",
+      "area": "multimon",
+      "title": "Multi-monitor fullscreen",
+      "session": "multi-monitor",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[21:27:05:350] [440836:0006ba0c] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014] | [21:27:05:350] [440836:0006ba0c] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x755be000c800]: CONNECTION_STATE_NLA - nla_recv_pdu() fail | [21:27:05:350] [440836:0006ba0c] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x755be000c800]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        }
+      ],
+      "seconds": 80,
+      "cpu_percent": null
+    },
+    {
+      "id": "C5",
+      "area": "multimon",
+      "title": "Windowed multi-monitor",
+      "session": "multi-monitor",
+      "status": "pass",
+      "reason": null,
+      "note": "pass but a question is repeatedly being asked on reconnection about allowing inhibited shortcuts. It should only ask once for the session and remember",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 103,
+      "cpu_percent": null
+    },
+    {
+      "id": "C6",
+      "area": "multimon",
+      "title": "Monitor hotplug",
+      "session": "multi-monitor",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"monitors changed:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 90,
+      "cpu_percent": null
+    },
+    {
+      "id": "C3",
+      "area": "multimon",
+      "title": "selectedmonitors subset",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"multi-monitor across 2 monitors\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[21:31:40:564] [441377:0006bc29] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014] | [21:31:40:564] [441377:0006bc29] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7c472800c7a0]: CONNECTION_STATE_NLA - nla_recv_pdu() fail | [21:31:40:564] [441377:0006bc29] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7c472800c7a0]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "C4",
+      "area": "multimon",
+      "title": "Span",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"spanning across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[21:31:44:202] [441421:0006bc56] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014] | [21:31:44:202] [441421:0006bc56] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7acdbc00c780]: CONNECTION_STATE_NLA - nla_recv_pdu() fail | [21:31:44:202] [441421:0006bc56] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7acdbc00c780]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "U16",
+      "area": "launcher",
+      "title": "Several monitors in a window like the manager's",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"before: rustytsc --import=\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"session 1: connected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[21:31:53:212] [441483:0006bc91] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014] | [21:31:53:212] [441483:0006bc91] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7017ec00c8b0]: CONNECTION_STATE_NLA - nla_recv_pdu() fail | [21:31:53:212] [441483:0006bc91] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7017ec00c8b0]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 247,
+      "cpu_percent": null
+    },
+    {
+      "id": "B11",
+      "area": "display",
+      "title": "A full-screen start on the primary monitor, at its size",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 27,
+      "cpu_percent": null
+    }
+  ]
+}

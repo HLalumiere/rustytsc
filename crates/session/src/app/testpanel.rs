@@ -70,6 +70,8 @@ struct Surface {
     /// The window it hangs off (a new window, after leaving fullscreen, needs a new one).
     parent: WlSurface,
     buffer: Option<Buffer>,
+    /// The window's scale it was drawn for, and its size in logical pixels.
+    drawn: Option<(f64, (u32, u32))>,
 }
 
 impl Drop for Surface {
@@ -243,12 +245,29 @@ impl App {
             let Some(sc) = &self.subcompositor else { return };
             let (sub, surface) = sc.create_subsurface(parent.clone(), &self.qh);
             sub.set_desync();
-            self.test.surface = Some(Surface { sub, surface, parent, buffer: None });
+            self.test.surface = Some(Surface { sub, surface, parent, buffer: None, drawn: None });
         }
         self.draw_test_panel();
     }
 
     /// Draw the panel and put it in its corner: on our subsurface, or sent to the app.
+    /// The window has another size: the panel keeps to its corner. Its text is drawn again
+    /// only where it must be (none yet, another scale or window): it takes longer than
+    /// the rest of a resize.
+    pub(super) fn move_test_panel(&mut self) {
+        if let (Some(win), Some(surf)) = (self.win.as_ref(), self.test.surface.as_ref()) {
+            if let Some((scale, size)) = surf.drawn.filter(|_| surf.parent == *win.window.wl_surface()) {
+                if scale == win.scale && self.test.content.is_some() && self.test.corner != Corner::Hidden {
+                    let (x, y) = place(self.test.corner, win.size, size);
+                    surf.sub.set_position(x, y);
+                    win.window.commit();
+                    return;
+                }
+            }
+        }
+        self.update_test_panel();
+    }
+
     fn draw_test_panel(&mut self) {
         if self.shown_by_app() {
             self.draw_test_panel_for_app();
@@ -274,6 +293,7 @@ impl App {
         surf.surface.damage_buffer(0, 0, w, h);
         surf.surface.commit();
         surf.buffer = Some(buffer);
+        surf.drawn = Some((scale, logical));
         surf.sub.set_position(x, y);
         // The position is parent state: it applies with the parent's next commit.
         if let Some(win) = win.as_ref() {

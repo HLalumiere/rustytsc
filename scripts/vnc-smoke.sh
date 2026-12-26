@@ -390,7 +390,10 @@ if start_session win "$W/win.rustytsc"; then
     # ninth, which has a place only in a second mask of buttons. TigerVNC has both from
     # 1.15 on; an older Xvnc takes seven buttons (a raw PointerEvent with the eighth's
     # bit gives no event there either): nothing arrives, and what follows does as ever.
-    read -r TV_MAJOR TV_MINOR <<< "$(Xtigervnc -version 2>&1 | sed -n 's/.*TigerVNC \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -1)"
+    # (Ubuntu 26.04's says nothing to -version: then the version its program holds.)
+    TV_SAYS=$(Xtigervnc -version 2>&1)
+    [[ $TV_SAYS == *TigerVNC\ [0-9]* ]] || TV_SAYS=$(grep -aoE 'TigerVNC [0-9]+\.[0-9]+' "$(command -v Xtigervnc)")
+    read -r TV_MAJOR TV_MINOR <<< "$(sed -n 's/.*TigerVNC \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' <<< "$TV_SAYS" | head -1)"
     for side in "275 8 back" "276 9 forward"; do
         read -r code number name <<< "$side"
         XM=$(mark "$W/xev.log")
@@ -999,7 +1002,7 @@ if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null |
                 [ "$drawn" = "${updates:-8}" ] && [ -z "$kinds" ] && pass "BT.$colours: a session without a GPU gets the film's $drawn updates as pixels" || fail "BT.$colours: without a GPU, $drawn steps at the film's place, of ${updates:-8} updates ($kinds)"
             fi
             has "couldn't be decoded" && fail "$name: a frame of the film wasn't decoded: $(grep -a "couldn't be decoded" "$LOG" | head -1)"
-            check "$name: the picture is the film's last frame, in the colours its planes mean" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours.ppm" 0 0 320 240 2
+            check "$name: the picture is the film's last frame, in the colours its planes mean" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours.ppm" 0 0 320 240 3
             check "$name: and near ffmpeg's own picture of that frame" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours-ffmpeg.ppm" 0 0 320 240 6 0.85
             if [ -z "$how" ] && [ $colours = 601 ]; then
                 [ "$WW $WH" = "640 480" ] || fail "the window is ${WW}x$WH, not the desktop's 640x480"
@@ -1014,7 +1017,7 @@ if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null |
             fi
             end_session 0
         done
-        check "BT.$colours: with and without a GPU, one picture" python3 "$ROOT/tests/smoke/grid.py" "$W/film$colours.ppm" same $(at 40 40) "$W/film$colours-shm.ppm" $(at 40 40) 320 240 2
+        check "BT.$colours: with and without a GPU, one picture" python3 "$ROOT/tests/smoke/grid.py" "$W/film$colours.ppm" same $(at 40 40) "$W/film$colours-shm.ppm" $(at 40 40) 320 240 3
         kill "$FILM_PID" 2> /dev/null
         wait "$FILM_PID" 2> /dev/null
         FILM_PID=

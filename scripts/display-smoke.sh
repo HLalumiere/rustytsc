@@ -14,9 +14,10 @@
 #        edge, within 2 s of the change, each time. The controls: with the server holding
 #        its size ("disp hold on"), the same check sees the picture stretched; with dynamic
 #        resolution off, the server sees Display Control refused and sends nothing on it;
-#   C6   two outputs, one unplugged and made again (sway's unplug and create_output): the
+#   C6   two outputs, one taken away and another made (sway's disable and create_output): the
 #        session's "monitors changed:", the server's new layout and resize, each output
-#        1:1 (needs the GPU path: one window per output);
+#        1:1; with two of three outputs chosen, one going leaves the other alone, not the
+#        third (needs the GPU path: one window per output);
 #   E7   the mouse cursor channel: opened, version 1 confirmed; its shapes and the main
 #        channel's reach the local pointer (the session's lines, and the shape's pixels at
 #        the pointer), follow it, and the default arrow comes back (the same pixels as at
@@ -501,6 +502,13 @@ app_connected() {
     wait_line "session 1: connected" 40 || { fail "$CASE: no connection"; tail -5 "$LOG"; return 1; }
     named && settled
 }
+# shares ID LINE WHAT: the app's log has LINE; a skip where the driver can't share the
+# session's pictures (dmabufs), and everything went through shared memory.
+shares() {
+    if grep -aqF "$2" "$LOG"; then pass "$1: $3"
+    elif grep -aqF "host: the app draws from our own buffers" "$LOG"; then fail "$1: $3 (no \"$2\")"
+    else skip "$1: $3 (this driver doesn't share pictures)"; fi
+}
 # stop_app: the app and its sessions go (closing the manager with a tab open asks first:
 # signalled instead); the server sees the connection end.
 stop_app() {
@@ -649,7 +657,10 @@ fi
 
 # --- U15: in its own window ---------------------------------------------------------------
 if want U15 && case_dirs U15 "desktopwidth:i:1600" "desktopheight:i:900"; then
+    # The app can't draw from the session's own buffers here: copies in shared memory.
+    export RUSTYTSC_TAB_SHARE=broken
     start_app --connect=U15
+    unset RUSTYTSC_TAB_SHARE
     WIN='^U15 - rustytsc$'
     if app_connected; then
         sharp "U15: the desktop fills its window" start own 1
@@ -664,6 +675,7 @@ if want U15 && case_dirs U15 "desktopwidth:i:1600" "desktopheight:i:900"; then
         WHAT="U15: resized"
         win_cmd "resize set 1000 700"
         followed "$WHAT" && sharp "$WHAT: then the desktop takes the size, sharp" resized own 1
+        shares U15 "tab: the session's GPU buffer can't be drawn here" "a buffer the app can't draw: back to shared memory"
     fi
     stop_app
 fi
@@ -723,6 +735,8 @@ if want U14 && case_dirs U14; then
         sleep 0.5
         at_pointer "U14: back where the pointer moved" back 255 0 255
         drop_pointer
+        ! grep -aqF "tab: the session's GPU buffer" "$LOG" || fail "U14: $(grep -aF "tab: the session's GPU buffer" "$LOG")"
+        shares U14 "host: the app draws from our own buffers" "the pictures are the session's own buffers, not copies"
     fi
     stop_app
 fi
@@ -784,6 +798,24 @@ if want C6; then
         fi
     else
         fail "C6: no second output"
+    fi
+    # Two of three outputs chosen, and one of those two goes: the third takes its ID, and
+    # must stay out of the session.
+    if [ -n "$GPU" ] && smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0 OUT3:1600x1000@3200,0; then
+        session C6 "screen mode id:i:2" "use multimon:i:1" "selectedmonitors:s:0,1" "displayconnectionbar:i:0"
+        if connected 2; then
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG"); t0=$(now_ms)
+            chosen=$OUT2
+            smoke_unplug OUT2
+            hotplug "$m" "$lm" "$t0" chosen-gone "C6: one of the two chosen outputs unplugged" 1 "1 monitor(s): 1600x1000 at 0,0 primary" 1600x1000
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG"); t0=$(now_ms)
+            OUT2=$chosen # the same output again, by its name, not another one made
+            smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0 OUT3:1600x1000@3200,0 || fail "C6: the chosen output not made again"
+            hotplug "$m" "$lm" "$t0" chosen-back "C6: the chosen output back" 2 "2 monitor(s): 1600x1000 at 0,0 primary; 1600x1000 at 1600,0" 3200x1000
+            end_session
+        fi
+    elif [ -n "$GPU" ]; then
+        fail "C6: no third output"
     fi
     smoke_one_output > /dev/null
 fi

@@ -83,13 +83,18 @@ x, y = min(a["x"] for a in r), min(a["y"] for a in r)
 print(x, y, max(a["x"] + a["width"] for a in r) - x, max(a["y"] + a["height"] for a in r) - y)')
 }
 
-# smoke_unplug VAR...: take away the outputs those variables name (unplug, or disable
-# where sway can't), and empty them.
+# smoke_remove_output NAME: turned off, which takes it from the clients as unplugging does
+# (its wl_output goes). Not sway's `unplug`: sway 1.11 then uses memory it has freed, and
+# crashes or sends the clients rubbish (a plain GTK window on that output ends too, with
+# "Argument list too long"). The output stays in sway's own list, off, under its name.
+smoke_remove_output() { swaymsg "output $1 disable" > /dev/null; }
+
+# smoke_unplug VAR...: take away the outputs those variables name, and empty them.
 smoke_unplug() {
     local v
     for v in "$@"; do
         [ -n "${!v:-}" ] || continue
-        swaymsg "output ${!v} unplug" > /dev/null 2>&1 || swaymsg "output ${!v} disable" > /dev/null
+        smoke_remove_output "${!v}"
         printf -v "$v" '%s' ''
     done
     smoke_box
@@ -99,7 +104,7 @@ smoke_unplug() {
 smoke_one_output() {
     local o
     for o in $(smoke_output_names | grep -vx HEADLESS-1); do
-        swaymsg "output $o unplug" > /dev/null 2>&1 || swaymsg "output $o disable" > /dev/null
+        smoke_remove_output "$o"
     done
     OUT2= OUT3=
     swaymsg "output HEADLESS-1 enable resolution 1600x1000 position 0 0 scale 1" > /dev/null

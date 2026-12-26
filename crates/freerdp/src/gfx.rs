@@ -24,11 +24,11 @@ use crate::Rect;
 
 pub use remote::{GfxFrame, GfxOp, MAX_BATCH_BYTES, MAX_BATCH_COVER};
 
-/// Largest surface side we accept (the protocol allows 65535).
-const MAX_SIDE: u32 = 8192;
-/// Largest side of the desktop, which may be many monitors wide, each with a surface of
-/// its own (as `layout::MAX_DESKTOP_DIM`, and FreeRDP's own limit). Its pixels are held
-/// to [`MAX_PIXELS`]. (Whether the GPU can hold it is the front end's to say.)
+/// Largest side of the desktop and of a surface (as `layout::MAX_DESKTOP_DIM`, and
+/// FreeRDP's own limit; the protocol allows a surface 65535). A desktop may be many
+/// monitors wide, and is one surface where the server draws it as one: for RemoteApp, and
+/// for one monitor spanning ours. Their pixels are held to [`MAX_PIXELS`]. (Whether the
+/// GPU can hold them is the front end's to say.)
 const MAX_DESKTOP_SIDE: u32 = 32766;
 /// Largest total of surface pixels (staging buffers are 4 bytes per pixel, and the GPU
 /// keeps a texture per surface): enough for a few 8K desktops.
@@ -633,12 +633,27 @@ pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
 // ---------------------------------------------------------------------------------------
 // Surfaces
 
+/// A surface of this size is one we take, if there is room for its pixels.
+fn surface_fits(w: u32, h: u32) -> bool {
+    (1..=MAX_DESKTOP_SIDE).contains(&w) && (1..=MAX_DESKTOP_SIDE).contains(&h)
+}
+
+/// A surface we can't take: rdpgfx closes the graphics channel on it, and nothing would
+/// show from then on, so the session ends and says why.
+unsafe fn refuse(gfx: *mut sys::RdpgfxClientContext, pdu: &sys::RDPGFX_CREATE_SURFACE_PDU) {
+    eprintln!("graphics: the server's {}x{} surface is more than this client takes", pdu.width, pdu.height);
+    if let Some(ctx) = context(gfx) {
+        state(ctx).refuse_surface(pdu.width, pdu.height);
+    }
+}
+
 unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CREATE_SURFACE_PDU) -> u32 {
     let pdu = &*pdu;
     with_pipeline(gfx, |p| {
         let align = |v: u32| v.div_ceil(16) * 16;
         let (w, h) = (align(u32::from(pdu.width)), align(u32::from(pdu.height)));
-        if pdu.width == 0 || pdu.height == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        if !surface_fits(pdu.width.into(), pdu.height.into()) {
+            refuse(gfx, pdu);
             return ERROR_INVALID_DATA;
         }
         // A surface with this id already exists: drop it first.
@@ -649,6 +664,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let px = u64::from(w) * u64::from(h);
         if p.pixels + px > MAX_PIXELS {
+            refuse(gfx, pdu);
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
@@ -717,7 +733,7 @@ unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, targe
         // The mapped size is what the server created (before rounding up to 16).
         let (w, h) = s.mapped;
         let target = target.unwrap_or((w, h));
-        if target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
+        if target.0 == 0 || target.1 == 0 || target.0 > MAX_DESKTOP_SIDE || target.1 > MAX_DESKTOP_SIDE {
             return ERROR_INVALID_DATA;
         }
         if !p.show(s, target) {
@@ -749,7 +765,7 @@ unsafe fn map_window(gfx: *mut sys::RdpgfxClientContext, id: u16, window: u64, m
         // The mapped part can't be larger than the surface the server created.
         let (w, h) = (mapped.0.min(s.mapped.0), mapped.1.min(s.mapped.1));
         let target = target.unwrap_or((w, h));
-        if w == 0 || h == 0 || target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
+        if w == 0 || h == 0 || target.0 == 0 || target.1 == 0 || target.0 > MAX_DESKTOP_SIDE || target.1 > MAX_DESKTOP_SIDE {
             return ERROR_INVALID_DATA;
         }
         if !p.show(s, target) {
@@ -1679,6 +1695,13 @@ mod tests {
         p.pixels += 32 * 32;
         p.release(&c);
         assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+    }
+
+    /// A RemoteApp desktop over four monitors (9040x2160) is one surface.
+    #[test]
+    fn a_surface_may_be_as_wide_as_a_desktop() {
+        assert!(surface_fits(9040, 2160) && surface_fits(1, 1) && surface_fits(32766, 600));
+        assert!(!surface_fits(32767, 600) && !surface_fits(600, 65535) && !surface_fits(0, 600));
     }
 
     /// Nor may tiny surfaces have a decoder each without end.

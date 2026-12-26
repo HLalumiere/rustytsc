@@ -2,21 +2,25 @@
 //! frames a hosted `rustytsc-session` draws into shared buffers, and sending it the
 //! tab's size, keyboard, pointer, buttons and wheel.
 //!
-//! The picture lives in one GL texture; each frame uploads only its damaged rectangles
-//! from the buffer it came in (GTK 4.14 can't update part of a memory texture), then the
-//! buffer goes back to the session. A frame that arrives before the last was drawn sends
+//! The buffers are the GPU's (dmabufs, [`dmabuf`](crate::dmabuf)) where both sides can:
+//! the area draws from them as they are. Else they are shared memory: the picture lives
+//! in one GL texture, and each frame uploads only its damaged rectangles from the buffer
+//! it came in (GTK 4.14 can't update part of a memory texture). A buffer goes back to the
+//! session once another one is on screen. A frame that arrives before the last was drawn sends
 //! that one's buffer back at once and adds its damage: the newer buffer holds the whole
 //! picture.
 
 use std::cell::{Cell, RefCell};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::rc::{Rc, Weak};
 
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use hostproto::{shm, Capabilities, Channel, Locks, Rect, Scaling, ToApp, ToSession};
+use hostproto::{shm, BufferInfo, BufferKind, Capabilities, Channel, Hold, Locks, Rect, Scaling, ToApp, ToSession};
+
+use crate::dmabuf;
 
 const VERTEX: &str = "#version 300 es
 out vec2 uv;
@@ -26,17 +30,20 @@ void main() {
     gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }";
 
-// The buffers hold BGRX bytes, uploaded as RGBA: swap red and blue back here. The
-// statistics panel (`panel`) keeps its alpha, premultiplied. Sampled at highp: mediump
+// Shared memory holds BGRX bytes, uploaded as RGBA: swap red and blue back here. A dmabuf
+// (`direct`) says its own format. The statistics panel (`panel`) keeps its alpha,
+// premultiplied. Sampled at highp: mediump
 // may be 16-bit floats, too coarse for a texture wider than 2048 pixels.
 const FRAGMENT: &str = "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 uniform bool panel;
+uniform bool direct;
 out vec4 color;
 void main() {
-    vec4 c = texture(tex, uv).bgra;
+    vec4 c = texture(tex, uv);
+    if (!direct) { c = c.bgra; }
     color = panel ? c : vec4(c.rgb, 1.0);
 }";
 
@@ -47,7 +54,11 @@ const ENTER_KEYCODE: u32 = 36;
 /// window's edge sends one size, not one per step).
 const SETTLE_MS: u64 = 150;
 
-type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
+/// The longest wait for the GPU to be done with the picture before, in nanoseconds: one
+/// that takes this long is stuck, and the app must not be.
+const DRAWN_WAIT_NS: i32 = 100_000_000;
+
+pub type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
 /// Called with whether the session shows itself and whether it is in full screen.
 type HelloFn = Box<dyn Fn(bool, bool)>;
@@ -92,6 +103,16 @@ struct Gl {
     /// The largest side a texture can have here.
     max_side: u32,
     panel_loc: Option<glow::UniformLocation>,
+    direct_loc: Option<glow::UniformLocation>,
+    /// What draws from the GPU's buffers here, if this context can.
+    import: Option<dmabuf::Import>,
+    /// The GPU's buffers imported so far, by pool and buffer; `size` is theirs while one
+    /// is on screen.
+    direct: Vec<((u32, u8), dmabuf::Texture)>,
+    /// The one on screen (none: `texture` is).
+    showing: Option<(u32, u8)>,
+    /// Signalled once the GPU has drawn the area last (from `showing`).
+    drawn: Option<glow::Fence>,
     /// The statistics panel's texture and size, once one came.
     panel: Option<(glow::Texture, (u32, u32))>,
     /// The live test runner's panel's, likewise.
@@ -107,11 +128,18 @@ struct Panel {
     fresh: bool,
 }
 
-/// One buffer of the session's pool, mapped.
+/// One buffer of the session's pool.
 struct Buf {
-    map: shm::Mapping,
+    data: Data,
     size: (u32, u32),
-    stride: usize,
+}
+
+/// Where a buffer's pixels are.
+enum Data {
+    /// Mapped shared memory, and its bytes a row.
+    Memory(shm::Mapping, usize),
+    /// The GPU's memory: what to import it from, again for each GL context.
+    Gpu(BufferInfo, OwnedFd),
 }
 
 /// A paste of the remote clipboard waiting for the session's data.
@@ -212,6 +240,17 @@ struct Inner {
     /// The session's picture can't be shown here (see [`Viewport::cannot_draw`]): it is
     /// asked to show itself in a window of its own instead.
     gl_failed: Cell<bool>,
+    /// The session can share the GPU's buffers.
+    exports: Cell<bool>,
+    /// It was told we can draw them; and drawing one failed, so it was told no.
+    shares: Cell<bool>,
+    share_failed: Cell<bool>,
+    /// The pointer held in the view for the session (relative mouse), or asked to be;
+    /// and how it is.
+    pointer_lock: RefCell<Option<crate::ptrlock::Lock>>,
+    pointer_held: Cell<Hold>,
+    /// When it was last asked for.
+    lock_asked: Cell<Option<std::time::Instant>>,
     /// The keyboard whose lock keys the session follows, and our watches on them.
     lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
 }
@@ -306,6 +345,14 @@ impl Viewport {
             focused: Cell::new(false),
             inhibited: RefCell::new(None),
             gl_failed: Cell::new(false),
+            exports: Cell::new(false),
+            shares: Cell::new(false),
+            // `RUSTYTSC_TAB_SHARE=0`: through shared memory, to compare or to get round a
+            // driver that shares wrongly.
+            share_failed: Cell::new(std::env::var_os("RUSTYTSC_TAB_SHARE").is_some_and(|s| s == "0")),
+            pointer_lock: RefCell::new(None),
+            pointer_held: Cell::new(Hold::Free),
+            lock_asked: Cell::new(None),
             lock_watch: RefCell::new(None),
         });
         let v = Viewport { inner };
@@ -629,8 +676,11 @@ impl Viewport {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
             }
-            ToApp::Hello { own_window, fullscreen, .. } => {
+            ToApp::Hello { own_window, fullscreen, dmabuf, .. } => {
                 inner.detached.set(own_window);
+                // Before the size: its first pool is then the right one.
+                inner.exports.set(dmabuf);
+                self.offer_sharing();
                 // It may have missed a size sent before it listened: send it again.
                 inner.sent_size.set((0, 0));
                 self.send_size();
@@ -639,12 +689,17 @@ impl Viewport {
                     f(own_window, fullscreen);
                 }
             }
-            ToApp::Buffers { serial, buffers, fds, .. } => {
+            ToApp::Buffers { serial, kind: BufferKind::Dmabuf, buffers, fds } => {
+                // Imported as each is first drawn, with the area's context.
+                let bufs = buffers.into_iter().zip(fds).map(|(b, fd)| Buf { size: (b.width, b.height), data: Data::Gpu(b, fd) }).collect();
+                self.set_pool(serial, bufs);
+            }
+            ToApp::Buffers { serial, kind: BufferKind::Shm, buffers, fds } => {
                 let mut bufs = Vec::new();
                 for (b, fd) in buffers.iter().zip(&fds) {
                     let len = b.stride as usize * b.height as usize;
                     match shm::Mapping::new(fd.as_fd(), len, false) {
-                        Ok(map) => bufs.push(Buf { map, size: (b.width, b.height), stride: b.stride as usize }),
+                        Ok(map) => bufs.push(Buf { data: Data::Memory(map, b.stride as usize), size: (b.width, b.height) }),
                         Err(e) => {
                             self.set_pool(serial, Vec::new());
                             return self.cannot_draw(&format!("a shared buffer: {e}"));
@@ -681,6 +736,11 @@ impl Viewport {
                 let tex = gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, width as usize * 4);
                 inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, hot_x as i32, hot_y as i32, None)));
             }
+            ToApp::HoldPointer(Hold::Free) => {
+                inner.pointer_held.set(Hold::Free);
+                inner.pointer_lock.take();
+            }
+            ToApp::HoldPointer(how) => self.hold_pointer(how),
             ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
             // A single transparent pixel, not GTK's "none" (no cursor), which WSLg
             // ignores: the last one stayed. The same on every compositor.
@@ -777,7 +837,6 @@ impl Viewport {
             ToApp::ClipRequest { mime } => crate::clipboard::read_for(self, mime),
             ToApp::ClipData { mime, data, more } => self.clip_data(&mime, Some(data), more),
             ToApp::ClipFailed { mime } => self.clip_data(&mime, None, false),
-            other => eprintln!("tab: not handled yet: {other:?}"),
         }
     }
 
@@ -815,6 +874,7 @@ impl Viewport {
                 Viewport { inner }.cannot_draw(&e);
                 return;
             }
+            Viewport { inner: inner.clone() }.offer_sharing();
             // A new texture (the widget moved to another window): draw the picture on
             // screen again, whole, unless a newer one waits.
             let waiting = inner.pending.borrow().is_some();
@@ -827,6 +887,8 @@ impl Viewport {
         area.connect_unrealize(move |a| {
             a.make_current();
             if let Some(inner) = weak.upgrade() {
+                // The lock is on the window it leaves.
+                Viewport { inner: inner.clone() }.let_pointer_go();
                 if let Some(g) = inner.gl.borrow_mut().take() {
                     // The panels go up again into the next texture.
                     for p in [&inner.panel, &inner.test_panel] {
@@ -837,6 +899,12 @@ impl Viewport {
                     unsafe {
                         for (t, _) in [g.panel, g.test_panel].into_iter().flatten() {
                             g.gl.delete_texture(t);
+                        }
+                        for (_, t) in g.direct {
+                            t.delete(&g.gl);
+                        }
+                        if let Some(f) = g.drawn {
+                            g.gl.delete_sync(f);
                         }
                         g.gl.delete_texture(g.texture);
                         g.gl.delete_vertex_array(g.vao);
@@ -869,6 +937,27 @@ impl Viewport {
         if !self.inner.detached.get() {
             self.send(&ToSession::Detach(hostproto::Detach::Window));
         }
+    }
+
+    /// Tell the session that its pool can be the GPU's buffers, once both sides are known
+    /// to share them.
+    fn offer_sharing(&self) {
+        let inner = &self.inner;
+        let can = inner.exports.get() && !inner.share_failed.get() && inner.gl.borrow().as_ref().is_some_and(|g| g.import.is_some());
+        if can && !inner.shares.replace(true) {
+            self.send(&ToSession::Dmabuf(true));
+        }
+    }
+
+    /// Drawing one of the GPU's buffers failed: the session goes back to shared memory for
+    /// good, and the picture on screen stays until its next one.
+    fn cannot_share(&self, why: &str) {
+        let inner = &self.inner;
+        eprintln!("tab: {why}; the session's pictures come through shared memory");
+        self.set_pool(inner.pool.get(), Vec::new());
+        inner.share_failed.set(true);
+        inner.shares.set(false);
+        self.send(&ToSession::Dmabuf(false));
     }
 
     /// The session's pool is `serial` with buffers `bufs` (none: its frames go back unshown).
@@ -907,6 +996,20 @@ impl Viewport {
         // The picture we have, stretched to the new size, until the session's comes
         // (it gets the size once the resizing stops).
         a.queue_render();
+        // The pointer kept in the picture is kept in where that is now (once GTK is done
+        // placing it).
+        if inner.pointer_lock.borrow().is_some() {
+            let me = self.downgrade();
+            glib::idle_add_local_once(move || {
+                let Some(me) = me.upgrade() else { return };
+                let Some(place) = me.place() else { return };
+                let mut lock = me.inner.pointer_lock.borrow_mut();
+                if let Some(lock) = lock.as_mut() {
+                    lock.keep_inside(place);
+                    me.inner.area.queue_render();
+                }
+            });
+        }
         if let Some(t) = inner.size_timer.borrow_mut().take() {
             t.remove();
         }
@@ -933,9 +1036,19 @@ impl Viewport {
             return self.cannot_draw(&format!("a {w}x{h} picture is over the {} pixels a side OpenGL has here", g.max_side));
         }
         if let Some((buffer, damage)) = pending {
-            if let Some(b) = inner.bufs.borrow().get(buffer as usize) {
-                let started = std::time::Instant::now();
-                unsafe { upload(g, b, &damage) };
+            let started = std::time::Instant::now();
+            let taken = inner.bufs.borrow().get(buffer as usize).map(|b| match &b.data {
+                Data::Memory(map, stride) => {
+                    unsafe { upload(g, map.as_slice(), *stride, b.size, &damage) };
+                    Ok(())
+                }
+                Data::Gpu(info, fd) => unsafe { show(g, (inner.pool.get(), buffer), info, fd) },
+            });
+            if let Some(Err(e)) = &taken {
+                self.cannot_share(e);
+            }
+            let taken = matches!(taken, Some(Ok(())));
+            if taken {
                 inner.frames.set(inner.frames.get() + 1);
                 if inner.frames.get() == 1 {
                     if let Some(f) = inner.on_picture.borrow().as_ref() {
@@ -952,9 +1065,18 @@ impl Viewport {
                 p.wait_max_ns = p.wait_max_ns.max(wait);
                 inner.perf.set(p);
             }
-            // This one stays on screen; the one before goes back.
-            if let Some(old) = inner.held.replace(Some(buffer)).filter(|&old| old != buffer) {
-                self.send(&ToSession::Release { pool: inner.pool.get(), buffer: old });
+            // This one stays on screen; the one before goes back, once the GPU has drawn
+            // the last frame from it (long done, as a rule).
+            if taken {
+                if let Some(old) = inner.held.replace(Some(buffer)).filter(|&old| old != buffer) {
+                    if let Some(f) = g.drawn.take() {
+                        unsafe {
+                            g.gl.client_wait_sync(f, glow::SYNC_FLUSH_COMMANDS_BIT, DRAWN_WAIT_NS);
+                            g.gl.delete_sync(f);
+                        }
+                    }
+                    self.send(&ToSession::Release { pool: inner.pool.get(), buffer: old });
+                }
             }
         }
         // The session's picture is on screen (a tab not shown isn't drawn: the session
@@ -985,9 +1107,11 @@ impl Viewport {
                 // GL counts rows from the bottom; what is left of the area stays black.
                 gl.viewport(0, vh - ph, pw, ph);
                 gl.use_program(Some(g.program));
+                let direct = g.showing.and_then(|s| g.direct.iter().find(|(id, _)| *id == s)).map(|(_, t)| t.texture);
                 gl.uniform_1_i32(g.panel_loc.as_ref(), 0);
+                gl.uniform_1_i32(g.direct_loc.as_ref(), direct.is_some() as i32);
                 gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(g.texture));
+                gl.bind_texture(glow::TEXTURE_2D, Some(direct.unwrap_or(g.texture)));
                 gl.bind_vertex_array(Some(g.vao));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.viewport(0, 0, vw, vh);
@@ -997,6 +1121,13 @@ impl Viewport {
             }
             if let Some(p) = inner.test_panel.borrow_mut().as_mut() {
                 draw_panel(g, true, p, (vw, vh), k);
+            }
+            // Nothing orders two programs' use of the same memory but this (see `dmabuf`).
+            if let Some(f) = g.drawn.take() {
+                g.gl.delete_sync(f);
+            }
+            if g.showing.is_some() {
+                g.drawn = g.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok();
             }
         }
     }
@@ -1080,6 +1211,7 @@ impl Viewport {
             if let Some(me) = me.upgrade() {
                 me.send(&ToSession::Focus { focused: false, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(false);
+                me.let_pointer_go();
                 // An Enter still held is let go elsewhere.
                 me.inner.swallowed_enter.set(false);
                 me.update_shortcuts();
@@ -1176,6 +1308,80 @@ impl Viewport {
         area.add_controller(scroll);
     }
 
+    /// The view's place in its window's surface, whose units are GTK's: with the shadow
+    /// around the window counted.
+    fn place(&self) -> Option<crate::ptrlock::Rect> {
+        let area = &self.inner.area;
+        let native = area.native()?;
+        let b = area.compute_bounds(&native)?;
+        let (sx, sy) = native.surface_transform();
+        let (x, y) = ((b.x() as f64 + sx).ceil(), (b.y() as f64 + sy).ceil());
+        let (right, bottom) = ((b.x() + b.width()) as f64 + sx, (b.y() + b.height()) as f64 + sy);
+        Some((x as i32, y as i32, (right.floor() - x) as i32, (bottom.floor() - y) as i32)).filter(|r| r.2 > 0 && r.3 > 0)
+    }
+
+    /// The session wants the pointer held in the view (Ctrl+Alt+M): locked, its motion sent
+    /// as the mouse's, or kept inside. It hears once it is, or that it can't be.
+    fn hold_pointer(&self, how: Hold) {
+        let inner = &self.inner;
+        inner.pointer_held.set(Hold::Free);
+        // The one before goes first: the compositor ends a client that asks for two.
+        inner.pointer_lock.take();
+        let inside = if how == Hold::Inside { self.place() } else { None };
+        let surface = inner.area.native().and_then(|n| n.surface());
+        let asked = match surface {
+            Some(_) if how == Hold::Inside && inside.is_none() => Err("the picture has no place yet".into()),
+            Some(s) if inner.focused.get() && inner.area.state_flags().contains(gtk::StateFlags::PRELIGHT) => {
+                let me = self.downgrade();
+                crate::ptrlock::Lock::new(&s, inside, move |e| {
+                    let Some(me) = me.upgrade() else { return };
+                    match e {
+                        crate::ptrlock::Event::Held => {
+                            me.inner.pointer_held.set(how);
+                            me.send(&ToSession::PointerHeld(how));
+                        }
+                        crate::ptrlock::Event::Freed => {
+                            me.let_pointer_go();
+                        }
+                        crate::ptrlock::Event::Moved(dx, dy) if me.inner.pointer_held.get() == Hold::Locked => me.send(&ToSession::Relative { dx, dy }),
+                        crate::ptrlock::Event::Moved(..) => {}
+                    }
+                })
+            }
+            _ => Err("move the pointer onto the picture first".into()),
+        };
+        match asked {
+            Ok(lock) => {
+                *inner.pointer_lock.borrow_mut() = Some(lock);
+                let now = std::time::Instant::now();
+                inner.lock_asked.set(Some(now));
+                // A compositor may take the request and never do it (WSLg): give up then.
+                let me = self.downgrade();
+                glib::timeout_add_local_once(std::time::Duration::from_secs(1), move || {
+                    let Some(me) = me.upgrade().filter(|me| me.inner.pointer_held.get() == Hold::Free && me.inner.lock_asked.get() == Some(now)) else { return };
+                    if me.let_pointer_go() {
+                        eprintln!("tab: relative mouse: the compositor didn't lock the pointer");
+                    }
+                });
+            }
+            Err(why) => {
+                eprintln!("tab: relative mouse: {why}");
+                self.send(&ToSession::PointerHeld(Hold::Free));
+            }
+        }
+    }
+
+    /// The pointer is free again, not because the session asked: it is told. False if it
+    /// was free already.
+    fn let_pointer_go(&self) -> bool {
+        self.inner.pointer_held.set(Hold::Free);
+        let had = self.inner.pointer_lock.take().is_some();
+        if had {
+            self.send(&ToSession::PointerHeld(Hold::Free));
+        }
+        had
+    }
+
     /// A finger came down on the picture, or left it: the left button.
     fn touch(&self, down: bool) {
         if self.inner.touching.replace(down) != down {
@@ -1235,6 +1441,10 @@ impl Viewport {
     /// pixels of the session's picture where it is drawn (see `render`), which is what
     /// the session places on the desktop.
     fn pointer(&self, x: f64, y: f64) {
+        // Locked, it stays where it was; its buttons say so too.
+        if self.inner.pointer_held.get() == Hold::Locked {
+            return;
+        }
         let (dw, dh, scale) = self.inner.size.get();
         let tex = self.inner.gl.borrow().as_ref().map_or((0, 0), |g| g.size);
         let (x, y) = to_picture((x * scale, y * scale), tex, picture_size(tex, (dw, dh)));
@@ -1297,6 +1507,8 @@ unsafe fn setup() -> Result<Gl, String> {
         gl.uniform_1_i32(Some(&loc), 0);
     }
     let panel_loc = gl.get_uniform_location(program, "panel");
+    let direct_loc = gl.get_uniform_location(program, "direct");
+    let import = dmabuf::Import::load(&egl, &gl);
     let vao = gl.create_vertex_array()?;
     let texture = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -1309,13 +1521,13 @@ unsafe fn setup() -> Result<Gl, String> {
         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
     }
     let max_side = u32::try_from(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)).unwrap_or(0);
-    Ok(Gl { gl, program, vao, texture, size: (0, 0), max_side, panel_loc, panel: None, test_panel: None })
+    Ok(Gl { gl, program, vao, texture, size: (0, 0), max_side, panel_loc, direct_loc, import, direct: Vec::new(), showing: None, drawn: None, panel: None, test_panel: None })
 }
 
 /// Draw the statistics panel (or `test`: the test runner's) 1:1 over the picture
 /// (`view` device pixels), uploading it first if new.
 unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32), k: f64) {
-    let Gl { gl, program, vao, panel_loc, panel, test_panel, .. } = g;
+    let Gl { gl, program, vao, panel_loc, direct_loc, panel, test_panel, .. } = g;
     let slot = if test { test_panel } else { panel };
     if slot.is_none() {
         match gl.create_texture() {
@@ -1351,6 +1563,7 @@ unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32), k:
     gl.viewport(x, view.1 - y - h, w, h);
     gl.use_program(Some(*program));
     gl.uniform_1_i32(panel_loc.as_ref(), 1);
+    gl.uniform_1_i32(direct_loc.as_ref(), 0);
     gl.bind_vertex_array(Some(*vao));
     gl.enable(glow::BLEND);
     gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -1431,22 +1644,49 @@ fn fits(size: (u32, u32), max: u32) -> bool {
     max == 0 || size.0.max(size.1) <= max
 }
 
-/// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
-unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
+/// Show buffer `id` (pool and buffer), one of the GPU's, from now on: imported the first
+/// time. What the pools before left goes then, no longer on screen.
+unsafe fn show(g: &mut Gl, id: (u32, u8), info: &BufferInfo, fd: &OwnedFd) -> Result<(), String> {
+    if !g.direct.iter().any(|(i, _)| *i == id) {
+        let import = g.import.as_ref().ok_or("the session shared a GPU buffer, and none can be drawn here")?;
+        let t = import.texture(&g.gl, info, fd)?;
+        g.direct.push((id, t));
+    }
+    forget(g, |(pool, _)| pool != id.0);
+    g.showing = Some(id);
+    g.size = (info.width, info.height);
+    Ok(())
+}
+
+/// Free the imported buffers that `gone` says.
+unsafe fn forget(g: &mut Gl, gone: impl Fn((u32, u8)) -> bool) {
+    for i in (0..g.direct.len()).rev() {
+        if gone(g.direct[i].0) {
+            g.direct.swap_remove(i).1.delete(&g.gl);
+        }
+    }
+}
+
+/// Copy `damage` of a `size` buffer (`data`, `stride` bytes a row) into the texture, all of
+/// it when the size changed or one of the GPU's was on screen.
+unsafe fn upload(g: &mut Gl, data: &[u8], stride: usize, size: (u32, u32), damage: &[Rect]) {
+    if g.showing.take().is_some() {
+        forget(g, |_| true);
+        g.size = (0, 0);
+    }
     let gl = &g.gl;
-    let data = b.map.as_slice();
     gl.bind_texture(glow::TEXTURE_2D, Some(g.texture));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (b.stride / 4) as i32);
-    if g.size != b.size {
+    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (stride / 4) as i32);
+    if g.size != size {
         gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
         gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, b.size.0 as i32, b.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data)));
-        g.size = b.size;
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0 as i32, size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data)));
+        g.size = size;
     } else {
         for r in damage {
-            let (x, y) = (r.x.min(b.size.0), r.y.min(b.size.1));
-            let (w, h) = (r.width.min(b.size.0 - x), r.height.min(b.size.1 - y));
+            let (x, y) = (r.x.min(size.0), r.y.min(size.1));
+            let (w, h) = (r.width.min(size.0 - x), r.height.min(size.1 - y));
             if w == 0 || h == 0 {
                 continue;
             }

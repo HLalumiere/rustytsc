@@ -144,7 +144,12 @@ impl Files {
         self.flags.store(0, Ordering::Release);
         let taken = self.inner.write().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(i) = taken {
+            // The helper tells the server to unlock each copy it still has. The channel is
+            // closed already, and its locks went with it: FreeRDP could only log an error
+            // at the end of any session a remote copy was made in (U17).
+            let unlock = (*cliprdr).ClientUnlockClipboardData.replace(unlocked_with_the_channel);
             sys::cliprdr_file_context_uninit(i.file, cliprdr);
+            (*cliprdr).ClientUnlockClipboardData = unlock;
             sys::cliprdr_file_context_free(i.file);
             sys::ClipboardDestroy(i.clip);
         }
@@ -464,6 +469,11 @@ impl Drop for Asked {
     fn drop(&mut self) {
         pending(|p| p.remove(&self.id));
     }
+}
+
+/// In place of the clipboard channel's unlock request once the channel is closed.
+unsafe extern "C" fn unlocked_with_the_channel(_: *mut sys::CliprdrClientContext, _: *const sys::CLIPRDR_UNLOCK_CLIPBOARD_DATA) -> u32 {
+    sys::CHANNEL_RC_OK
 }
 
 /// The server's FileContents responses: ours to the request waiting for it, the rest

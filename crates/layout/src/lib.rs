@@ -364,9 +364,115 @@ fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
 }
 
 /// Whether two outputs show some of the same part of the local desktop.
-fn overlap(a: &Output, b: &Output) -> bool {
+pub fn overlap(a: &Output, b: &Output) -> bool {
     let shared = |a: i32, a_len: i32, b: i32, b_len: i32| (a + a_len).min(b + b_len) - a.max(b) > TOL;
     shared(a.logical_x, a.logical_width, b.logical_x, b.logical_width) && shared(a.logical_y, a.logical_height, b.logical_y, b.logical_height)
+}
+
+/// A screen's place in an arrangement made by hand, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Place {
+    fn at(self, (x, y): (i32, i32)) -> Self {
+        Self { x, y, ..self }
+    }
+
+    /// Whether the two share any area (touching edges don't).
+    pub fn overlaps(&self, o: &Place) -> bool {
+        self.x < o.x + o.width && o.x < self.x + self.width && self.y < o.y + o.height && o.y < self.y + self.height
+    }
+}
+
+/// Where a screen of `len` may start along the side of another (`start`, `side`), near
+/// `wanted`: their starts, centres or ends lined up when close to it, else as wanted,
+/// still touching for a good part.
+fn along(wanted: i32, len: i32, start: i32, side: i32) -> i32 {
+    let close = len.min(side) / 8;
+    let lined = [start, start + (side - len) / 2, start + side - len];
+    let nearest = lined.into_iter().min_by_key(|l| (l - wanted).abs()).unwrap_or(start);
+    if (nearest - wanted).abs() <= close {
+        return nearest;
+    }
+    let touch = len.min(side) / 4;
+    wanted.clamp(start - len + touch, start + side - touch)
+}
+
+/// Where a screen being dragged shows, and the lines it was brought to ([`snap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapped {
+    pub x: i32,
+    pub y: i32,
+    /// The upright line (its x) and the level one (its y) of another screen that it is on.
+    pub upright: Option<i32>,
+    pub level: Option<i32>,
+}
+
+/// A screen being dragged, at `moved`, brought to the lines of the `others` it is within
+/// `close` of: its left edge, centre or right edge to one of theirs, and its top,
+/// middle or bottom too, each on its own. (An edge meets an edge, a centre a centre.)
+pub fn snap(others: &[Place], moved: Place, close: i32) -> Snapped {
+    // How far to move, and the line that brings it to.
+    let nearest = |start: i32, len: i32, theirs: &dyn Fn(&Place) -> (i32, i32)| {
+        let lines = others.iter().map(theirs).flat_map(|(s, l)| {
+            let edges = [s, s + l].into_iter().flat_map(move |line| [(line - start, line), (line - start - len, line)]);
+            edges.chain([(s + (l - len) / 2 - start, s + l / 2)])
+        });
+        lines.filter(|(by, _)| by.abs() <= close).min_by_key(|(by, _)| by.abs())
+    };
+    let across = nearest(moved.x, moved.width, &|o| (o.x, o.width));
+    let down = nearest(moved.y, moved.height, &|o| (o.y, o.height));
+    Snapped { x: moved.x + across.map_or(0, |s| s.0), y: moved.y + down.map_or(0, |s| s.0), upright: across.map(|s| s.1), level: down.map(|s| s.1) }
+}
+
+/// Whether `a` lies against a side of `b`, sharing some of it.
+fn against(a: &Place, b: &Place) -> bool {
+    let beside = a.x == b.x + b.width || b.x == a.x + a.width;
+    let above = a.y == b.y + b.height || b.y == a.y + a.height;
+    (beside && a.y < b.y + b.height && b.y < a.y + a.height) || (above && a.x < b.x + b.width && b.x < a.x + a.width)
+}
+
+/// Where a screen dropped at `moved` goes: where it is, if it lies against another there
+/// and over none; else against a side of the nearest of the `others`, over none of them.
+pub fn settle(others: &[Place], moved: Place) -> (i32, i32) {
+    if others.iter().any(|o| against(&moved, o)) && !others.iter().any(|o| o.overlaps(&moved)) {
+        return (moved.x, moved.y);
+    }
+    let spots = others.iter().flat_map(|o| {
+        let (x, y) = (along(moved.x, moved.width, o.x, o.width), along(moved.y, moved.height, o.y, o.height));
+        [(o.x - moved.width, y), (o.x + o.width, y), (x, o.y - moved.height), (x, o.y + o.height)]
+    });
+    let far = |&(x, y): &(i32, i32)| i64::from(x - moved.x).pow(2) + i64::from(y - moved.y).pow(2);
+    let free = |spot: &(i32, i32)| !others.iter().any(|o| o.overlaps(&moved.at(*spot)));
+    spots.filter(free).min_by_key(far).unwrap_or_else(|| beside_all(others, moved))
+}
+
+/// The next place for the screen `moved` in a direction (`dx`, `dy`: one is -1 or 1, the
+/// other 0), for moving it by the arrow keys: against a side of another, lined up with
+/// it. `None` when there is none further that way.
+pub fn step(others: &[Place], moved: Place, (dx, dy): (i32, i32)) -> Option<(i32, i32)> {
+    let lined = |start: i32, side: i32, len: i32| [start, start + (side - len) / 2, start + side - len];
+    let spots = others.iter().flat_map(|o| {
+        let down = lined(o.y, o.height, moved.height).into_iter().flat_map(|y| [(o.x - moved.width, y), (o.x + o.width, y)]);
+        let across = lined(o.x, o.width, moved.width).into_iter().flat_map(|x| [(x, o.y - moved.height), (x, o.y + o.height)]);
+        down.chain(across)
+    });
+    let ahead = |&(x, y): &(i32, i32)| i64::from((x - moved.x) * dx + (y - moved.y) * dy);
+    let aside = |&(x, y): &(i32, i32)| i64::from(((x - moved.x) * dy).abs() + ((y - moved.y) * dx).abs());
+    spots.filter(|s| ahead(s) > 0 && !others.iter().any(|o| o.overlaps(&moved.at(*s)))).min_by_key(|s| ahead(s) + 2 * aside(s))
+}
+
+/// Right of every other screen, its top at the first one's.
+fn beside_all(others: &[Place], moved: Place) -> (i32, i32) {
+    match others.iter().map(|o| o.x + o.width).max() {
+        Some(x) => (x, others[0].y),
+        None => (moved.x, moved.y),
+    }
 }
 
 /// `outputs` without those that show what another of them shows (mirrored displays, or
@@ -552,6 +658,65 @@ mod tests {
 
     fn monitor_rects(l: &Layout) -> Vec<(i32, i32, i32, i32)> {
         l.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect()
+    }
+
+    #[test]
+    fn a_dropped_screen_goes_beside_the_nearest_one() {
+        let p = |x, y, width, height| Place { x, y, width, height };
+        let main = p(0, 0, 2560, 1440);
+        // Nearly at its right, tops nearly level: against it, level.
+        assert_eq!(settle(&[main], p(2500, 60, 1920, 1080)), (2560, 0));
+        // Dropped over it, to the left, low: against its left side, their bottoms level.
+        assert_eq!(settle(&[main], p(-1700, 380, 1920, 1080)), (-1920, 360));
+        // Above, and off to a side: stays there as wanted, touching.
+        assert_eq!(settle(&[main], p(900, -1000, 1920, 1080)), (900, -1080));
+        // The place is taken: never over another screen.
+        let second = p(2560, 0, 1920, 1080);
+        let (x, y) = settle(&[main, second], p(2700, 100, 1920, 1080));
+        assert!(![main, second].iter().any(|o| o.overlaps(&p(x, y, 1920, 1080))), "{x},{y}");
+        assert_eq!(settle(&[], p(5, 6, 10, 10)), (5, 6));
+    }
+
+    #[test]
+    fn a_dragged_screen_snaps_to_edges_and_centres() {
+        let p = |x, y, width, height| Place { x, y, width, height };
+        let main = p(0, 0, 2560, 1440);
+        let at = |x, y| {
+            let s = snap(&[main], p(x, y, 1920, 1080), 50);
+            (s.x, s.y, s.upright, s.level)
+        };
+        // Against its right side: tops, middles, bottoms level.
+        assert_eq!(at(2530, -20), (2560, 0, Some(2560), Some(0)));
+        assert_eq!(at(2590, 200), (2560, 180, Some(2560), Some(720)));
+        assert_eq!(at(2560, 340), (2560, 360, Some(2560), Some(1440)));
+        // Above it: left edges, centres, right edges.
+        assert_eq!(at(30, -1100), (0, -1080, Some(0), Some(0)));
+        assert_eq!(at(300, -1050), (320, -1080, Some(1280), Some(0)));
+        assert_eq!(at(610, -1080), (640, -1080, Some(2560), Some(0)));
+        // Not near any line: where the pointer has it.
+        assert_eq!(at(3000, 90), (3000, 90, None, None));
+        // Dropped where it showed, it stays, lined up with the neighbour or not.
+        for spot in [(2560, 180), (320, -1080), (2560, 101)] {
+            assert_eq!(settle(&[main], p(spot.0, spot.1, 1920, 1080)), spot);
+        }
+    }
+
+    #[test]
+    fn the_arrow_keys_take_a_screen_around_the_others() {
+        let p = |x, y, width, height| Place { x, y, width, height };
+        let main = p(0, 0, 1000, 1000);
+        let at = |(x, y)| p(x, y, 1000, 1000);
+        let right = at((1000, 0));
+        assert_eq!(step(&[main], right, (1, 0)), None, "nothing further right");
+        assert_eq!(step(&[main], right, (-1, 0)).map(|s| s.0 < 1000), Some(true));
+        let above = step(&[main], right, (0, -1)).unwrap();
+        assert!(above.1 < 0 && !main.overlaps(&at(above)));
+        // Left as often as it goes: past the other screen, to its left side.
+        let mut here = right;
+        while let Some(next) = step(&[main], here, (-1, 0)) {
+            here = at(next);
+        }
+        assert_eq!(here.x, -1000);
     }
 
     #[test]

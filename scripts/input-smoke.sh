@@ -8,8 +8,15 @@
 # (tests/live/cases.toml) it stands in for:
 #   E3   left, right, middle, back and forward buttons, a chord, the wheel both ways,
 #        touchpad scrolling;
-#   E6   Ctrl+Alt+M locks the pointer: motion goes as deltas, fractions carry over,
-#        clicks keep the remote cursor put; Ctrl+Alt+M releases it;
+#   E5   the Windows key alone stays local in a window, and goes in full screen;
+#   E6   Ctrl+Alt+M holds the pointer: while the server shows its own, ours shows, moves
+#        as ever and can't leave the window; while it hides it, ours is locked: motion goes
+#        as deltas, fractions carry over, clicks keep the remote cursor put; Ctrl+Alt+M
+#        releases it (E6 and E6T: our own server, tests/smoke/rt-server.sh, which hides
+#        and shows its pointer when told);
+#   E6T  the same in the app (the view a tab has too, here in a window of its own), which
+#        holds the pointer for the session: also not without the pointer on the picture,
+#        and let go when the window loses the keyboard;
 #   E1   every kind of key reaches the server as its scancode (extended keys, Pause,
 #        Ctrl+Break, Shift); keys held when focus leaves are released there, nothing
 #        repeats or is pressed again on return, nothing sticks;
@@ -39,7 +46,7 @@
 #   CASES="E3 E1" runs only those. It runs itself inside tests/smoke/headless-env.sh (G6
 #   needs its PipeWire and virtual microphone: its checks are skipped without them, or
 #   fail where SMOKE_REQUIRE_PIPEWIRE is set, as in CI). Build first: scripts/cargo.sh build -p
-#   rustytsc-session. Logs and pictures in /tmp/rt-input (SMOKE_DIR). Interrupted, hung
+#   rustytsc-session -p rustytsc (E6T's). Logs and pictures in /tmp/rt-input (SMOKE_DIR). Interrupted, hung
 #   up, past 6 minutes or ended early by an error, it stops the sessions, the server and
 #   sway (--keep leaves them running only when it ends normally).
 set -u
@@ -56,6 +63,8 @@ APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
 SAMPLE_PORT=${SAMPLE_PORT:-33905}
 source "$ROOT/tests/smoke/sample-server.sh"
+RT_PORT=${RT_PORT:-33912}
+source "$ROOT/tests/smoke/rt-server.sh"
 source "$ROOT/tests/smoke/input.sh"
 
 pass() { echo "PASS: $*"; }
@@ -87,12 +96,14 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_term "^$BIN/rustytsc "
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
     smoke_kill TERM "^sleep 151$"
     kb_stop; drop_pointer
     smoke_stop_server
+    rt_stop_server
     smoke_stop_sway
 }
 # Interrupted, hung up, timed out (the watchdog's TERM) or ended any other way, even by an
@@ -106,6 +117,7 @@ rm -rf "$W"
 mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 smoke_build_helpers || exit 2
 smoke_build_server || exit 2
+{ run E6 || run E6T; } && { rt_build_server || exit 2; }
 # sway 1.9 locks a pointer only for a seat with a config (sway_cursor_constrain): E6.
 smoke_start_sway <<< "seat * pointer_constraint enable" || { stop; exit 2; }
 export WLOG_FILTER=$SAMPLE_WLOG
@@ -227,7 +239,7 @@ nothing_held() {
 }
 
 # --- The "input" session: windowed 1600x900 at 0,100, the desktop 1:1 ------------------
-# E3, E6, E1 and E2 share it, each from its own mark in the server's log. The pointer at
+# E3, E1 and E2 share it, each from its own mark in the server's log. The pointer at
 # output (x, y) is window-local (x, y - 100): the remote's (x, y - 100).
 input_session() {
     smoke_rdp "$W/input.rdp" "screen mode id:i:1" "dynamic resolution:i:0" "smart sizing:i:0"
@@ -274,51 +286,189 @@ EOF
     nothing_held "E3: no button left down" "$m"
 }
 
-# E6: Ctrl+Alt+M with the pointer over the window locks it; relative motion then goes as
-# deltas (fractions kept for the next), a click as a relative button with no position;
-# Ctrl+Alt+M again releases it, and moves are absolute again. The local cursor (grim -c)
-# is gone while locked.
-case_E6() {
-    local m l
-    focus_session
-    # Moved for sure (the lock needs the pointer to have entered the window).
-    pointer @780,580 s100 @800,600 s300
-    grim -c -t ppm -o HEADLESS-1 "$W/e6-free.ppm"
+# mouse_server: rt-server for a case (E6, E6T): sevents and the like read its log.
+mouse_server() {
+    [ -n "${RT_PID:-}" ] || rt_start_server || { fail "$1: no rt-server"; return 1; }
+    SERVER_LOG=$W/rt-server.log
+}
+# watch_mouse CASE: CONN, the connection just made, whose mouse events go in the log.
+watch_mouse() {
+    CONN=$(grep -aoE '^rt-server: connection [0-9]+: from ' "$SERVER_LOG" | tail -1 | grep -oE '[0-9]+')
+    remote_pointer watch "$1"
+}
+# remote_pointer COMMAND CASE: "cursor COMMAND" for the connection.
+remote_pointer() { rt_command "@$CONN cursor $1" "^rt-server: connection $CONN: cursor $1 (sent|on)" > /dev/null || { fail "$2: no answer to 'cursor $1'"; return 1; }; }
+# drawn PICTURE X Y: a pointer is drawn at that place of the grey desktop.
+drawn() { $PIX "$W/$1.ppm" far $(( $2 - 1 )) $(( $3 + 1 )) $(( $2 + 9 )) $(( $3 + 15 )) $GREY 30 10 > /dev/null; }
+
+# desktop_width: the connection's desktop now.
+desktop_width() { grep -aoE "^rt-server: connection $CONN: (post-connect .* desktop=|resized to )[0-9]+x" "$SERVER_LOG" | tail -1 | grep -oE '[0-9]+x$' | tr -d x; }
+# pushed_over WHAT: the pointer pushed far over the picture's right edge stops on its last
+# pixel, and comes back from there (sway's tree has no pointer: the places the server gets
+# tell).
+pushed_over() {
+    local m at back last=$(( $(desktop_width) - 1 ))
+    last_x() { sevents "$m" mouse --moves | grep "^mouse 0800 " | tail -1 | cut -d' ' -f3; }
+    m=$(server_mark)
+    pointer '>4000,0' s300
+    at=$(last_x)
+    pointer '>-10,0' s300
+    back=$(last_x)
+    [ "$at" = "$last" ] && [ "$back" = $(( last - 10 )) ] && pass "$1: pushed 4000 to the right it is on the last pixel, $at, and 10 back at $back" \
+        || fail "$1: pushed over the edge (the last pixel is $last): at '$at', then '$back'"
+}
+
+# held_checks CASE X Y PRESS: with the pointer at X, Y (output pixels) over the
+# picture, and PRESS pressing Ctrl+Alt+M: the pointer held
+# while the server shows its own, locked while it hides it, and let go. The local cursor
+# in pictures (grim -c).
+held_checks() {
+    local c=$1 x=$2 y=$3 press=$4 m l f=${1,,}
+    grim -c -t ppm -o HEADLESS-1 "$W/$f-free.ppm"
     l=$(mark "$LOG")
-    keys 12 50
-    if ! wait_log "relative mouse on" 3 "$l"; then
-        fail "E6: Ctrl+Alt+M didn't lock the pointer ($(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';'))"
-        return
-    fi
-    since "$LOG" "$l" | grep -aqF "relative mouse: asking the compositor to lock the pointer" \
-        && ! since "$LOG" "$l" | grep -aqF "the compositor didn't lock the pointer" \
-        && pass "E6: Ctrl+Alt+M locks the pointer ('relative mouse on')" || fail "E6: the lock: $(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';')"
-    grim -c -t ppm -o HEADLESS-1 "$W/e6-locked.ppm"
+    $press
+    wait_log "kept in the window while the remote pointer shows" 3 "$l" && since "$LOG" "$l" | grep -aqF "relative mouse on" \
+        && pass "$c: Ctrl+Alt+M holds the pointer in the window while the remote one shows" \
+        || { fail "$c: Ctrl+Alt+M: $(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';')"; return 1; }
+    sleep 0.3
+    grim -c -t ppm -o HEADLESS-1 "$W/$f-held.ppm"
+    m=$(server_mark)
+    pointer '>30,0' s100 c272 s300
+    pressed() { sevents "$m" mouse | grep -q "^mouse 1000 "; }
+    settled 3 pressed && ! sevents "$m" rel --moves | grep -q . && pass "$c: held, motion and clicks go with their place ($(sevents "$m" mouse | tr '\n' ';'))" \
+        || fail "$c: held: $(sevents "$m" mouse rel --moves | tail -5 | tr '\n' ';')"
+    pushed_over "$c: held, it can't leave"
+    pointer @$x,$y s300
+    l=$(mark "$LOG")
+    remote_pointer hide "$c"
+    wait_log "locked, its motion goes as deltas" 3 "$l" && pass "$c: the server hides its pointer: ours is locked" \
+        || { fail "$c: hidden: $(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';')"; return 1; }
+    sleep 0.3
+    grim -c -t ppm -o HEADLESS-1 "$W/$f-locked.ppm"
     m=$(server_mark)
     pointer '>30,0' s100 '>0,20' s100 '>2.5,0' s100 '>2.5,0' s100 c272 s300
-    printf '%s\n' "rel 0800 30 0" "rel 0800 0 20" "rel 0800 2 0" "rel 0800 3 0" "rel 9000 0 0" "rel 1000 0 0" > "$W/e6.want"
-    settled 5 events_are "$W/e6.want" "$m" mouse rel
-    same "E6: locked, motion goes as deltas (2.5 + 2.5 as 2 then 3) and the click as a relative button, nothing absolute" "$W/e6.want"
-    sevents "$m" mouse --moves | grep -q . && fail "E6: absolute moves while locked: $(sevents "$m" mouse --moves | head -3 | tr '\n' ';')" \
-        || pass "E6: no absolute move while locked (the remote cursor stays put)"
+    printf '%s\n' "rel 0800 30 0" "rel 0800 0 20" "rel 0800 2 0" "rel 0800 3 0" "rel 9000 0 0" "rel 1000 0 0" > "$W/$f.want"
+    settled 5 events_are "$W/$f.want" "$m" mouse rel
+    same "$c: locked, motion goes as deltas (2.5 + 2.5 as 2 then 3) and the click as a relative button, nothing absolute" "$W/$f.want"
+    sevents "$m" mouse --moves | grep -q . && fail "$c: absolute moves while locked: $(sevents "$m" mouse --moves | head -3 | tr '\n' ';')" \
+        || pass "$c: no absolute move while locked (the remote cursor stays put)"
     l=$(mark "$LOG")
-    keys 12 50
-    wait_log "relative mouse off" 3 "$l" && pass "E6: Ctrl+Alt+M again releases the pointer" || fail "E6: no 'relative mouse off'"
+    remote_pointer default "$c"
+    wait_log "kept in the window while the remote pointer shows" 3 "$l" && pass "$c: the server shows its pointer again: ours is only held" \
+        || fail "$c: shown again: $(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';')"
+    sleep 0.3
+    grim -c -t ppm -o HEADLESS-1 "$W/$f-shown.ppm"
     m=$(server_mark)
-    pointer @1000,600 s300
-    grim -c -t ppm -o HEADLESS-1 "$W/e6-released.ppm"
-    moved() { sevents "$m" mouse --moves | grep -q "^mouse 0800 1000 500$"; }
-    settled 3 moved && pass "E6: released, moves are absolute again" \
-        || fail "E6: no absolute move to 1000,500 after the release ($(sevents "$m" mouse rel --moves | head -3 | tr '\n' ';'))"
-    nothing_held "E6: no button left down" "$m"
-    # The cursor where the pointer is: drawn when free, gone when locked. Without a
-    # cursor theme there is none to see.
-    if $PIX "$W/e6-free.ppm" far 799 601 809 615 $GREY 30 10 > /dev/null; then
-        $PIX "$W/e6-locked.ppm" far 799 601 809 615 $GREY 30 10 > /dev/null \
-            && fail "E6: the local cursor shows while locked" || pass "E6: the local cursor hides while locked"
+    pointer '>5,0' s300
+    placed() { sevents "$m" mouse --moves | grep -q "^mouse 0800 "; }
+    settled 3 placed && ! sevents "$m" rel --moves | grep -q . && pass "$c: shown again, motion goes with its place" \
+        || fail "$c: shown again: $(sevents "$m" mouse rel --moves | tail -5 | tr '\n' ';')"
+    l=$(mark "$LOG")
+    $press
+    wait_log "relative mouse off" 3 "$l" && pass "$c: Ctrl+Alt+M again releases the pointer" || fail "$c: no 'relative mouse off'"
+    # Without a cursor theme there is none to see.
+    if drawn "$f-free" "$x" "$y"; then
+        drawn "$f-held" "$x" "$y" && pass "$c: the local cursor shows while the remote one does" || fail "$c: held, no local cursor"
+        drawn "$f-locked" "$x" "$y" && fail "$c: the local cursor shows while locked" || pass "$c: the local cursor hides while locked"
+        drawn "$f-shown" "$x" "$y" && pass "$c: the local cursor is back, where it was" || fail "$c: no local cursor after the lock"
     else
-        skip "E6: no local cursor drawn here (no cursor theme): its hiding isn't seen"
+        skip "$c: no local cursor drawn here (no cursor theme): its hiding isn't seen"
     fi
+}
+
+# E6: in the session's own window, 1600x900 at 0,100, the desktop 1:1.
+case_E6() {
+    local m
+    mouse_server E6 || return
+    rt_rdp "$W/e6.rdp" "screen mode id:i:1" "dynamic resolution:i:0" "smart sizing:i:0"
+    SAMPLE_FP=$RT_FP start_session E6 "$W/e6.rdp" /w:1600 /h:900 || return
+    watch_mouse E6 || return
+    swaymsg "[app_id=\"$APP_ID\"] floating enable, resize set 1600 900, move position 0 100" > /dev/null
+    wait_win '\|0 100 1600 900\|' 5 || { fail "E6: the window didn't take 1600x900 at 0,100 ($(wins))"; return; }
+    sleep 0.5
+    focus_session
+    # Moved for sure (it is held only once the pointer has entered the window).
+    pointer @780,580 s100 @800,600 s300
+    press_e6() { keys 12 50; }
+    if held_checks E6 800 600 press_e6; then
+        m=$(server_mark)
+        pointer @1000,600 s300
+        moved() { sevents "$m" mouse --moves | grep -q "^mouse 0800 1000 500$"; }
+        settled 3 moved && pass "E6: released, moves are absolute again" \
+            || fail "E6: no absolute move to 1000,500 after the release ($(sevents "$m" mouse rel --moves | head -3 | tr '\n' ';'))"
+        nothing_held "E6: no button left down" "$m"
+    fi
+    end_session 0
+}
+
+# E6T: E6 in the app: the session's picture in the app's window, which holds the pointer
+# when the session asks and sends it the motion. A server connection of its own.
+case_E6T() {
+    local m l d=$W/E6T x y w h
+    # Ctrl and Alt as keys too: the app passes keys on, and the session reads them.
+    ctrl_alt_m() { kb m0 s100 +29 m4 +56 m12 +50 -50 -56 m4 -29 m0 s300; }
+    mouse_server E6T || return
+    [ -x "$BIN/rustytsc" ] || { fail "E6T: $BIN/rustytsc is missing: scripts/cargo.sh build -p rustytsc"; return; }
+    mkdir -p "$d/config/freerdp/server" "$d/data"
+    cp "$W/rt.crt" "$d/config/freerdp/server/127.0.0.1_$RT_PORT.pem"
+    printf 'full address:s:%s\r\nusername:s:%s\r\nscreen mode id:i:1\r\n' "$RT_HOST" "$RT_USER" > "$d/E6T.rdp"
+    LOG=$d/app.log
+    env XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data" timeout 20 "$BIN/rustytsc" --import="$d/E6T.rdp" < /dev/null > "$d/import.log" 2>&1
+    SERVER_MARK=$(server_mark)
+    env XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data" GDK_BACKEND=wayland setsid timeout 150 "$BIN/rustytsc" --new-instance \
+        --session-binary="$BIN/rustytsc-session" --session-output=inherit --connect=E6T --credentials-fd=3 \
+        3< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") {KB_IN}>&- {KB_OUT}<&- < /dev/null > "$LOG" 2>&1 &
+    wait_log "session 1: connected" 40 || { fail "E6T: no connection"; tail -5 "$LOG"; return; }
+    wait_win '^E6T' 10 || { fail "E6T: no window: $(wins)"; return; }
+    watch_mouse E6T || return
+    sleep 1
+    read -r x y w h <<< "$(wins | cut -d'|' -f3)"
+    x=$(( x + w / 2 )) y=$(( y + h / 2 ))
+    # Over the window's own bar: nothing to hold there.
+    pointer @$x,$(( y - h / 2 + 20 )) s300
+    l=$(mark "$LOG")
+    ctrl_alt_m
+    wait_log "tab: relative mouse: move the pointer onto the picture first" 3 "$l" && ! since "$LOG" "$l" | grep -aqF "relative mouse on" \
+        && pass "E6T: no lock with the pointer off the picture" || fail "E6T: off the picture: $(since "$LOG" "$l" | grep -a "relative mouse" | tr '\n' ';')"
+    pointer @$(( x - 20 )),$y s100 @$x,$y s300
+    held_checks E6T $x $y ctrl_alt_m || return
+    m=$(server_mark)
+    pointer @$(( x + 40 )),$y s300
+    app_moved() { sevents "$m" mouse --moves | grep -q "^mouse 0800 "; }
+    settled 3 app_moved && pass "E6T: released, moves are absolute again" || fail "E6T: no absolute move after the release"
+    # Held while the window gets smaller, then larger: it is kept in the picture as it is.
+    l=$(mark "$LOG")
+    pointer @$x,$y s300
+    ctrl_alt_m
+    wait_log "kept in the window while the remote pointer shows" 3 "$l" || fail "E6T: not held for the resizes"
+    for size in "1000 700" "1300 800"; do
+        w=$(desktop_width)
+        swaymsg "[app_id=\"$APP_ID\"] floating enable, resize set $size, move position 100 50" > /dev/null
+        resized() { [ "$(desktop_width)" != "$w" ]; }
+        settled 8 resized || fail "E6T: the desktop didn't follow the window to $size"
+        sleep 1
+        pushed_over "E6T: held in a window of ${size/ /x}, a desktop $(desktop_width) wide"
+    done
+    ctrl_alt_m
+    swaymsg "[app_id=\"$APP_ID\"] floating disable" > /dev/null
+    sleep 1
+    pointer @$x,$y s300
+    # The keyboard goes elsewhere (another workspace) with the pointer locked.
+    remote_pointer hide E6T
+    l=$(mark "$LOG")
+    ctrl_alt_m
+    wait_log "locked, its motion goes as deltas" 3 "$l" || fail "E6T: a second lock didn't come"
+    swaymsg workspace 9 > /dev/null
+    wait_log "relative mouse off" 3 "$l" && pass "E6T: let go when the window loses the keyboard" || fail "E6T: still locked without the keyboard"
+    swaymsg workspace 1 > /dev/null
+    sleep 0.5
+    m=$(server_mark)
+    pointer @$x,$(( y + 30 )) s300
+    settled 3 app_moved && pass "E6T: back, moves are absolute" || fail "E6T: back, no absolute move"
+    nothing_held "E6T: no button or key left down" "$m"
+    grep -aqE "panicked|CRITICAL" "$LOG" && fail "E6T: in the app's log: $(grep -aE -m2 "panicked|CRITICAL" "$LOG" | tr '\n' ';')"
+    smoke_term "^$BIN/rustytsc "
+    smoke_term "^$BIN/rustytsc-session "
 }
 
 # E1's keys, one of each kind (evdev): letters (not the Sample's g x r i c s), digits,
@@ -328,10 +478,10 @@ case_E6() {
 E1_KEYS="30 48 32 18 33 35 36 37 38 50 49 24 25 16 20 22 47 17 21 44 2 3 4 5 6 7 8 9 10 11
 12 13 26 27 39 40 41 43 51 52 53 57 15 14 28 1 86 59 60 61 62 63 64 65 66 67 68 87 88
 102 103 104 105 106 107 108 109 110 111 71 72 73 75 76 77 79 80 81 82 83 55 74 78 96 98
-29 42 54 56 97 100 125 126 99 127"
+29 42 54 56 97 100 99 127"
 # Their scancodes (crates/session/src/keymap.rs): evdev 1-88 as is, the rest extended.
 declare -A E1_EXT=([96]=1C [97]=1D [98]=35 [99]=37 [100]=38 [102]=47 [103]=48 [104]=49 [105]=4B
-    [106]=4D [107]=4F [108]=50 [109]=51 [110]=52 [111]=53 [125]=5B [126]=5C [127]=5D)
+    [106]=4D [107]=4F [108]=50 [109]=51 [110]=52 [111]=53 [127]=5D)
 
 # E1: every key as its scancode, pressed then released; Shift held over keys; Pause (an
 # E1 sequence on press, nothing on release) and Ctrl+Pause (Ctrl+Break, an extended key).
@@ -772,8 +922,37 @@ PY
     end_session 0
 }
 
+# E5: the Windows key where shortcuts stay local (keyboardhook 2, in a window). GNOME opens
+# its overview with it and shows it to the window too, so alone it must not reach the
+# server (the Start menu opened as well); with a key the desktop leaves to us (sway has no
+# bindings here) both go. An Alt whose window loses the keyboard goes up under a Ctrl, so
+# Windows takes it for no tap of Alt. In full screen the key goes as it comes.
+case_E5() {
+    focus_session
+    local m
+    m=$(server_mark)
+    kb +125 m64 s100 -125 m0 s200 +48 -48 s200
+    kb +125 m64 s100 +30 -30 s100 -125 m0 s300
+    printf 'key %s\n' "0000 0030" "8000 0030" "0100 005B" "0000 001E" "8000 001E" "8100 005B" > "$W/e5.want"
+    settled 5 events_are "$W/e5.want" "$m" key
+    same "E5: in a window the Windows key alone stays local, with A both go" "$W/e5.want"
+    keys 12 28
+    wait_win '\|1\|' 5 || { fail "E5: Ctrl+Alt+Enter: no full screen"; return; }
+    sleep 0.5
+    m=$(server_mark)
+    kb +125 m64 s100 -125 m0 s200 +126 m64 s100 -126 m0 s300
+    printf 'key %s\n' "0100 005B" "8100 005B" "0100 005C" "8100 005C" > "$W/e5.want"
+    settled 5 events_are "$W/e5.want" "$m" key
+    same "E5: in full screen both Windows keys go to the server" "$W/e5.want"
+    keys 12 28
+    wait_win '\|0\|' 5 || fail "E5: Ctrl+Alt+Enter didn't leave full screen"
+    swaymsg "[app_id=\"$APP_ID\"] floating enable, resize set 1600 900, move position 0 100" > /dev/null
+    sleep 0.5
+    nothing_held "E5: no key left down" "$m"
+}
+
 # The shared session first, then the cases with sessions of their own.
-for c in E3 E6 E1 E2; do
+for c in E3 E1 E2 E5; do
     run "$c" || continue
     if [ -z "${INPUT_UP:-}" ]; then
         input_session || break
@@ -783,10 +962,10 @@ for c in E3 E6 E1 E2; do
     "case_$c"
 done
 [ -n "${INPUT_UP:-}" ] && end_session 0
-for c in R5 G6 B5; do
+for c in E6 E6T R5 G6 B5; do
     run "$c" || continue
     echo "--- $c"
-    LOG=/dev/null
+    LOG=/dev/null SERVER_LOG=
     "case_$c"
 done
 

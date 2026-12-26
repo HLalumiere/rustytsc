@@ -23,8 +23,10 @@ pub struct UsbDevice {
 }
 
 /// Classes kept local, as FreeRDP does by default (and as mstsc does, which redirects these
-/// through their own channels): audio, HID, mass storage, hubs, smart cards.
-const KEPT_LOCAL: [u8; 5] = [0x01, 0x03, 0x08, 0x09, 0x0B];
+/// through their own channels): audio, HID, mass storage, hubs, smart cards. And wireless
+/// adapters (0xE0, Bluetooth mostly), which FreeRDP would share: this computer's keyboard,
+/// mouse or headset may hang on it. A file that names one by its ID still shares it.
+const KEPT_LOCAL: [u8; 6] = [0x01, 0x03, 0x08, 0x09, 0x0B, 0xE0];
 /// Video, also kept local while cameras go through the camera channel.
 const VIDEO: u8 = 0x0E;
 /// "Miscellaneous": devices combining several functions (webcams with a microphone,
@@ -177,7 +179,7 @@ pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
         format!("usb: sharing {}", chosen.iter().map(|d| describe(d)).collect::<Vec<_>>().join(", "))
     };
     if hotplug {
-        note.push_str("; devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, ");
+        note.push_str("; devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, wireless adapters, ");
         note.push_str(if out.cameras { "cameras and devices combining several functions stay local)" } else { "and devices combining several functions stay local)" });
     } else if all && unmatched_exclusion {
         note.push_str("; * shares nothing, since the file excludes Windows classes, which can't be matched here");
@@ -195,7 +197,8 @@ pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
 }
 
 /// Whether `d` stays on this computer when every USB device is shared (audio, input,
-/// storage, hubs and smart cards go through their own channels).
+/// storage, hubs and smart cards go through their own channels; Bluetooth is this
+/// computer's own).
 pub fn kept_local(d: &UsbDevice) -> bool {
     d.classes.iter().any(|c| KEPT_LOCAL.contains(c))
 }
@@ -325,6 +328,17 @@ mod tests {
         assert!(plan(&file("camerastoredirect:s:\nusbdevicestoredirect:s:\n"), &present()).is_empty());
     }
 
+    /// `*` leaves this computer its Bluetooth; naming the adapter shares it.
+    #[test]
+    fn wireless_adapters_only_by_id() {
+        let mut here = present();
+        here.push(dev(1, 3, 0x0e8d, 0x0616, &[0xEF, 0xE0, 0xE0, 0xE0], "Wireless_Device"));
+        assert!(kept_local(here.last().unwrap()));
+        let addrs = |f: &str| chosen_addrs(&plan(&file(f), &here).usb.unwrap());
+        assert_eq!(addrs("usbdevicestoredirect:s:*\n"), chosen_addrs(&plan(&file("usbdevicestoredirect:s:*\n"), &present()).usb.unwrap()));
+        assert_eq!(addrs("usbdevicestoredirect:s:0e8d:0616\n"), ["1:3"]);
+    }
+
     #[test]
     fn cameras_only_for_star() {
         let p = plan(&file("camerastoredirect:s:*\n"), &[]);
@@ -342,7 +356,7 @@ mod tests {
     fn usb_star_shares_present_devices_and_hotplug_but_keeps_input_local() {
         let p = plan(&file("usbdevicestoredirect:s:*\n"), &present());
         // The webcam (video and audio interfaces) stays local by its audio class.
-        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b#ef"]);
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b#e0#ef"]);
         assert!(p.notes[0].starts_with("usb: sharing FTDI Serial (0403:6001); devices plugged in later"), "{}", p.notes[0]);
     }
 
@@ -353,7 +367,7 @@ mod tests {
         let p = plan(&file("usbdevicestoredirect:s:*\n"), &list);
         assert_eq!(p.usb.as_ref().unwrap()[1], "dev:1:c#2:4", "a camera alone is shared as USB");
         let p = plan(&file("camerastoredirect:s:*\nusbdevicestoredirect:s:*\n"), &list);
-        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b#0e#ef"]);
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b#e0#0e#ef"]);
         // Named explicitly while cameras are shared: kept as a camera.
         let p = plan(&file("camerastoredirect:s:*\nusbdevicestoredirect:s:0c45:6366\n"), &list);
         assert_eq!(p.usb, None);

@@ -48,6 +48,13 @@ impl Secrets {
                 s.add_word(first, "<gateway>");
             }
         }
+        s.with_account(account)
+    }
+
+    /// The account signed in with: its name, its user and domain parts. (A run can have
+    /// two: a mistyped one is asked for again.)
+    pub fn with_account(mut self, account: &str) -> Self {
+        let s = &mut self;
         s.add(account, "<account>");
         let (domain, user) = match account.split_once('\\') {
             Some((d, u)) => (Some(d), u),
@@ -62,7 +69,7 @@ impl Secrets {
                 s.add_word(first, "<domain>");
             }
         }
-        s
+        self
     }
 
     /// Add the IP addresses `host` resolves to (the runner does; tests don't, to stay
@@ -81,9 +88,12 @@ impl Secrets {
     }
 
     /// The USB device shared with the remote computer, as `vid:pid`: it says what is
-    /// plugged in here.
+    /// plugged in here. Also as FreeRDP's log writes it (`VID=0x046D,PID=0x0825`).
     pub fn with_usb_device(mut self, id: &str) -> Self {
         self.add(id, "<usb-device>");
+        if let Some((v, p)) = id.split_once(':') {
+            self.add(&format!("VID=0x{v},PID=0x{p}"), "<usb-device>");
+        }
         self
     }
 
@@ -728,5 +738,6 @@ mod tests {
     fn the_shared_usb_device_is_removed() {
         let s = Secrets::new("", None, "").with_usb_device("1a2b:3C4d");
         assert_eq!(s.scrub("/usb:id:1a2b:3c4d").unwrap(), "/usb:id:<usb-device>");
+        assert_eq!(s.scrub("libusb_open [b=0x01,VID=0x1A2B,PID=0x3C4D]: error").unwrap(), "libusb_open [b=0x01,<usb-device>]: error");
     }
 }

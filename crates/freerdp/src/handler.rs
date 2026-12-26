@@ -88,6 +88,9 @@ pub struct Redirection {
     pub to: String,
 }
 
+/// Takes the positions a [`Handler`] tells.
+pub type TellPosition = Box<dyn Fn(Position) + Send>;
+
 /// A position for location redirection: degrees (WGS 84) and metres above sea level.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Position {
@@ -159,9 +162,12 @@ pub trait Handler: Send + 'static {
     }
 
     /// Where this computer is, for location redirection (MS-RDPELOC): asked when the
-    /// server's location channel is ready. `None` sends nothing. Called on the
-    /// dynamic-channel thread. Default: none.
-    fn location(&mut self) -> Option<Position> {
+    /// server's location channel is ready. Give positions to `tell`, now and whenever they
+    /// change, from any thread, until what this returns is dropped (the channel closed);
+    /// `None`: there are none to tell. Called on the dynamic-channel thread, which must not
+    /// wait for one. Default: none.
+    fn location(&mut self, tell: TellPosition) -> Option<Box<dyn Send>> {
+        let _ = tell;
         None
     }
 

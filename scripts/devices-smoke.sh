@@ -27,10 +27,16 @@
 #   L4   a fixed location (--location=48.8584,2.2945,35): the client says it sent the
 #        position, and the server got those coordinates. Its controls: without
 #        --location the server gets none; with a server that never says it is ready
-#        (--location-no-ready) the client sends none and doesn't say it did.
+#        (--location-no-ready) the client sends none and doesn't say it did;
+#   L5   where this computer is, from the desktop's portal: a stand-in
+#        (tests/smoke/fake-location-portal.py) that knows only places it is told, never
+#        this computer's real one. The server gets the position, and the next as it
+#        changes; an altitude nobody knows is 0; the portal's session is closed with
+#        ours. Refused by the desktop, or with no bus at all, nothing is sent, the log
+#        says why, and the session goes on.
 # What stays live: Explorer's This PC (the drives' look and names on Windows), copying a
 # file there by hand, removable media plugged in during a session, and Windows' own use of
-# the position (GeoCoordinateWatcher, Maps).
+# the position (GeoCoordinateWatcher, Maps), and the real portal and GeoClue.
 #
 # Usage: scripts/devices-smoke.sh [--keep]
 #   CASES="I1 L4" runs only those (I1, I2, A10 and A9's control share one session). It
@@ -39,7 +45,7 @@
 #   --build-rt-server).
 #   Logs in /tmp/rt-devices (SMOKE_DIR; under /tmp, so that I2's file is on the _tmp
 #   drive), the server on 127.0.0.1:33896 (RT_PORT). Interrupted (INT, TERM, a hangup),
-#   past 3 minutes, or ended early by an error, it stops the sessions, the server and
+#   past 4 minutes, or ended early by an error, it stops the sessions, the server and
 #   sway; killed outright (KILL), the server still ends a minute after the watchdog would
 #   have fired.
 set -u
@@ -84,6 +90,7 @@ stop() {
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "tests/smoke/pty-run\.py "
+    [ -n "${PLACES:-}" ] && kill "$PLACES" 2> /dev/null
     rt_stop_server
     smoke_stop_sway
 }
@@ -97,7 +104,7 @@ rm -rf "$W"
 mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
-SECS=180
+SECS=240
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 # --location: the server opens the location channel on every connection (L4 and its
@@ -364,6 +371,75 @@ position_ok() {
     set -- $p
     near "$1" "$2" "$LAT" "$LON" && [ "$3" = "$ALT" ]
 }
+# --- L5: where this computer is -------------------------------------------------------------
+# last_position LAT LON ALT: the last position at the server is that.
+last_position() {
+    local p
+    p=$(srv | sed -n 's/^rt-server: connection [0-9]*: location: position \([-0-9.]*\) \([-0-9.]*\) altitude \([-0-9]*\) m$/\1 \2 \3/p' | tail -1)
+    [ -n "$p" ] || return 1
+    set -- $p "$@"
+    near "$1" "$2" "$4" "$5" && [ "$3" = "$6" ]
+}
+# soon SECS COMMAND...: it holds within SECS.
+soon() {
+    local i n=$(( $1 * 5 ))
+    shift
+    for i in $(seq "$n"); do "$@" && return 0; sleep 0.2; done
+    return 1
+}
+place() { timeout 5 bash -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$W/places"; }
+if want L5; then
+    rt_rdp "$W/whereabouts.rdp" "audiomode:i:2" "redirectlocation:i:1"
+    mkfifo "$W/places"
+    # Only on the run's own bus, where it takes the portal's name before anything asks for
+    # the real one, which would know where this computer is.
+    if [ -z "${RT_HEADLESS_BUS:-}" ]; then
+        fail "L5: not on the headless environment's private bus: not touching the portal"
+    else
+        python3 "$ROOT/tests/smoke/fake-location-portal.py" "$W/places" > "$W/portal.log" 2>&1 &
+        PLACES=$!
+        rt_wait "$W/portal.log" "^ready$" 10 || { fail "L5: the stand-in portal didn't get the portal's name"; kill "$PLACES"; PLACES=; }
+    fi
+fi
+if want L5 && [ -n "${PLACES:-}" ]; then
+    place "at 48.8584 2.2945 34.6"
+    session L5 "$W/whereabouts.rdp" -- --allow=location
+    if signed_in; then
+        expect "L5: the portal is asked, for changes of 10 m and 5 s at least" rt_wait "$W/portal.log" "^session .* distance=10 time=5$" 10
+        expect "L5: the server got the position it told, the altitude in whole metres" soon 10 last_position 48.8584 2.2945 35
+        # Past the second sending of the first one (2 s).
+        sleep 2.5
+        n=$(count 'location: position ')
+        place "at -33.8568 151.2153"
+        expect "L5: this computer moved: the server hears at once, and an unknown altitude is 0" soon 3 last_position -33.8568 151.2153 0
+        counted "L5: one position more for one move" $(( n + 1 )) "$(count 'location: position ')"
+        counted "L5: said once in the log" 1 "$(grep -ac "location: sent this computer's position" "$LOG")"
+        expect "L5: no coordinates in the log" not has_re "48\.85|2\.294|33\.85|151\.2"
+        end_session
+        expect "L5: the portal's session went with ours" rt_wait "$W/portal.log" "^(close|gone) " 5
+    fi
+    no_panic
+
+    place "answer 1"
+    rt_wait "$W/portal.log" "^answers 1$" 5
+    session L5-refused "$W/whereabouts.rdp" -- --allow=location
+    if signed_in; then
+        expect "L5-refused: the log says why" rt_wait "$LOG" "location: no position from this computer's location service: the desktop didn't allow it \(--location sets one\)" 10
+        sleep 2.5
+        counted "L5-refused: no position at the server" 0 "$(count 'location: position')"
+        end_session
+    fi
+    no_panic
+
+    session L5-no-bus "$W/whereabouts.rdp" DBUS_SESSION_BUS_ADDRESS="unix:path=$W/no-such-bus" -- --allow=location
+    if signed_in; then
+        expect "L5-no-bus: the log says there is no location service" rt_wait "$LOG" "location: no position from this computer's location service: " 10
+        counted "L5-no-bus: no position at the server" 0 "$(count 'location: position')"
+        end_session
+    fi
+    no_panic
+    kill "$PLACES"; PLACES=
+fi
 if want L4; then
     rt_rdp "$W/location.rdp" "audiomode:i:2"
     session L4 "$W/location.rdp" -- --location="$LAT,$LON,$ALT"

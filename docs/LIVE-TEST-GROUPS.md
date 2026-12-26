@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 114 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 115 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 59 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/114: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/115: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -16,10 +16,10 @@ The whole live test in run order: 114 groups, one connection each. Each group li
 - A case this machine can't do is skipped with the reason. On WSLg: B9, D8, D10, E6, E5, K11, the multi-monitor groups with one monitor.
 
 ## Have ready
-- For groups 89 to 104, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Each of groups 99 to 104 runs only on its own kind of server; with no VNC server, Enter at the runner's question skips them all.
+- For groups 90 to 105, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Each of groups 100 to 105 runs only on its own kind of server; with no VNC server, Enter at the runner's question skips them all.
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 71, 81 to 87 and 96 to 98: `bash scripts/cargo.sh build -p rustytsc`.
-- For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
+- The launcher, for groups 46 to 72, 82 to 88 and 97 to 99: `bash scripts/cargo.sh build -p rustytsc`.
+- rustytsc's desktop entry, for B10, and on GNOME for every full-screen case (without it GNOME asks about shortcuts for every window): `bash scripts/install-desktop.sh --user`; on WSL `sudo bash scripts/install-desktop.sh`, then `wsl --shutdown` once.
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For D10, a GPU decoding with VA-API (Intel or AMD) and sudo: it resets the GPU, so it runs last.
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).
@@ -144,8 +144,10 @@ The whole live test in run order: 114 groups, one connection each. Each group li
 - Without anyone, in part: scripts/outputs-smoke.sh: two of three sway outputs.
 
 ## 17. `span-monitors`: one desktop stretched over the monitors
-- Automatic. Needs two monitors.
-- Without anyone, in part: scripts/outputs-smoke.sh: one remote monitor over two sway outputs.
+- Setup: `--debug=stats`. Needs two monitors.
+- Without anyone, in part: scripts/outputs-smoke.sh: one remote monitor over two sway outputs; scripts/gfx-smoke.sh: a desktop 9600 pixels wide over two, pixel by pixel.
+- Needs you:
+  1. **C4** Span
 
 ## 18. `software-decoding`: software H.264, a 400 ms audio buffer, a printer
 - Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--stats`.
@@ -258,7 +260,7 @@ The whole live test in run order: 114 groups, one connection each. Each group li
 - Automatic. No session opens; removes what group `remember-credentials` saved.
 
 ## 41. `remoteapp-notepad`: RemoteApp, Notepad in windows of its own
-- Setup: `--app=notepad`. Judged in the terminal (no test panel in RemoteApp).
+- Setup: `--app=notepad`, with its window log. Judged in the terminal (no test panel in RemoteApp).
 - Automatic: K10.
 - Needs you, in order:
   1. **K11** RemoteApp windows show their program's icon *(terminal)*
@@ -271,7 +273,8 @@ The whole live test in run order: 114 groups, one connection each. Each group li
   8. **K8** Keyboard focus to a local window and back *(terminal)*
   9. **K12** Two windows of the program *(terminal)*
   10. **K14** Menus without a flash, and sizes the program refuses *(terminal)*
-  11. **K1** Closing the last window logs off *(terminal)*
+  11. **K15** GNOME's own maximize and tiling *(terminal)*
+  12. **K1** Closing the last window logs off *(terminal)*
 
 ## 42. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
 - Setup: `--app=notepad`; set the largest screen to 200 % before (Skip if you can't), back after. Judged in the terminal.
@@ -290,244 +293,250 @@ The whole live test in run order: 114 groups, one connection each. Each group li
 - Needs you, in order:
   1. **L3** One USB device by its ID
 
-## 45. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
+## 45. `own-location`: where this computer is
+- Setup: a 1600×900 window, `redirectlocation:i:1`, `--allow=location`, no `--location`. Location has to be on in this computer's privacy settings.
+- Without anyone, in part: scripts/devices-smoke.sh: a position from a stand-in for the desktop's portal reaches our own test server, and the next as it changes.
+- Needs you, in order:
+  1. **L5** Where this computer is
+
+## 46. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc /prompt /edit <file>` with its own settings folder, so the certificate store starts empty.
 - Without anyone, in part: scripts/launcher-smoke.sh: U1 on the Sample.
 - Needs you, in order:
   1. **U1** The connection dialog: Save As, Connect, certificate and credentials dialogs
 
-## 46. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
+## 47. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
 - On the test server: no remote computer or account needed.
 - Automatic; in the consent dialog you switch Clipboard on, tick "Don't ask me again…", Connect.
 - Without anyone, in part: scripts/launcher-smoke.sh: U2, the clicks included.
 
-## 47. `launcher-consent-remembered`: the same computer again, no question
+## 48. `launcher-consent-remembered`: the same computer again, no question
 - On the test server: no remote computer or account needed.
 - Automatic. Uses group `launcher-consent`'s answer.
 - Without anyone, in part: scripts/launcher-smoke.sh: U3.
 
-## 48. `launcher-consent-cancel`: Cancel in the consent dialog
+## 49. `launcher-consent-cancel`: Cancel in the consent dialog
 - On the test server: no remote computer or account needed.
 - Automatic; you click Cancel in the consent dialog.
 - Without anyone, in part: scripts/launcher-smoke.sh: U4, the click included.
 
-## 49. `launcher-error`: a computer that can't be found
+## 50. `launcher-error`: a computer that can't be found
 - Automatic; you click OK in the error dialog.
 - Without anyone, in part: scripts/launcher-smoke.sh: U5, the click included.
 
-## 50. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
+## 51. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
 - Setup: `rustytsc /edit <file>`, the statistics overlay on and logged.
 - Needs you, in order:
   1. **U6** Every setting in the dialog: search, advanced settings, undo, the monitor picker
 
-## 51. `file-session-options`: a file you wrote sets the session's own options
+## 52. `file-session-options`: a file you wrote sets the session's own options
 - On the test server: no remote computer or account needed.
 - Automatic. `--trust-file` with rustytsc's own keys: the CPU renderer and logged statistics.
 
-## 52. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
+## 53. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
 - On the test server: no remote computer or account needed.
 - Automatic. The same keys plus a proxy to nowhere and TLS and NLA off, from an untrusted file.
 
-## 53. `single-instance`: a later rustytsc hands its command line to the running one
+## 54. `single-instance`: a later rustytsc hands its command line to the running one
 - On the test server: no remote computer or account needed.
 - Setup: close every other rustytsc window first; `rustytsc /edit <file>` started as a user would.
 - Without anyone, in part: scripts/launcher-smoke.sh: U7.
 - Needs you, in order:
   1. **U7** One rustytsc: a later start hands its command line to the running one
 
-## 54. `dialog-look`: the dialog's title, icon, light and dark, the project link
+## 55. `dialog-look`: the dialog's title, icon, light and dark, the project link
 - Setup: `rustytsc /edit <file>`.
 - Without anyone, in part: scripts/launcher-smoke.sh: the project link, and Dark kept for the next start.
 - Needs you, in order:
   1. **U8** The dialog's look: title, icon, light and dark, the project link
 
-## 55. `directory`: the connections directory from the command line
+## 56. `directory`: the connections directory from the command line
 - On the test server: no remote computer or account needed.
 - Setup: the file imported into a throwaway directory, then `rustytsc --connect=U9`.
 - Without anyone, in part: scripts/launcher-smoke.sh: U9.
 - Needs you, in order:
   1. **U9** The connections directory: import, list, connect an entry
 
-## 56. `manager`: the connection manager
+## 57. `manager`: the connection manager
 - On the test server: no remote computer or account needed.
 - Setup: the file imported into the throwaway directory, then a plain `rustytsc`.
 - Without anyone, in part: scripts/launcher-smoke.sh: U10 on the Sample (Connections…, a group's account, Disconnect, the dialog's return).
 - Needs you, in order:
   1. **U10** The connection manager: tree, groups, inheritance, connect, disconnect
 
-## 57. `share`: share buttons in the footer
+## 58. `share`: share buttons in the footer
 - Setup: a plain `rustytsc`.
 - Without anyone, in part: scripts/launcher-smoke.sh: each logo's share page from the dialog; the logos in Dark and in the manager, and the manager's X.
 - Needs you, in order:
   1. **U11** Share buttons in the footer: X, Bluesky, Reddit, Hacker News, Mastodon
 
-## 58. `export`: export the directory with a password, merge it back
+## 59. `export`: export the directory with a password, merge it back
 - Setup: a plain `rustytsc` on an empty throwaway directory.
 - Needs you, in order:
   1. **U12** Export the directory with a password, and merge it back (groups, clashes)
 
-## 59. `manager-cli`: the manager from the command line
+## 60. `manager-cli`: the manager from the command line
 - Setup: `rustytsc --manager` on an empty throwaway directory.
 - Without anyone, in part: scripts/launcher-smoke.sh: U13.
 - Needs you, in order:
   1. **U13** The manager started from the command line closes alone
 
-## 60. `tabs`: connections in tabs of the manager
+## 61. `tabs`: connections in tabs of the manager
 - Setup: `rustytsc --manager`, the file imported into the throwaway directory.
-- Without anyone, in part: scripts/display-smoke.sh: U14's tab at its size, its resize and the pointer, on our own test server.
+- Without anyone, in part: scripts/display-smoke.sh: U14's tab at its size, its resize and the pointer, on our own test server; scripts/input-smoke.sh: the pointer locked in the app.
 - Needs you, in order:
   1. **U14** A connection in a tab of the manager
 
-## 61. `windows`: a connection in a window like the manager's
+## 62. `windows`: a connection in a window like the manager's
 - Setup: `rustytsc --connect=U15`, the file imported into the throwaway directory.
 - Without anyone, in part: scripts/display-smoke.sh: U15 filling its window and its resize, on our own test server.
 - Needs you, in order:
   1. **U15** A connection in a window like the manager's
 
-## 62. `monitor-windows`: several monitors in a window like the manager's
+## 63. `monitor-windows`: several monitors in a window like the manager's
 - Setup: `rustytsc --connect=U16`, windowed on your chosen monitors. Skipped with one monitor.
 - Without anyone, in part: scripts/outputs-smoke.sh: U16 on sway outputs at mixed scales.
 - Needs you, in order:
   1. **U16** Several monitors in a window like the manager's
 
-## 63. `tab-clipboard`: the clipboard in a tab and a window like the manager's
+## 64. `tab-clipboard`: the clipboard in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file imported with `--allow=clipboard`.
 - Without anyone, in part: scripts/clip-smoke.sh: text both ways in the manager's tab and, after Move to Windows, in the session's own window; and between a session of its own and the tab (review finding 32).
 - Needs you, in order:
   1. **U17** The clipboard in a tab and a window like the manager's
 
-## 64. `classic-drawing`: classic drawing, without the graphics pipeline
+## 65. `classic-drawing`: classic drawing, without the graphics pipeline
 - Setup: a 1600×900 window, `--set=rustytsc graphics pipeline:i:0`.
 - Without anyone, in part: scripts/classic-smoke.sh, on our own test server: D9's planar and interleaved drawing, every pixel, through four resizes; a planar bitmap past the desktop refused.
 - Needs you, in order:
   1. **D9** Classic drawing, without the graphics pipeline
 
-## 65. `questions`: questions over the window showing the connection
+## 66. `questions`: questions over the window showing the connection
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file (always ask for credentials) imported.
 - Without anyone, in part: scripts/launcher-smoke.sh: U18 (a window that stays after its session is issue #25).
 - Needs you, in order:
   1. **U18** Questions over the window showing the connection
 
-## 66. `two-tabs`: two connections at once, in two tabs
+## 67. `two-tabs`: two connections at once, in two tabs
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported twice (U20 and U20 (2)).
 - Without anyone, in part: scripts/launcher-smoke.sh: U20.
 - Needs you, in order:
   1. **U20** Two connections at once, in two tabs
 
-## 67. `app-dies`: the app dies, its session carries on
+## 68. `app-dies`: the app dies, its session carries on
 - On the test server: no remote computer or account needed.
 - Automatic. The runner kills the app once the connection shows in its window, then ends the session left.
 
-## 68. `session-crashes`: a session crashes, the app carries on
+## 69. `session-crashes`: a session crashes, the app carries on
 - On the test server: no remote computer or account needed.
 - Automatic. The runner kills the session; the app shows its error, and the runner closes it.
 
-## 69. `manager-close`: closing the manager with tabs open asks first
+## 70. `manager-close`: closing the manager with tabs open asks first
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported twice (U23 and U23 (2)).
 - Needs you, in order:
   1. **U23** Closing the manager with tabs open asks first
 
-## 70. `preferences`: the app's preferences, the directory's password and lock
+## 71. `preferences`: the app's preferences, the directory's password and lock
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported.
 - Without anyone, in part: scripts/launcher-smoke.sh: U24's password, lock and unlock; scripts/prefs-smoke.sh: start mode, files in a tab and the notification area; scripts/flatpak-smoke.sh (CI's flatpak job): the Flatpak's notification-area icon registered by its unique name (R13).
 - Needs you, in order:
   1. **U24** The app's preferences: the directory's password and lock
 
-## 71. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
+## 72. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file (`keyboardhook:i:1`) imported. Skipped where the compositor can't pass shortcuts on.
 - Without anyone, in part: scripts/shortcut-smoke.sh: U19, on the Sample.
 - Needs you, in order:
   1. **U19** Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)
 
-## 72. `tcp-only`: --tcp-only declines the UDP tunnel
+## 73. `tcp-only`: --tcp-only declines the UDP tunnel
 - On the test server: no remote computer or account needed.
 - Automatic. The Sample server asks for UDP; the session mustn't even try.
 
-## 73. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
+## 74. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
 - On the test server: no remote computer or account needed.
 - Automatic. Every camera and USB device asked for and allowed; checks what stays local.
 
-## 74. `auto-reconnect-test-server`: the connection cut, the session comes back
+## 75. `auto-reconnect-test-server`: the connection cut, the session comes back
 - On the test server: no remote computer or account needed.
 - Automatic. The runner cuts the connection 10 s in.
 
-## 75. `consent-alternate-address`: the consent question names the alternate address
+## 76. `consent-alternate-address`: the consent question names the alternate address
 - On the test server: no remote computer or account needed.
 - Automatic; the file's alternate address is the test server; the runner answers none, then `n`.
 
-## 76. `check-alternate-address`: --check names the alternate address
+## 77. `check-alternate-address`: --check names the alternate address
 - On the test server: no remote computer or account needed.
 - Automatic. No session opens.
 
-## 77. `drive-names`: a drive's name can't be a drive itself
+## 78. `drive-names`: a drive's name can't be a drive itself
 - On the test server: no remote computer or account needed.
 - Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.
 
-## 78. `consent-remember`: allow the clipboard and don't ask again
+## 79. `consent-remember`: allow the clipboard and don't ask again
 - On the test server: no remote computer or account needed.
 - Automatic; the runner answers `1`, `y`, then `y` at "Don't ask again". The answer is kept in a settings folder of these three groups' own (`local/livetest/config/consent-kdc`, emptied each run), never in yours.
 
-## 79. `consent-remembered`: the same file again, no question
+## 80. `consent-remembered`: the same file again, no question
 - On the test server: no remote computer or account needed.
-- Automatic; after group 78 (picked alone, the runner adds it). Nothing to answer.
+- Automatic; after group 79 (picked alone, the runner adds it). Nothing to answer.
 
-## 80. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
+## 81. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
 - On the test server: no remote computer or account needed.
-- Automatic; after group 78. The runner answers none, then `n`.
+- Automatic; after group 79. The runner answers none, then `n`.
 
-## 81. `export-from-elsewhere`: your own export comes back whole, someone else's is asked about
+## 82. `export-from-elsewhere`: your own export comes back whole, someone else's is asked about
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file (a drive, `work(/tmp)`) imported with the drive allowed.
 - Without anyone, in part: scripts/consent-smoke.sh: U25 from the command line, in the home that exported it and in others.
 - Needs you, in order:
   1. **U25** Your own export comes back whole; a copy, someone else's, is asked about
 
-## 82. `trust-settings`: settings from a file rustytsc didn't save, trusted after a question
+## 83. `trust-settings`: settings from a file rustytsc didn't save, trusted after a question
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc /edit` with the file (a drive, `work(/tmp)`), in a settings folder of its own, so nothing trusts the file beforehand.
 - Needs you, in order:
   1. **U26** Trust These Settings…: settings from a file rustytsc didn't save, trusted after a question
 
-## 83. `tab-locks-and-video`: lock keys in a tab, and a tab not shown while a video plays
+## 84. `tab-locks-and-video`: lock keys in a tab, and a tab not shown while a video plays
 - Setup: `rustytsc --manager`, the file imported, `RUSTYTSC_DEBUG=host,frames`. A video on the remote.
 - Without anyone, in part: scripts/classic-smoke.sh and scripts/gfx-smoke.sh, on our own test server: a hidden tab or window with video, and back (R8, D6).
 - Needs you, in order:
   1. **U27** Lock keys in a tab, and a tab not shown while a video plays
 
-## 84. `remoteapp-reconnect`: a maximized RemoteApp window after a reconnect
+## 85. `remoteapp-reconnect`: a maximized RemoteApp window after a reconnect
 - Setup: `--app=notepad`, the connection cut 60 s in. Judged in the terminal.
 - Needs you, in order:
   1. **K13** A maximized RemoteApp window after a reconnect *(terminal)*
 
-## 85. `fullscreen-primary`: a full-screen start on the primary monitor
+## 86. `fullscreen-primary`: a full-screen start on the primary monitor
 - On the test server: no remote computer or account needed.
 - Setup: full screen, dynamic resolution off. Needs two monitors.
 - Needs you, in order:
   1. **B11** A full-screen start on the primary monitor, at its size
 
-## 86. `two-dialogs`: two dialogs behind the manager, and tooltips
+## 87. `two-dialogs`: two dialogs behind the manager, and tooltips
 - Setup: a plain `rustytsc`; nothing connects.
 - Without anyone, in part: scripts/launcher-smoke.sh: U28's dialogs.
 - Needs you, in order:
   1. **U28** Two dialogs behind the manager, and tooltips
 
-## 87. `password-changed-elsewhere`: Save a Copy when the directory's password changed
+## 88. `password-changed-elsewhere`: Save a Copy when the directory's password changed
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported; you change the directory's password from another terminal.
 - Needs you, in order:
   1. **U29** The directory's password changed elsewhere: Save a Copy, and its import
 
-## 88. `vnc-test-server`: the runner's own VNC case, on an Xvnc it starts
+## 89. `vnc-test-server`: the runner's own VNC case, on an Xvnc it starts
 - On the test server: TigerVNC's Xvnc, which the runner starts on 127.0.0.1:5975. No VNC server or account needed; skipped where TigerVNC isn't installed.
 - Automatic.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 89. `vnc-desktop`: a VNC desktop in a 1280×800 window
+## 90. `vnc-desktop`: a VNC desktop in a 1280×800 window
 - On the VNC server you named. Setup: a 1280×800 window, `--allow=clipboard`, `--debug=vnc`.
 - About 15 minutes.
 - Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes, the quality going down through a slowed connection, and the session back by itself after Xvnc stood still (stopped, then let go on); scripts/rfb-servers.sh: updates that come with no request, held to what is shown, the quality down and up again as a relay's speed changes, and a stopped Xvnc given up and found again.
@@ -543,131 +552,131 @@ The whole live test in run order: 114 groups, one connection each. Each group li
   9. **V28** The mouse's back and forward buttons
   10. **V25** The network drops, and the VNC session comes back by itself
 
-## 90. `vnc-wrong-password`: a wrong VNC password
+## 91. `vnc-wrong-password`: a wrong VNC password
 - On the VNC server you named, which must ask for a password.
 - Automatic: the runner sends a wrong password, and the session ends with the server's reason.
 
-## 91. `vnc-password-typed`: a VNC password typed, wrong and then right
+## 92. `vnc-password-typed`: a VNC password typed, wrong and then right
 - On the VNC server you named, which must ask for a password.
 - Automatic; you type at the prompts: a wrong password, then the right one (n to remembering them).
 
-## 92. `vnc-view-only`: looking only
+## 93. `vnc-view-only`: looking only
 - On the VNC server you named. Setup: `vnc view only:i:1`, a 1280×800 window.
 - Needs you, in order:
   1. **V10** View only: nothing of yours is sent
 
-## 93. `vnc-encryption-required`: an encrypted session, or none
+## 94. `vnc-encryption-required`: an encrypted session, or none
 - On the VNC server you named. Setup: `vnc security:i:1`.
 - Needs you, in order:
   1. **V11** Encryption required: an encrypted session, or none *(terminal)*
 
-## 94. `vnc-server-ends`: the VNC server ends the session
+## 95. `vnc-server-ends`: the VNC server ends the session
 - On the VNC server you named: you stop it, or disconnect this viewer there.
 - Needs you, in order:
   1. **V12** The VNC server ends the session *(terminal)*
 
-## 95. `vnc-all-monitors`: a VNC desktop on all your monitors
+## 96. `vnc-all-monitors`: a VNC desktop on all your monitors
 - On the VNC server you named. Setup: full screen, `use multimon:i:1`. Needs two monitors.
 - Needs you, in order:
   1. **V13** A VNC desktop on all your monitors
 
-## 96. `vnc-link-in-the-app`: a vnc:// link, in the app
+## 97. `vnc-link-in-the-app`: a vnc:// link, in the app
 - On the VNC server you named. Setup: `rustytsc vnc://` and its address, as a link starts it; you type the password in the app.
 - Without anyone, in part: scripts/launcher-smoke.sh: V3 (a link asks first), V4 (a tab and a window against Xvnc).
 - Needs you, in order:
   1. **V14** A vnc:// link in the app: asked first, then a session window
 
-## 97. `vnc-viewer-file`: another viewer's .vnc file
+## 98. `vnc-viewer-file`: another viewer's .vnc file
 - Setup: `rustytsc --manager`; nothing connects, so no server is needed. Have a `.vnc` file saved by RealVNC Viewer, TightVNC, UltraVNC or TigerVNC.
 - Needs you, in order:
   1. **V15** Another viewer's .vnc file: opened, and imported
 
-## 98. `vnc-from-the-desktop`: a link and a file opened from the desktop
+## 99. `vnc-from-the-desktop`: a link and a file opened from the desktop
 - On the VNC server you named. Setup: a plain `rustytsc`; needs rustytsc's desktop entry installed and `rustytsc` on PATH.
 - Needs you, in order:
   1. **V16** A vnc:// link and a .rustytsc file opened from the desktop
 
-## 99. `vnc-macos`: macOS Screen Sharing
+## 100. `vnc-macos`: macOS Screen Sharing
 - Only when the VNC server is macOS Screen Sharing (`apple`): sign in with the Mac's account.
 - Needs you, in order:
   1. **V17** macOS Screen Sharing: the Mac's account signs in
 
-## 100. `vnc-realvnc`: RealVNC Server
+## 101. `vnc-realvnc`: RealVNC Server
 - Only when the VNC server is RealVNC Server (`realvnc`), with its encryption on.
 - Needs you, in order:
   1. **V18** RealVNC Server: its key is shown, and the session is encrypted
 
-## 101. `vnc-tightvnc`: TightVNC Server
+## 102. `vnc-tightvnc`: TightVNC Server
 - Only when the VNC server is TightVNC Server (`tightvnc`). Setup: `vnc quality:i:6`.
 - Needs you, in order:
   1. **V19** TightVNC Server on Windows: its password, its picture
 
-## 102. `vnc-ultravnc`: UltraVNC Server
+## 103. `vnc-ultravnc`: UltraVNC Server
 - Only when the VNC server is UltraVNC Server (`ultravnc`).
 - Needs you, in order:
   1. **V20** UltraVNC Server: a VNC password, or a Windows account
 
-## 103. `vnc-gnome`: GNOME Remote Desktop
+## 104. `vnc-gnome`: GNOME Remote Desktop
 - Only when the VNC server is GNOME Remote Desktop's (`gnome`).
 - Needs you, in order:
   1. **V21** GNOME Remote Desktop over VNC
 
-## 104. `vnc-qemu`: a QEMU or Proxmox console
+## 105. `vnc-qemu`: a QEMU or Proxmox console
 - Only when the VNC server is QEMU's (`qemu`). Setup: `vnc allow none:i:1` and `--trust-file`, for a display without a password.
 - Needs you, in order:
   1. **V22** A QEMU or Proxmox console: keys by scancode, the guest's sizes
 
-## 105. `vnc-reconnect`: a VNC connection that goes silent, and comes back
+## 106. `vnc-reconnect`: a VNC connection that goes silent, and comes back
 - On the test server: the runner's own Xvnc. Setup: `--debug=vnc`, `--test-drop=silent:5` (five seconds in, nothing comes from the server any more).
 - Automatic: the session gives the connection up after nine seconds of nothing, and is back at the first attempt.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 106. `vnc-reconnect-off`: reconnecting turned off for a VNC connection
+## 107. `vnc-reconnect-off`: reconnecting turned off for a VNC connection
 - On the test server: the runner's own Xvnc. Setup: as above, with `--set=autoreconnection enabled:i:0`.
 - Automatic: the session ends with the reason, and nothing is tried again.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 107. `vnc-qemu-relative-mouse`: a QEMU guest with a relative mouse
+## 108. `vnc-qemu-relative-mouse`: a QEMU guest with a relative mouse
 - Only when the VNC server is QEMU's (`qemu`), with a guest that has no tablet device. Setup: `vnc allow none:i:1` and `--trust-file`, `--debug=vnc`.
 - Needs you, in order:
   1. **V29** A QEMU guest with a relative mouse: the pointer locked
 
-## 108. `enlarged-desktop`: a fixed 800×600 desktop, enlarged
+## 109. `enlarged-desktop`: a fixed 800×600 desktop, enlarged
 - Setup: an 800×600 desktop with smart sizing, in a window.
 - Without anyone, in part: scripts/vnc-smoke.sh: a desktop at 1.5 and 2 times its size, every pixel the mean of the desktop's pixels under it.
 - Needs you: **B12** A small desktop enlarged keeps its pixels' edges
 
-## 109. `vnc-h264`: H.264 from a server that has it
+## 110. `vnc-h264`: H.264 from a server that has it
 - Only when the VNC server is wayvnc, or another built on neatvnc (`wayvnc`), with its GPU features on. Setup: `vnc encoding:s:h264`, `--debug=vnc`.
 - Without anyone, against our own test server: scripts/vnc-smoke.sh: a film in H.264, held against the colours its planes mean.
 - Needs you, in order:
   1. **V30** H.264 from a server that has it
 
-## 110. `vnc-qemu-sound`: a QEMU guest's sound
+## 111. `vnc-qemu-sound`: a QEMU guest's sound
 - Only when the VNC server is QEMU's (`qemu`), with a sound card for the guest and an audio backend for its display. Setup: `vnc allow none:i:1` and `--trust-file`, `--debug=vnc`.
 - Without anyone, against our own test server: scripts/sound-smoke.sh: a tone sent as QEMU's display sends sound, heard steady at CI's sink.
 - Needs you, in order:
   1. **V31** A QEMU guest's sound, played here
 
-## 111. `vnc-qemu-heads`: a QEMU machine's two screens as one desktop
+## 112. `vnc-qemu-heads`: a QEMU machine's two screens as one desktop
 - Only when the VNC server is QEMU's (`qemu`), with two outputs, one tablet and a `-vnc` for each head, the second on port 5901. Setup: `vnc allow none:i:1`, `vnc heads:s:5901` and `--trust-file`, a 1600×600 window, `--debug=vnc`.
 - Without anyone, in part: scripts/vnc-smoke.sh (two Xvnc servers as a machine's screens) and scripts/qemu-heads.sh (a real QEMU, down to the device its guest reads).
 - Needs you, in order:
   1. **V32** A QEMU machine's two screens as one desktop
 
-## 112. `vnc-still-exact`: a still picture becomes exact
+## 113. `vnc-still-exact`: a still picture becomes exact
 - On the VNC server you named. Setup: `vnc quality:i:2` (a low JPEG quality, so that its marks show) and `--trust-file`, a 1280×800 window, `--debug=vnc`.
 - Without anyone, against Xvnc and x11vnc: scripts/rfb-servers.sh (the picture is then the screen's to the bit) and scripts/compare-vnc.sh --still (the picture on the screen beside the server's, for us and three other viewers).
 - Needs you, in order:
   1. **V33** A picture that stands still becomes exact
 
-## 113. `guided-colour`: sharper colour in H.264 video
+## 114. `guided-colour`: sharper colour in H.264 video
 - Setup: a 1600×900 window, `--set=rustytsc avc444:i:0` (so that the H.264 is AVC420, one colour for every four pixels), `--set=rustytsc guided colour:i:1`, `--stats`, `--debug=frames`.
 - Without anyone: scripts/compare-guided.sh, on our own test server and a VNC server of ours: the window's picture against the picture sent, the setting off and on, and the shader's picture against the processor's. Windows' own encoder and the eye stay live.
 - Needs you, in order:
   1. **D11** Sharper colour in H.264 video
 
-## 114. `decoder-fallback`: the hardware decoder fails mid-stream
+## 115. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

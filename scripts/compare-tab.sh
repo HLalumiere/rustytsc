@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare a session in its own window with the same session shown in a tab of the
-# manager (drawn into shared memory, read back and uploaded again), on the same desktop,
+# manager (drawn from GPU buffers the two share, or copied through shared memory:
+# RUSTYTSC_TAB_SHARE=0), on the same desktop,
 # one after the other.
 #
 #   scripts/compare-tab.sh FILE.rdp

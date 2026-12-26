@@ -10,7 +10,10 @@
 # The entry runs `rustytsc %u` (the launcher: the connection dialog, or with a file or a
 # vnc:// link, a
 # connection at once), so `rustytsc` must be on PATH, with `rustytsc-session` next to it
-# or on PATH too, for it to start anything (opening an .rdp file from a file manager).
+# or on PATH too. GNOME ignores an entry whose program it doesn't find, and then asks
+# again, for every window, whether shortcuts such as Alt+Tab may go to the remote computer.
+# With --user and no rustytsc on PATH, the entry therefore names this checkout's build by
+# its path (the release build, or else the debug one).
 #
 # WSLg reads desktop entries only from /usr/share/applications and
 # /usr/local/share/applications, and icons only from /usr/share/pixmaps, /usr/share/icons
@@ -24,12 +27,13 @@ NAME=io.github.hlalumiere.rustytsc
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix=/usr/local
 uninstall=0
+user=0
 for arg in "$@"; do
     case "$arg" in
-        --user) prefix="$HOME/.local" ;;
+        --user) prefix="$HOME/.local"; user=1 ;;
         --prefix=*) prefix="${arg#--prefix=}" ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -/{/^set -/!p}' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -57,6 +61,21 @@ else
         install -m644 "$here/data/$NAME.desktop" "$apps/$NAME.desktop"
     fi
     chmod 644 "$apps/$NAME.desktop"
+    if ! program="$(PATH="$prefix/bin:$PATH" command -v rustytsc)"; then
+        target="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}"
+        [ "$user" = 1 ] && for build in release debug; do
+            [ -x "$target/$build/rustytsc" ] && [ -x "$target/$build/rustytsc-session" ] && { program="$target/$build/rustytsc"; break; }
+        done
+        if [ -n "$program" ]; then
+            # Quoted, as the entry format wants a path with spaces; the rest of its
+            # special characters aren't in a path anyone builds in.
+            text="$(sed '/^Exec=/d' "$apps/$NAME.desktop")"
+            { printf '%s\n' "$text"; printf 'Exec="%s" %%u\n' "$program"; } > "$apps/$NAME.desktop"
+            echo "rustytsc isn't on PATH: the entry runs $program"
+        else
+            echo "warning: rustytsc isn't on PATH, so desktops such as GNOME ignore the entry until it is (or build it, then: bash scripts/install-desktop.sh --user)" >&2
+        fi
+    fi
     echo "installed $apps/$NAME.desktop, the icons under $icons and the file types under $mime"
 fi
 

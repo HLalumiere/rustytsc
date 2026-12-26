@@ -25,6 +25,7 @@ use wayland_egl::WlEglSurface;
 use crate::desktop::Desktop;
 
 mod compositor;
+mod dmabuf;
 
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
 
@@ -252,6 +253,12 @@ pub struct Gpu {
     /// eglSwapBuffersWithDamage (KHR or EXT), when the driver has it: the compositor
     /// is told which part of a window changed, not all of it.
     swap_damage: Option<SwapWithDamage>,
+    /// What shares the tab's pictures as dmabufs, when the driver has it.
+    export: Option<dmabuf::Export>,
+    /// What gives a descriptor that is readable once the GPU is done, likewise.
+    fences: Option<dmabuf::Fences>,
+    /// The last read's descriptor (see [`Gpu::take_read_fence`]).
+    read_fence: Option<std::os::fd::OwnedFd>,
 }
 
 /// eglSwapBuffersWithDamageKHR/EXT: display, surface, rectangles (x, y, width, height
@@ -289,6 +296,18 @@ struct HostDraw {
     pbos: Vec<(glow::Buffer, usize)>,
     /// The reads in flight, oldest first.
     reads: std::collections::VecDeque<Read>,
+    /// The pictures shared with the app as dmabufs, if it draws those: drawn into
+    /// directly, nothing read back.
+    shared: Vec<dmabuf::Picture>,
+}
+
+/// Where [`Gpu::start_read`] leaves the picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadInto {
+    /// In a pixel buffer, for [`Gpu::finish_read`] to copy out.
+    Memory,
+    /// In this one of the pictures shared by [`Gpu::share`].
+    Shared(usize),
 }
 
 /// How many read-backs can be in flight: while one finishes, the next frame is already
@@ -396,6 +415,8 @@ impl Gpu {
                 // SAFETY: the extension's entry point, with the signature it defines.
                 .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), SwapWithDamage>(f) })
         });
+        gpu.export = dmabuf::Export::load(&egl, &exts);
+        gpu.fences = dmabuf::Fences::load(&egl, &exts);
         Ok(gpu)
     }
 
@@ -464,6 +485,9 @@ impl Gpu {
             label_made: 0,
             host: None,
             swap_damage: None,
+            export: None,
+            fences: None,
+            read_fence: None,
         })
     }
 
@@ -912,7 +936,9 @@ impl Gpu {
     /// pairs with it; false if none started: [`READS`] are in flight already, or there
     /// is no desktop texture yet (before the first upload or graphics reset).
     /// The picture goes into `place` (in `out`, from the top left); black around it.
-    pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
+    /// Into a shared picture ([`ReadInto::Shared`]) `rects` are drawn there and nothing is
+    /// read back; the app may be told once `finish_read` says so, as for a read.
+    pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect], into: ReadInto) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
         if !self.can_start_read() || dw == 0 || dh == 0 {
@@ -922,23 +948,14 @@ impl Gpu {
         let gl = &self.gl;
         unsafe {
             if self.host.is_none() {
-                let program = self::program(gl, VERTEX, FRAGMENT_RAW)?;
-                gl.use_program(Some(program));
-                if let Some(loc) = gl.get_uniform_location(program, "tex") {
-                    gl.uniform_1_i32(Some(&loc), 0);
-                }
-                let src_loc = gl.get_uniform_location(program, "src");
-                let sharp_locs = ["texels", "per"].map(|n| gl.get_uniform_location(program, n));
-                let fbo = gl.create_framebuffer()?;
-                let texture = gl.create_texture()?;
-                let mut pbos = Vec::new();
-                for _ in 0..READS {
-                    pbos.push((gl.create_buffer()?, 0));
-                }
-                self.host = Some(HostDraw { program, src_loc, sharp_locs, fbo, texture, size: (0, 0), pbos, reads: Default::default() });
+                self.host = Some(make_host(gl)?);
             }
             let h = self.host.as_mut().expect("just made");
-            if h.size != out {
+            let shared = match into {
+                ReadInto::Memory => None,
+                ReadInto::Shared(i) => Some(h.shared.get(i).filter(|p| p.size == out).ok_or("no such shared picture")?.fbo),
+            };
+            if shared.is_none() && h.size != out {
                 // Checked like every other texture: one larger than the GPU takes, or
                 // one it has no memory for, is an error (the session falls back to
                 // the CPU copy), not a tab that stays black. Its size counts only once
@@ -969,24 +986,34 @@ impl Gpu {
             }
             let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(shared.unwrap_or(h.fbo)));
+            // GL's rows go bottom-up. What is read back is turned round when copied out;
+            // a shared picture is drawn upside down, so that its first row is the top one.
+            let row = |r: Rect| if shared.is_some() { r.y } else { out.1 as i32 - r.y - r.height };
             let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
             // Only what is read back is drawn.
             let (parts, len) = read_parts(rects, out);
             gl.enable(glow::SCISSOR_TEST);
             if let Some(r) = bounds(parts.iter().map(|(r, _)| *r)) {
-                gl.scissor(r.x, out.1 as i32 - r.y - r.height, r.width, r.height);
+                gl.scissor(r.x, row(r), r.width, r.height);
             }
             if place != full {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
-            // GL's rows go bottom-up.
-            gl.viewport(place.x, out.1 as i32 - place.y - place.height, place.width, place.height);
-            gl.use_program(Some(h.program));
-            set_sharp(gl, &h.sharp_locs, (dw, dh), (w, hgt), (place.width, place.height));
-            gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
+            gl.viewport(place.x, row(place), place.width, place.height);
+            // Read back, the bytes keep the desktop's order (BGRX); shared, they are the
+            // colours the texture's format says.
+            let (program, src_loc, sharp_locs) = if shared.is_some() { (self.program, &self.src_loc, &self.sharp_locs) } else { (h.program, &h.src_loc, &h.sharp_locs) };
+            gl.use_program(Some(program));
+            set_sharp(gl, sharp_locs, (dw, dh), (w, hgt), (place.width, place.height));
+            let (sx, sy, sw, sh) = (src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
+            if shared.is_some() {
+                gl.uniform_4_f32(src_loc.as_ref(), sx, sy + sh, sw, -sh);
+            } else {
+                gl.uniform_4_f32(src_loc.as_ref(), sx, sy, sw, sh);
+            }
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.disable(glow::SCISSOR_TEST);
@@ -994,6 +1021,15 @@ impl Gpu {
             // bottom-up: read each at its mirrored place (its rows are turned round
             // when copied out).
             let slot = (0..READS).find(|s| !h.reads.iter().any(|r| r.slot == *s)).expect("fewer than READS in flight");
+            // Drawn where the app reads it: nothing to copy.
+            if shared.is_some() {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
+                h.reads.push_back(Read { fence, slot, parts: Vec::new(), len: 0 });
+                self.read_fence = self.fences.as_ref().and_then(|f| f.descriptor(gl, self.display));
+                gl.flush();
+                return Ok(true);
+            }
             let pbo = &mut h.pbos[slot];
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.0));
             if len > pbo.1 {
@@ -1017,8 +1053,9 @@ impl Gpu {
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
-            gl.flush();
             h.reads.push_back(Read { fence, slot, parts, len });
+            self.read_fence = self.fences.as_ref().and_then(|f| f.descriptor(gl, self.display));
+            gl.flush();
         }
         Ok(true)
     }
@@ -1036,6 +1073,9 @@ impl Gpu {
             for r in h.reads {
                 gl.delete_sync(r.fence);
             }
+            for p in h.shared {
+                p.delete(gl);
+            }
             for (b, _) in h.pbos {
                 gl.delete_buffer(b);
             }
@@ -1043,6 +1083,63 @@ impl Gpu {
             gl.delete_texture(h.texture);
             gl.delete_program(h.program);
         }
+    }
+
+    /// The tab's pictures can be shared with the app as dmabufs.
+    pub fn can_share(&self) -> bool {
+        self.export.is_some()
+    }
+
+    /// `n` new pictures of `size` for the tab, shared as dmabufs, replacing the last ones
+    /// (the app keeps what it holds of those): what each one is, and its descriptor.
+    /// None are left on an error.
+    pub fn share(&mut self, size: (u32, u32), n: usize) -> Result<Vec<(hostproto::BufferInfo, std::os::fd::OwnedFd)>, String> {
+        let export = self.export.ok_or("this driver can't share its pictures")?;
+        texture_fits(size.0, size.1, self.max_texture, "the tab's picture")?;
+        self.make_current()?;
+        self.unshare();
+        let gl = &self.gl;
+        unsafe {
+            if self.host.is_none() {
+                self.host = Some(make_host(gl)?);
+            }
+            let h = self.host.as_mut().expect("just made");
+            let mut out = Vec::new();
+            for _ in 0..n {
+                match dmabuf::Picture::new(gl, &export, self.display, self.context, size) {
+                    Ok((p, info, fd)) => {
+                        h.shared.push(p);
+                        out.push((info, fd));
+                    }
+                    Err(e) => {
+                        for p in h.shared.drain(..) {
+                            p.delete(gl);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            // The app may import them as soon as it hears of them.
+            gl.flush();
+            Ok(out)
+        }
+    }
+
+    /// Free the shared pictures: the tab's go through memory from now on.
+    pub fn unshare(&mut self) {
+        let Some(shared) = self.host.as_mut().map(|h| std::mem::take(&mut h.shared)).filter(|s| !s.is_empty()) else { return };
+        if self.make_current().is_ok() {
+            for p in shared {
+                // SAFETY: made on this context, which is current.
+                unsafe { p.delete(&self.gl) };
+            }
+        }
+    }
+
+    /// A descriptor that is readable once the GPU is done with the read just started, if
+    /// the driver gives one: to be told, rather than to look every little while.
+    pub fn take_read_fence(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.read_fence.take()
     }
 
     /// A read started by [`start_read`](Self::start_read) is in flight.
@@ -1109,6 +1206,25 @@ impl Gpu {
         }
         Ok(true)
     }
+}
+
+/// What the tab is drawn with, on the current context: its pictures are made as they are
+/// first needed.
+unsafe fn make_host(gl: &glow::Context) -> Result<HostDraw, String> {
+    let program = program(gl, VERTEX, FRAGMENT_RAW)?;
+    gl.use_program(Some(program));
+    if let Some(loc) = gl.get_uniform_location(program, "tex") {
+        gl.uniform_1_i32(Some(&loc), 0);
+    }
+    let src_loc = gl.get_uniform_location(program, "src");
+    let sharp_locs = ["texels", "per"].map(|n| gl.get_uniform_location(program, n));
+    let fbo = gl.create_framebuffer()?;
+    let texture = gl.create_texture()?;
+    let mut pbos = Vec::new();
+    for _ in 0..READS {
+        pbos.push((gl.create_buffer()?, 0));
+    }
+    Ok(HostDraw { program, src_loc, sharp_locs, fbo, texture, size: (0, 0), pbos, reads: Default::default(), shared: Vec::new() })
 }
 
 /// Width of a Windows 11 window's three caption buttons (minimize, maximize, close),

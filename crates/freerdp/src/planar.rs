@@ -14,8 +14,10 @@ use crate::sys;
 
 /// Growth step, so slightly larger pictures don't each reallocate.
 const STEP: u32 = 64;
-/// Largest picture side (the graphics pipeline's largest surface side).
-const MAX_SIDE: u32 = 8192;
+/// Largest picture side (the graphics pipeline's largest surface side), and most pixels
+/// the decoder is sized for (18 bytes each).
+const MAX_SIDE: u32 = 32768;
+const MAX_PIXELS: u64 = 8192 * 8192;
 
 /// The size a planar decoder was last given by us.
 #[derive(Default)]
@@ -44,7 +46,7 @@ impl Fit {
     }
 
     /// Make `planar` able to decode a `width`×`height` picture at (0, 0). False if it
-    /// can't (no memory, or a side past [`MAX_SIDE`]).
+    /// can't (no memory, or past [`MAX_SIDE`] or [`MAX_PIXELS`]).
     ///
     /// # Safety
     /// As for [`Fit::shrink`].
@@ -61,6 +63,9 @@ impl Fit {
         let (Some(w), Some(h)) = (w.checked_next_multiple_of(STEP), h.checked_next_multiple_of(STEP)) else {
             return false;
         };
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return false;
+        }
         if sys::freerdp_bitmap_planar_context_reset(planar, w, h) == 0 {
             *self = Self::default();
             return false;
@@ -192,7 +197,8 @@ mod tests {
             assert_eq!((f.width, f.height), (128, 128));
             assert!(!f.fit(p, u32::MAX, 1));
             assert!(!f.fit(p, MAX_SIDE + 1, 1));
-            assert!(!f.fit(p, 1, 30000));
+            assert!(!f.fit(p, 1, 40000));
+            assert!(!f.fit(p, 9000, 9000), "too many pixels");
             assert_eq!((f.width, f.height), (128, 128));
             f.shrink(p);
             assert_eq!((f.width, f.height), (0, 0));

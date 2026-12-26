@@ -15,6 +15,9 @@ path = "src/main.rs"
 [dependencies]
 rdpfile = { path = "../rdpfile" }
 promptproto = { path = "../promptproto" }
+layout = { path = "../layout" }
+# The numbers in the picture of the monitors.
+pangocairo = "0.21"
 hostproto = { path = "../hostproto" }
 # The tab viewport draws with GLES (GtkGLArea); functions come from EGL, as GTK uses it.
 glow = "0.18"
@@ -24,7 +27,10 @@ libc = "0.2"
 directory = { path = "../directory" }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
-gdk-wayland = { package = "gdk4-wayland", version = "0.10" }
+gdk-wayland = { package = "gdk4-wayland", version = "0.10", features = ["wayland_crate"] }
+# The pointer lock (relative mouse in a tab), which GTK has no call for, on its connection.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # Lines from session sockets, read on threads, to the GTK main loop.
 async-channel = "2"
 # The app's preferences (app.toml).

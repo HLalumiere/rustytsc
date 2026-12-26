@@ -4,8 +4,12 @@
 #   scripts/profile-session.sh FILE.rdp [rustytsc-session switches, e.g. /w:1600 /h:900]
 #
 # Starts the release build on the file (applied as written, --trust-file: use one you made
-# yourself), waits for the sign-in, then runs each scenario on a timer (10 s to set it up,
-# then 15 s recorded): CPU per thread (from /proc) and a perf profile (user space, all threads).
+# yourself), waits for the sign-in, then runs the scenarios. What to do shows over the
+# session, in the live tests' panel, so it can be followed in full screen: each scenario
+# starts at a click on its Start button, and 5 s later (PROFILE_LEAD=) 15 s (PROFILE_SECS=)
+# are recorded: CPU per thread (from /proc), a perf profile (user space, all threads) and
+# the session's own frame rates, which tell whether it was the scenario it says.
+# Ctrl+Alt+Shift+F11 moves the panel, or hides it.
 # Results go to local/profile/<stamp>/ (not committed): one report per scenario and the
 # session's log. PERF= picks the perf binary; a --debug= switch adds log topics to the
 # stats one the script sets.
@@ -16,6 +20,8 @@ file=${1:?usage: scripts/profile-session.sh FILE.rdp [switches]}
 shift
 bin=${RUSTYTSC_BIN:-$HOME/.cache/rustytsc/target/release/rustytsc-session}
 perf=${PERF:-$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)}
+# Newer Ubuntu releases have it at /usr/bin/perf alone.
+[ -n "$perf" ] || perf=$(command -v perf)
 [ -x "$bin" ] || { echo "no release build at $bin (scripts/cargo.sh build --release -p rustytsc-session)"; exit 1; }
 [ -x "$perf" ] || { echo "no perf (sudo apt-get install linux-tools-generic, or set PERF=)"; exit 1; }
 stamp=$(date +%Y-%m-%d_%H%M%S)
@@ -25,16 +31,37 @@ out=local/profile/$stamp
 data=$HOME/.cache/rustytsc/profile/$stamp
 mkdir -p "$out" "$data"
 secs=${PROFILE_SECS:-15}
-lead=${PROFILE_LEAD:-10}
+lead=${PROFILE_LEAD:-5}
 hz=$(getconf CLK_TCK)
 
 scenarios=(
-    "idle|Leave the desktop alone: nothing moving, no overlay, pointer outside the window."
-    "typing|Type continuously in Notepad (hold a key down if you like)."
-    "drag|Drag a remote window around continuously, in circles."
-    "video|Play a YouTube video fullscreen inside the remote desktop."
-    "scroll|Scroll a long web page or document up and down continuously."
+    "idle|Close or pause anything that moves (video, animated pages).|Hands off the mouse and keyboard."
+    "typing|Open Notepad and click in it once this has started.|Type without stopping (or hold a key down)."
+    "drag|Have a window ready to drag, nothing else moving.|Drag it around in circles without stopping."
+    "video|Start a video, full screen in the remote desktop.|Let it play; leave the mouse alone."
+    "scroll|Pause the video and open a long web page.|Scroll it up and down without stopping."
 )
+
+# The panel over the session: lines to it, and its button's answers (crates/panelproto).
+pipes=$(mktemp -d)
+trap 'rm -rf "$pipes"' EXIT
+mkfifo "$pipes/to" "$pipes/from"
+exec {to}<>"$pipes/to" {from}<>"$pipes/from"
+# panel TITLE PROGRESS BUTTON [LINE...]: a LINE starts with - (a step).
+panel() {
+    local title=$1 progress=$2 button=$3 lines
+    shift 3
+    lines=$(printf '%s\\n' "$@")
+    printf 'case\tProfile\t%s\t%s\t%s\t%s\n' "$title" "$progress" "$button" "${lines%\\n}" >&"$to"
+}
+# clicked: wait for the panel's button (status 1 if the session ended first).
+clicked() {
+    local answer
+    while kill -0 "$pid" 2>/dev/null; do
+        read -r -t 1 -u "$from" answer && [ "$answer" = done ] && return 0
+    done
+    return 1
+}
 
 # User and kernel ticks of every thread: "tid comm user kernel" per line.
 ticks() {
@@ -52,35 +79,37 @@ ticks() {
 }
 
 echo "Results: $out"
-"$bin" "$file" --trust-file --debug=stats "$@" >"$out/session.log" 2>&1 &
+"$bin" "$file" --trust-file --debug=stats --test-fd=4,5 "$@" \
+    4<"$pipes/to" 5>"$pipes/from" {to}>&- {from}<&- >"$out/session.log" 2>&1 &
 pid=$!
 echo "Sign in when asked (the session's own prompts)."
 until grep -q "signed in to the remote computer" "$out/session.log" 2>/dev/null; do
     kill -0 "$pid" 2>/dev/null || { echo "The session ended before signing in; see $out/session.log"; exit 1; }
     sleep 0.5
 done
-sleep 2
 echo
-echo "Signed in. The scenarios run on a timer, nothing to press here (your keyboard stays"
-echo "with the session): each one gives you ${lead} s to get it going, then records ${secs} s."
-echo "A bell rings when recording starts and stops. Keep this terminal in view."
+echo "Signed in. What to do next shows over the session, top right (Ctrl+Alt+Shift+F11 moves"
+echo "it): click its Start button when you are ready. Nothing to press here."
 
+n=0
 for s in "${scenarios[@]}"; do
-    name=${s%%|*}
-    what=${s#*|}
-    kill -0 "$pid" 2>/dev/null || { echo "The session ended."; break; }
+    IFS='|' read -r name ready what <<<"$s"
+    n=$((n + 1))
     echo
-    echo "=== NEXT: $name. $what"
-    for ((n = lead; n > 0; n--)); do
-        printf "\r  recording starts in %2d s " "$n"
-        sleep 1
-    done
-    printf "\r\a  RECORDING %s for %d s: keep going...        \n" "$name" "$secs"
+    echo "=== $n/${#scenarios[@]}: $name. $ready $what"
+    panel "$name" "$n/${#scenarios[@]}" "Start" "-$ready" "-Click Start: recording begins ${lead} s later, for ${secs} s." "-$what"
+    clicked || { echo "The session ended."; break; }
+    # (Drawn once, not counted down: the panel must cost nothing while this is measured.)
+    panel "$name" "$n/${#scenarios[@]}" "" "-$what" "-Keep going until this changes (about $((lead + secs)) s)."
+    sleep "$lead"
+    printf "\a  RECORDING %s for %d s\n" "$name" "$secs"
+    from_line=$(($(wc -l <"$out/session.log") + 1))
     report="$out/$name.txt"
     before=$(ticks "$pid")
     "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$data/$name.data" -- sleep "$secs" 2>"$out/$name.perf-errors" || echo "  perf record failed: see $out/$name.perf-errors"
     after=$(ticks "$pid")
     printf "\a  done recording %s\n" "$name"
+    panel "$name" "$n/${#scenarios[@]}" "" "-Recorded: you can stop."
     {
         echo "== $name: CPU per thread over ${secs} s (100% = one core; user + kernel)"
         join <(echo "$before" | sort) <(echo "$after" | sort) |
@@ -88,6 +117,8 @@ for s in "${scenarios[@]}"; do
                 { du = $6 - $3; dk = $7 - $4; tu += du; tk += dk
                   if (du + dk > 0) printf "  %-20s %5.1f%%  (%.1f + %.1f)\n", $2, pc(du + dk), pc(du), pc(dk) }
                 END { printf "  %-20s %5.1f%%  (%.1f + %.1f)\n", "total", pc(tu + tk), pc(tu), pc(tk) }'
+        echo "== frames and input meanwhile (every 5 s)"
+        tail -n "+$from_line" "$out/session.log" | grep -a ' perf: ' | sed 's/, classic paints:.*//; s/^ */  /'
         echo "== by library"
         "$perf" report -i "$data/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
         echo "== by function"
@@ -96,6 +127,11 @@ for s in "${scenarios[@]}"; do
     sed -n '1,/^== by library/p' "$report" | head -n -1
 done
 
-echo
-echo "Done. Close the session window when you like, then tell Claude the profile is finished."
-wait "$pid"
+if kill -0 "$pid" 2>/dev/null; then
+    echo
+    echo "Done. Close the session (its panel has a button), then tell Claude the profile is finished."
+    panel "all recorded" "" "Close the session" "-That was all of it, thank you."
+    clicked && printf 'close\n' >&"$to"
+    wait "$pid"
+fi
+echo "Results: $out"
