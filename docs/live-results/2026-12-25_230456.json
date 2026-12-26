@@ -1,0 +1,218 @@
+{
+  "stamp": "2026-12-25_230456",
+  "utc_offset": "-05:00",
+  "commit": "059d9e9",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-1",
+    "1: 2560x1440 at 4560,367 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,542 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x576 at 0,812 (logical 720x576, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "K14",
+      "area": "remoteapp",
+      "title": "Menus without a flash, and sizes the program refuses",
+      "session": "remoteapp-notepad",
+      "status": "fail",
+      "reason": null,
+      "note": "cingle click on corner still resizes the remote window without resizing the local one. I love the status bar and the top right window decorations. Also the resize handle are back to around 1 pixel wide, we lost the extension that straddles the edge that we put in a while ago. Maximizing works, but the window seems to lose track of its maximized status, so after maximizing the menu still allows maximizing but not restoring. All seems to point at the same cause for te other issues, remote window geometry becomes desynchronized from local geometry",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 345,
+      "cpu_percent": null
+    },
+    {
+      "id": "K1",
+      "area": "remoteapp",
+      "title": "Closing the last window logs off",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"The remote session was logged off.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"the server didn't log off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 15,
+      "cpu_percent": null
+    },
+    {
+      "id": "K13",
+      "area": "remoteapp",
+      "title": "A maximized RemoteApp window after a reconnect",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 91,
+      "cpu_percent": null
+    }
+  ]
+}

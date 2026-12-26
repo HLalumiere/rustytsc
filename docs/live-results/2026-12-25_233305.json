@@ -1,0 +1,288 @@
+{
+  "stamp": "2026-12-25_233305",
+  "utc_offset": "-05:00",
+  "commit": "059d9e9",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "gnome",
+      true,
+      "GNOME's shell"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-1",
+    "1: 2560x1440 at 4560,367 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,542 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x576 at 0,812 (logical 720x576, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "K3",
+      "area": "remoteapp",
+      "title": "Moving a window",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 21,
+      "cpu_percent": null
+    },
+    {
+      "id": "K4",
+      "area": "remoteapp",
+      "title": "Resizing from edges and corners",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 31,
+      "cpu_percent": null
+    },
+    {
+      "id": "K5",
+      "area": "remoteapp",
+      "title": "Maximize, minimize, restore",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 72,
+      "cpu_percent": null
+    },
+    {
+      "id": "K14",
+      "area": "remoteapp",
+      "title": "Menus without a flash, and sizes the program refuses",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 79,
+      "cpu_percent": null
+    },
+    {
+      "id": "K15",
+      "area": "remoteapp",
+      "title": "GNOME's own maximize and tiling",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"command: 61488\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"the desktop sized it\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 77,
+      "cpu_percent": null
+    },
+    {
+      "id": "K1",
+      "area": "remoteapp",
+      "title": "Closing the last window logs off",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"The remote session was logged off.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"the server didn't log off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 35,
+      "cpu_percent": null
+    }
+  ]
+}

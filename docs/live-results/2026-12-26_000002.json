@@ -1,0 +1,541 @@
+{
+  "stamp": "2026-12-26_000002",
+  "utc_offset": "-05:00",
+  "commit": "059d9e9",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "gnome",
+      true,
+      "GNOME's shell"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-1",
+    "1: 2560x1440 at 4560,367 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,542 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x576 at 0,812 (logical 720x576, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "B2",
+      "area": "display",
+      "title": "Dynamic resolution follows the window",
+      "session": "windowed-desktop",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 20,
+      "cpu_percent": null
+    },
+    {
+      "id": "E6",
+      "area": "input",
+      "title": "Relative mouse mode",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"relative mouse on\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 47,
+      "cpu_percent": null
+    },
+    {
+      "id": "G1",
+      "area": "audio",
+      "title": "Audio playback quality",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: the server sends\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 53,
+      "cpu_percent": null
+    },
+    {
+      "id": "D2",
+      "area": "graphics",
+      "title": "AVC444 video, GPU decoding",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"decoding in software\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 31,
+      "cpu_percent": null
+    },
+    {
+      "id": "D6",
+      "area": "graphics",
+      "title": "Frame pacing",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 57,
+      "cpu_percent": null
+    },
+    {
+      "id": "G5",
+      "area": "audio",
+      "title": "Long playback stays steady",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 15,
+      "cpu_percent": null
+    },
+    {
+      "id": "B3",
+      "area": "display",
+      "title": "Smart sizing scales the desktop",
+      "status": "fail",
+      "reason": null,
+      "note": "it works, but resizing the window now appears to process every single pixel resize, which makes it lag behind. This issue is new.",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 74,
+      "cpu_percent": null
+    },
+    {
+      "id": "D3",
+      "area": "graphics",
+      "title": "Software H.264 decoding",
+      "session": "software-decoding",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 39,
+      "cpu_percent": null
+    },
+    {
+      "id": "E5",
+      "area": "input",
+      "title": "Shortcuts go to the remote (keyboardhook 1 and 2)",
+      "status": "fail",
+      "reason": null,
+      "note": "outside of full screen the Windows key still opened the remote start menu, but it also did the local action. One thing to note is that the remote host has open-shell installed",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 136,
+      "cpu_percent": null
+    },
+    {
+      "id": "A15",
+      "area": "connection",
+      "title": "Auto-reconnect after the connection breaks",
+      "session": "auto-reconnect",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnecting: attempt 1 of 20\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 62,
+      "cpu_percent": null
+    },
+    {
+      "id": "K15",
+      "area": "remoteapp",
+      "title": "GNOME's own maximize and tiling",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"command: 61488\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"the desktop sized it\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 83,
+      "cpu_percent": null
+    },
+    {
+      "id": "K1",
+      "area": "remoteapp",
+      "title": "Closing the last window logs off",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"The remote session was logged off.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"the server didn't log off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 16,
+      "cpu_percent": null
+    },
+    {
+      "id": "U17",
+      "area": "launcher",
+      "title": "The clipboard in a tab and a window like the manager's",
+      "status": "fail",
+      "reason": null,
+      "note": "after ctrl-alt-enter to exit from full screen the Alt appears held and nepad (remote) shows menu keyboard shortcuts as if Alt is held",
+      "checks": [
+        {
+          "name": "log has \"before: rustytsc --import=\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"session 1: connected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[23:59:03:812] [660464:000a13f7] [ERROR][com.freerdp.channels.cliprdr.client] - [cliprdr_packet_send]: VirtualChannelWrite failed with CHANNEL_RC_BAD_CHANNEL_HANDLE [00000007]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 226,
+      "cpu_percent": null
+    }
+  ]
+}
