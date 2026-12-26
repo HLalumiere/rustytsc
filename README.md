@@ -7,9 +7,10 @@ with a VNC client of its own.
 
 ![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
 
-A one-minute tour, from mstsc's dialog to the connection manager, sessions in tabs and RemoteApp:
+A tour in under a minute and a half, from mstsc's dialog to the connection manager, RDP and
+VNC sessions in tabs, and RemoteApp:
 
-https://github.com/user-attachments/assets/86a855bd-2f3c-41e3-b9fd-2f2bfb0ae464
+https://github.com/user-attachments/assets/4d4f66ac-11bb-48c7-98a3-3a7a8caaeb1e
 
 <sub>The remote desktops in these pictures and this video are made up, drawn for them;
 everything around them is rustytsc as it runs.</sub>
