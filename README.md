@@ -19,39 +19,43 @@ everything around them is rustytsc as it runs.</sub>
   - a search, drag and drop, and sessions in tabs or windows of their own;
   - everything kept in one encrypted file (AES-256-GCM), unlocked by your desktop keyring
     or a password;
-  - imported from folders of `.rdp` files, and exported with a password.
-- **Drawn on the GPU:**
+  - imported from folders of `.rdp` files, VNC viewers' `.vnc` files and Remmina
+    profiles, and exported with a password.
+- **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
-  - H.264 video is decoded by NVDEC or VA-API, with a software fallback;
-  - full screen video takes about 12% of one CPU core, against 47% with FreeRDP's own
-    drawing.
+  - H.264 video is decoded by NVDEC or VA-API and drawn straight from the decoder's
+    memory, with a software fallback;
+  - a tab shares its picture with the app on the GPU, so it costs little more than a
+    window (where the driver can; otherwise it is copied);
+  - full screen at 2560×1440, video takes about 4 % of one CPU core and dragging a
+    window about 8 % (Ryzen 7 9800X3D, NVIDIA GPU).
 - **Sharp at any scale:**
   - the remote desktop is drawn 1:1 with your screen's pixels, at 200% or a fractional
     125%, so it is never blurred;
   - Windows gets each monitor's scale, so text is the same size as local text.
 - **mstsc's features:**
-  - full screen on the monitors you pick (where the desktop doesn't say which one is
-    primary or where they are, rustytsc asks you once);
-  - RemoteApp programs in windows of their own;
-  - `.rdp` files opened, edited and saved as they are.
+  - full screen on the monitors you pick, with GNOME's or KDE Plasma's primary monitor
+    (where the desktop doesn't say which one it is, rustytsc asks you once);
+  - RemoteApp programs in Wayland windows of their own, each with its own icon on KDE
+    Plasma, and maximized and tiled as local ones on GNOME;
+  - sound, the microphone, the clipboard with files, drives, printers, cameras, USB
+    devices and your location;
+  - `.rdp` files opened, edited and saved as they are, and signed ones checked;
+  - relative mouse (Ctrl+Alt+M) for programs that take the pointer, in tabs too.
+- **A session that keeps going:**
+  - UDP beside TCP where the server offers it, as mstsc does;
+  - a dropped connection comes back by itself;
+  - if the graphics card's decoder fails, the picture is back within seconds.
 - **VNC servers too:**
   - in the same dialog, manager, tabs and full screen, on one or several monitors;
   - encrypted where the server can (TLS, RealVNC's RSA-AES), and said plainly where it
     can't;
-  - the picture as fast as the server has it where it can send unasked (TigerVNC), and
-    never faster than the window shows it;
   - exact pictures while they arrive in time, lighter ones on a slow connection, and
-    a picture that stands still made exact again, whatever it came as;
-  - a connection that dies is noticed within seconds, and the session comes back by
-    itself, as an RDP one does;
-  - a virtual machine's sound from a QEMU or Proxmox display (written to QEMU's
-    source and our own test server; not yet tried against a QEMU);
-  - a QEMU machine's several screens, each on a port of its own, as one desktop with
-    one pointer (checked against QEMU; not yet with a guest's desktop on two screens);
-  - measured beside TigerVNC's viewer, remote-viewer and Remmina: less processor
-    time for a film and for scrolling text, and on a slow link a picture that keeps
-    moving ([the figures](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance));
-  - tested on every change against TigerVNC and x11vnc.
+    a picture that stands still made exact again;
+  - a virtual machine's sound from a QEMU or Proxmox display, and a QEMU machine's
+    several screens as one desktop (both written, and tried only in part);
+  - tested on every change against TigerVNC and x11vnc. The
+    [VNC page](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections) has the rest.
 
 ## Why
 
@@ -71,40 +75,93 @@ my attempt to close the rest of the gap.
 
 ## How it compares
 
-All of these clients build on FreeRDP, as rustytsc does. What each one does, as of
-December 2026, from each project's source and release notes (links below). Corrections
-are welcome.
+The other clients here all use FreeRDP for RDP, as rustytsc does: what differs is what
+each one builds around it. This is as of December 2026, read from each project's source
+(links below). Corrections are welcome.
 
-| | **rustytsc 1.0** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+✅ yes · 🟡 in part, or not by default · ❌ no
+
+| | **rustytsc 1.6** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
-| Runs natively on Wayland | **Yes (GTK4)** | Yes (GTK3) | No, through XWayland [^sdl] | Yes (GTK3) | Yes (Qt 6) |
-| Full screen on several monitors | **Yes, with the monitors you pick, or spanned** | Yes, since 1.4.44 | Yes | No | Yes, since 26.12 |
-| RemoteApp, each program in a window of its own | **Yes** | No | Yes (X11 windows) [^sdl] | No | No |
-| Draws on the GPU | **Yes (OpenGL ES), H.264 decoded on the GPU** | No | No [^sdl] | No | No |
-| H.264 video (AVC420/AVC444) | **Yes** | Yes | Yes | Yes | Yes |
-| `.rdp` files | **Open, edit and save in place, unknown settings kept** | Import and export | Open | No | Open (some settings) |
-| RD Gateway | **Built, not tested yet** | Yes | Yes | No | Yes |
-| Connection manager, tabs | **Yes: nested groups with inherited settings, tabs, encrypted** | Yes, tabs | No | Yes, one session at a time | Yes, tabs |
-| USB devices, drives, microphone | **Yes, yes, yes** | Yes, yes, yes | Yes, yes, yes | No, no, no | No, yes, with playback |
+| **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ [^sdl] | ❌ | ❌ |
+| **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ [^hw] | ❌ | ❌ |
+| **RemoteApp, each program in its own Wayland window** | ✅ | ❌ | 🟡 X11 windows [^sdl] | ❌ | ❌ |
+| **Groups that hand their settings down** | ✅ **nested** | 🟡 groups, no inheritance | ❌ no manager | ❌ | 🟡 bookmark folders, no inheritance |
+| **The whole connection list encrypted** | ✅ **one file** | 🟡 passwords only | ❌ no manager | 🟡 passwords only | 🟡 passwords only |
+| **`.rdp` files** | ✅ **edited in place, unknown settings kept** | 🟡 import and export | 🟡 opens | ❌ | 🟡 opens, some settings |
+| **Signed `.rdp` files checked** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| **UDP transport** | ✅ **on by default** | 🟡 a setting, off [^udp] | 🟡 build option [^udp] | ❌ | ❌ |
+| **Cameras** | ✅ | ❌ | 🟡 build option, off | ❌ | ❌ |
+| **Location, from the desktop's service** | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Runs natively on Wayland | ✅ GTK4 | ✅ GTK3 | ❌ through XWayland [^sdl] | ✅ GTK3 | ✅ Qt 6 |
+| Full screen on several monitors | ✅ those you pick, or spanned | ✅ | ✅ | ❌ | ✅ |
+| H.264 video (AVC420, AVC444) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Sessions in tabs | ✅ | ✅ | ❌ | ❌ | ✅ |
+| Tells Windows your screen's scale by itself | ✅ each monitor's | 🟡 set by hand | 🟡 set by hand | ❌ always 100 % | ✅ |
+| Drives, microphone | ✅ | ✅ | ✅ | ❌ | ✅ |
+| USB devices | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Reconnects an RDP session by itself | ✅ | ✅ | ✅ with `+auto-reconnect` | ❌ | ❌ |
+| RD Gateway | ✅ | ✅ | ✅ | ❌ | ✅ |
+| Other protocols | VNC, SPICE soon | VNC, SPICE, SSH and more | none | VNC | VNC, SPICE |
 
 [^sdl]: FreeRDP also has `sdl-freerdp`, a client on SDL3 that runs natively on Wayland and draws through SDL's renderer. Its RemoteApp support is new (3.32) and still marked experimental.
+[^hw]: FreeRDP's library, which all of these clients use, can be built to decode H.264 on the GPU (`WITH_FFMPEG_HWACCEL`: experimental, off by default). The picture is then copied back to memory to be drawn.
+[^udp]: Only with a FreeRDP built with its UDP support, which is experimental and off by default. rustytsc brings its own FreeRDP, built with it.
 
 Sources:
 - Remmina:
   - [multi-monitor rewrite](https://gitlab.com/Remmina/Remmina/-/commit/af740ab5f3004aaa3164e4b61b02c34c11ec33cb);
   - [RemoteApp channel unused](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_channels.c#L63);
-  - [software drawing](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_plugin.c#L1822).
+  - [software drawing](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_plugin.c#L1822);
+  - [the UDP setting](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_plugin.c#L2645);
+  - [scale from its preferences](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_settings.c#L798).
 - FreeRDP:
   - [ChangeLog](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/ChangeLog);
+  - [build options](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/cmake/ConfigOptions.cmake#L146) (UDP, decoding on the GPU) and [the camera's](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/channels/rdpecam/ChannelOptions.cmake);
   - [SDL RemoteApp](https://github.com/FreeRDP/FreeRDP/pull/13133).
 - GNOME Connections:
-  - [gtk-frdp session](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-session.c);
+  - [gtk-frdp session](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-session.c) and [the scale it sends](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-channel-display-control.c#L239);
   - [files it opens](https://gitlab.gnome.org/GNOME/connections/-/blob/51.0/src/application.vala#L157).
 - KRDC:
   - [multi-monitor](https://bugs.kde.org/show_bug.cgi?id=503187);
-  - [`.rdp` settings read](https://invent.kde.org/network/krdc/-/commit/23ff7258);
+  - [`.rdp` settings read](https://invent.kde.org/network/krdc/-/blob/v26.12.0/rdp/rdpviewfactory.cpp);
   - [gateway](https://invent.kde.org/network/krdc/-/commit/70d6bbfb);
-  - [the session](https://invent.kde.org/network/krdc/-/blob/v26.12.0/rdp/rdpsession.cpp).
+  - [the session](https://invent.kde.org/network/krdc/-/blob/v26.12.0/rdp/rdpsession.cpp), scale included.
+
+## Performance
+
+**RDP,** as a share of one processor core, the whole session (2560×1440 full screen unless it
+says otherwise):
+
+| | **1.6.1, without copies** | Before, or copied |
+|---|---|---|
+| Full screen video, 30 frames a second | **4.1 %** | 6.2 % |
+| Dragging a window without stopping | **7.5 %** (60 frames a second) | 13.9 % (66 to 75) |
+| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** | 13.2 % |
+| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** | 8.7 % |
+| A 2238×1313 tab repainted whole 60 times a second, app and session together | **6 to 7 %** | 42 % |
+
+Before 1.6.1, an idle session took 0.2 %, typing 3 % and scrolling 11 %; these weren't
+measured again since.
+
+**VNC,** beside other viewers on the same desktop, film and keys (1280×720):
+
+| | **rustytsc** | TigerVNC's viewer | remote-viewer | Remmina |
+|---|---|---|---|---|
+| Processor, a film over the whole desktop | **20 %** | 30 % | 61 % | 24 % |
+| Processor, text scrolling by | **10 %** | 27 % | 37 % | 21 % |
+| Film through 10 Mbit/s, frames a second | **20** | 7.5 | 1.6 | 0.9 |
+| From a key to its picture meanwhile, half within | **121 ms** | 277 ms | 912 ms | 1252 ms |
+
+RDP was measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti: the
+sessions against a Windows computer on the local network, on KDE Plasma for 1.6.1 and
+GNOME before it; the 4K rows, the AMD one on the processor's own graphics, and the tab row
+on a desktop without a screen. VNC was measured with
+rustytsc 1.2.11 in WSL2. [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance)
+has every VNC figure, and the scripts to run them yourself are `scripts/profile-session.sh`
+and `scripts/compare-vnc.sh`.
+
+[^4k]: A 3840×2160 desktop in a 1600×900 window, from our own test server: about 42 updates a second, each changing a small part.
 
 ## A note on how this is made
 
@@ -127,26 +184,18 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.6.1**, the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.1)); the first, 1.0.0, came out 2026-12-21. Today you can:
-- connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
-- redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
-- run remote programs in windows of their own (RemoteApp);
-- keep your connections in the manager's encrypted directory;
-- connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+Version **1.6.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.1)); the first, 1.0.0, came out 2026-12-21.
 
-New in 1.6.1: H.264 video is drawn straight from the video decoder's memory, by NVDEC and VA-API, for about 40 % less processor time in our measurements; a picture no longer stays frozen when the graphics card's decoder fails; on KDE Plasma, the primary monitor is the one Plasma says, and each RemoteApp window has its program's icon in the taskbar.
+New since 1.5.1:
+- **Video without copies:** H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
+- **Tabs without copies:** a tab's picture is shared with the app on the GPU, where the driver can.
+- **Relative mouse in tabs,** which lets go while the remote computer shows its pointer.
+- **Location** from the desktop's own location service.
+- **The primary monitor** is asked of GNOME and KDE Plasma, or of you where the desktop doesn't say.
+- **RemoteApp:** maximizing and tiling on GNOME, each program's icon in KDE Plasma's taskbar.
+- **No more frozen picture** when the graphics card's decoder fails.
 
-New in 1.6.0: tabs share their picture with the app on the GPU, for a fraction of the processor time (where the driver can); relative mouse (Ctrl+Alt+M) works in tabs, and lets go while the remote computer shows its pointer; with Location on, the remote computer gets where this one is from the desktop's location service; rustytsc knows which monitor is the primary one, or asks where the desktop doesn't say; on GNOME, RemoteApp windows can be maximized and tiled as local ones.
-
-New in 1.5.1: newer versions of the libraries for encryption, drawing and error messages; nothing works differently.
-
-New in 1.5.0: the fixes of a complete review of the code, over 230 of them. Saved passwords go to a VNC server that isn't encrypted, or doesn't show who it is, only once you accept that for the server; a redirected connection's sign-in names both computers; pictures paste to VNC servers that have the Extended Clipboard; and many smaller faults in tabs, RemoteApp, sound and the connections directory are gone. [SECURITY.md](SECURITY.md) says what is protected and how.
-
-New in 1.4.0: "Sharper colour in H.264 video" (Codecs, with the advanced settings; off by default). Where H.264 carries one colour for every four pixels (RDP's AVC420, a VNC server's H.264), each pixel takes its colour from the neighbours that are as bright as it is, so coloured text keeps less of a fringe. Measured on a made picture; not yet looked at on Windows' own video.
-
-New in 1.3.0: a VNC picture that stands still is made exact. What came as JPEG is asked for again once nothing moves, and shown as the remote computer has it; "Make a still picture exact" turns it off.
-
-New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the list left of "Computer" or type `vnc://host` in it; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
+What came before is in the [releases](https://github.com/HLalumiere/rustytsc/releases). [SECURITY.md](SECURITY.md) says what is protected and how.
 
 Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
