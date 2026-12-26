@@ -287,10 +287,10 @@ impl App {
         let codec = net.codec;
         // H.264 decoding: ours on the GPU path (once a picture came), else FreeRDP's.
         let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
-        let decode = match media::active_backend() {
-            Some(b) if pipeline => format!("H.264 {}, YUV to RGB on the GPU", b.name()),
-            _ if pipeline => "GPU graphics pipeline (no H.264 yet)".into(),
-            _ => "FreeRDP on the CPU (GDI)".into(),
+        let decode = match self.h264_way() {
+            Some(way) => way,
+            None if pipeline => "GPU graphics pipeline (no H.264 yet)".into(),
+            None => "FreeRDP on the CPU (GDI)".into(),
         };
         let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };
         let rtt = if net.rtt_ms > 0 { format!("{} ms", net.rtt_ms) } else { "not measured".into() };
@@ -360,6 +360,51 @@ pub(super) struct PerfMark {
     host: super::host::HostPerf,
 }
 
+/// What became of the graphics pipeline's updates in the session's own window, since the
+/// last `perf:` line: why fewer pictures were shown than updates came.
+#[derive(Default)]
+pub(super) struct Pace {
+    /// Updates that changed nothing the window shows.
+    pub unseen: u32,
+    /// Of those, the ones that did draw somewhere (another monitor's part, or a surface not
+    /// shown); the rest only kept or forgot pictures, or held nothing.
+    pub elsewhere: u32,
+    /// Updates that came while an earlier one still waited for the compositor: the two
+    /// are shown as one picture.
+    pub joined: u32,
+    /// Updates that began to arrive within [`TOGETHER`] of the one before.
+    pub together: u32,
+    /// When the last update began to arrive.
+    last: Option<Instant>,
+    /// From handing the compositor a picture to its word that it wants the next.
+    pub turn: remote::Timing,
+}
+
+/// Two updates this close are one change of the remote desktop sent in two parts: no
+/// screen shows the first by itself.
+const TOGETHER: Duration = Duration::from_millis(3);
+
+impl Pace {
+    /// An update that began to arrive at `started` and `drew` something or not, what the
+    /// window shows of it being `seen`, with another one waiting to be shown or not.
+    pub fn update(&mut self, started: Option<Instant>, drew: bool, seen: bool, waiting: bool) {
+        self.unseen += u32::from(!seen);
+        self.elsewhere += u32::from(!seen && drew);
+        self.joined += u32::from(seen && waiting);
+        if let Some(at) = started {
+            self.together += u32::from(self.last.is_some_and(|l| at.saturating_duration_since(l) < TOGETHER));
+            self.last = Some(at);
+        }
+    }
+
+    /// The counts so far in words, and start again.
+    fn take(&mut self) -> String {
+        let elsewhere = std::mem::take(&mut self.elsewhere);
+        let (unseen, joined, together) = (std::mem::take(&mut self.unseen), std::mem::take(&mut self.joined), std::mem::take(&mut self.together));
+        format!("{unseen} updates not seen here ({elsewhere} drew elsewhere), {joined} joined to one still waiting, {together} within {} ms of the last, next picture wanted after {}", TOGETHER.as_millis(), self.turn.take())
+    }
+}
+
 impl App {
     /// With `--debug=stats`, write a `perf:` line every [`PERF_EVERY`] from now on,
     /// whether or not the overlay is open and whether the desktop is shown in our
@@ -374,6 +419,19 @@ impl App {
             app.log_perf();
             TimeoutAction::ToDuration(PERF_EVERY)
         });
+    }
+
+    /// How our own H.264 decoding goes, once a picture came: what decodes it and how it
+    /// gets drawn.
+    fn h264_way(&self) -> Option<String> {
+        let gpu = self.gpu.as_ref().filter(|g| g.pipeline_active())?;
+        let backend = media::active_backend()?;
+        // Just after a fall back to software, the last picture drawn is still the GPU's.
+        let way = match gpu.video_in_place() {
+            Some(true) if backend != media::Backend::Software => "drawn from the decoder's memory",
+            _ => "copied to the GPU, YUV to RGB there",
+        };
+        Some(format!("H.264 {}, {way}", backend.name()))
     }
 
     fn log_perf(&mut self) {
@@ -395,6 +453,10 @@ impl App {
             self.shared.gfx_queued.load(Ordering::Relaxed),
             self.pending_acks.len()
         );
+        line += &format!(", {}", self.pace.take());
+        if let Some(way) = self.h264_way() {
+            line += &format!(", {way}");
+        }
         let t = &self.shared.times;
         line += &format!(
             ", input waits {}, classic paints: decode {}, lock wait {}, copy {}, to draw {}, upload {}, swap {}",
@@ -443,6 +505,22 @@ mod tests {
             gfx_commands: n,
             gfx_bytes: n * 500,
         }
+    }
+
+    #[test]
+    fn updates_that_are_no_picture_of_their_own_are_counted() {
+        let t0 = Instant::now();
+        let ms = |n| Some(t0 + Duration::from_millis(n));
+        let mut p = Pace::default();
+        p.update(ms(0), true, true, false);
+        p.update(ms(2), true, true, true); // the same change's second part
+        p.update(ms(16), false, false, false); // only cached something
+        p.update(ms(24), true, false, false); // another monitor's
+        p.update(ms(32), true, true, true); // the compositor is slower than the server
+        p.update(None, true, true, false);
+        p.turn.add(Duration::from_millis(7));
+        assert_eq!(p.take(), "2 updates not seen here (1 drew elsewhere), 2 joined to one still waiting, 1 within 3 ms of the last, next picture wanted after 7.00/7.00 ms ×1");
+        assert!(p.take().starts_with("0 updates not seen here (0 drew elsewhere), 0 joined"));
     }
 
     #[test]

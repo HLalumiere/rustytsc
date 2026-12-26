@@ -10,6 +10,7 @@
 # are recorded: CPU per thread (from /proc), a perf profile (user space, all threads) and
 # the session's own frame rates, which tell whether it was the scenario it says.
 # Ctrl+Alt+Shift+F11 moves the panel, or hides it.
+# PROFILE_ONLY="drag video" runs those scenarios only (idle, typing, drag, video, scroll).
 # Results go to local/profile/<stamp>/ (not committed): one report per scenario and the
 # session's log. PERF= picks the perf binary; a --debug= switch adds log topics to the
 # stats one the script sets.
@@ -24,6 +25,12 @@ perf=${PERF:-$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)}
 [ -n "$perf" ] || perf=$(command -v perf)
 [ -x "$bin" ] || { echo "no release build at $bin (scripts/cargo.sh build --release -p rustytsc-session)"; exit 1; }
 [ -x "$perf" ] || { echo "no perf (sudo apt-get install linux-tools-generic, or set PERF=)"; exit 1; }
+# The kernel may refuse perf to a user (kernel.perf_event_paranoid, which a restart sets
+# back): everything but the perf profile is measured then.
+if ! "$perf" record -q -F 999 -e cpu-clock --all-user -o /dev/null -- true > /dev/null 2>&1; then
+    echo "note: perf may not record here (kernel.perf_event_paranoid is $(cat /proc/sys/kernel/perf_event_paranoid)): no breakdown by function, the rest is measured"
+    perf=
+fi
 stamp=$(date +%Y-%m-%d_%H%M%S)
 out=local/profile/$stamp
 # perf data stays on the Linux file system: on the Windows drive (/mnt/...) perf cannot
@@ -41,6 +48,15 @@ scenarios=(
     "video|Start a video, full screen in the remote desktop.|Let it play; leave the mouse alone."
     "scroll|Pause the video and open a long web page.|Scroll it up and down without stopping."
 )
+if [ -n "${PROFILE_ONLY:-}" ]; then
+    chosen=()
+    for want in $PROFILE_ONLY; do
+        found=
+        for s in "${scenarios[@]}"; do [ "${s%%|*}" = "$want" ] && found=1 && chosen+=("$s"); done
+        [ -n "$found" ] || { echo "PROFILE_ONLY: no scenario \"$want\""; exit 1; }
+    done
+    scenarios=("${chosen[@]}")
+fi
 
 # The panel over the session: lines to it, and its button's answers (crates/panelproto).
 pipes=$(mktemp -d)
@@ -106,7 +122,11 @@ for s in "${scenarios[@]}"; do
     from_line=$(($(wc -l <"$out/session.log") + 1))
     report="$out/$name.txt"
     before=$(ticks "$pid")
-    "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$data/$name.data" -- sleep "$secs" 2>"$out/$name.perf-errors" || echo "  perf record failed: see $out/$name.perf-errors"
+    # The time is the same whether perf records or not (it is refused at once, if at all).
+    if [ -z "$perf" ] || ! "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$data/$name.data" -- sleep "$secs" 2>"$out/$name.perf-errors"; then
+        [ -z "$perf" ] || echo "  perf record failed: see $out/$name.perf-errors"
+        sleep "$secs"
+    fi
     after=$(ticks "$pid")
     printf "\a  done recording %s\n" "$name"
     panel "$name" "$n/${#scenarios[@]}" "" "-Recorded: you can stop."
@@ -119,12 +139,14 @@ for s in "${scenarios[@]}"; do
                 END { printf "  %-20s %5.1f%%  (%.1f + %.1f)\n", "total", pc(tu + tk), pc(tu), pc(tk) }'
         echo "== frames and input meanwhile (every 5 s)"
         tail -n "+$from_line" "$out/session.log" | grep -a ' perf: ' | sed 's/, classic paints:.*//; s/^ */  /'
-        echo "== by library"
-        "$perf" report -i "$data/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
-        echo "== by function"
-        "$perf" report -i "$data/$name.data" --stdio -q --sort dso,sym 2>/dev/null | head -40
+        if [ -n "$perf" ]; then
+            echo "== by library"
+            "$perf" report -i "$data/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
+            echo "== by function"
+            "$perf" report -i "$data/$name.data" --stdio -q --sort dso,sym 2>/dev/null | head -40
+        fi
     } >"$report"
-    sed -n '1,/^== by library/p' "$report" | head -n -1
+    sed '/^== by library/,$d' "$report"
 done
 
 if kill -0 "$pid" 2>/dev/null; then

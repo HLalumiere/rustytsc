@@ -16,8 +16,8 @@ fn main() {
         .header("wrapper.h")
         .clang_args(includes.iter().map(|p| format!("-I{}", p.display())))
         .allowlist_function("avcodec_(find_decoder|alloc_context3|open2|free_context|send_packet|receive_frame|flush_buffers)")
-        .allowlist_function("av_(packet_alloc|packet_free|frame_alloc|frame_free|frame_unref|strerror|buffer_ref|buffer_unref|hwdevice_ctx_create|hwframe_transfer_data|log_set_level)")
-        .allowlist_type("AVFrame|AVPacket|AVCodecContext|AVCodec|AVBufferRef|AVHWDeviceType")
+        .allowlist_function("av_(packet_alloc|packet_free|frame_alloc|frame_clone|frame_free|frame_unref|strerror|buffer_ref|buffer_unref|hwdevice_ctx_create|hwframe_transfer_data|hwframe_map|log_set_level)")
+        .allowlist_type("AVFrame|AVPacket|AVCodecContext|AVCodec|AVBufferRef|AVHWDeviceType|AVHWDeviceContext|AVHWFramesContext|AVDRMFrameDescriptor")
         .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG2_FAST|AV_LOG_FATAL")
         // Not Rust enums: a newer library of the same soname may hand over a value these
         // headers don't have.

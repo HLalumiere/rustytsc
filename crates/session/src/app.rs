@@ -262,6 +262,8 @@ pub struct App {
     bar: Option<bar::Bar>,
     /// `--debug=stats`: the counters at the last `perf:` line.
     perf: overlay::PerfMark,
+    /// `--debug=stats`: what became of the updates that weren't pictures of their own.
+    pace: overlay::Pace,
     /// Show the bar in fullscreen (`displayconnectionbar`).
     /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing),
     /// where the connection can and no layout of monitors fixes the sizes.
@@ -498,6 +500,7 @@ impl App {
             shown_monitor: None,
             bar: None,
             perf: Default::default(),
+            pace: Default::default(),
             dynamic_resolution: true,
             resize_wanted: true,
             start_size: None,
@@ -589,12 +592,13 @@ impl App {
     }
 
     /// Show RemoteApp windows instead of the desktop. Needs the GPU (the windows are
-    /// drawn from the graphics pipeline's surfaces).
-    pub fn enable_remote_app(&mut self) -> Result<(), String> {
+    /// drawn from the graphics pipeline's surfaces). `program` is what it starts.
+    pub fn enable_remote_app(&mut self, program: &str) -> Result<(), String> {
         if self.gpu.is_none() {
             return Err("RemoteApp needs the GPU renderer for now (not --renderer=shm)".into());
         }
         self.rail = Some(Default::default());
+        self.toplevel_icons.set_program(program);
         Ok(())
     }
 
@@ -1066,6 +1070,10 @@ impl App {
             Ok(_) if self.rail.is_some() => self.rail_frame_drawn(qh),
             Ok(damage) => {
                 self.picture.drawn(frame.started);
+                if let Some(win) = &self.win {
+                    let seen = |d: &[Rect]| win.view.map_or(!d.is_empty(), |v| crate::desktop::touches(d, v));
+                    self.pace.update(frame.started, drawn_area(frame, u64::MAX, |_, _| false) > 0, seen(&damage), seen(&win.damage));
+                }
                 for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
                     for r in &damage {
                         add_damage(&mut win.damage, *r);
@@ -1092,7 +1100,8 @@ impl App {
                 let d = self.shared.desktop();
                 u64::from(d.width) * u64::from(d.height)
             };
-            self.held_area += drawn_area(frame, desk);
+            let gpu = &mut self.gpu;
+            self.held_area += drawn_area(frame, desk, |id, r| gpu.as_mut().is_some_and(|g| g.plain(id, r)));
             // (A frame that says it is the whole desktop is, a plain colour or not.)
             if frame.whole {
                 self.hold_frames = false;
@@ -1784,6 +1793,9 @@ impl CompositorHandler for App {
                 self.shared.audio.picture_ms.store(ms, Ordering::Relaxed);
             }
         }
+        if let Some(t) = self.win.as_ref().filter(|w| w.window.wl_surface() == surface).and_then(|w| w.drawn_at) {
+            self.pace.turn.add(t.elapsed());
+        }
         let win = self.win.iter_mut().chain(self.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
         if let Some(win) = win {
             win.frame_pending = false;
@@ -2470,27 +2482,10 @@ const HOLD_MAX: Duration = Duration::from_secs(2);
 /// `--debug=frames`: how many frames to describe after the sign-in, a reset or a reconnect.
 const FRAMES_TO_LOG: u32 = 40;
 
-/// Is `data` (`parts` interleaved channels, or for YUV 3 planes one after the other) one
-/// colour? Sampled: every 61st pixel, each channel within ±3 of the first sample's.
-fn uniform(data: &[u8], parts: usize) -> bool {
-    const STEP: usize = 61;
-    let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
-    if parts == 3 {
-        let plane = data.len() / 3;
-        if plane == 0 {
-            return false;
-        }
-        (0..3).all(|k| {
-            let p = &data[k * plane..(k + 1) * plane];
-            p.iter().step_by(STEP).all(|&v| near(v, p[0]))
-        })
-    } else {
-        let first = match data.get(..parts) {
-            Some(f) => f.to_vec(),
-            None => return false,
-        };
-        data.chunks_exact(parts).step_by(STEP).all(|px| px.iter().zip(&first).all(|(&a, &b)| near(a, b)))
-    }
+/// Is `bgra` one colour? Sampled: every 61st pixel, each channel within ±3 of the first's.
+fn uniform(bgra: &[u8]) -> bool {
+    let Some(first) = bgra.get(..4) else { return false };
+    bgra.chunks_exact(4).step_by(61).all(|px| px.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 3))
 }
 
 /// `--debug=frames`: one line per graphics frame, each op with its surface, size and
@@ -2521,10 +2516,13 @@ fn describe_frame(frame: &remote::GfxFrame) -> String {
             O::Upload { id, rect, bgra } => {
                 format!("upload #{id} {} rgb~{},{},{}", r(rect), mean(bgra, 2, 4), mean(bgra, 1, 4), mean(bgra, 0, 4))
             }
-            O::UploadYuv { id, rect, yuv, .. } => {
-                let plane = yuv.len() / 3;
-                let p = |k: usize| mean(&yuv[k * plane..(k + 1) * plane], 0, 1);
-                format!("yuv #{id} {} yuv~{},{},{}{}", r(rect), p(0), p(1), p(2), if uniform(yuv, 3) { " uniform" } else { "" })
+            O::Video { id, parts, rects, .. } => {
+                let names: Vec<_> = parts.iter().map(|p| match p.part {
+                    remote::Part::Luma => "luma",
+                    remote::Part::ChromaV1 => "chroma",
+                    remote::Part::ChromaV2 { .. } => "chroma v2",
+                }).collect();
+                format!("video #{id} {} {}", names.join(" and "), if rects.is_empty() { "nowhere".into() } else { rects.iter().map(r).collect::<Vec<_>>().join(",") })
             }
             O::UploadPlanes { id, rect, yuv, planes } => {
                 let luma = (rect.width.max(0) as usize * rect.height.max(0) as usize).min(yuv.len());
@@ -2549,7 +2547,9 @@ fn describe_frame(frame: &remote::GfxFrame) -> String {
 /// one-colour update covering half of `desk` pixels or more doesn't count: after a reset
 /// or reconnect the server first sends such a placeholder, black, or once red just
 /// after a reconnect, then deletes the surface and draws the real picture.
-fn drawn_area(frame: &remote::GfxFrame, desk: u64) -> u64 {
+/// `plain`: whether a rectangle of a surface is one colour on the GPU, asked only of video,
+/// which may never have been in our memory.
+fn drawn_area(frame: &remote::GfxFrame, desk: u64, mut plain: impl FnMut(u16, remote::Rect) -> bool) -> u64 {
     use remote::GfxOp as O;
     let area = |w: i64, h: i64| (w.max(0) * h.max(0)) as u64;
     let rect = |r: &remote::Rect| area(i64::from(r.width), i64::from(r.height));
@@ -2558,10 +2558,10 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64) -> u64 {
         .ops
         .iter()
         .map(|op| match op {
-            O::Upload { rect: r, bgra, .. } if placeholder(rect(r), uniform(bgra, 4)) => 0,
-            O::UploadYuv { rect: r, yuv, .. } if placeholder(rect(r), uniform(yuv, 3)) => 0,
+            O::Upload { rect: r, bgra, .. } if placeholder(rect(r), uniform(bgra)) => 0,
+            O::Video { id, rects, .. } => rects.iter().map(|r| if rect(r) * 2 >= desk && plain(*id, *r) { 0 } else { rect(r) }).sum(),
             O::Fill { rects, .. } if placeholder(rects.iter().map(rect).sum(), true) => 0,
-            O::Upload { rect: r, .. } | O::UploadYuv { rect: r, .. } | O::UploadPlanes { rect: r, .. } => rect(r),
+            O::Upload { rect: r, .. } | O::UploadPlanes { rect: r, .. } => rect(r),
             O::Fill { rects, .. } => rects.iter().map(rect).sum(),
             O::Copy { rect: r, to, .. } => rect(r) * to.len() as u64,
             O::FromCache { width, height, to, .. } => area(i64::from(*width), i64::from(*height)) * to.len() as u64,
@@ -2798,7 +2798,7 @@ mod tests {
             started: None,
             whole: false,
         };
-        assert_eq!(drawn_area(&frame, 1_000_000), 200 + 400 + 600 + 20);
+        assert_eq!(drawn_area(&frame, 1_000_000, |_, _| false), 200 + 400 + 600 + 20);
     }
 
     #[test]
@@ -2806,19 +2806,25 @@ mod tests {
         use remote::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 100, height: 100 };
         let n = 100 * 100;
-        let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
+        let red: Vec<u8> = [52u8, 99, 254, 255].repeat(n);
         let mut picture = red.clone();
-        picture[5 * 61] = 200; // a sampled pixel of another colour
-        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None, whole: false };
+        picture[5 * 61 * 4] = 200; // a sampled pixel of another colour
+        let frame = |op| remote::GfxFrame { ops: vec![op], frame_id: None, started: None, whole: false };
+        let upload = |bgra| frame(O::Upload { id: 0, rect: r, bgra });
+        let video = frame(O::Video { id: 3, parts: Vec::new(), rects: vec![r], filter: false });
+        let unasked = |_, _| -> bool { panic!("only video is looked at on the GPU") };
         // A one-colour update of the whole desktop is a placeholder; a picture counts.
-        assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
-        assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
+        assert_eq!(drawn_area(&upload(red.clone()), n as u64, unasked), 0);
+        assert_eq!(drawn_area(&upload(picture), n as u64, unasked), n as u64);
+        assert_eq!(drawn_area(&video, n as u64, |id, q| (id, q) == (3, r)), 0);
+        assert_eq!(drawn_area(&video, n as u64, |_, _| false), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
-        assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
+        assert_eq!(drawn_area(&upload(red), 4 * n as u64, unasked), n as u64);
+        assert_eq!(drawn_area(&video, 4 * n as u64, unasked), n as u64);
         let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None, whole: false };
-        assert_eq!(drawn_area(&fill, n as u64), 0);
-        assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
-        assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
+        assert_eq!(drawn_area(&fill, n as u64, unasked), 0);
+        assert!(uniform(&[1, 2, 3, 255].repeat(500)));
+        assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat()));
     }
     use super::{describe_frame, drawn_area, fit, uniform};
 
@@ -2826,15 +2832,15 @@ mod tests {
     fn frame_descriptions_show_colours() {
         use remote::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 4, height: 4 };
-        // 16 red BGRA pixels, and Y/U/V planes of 16 samples each.
+        // 16 red BGRA pixels, and a picture and its colours, which stay on the GPU.
         let red: Vec<u8> = [0u8, 0, 255, 255].repeat(16);
-        let yuv: Vec<u8> = [vec![80u8; 16], vec![90u8; 16], vec![240u8; 16]].concat();
+        let part = |part| remote::VideoPart { held: remote::Held { picture: std::sync::Arc::new(()), bytes: 24 }, part, rects: vec![r] };
         let frame = remote::GfxFrame {
             ops: vec![
                 O::Reset { width: 1920, height: 1080 },
                 O::Fill { id: 1, rects: vec![r], bgra: [255, 0, 0, 255] },
                 O::Upload { id: 1, rect: r, bgra: red },
-                O::UploadYuv { id: 1, rect: r, yuv, filter: false },
+                O::Video { id: 1, parts: vec![part(remote::Part::Luma), part(remote::Part::ChromaV2 { wide: 32 })], rects: vec![r], filter: true },
             ],
             frame_id: Some(7),
             started: None,
@@ -2842,7 +2848,7 @@ mod tests {
         };
         assert_eq!(
             describe_frame(&frame),
-            "frame Some(7): reset 1920x1080; fill #1 1 rect(s) rgb 0,0,255; upload #1 4x4+0+0 rgb~255,0,0; yuv #1 4x4+0+0 yuv~80,90,240 uniform"
+            "frame Some(7): reset 1920x1080; fill #1 1 rect(s) rgb 0,0,255; upload #1 4x4+0+0 rgb~255,0,0; video #1 luma and chroma v2 4x4+0+0"
         );
     }
 

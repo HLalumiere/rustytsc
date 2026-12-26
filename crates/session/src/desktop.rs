@@ -403,7 +403,7 @@ mod tests {
         let other = GfxOp::Fill { id: 8, rects: vec![rect(0, 0, 1, 1)], bgra: [0; 4] };
         let second = GfxOp::Create { id: 8, width: 4, height: 3, alpha: false };
         let scaled = GfxOp::Map { id: 7, x: 0, y: 0, width: 4, height: 3, target: (8, 6) };
-        let video = GfxOp::UploadYuv { id: 7, rect: rect(0, 0, 1, 1), yuv: vec![0; 3], filter: false };
+        let video = GfxOp::Video { id: 7, parts: Vec::new(), rects: vec![rect(0, 0, 1, 1)], filter: false };
         let cached = GfxOp::ToCache { id: 7, rect: rect(0, 0, 1, 1), slot: 0 };
         let far = GfxOp::Copy { src: 7, dst: 7, rect: rect(0, 0, 2, 2), to: vec![(3, 2)] };
         for op in [outside, short, other, second, scaled, video, cached, far] {

@@ -864,7 +864,16 @@ fn settings_folder(case: &Case) -> Option<PathBuf> {
 /// (the XDG specification says to) and would use the user's own connections instead.
 fn environment(case: &Case) -> Vec<(String, PathBuf)> {
     let here = std::env::current_dir().unwrap_or_default();
-    case.env.iter().map(|(k, v)| (k.clone(), if k.starts_with("XDG_") && !v.is_empty() { here.join(v) } else { PathBuf::from(v) })).collect()
+    let mut env: Vec<(String, PathBuf)> = case.env.iter().map(|(k, v)| (k.clone(), if k.starts_with("XDG_") && !v.is_empty() { here.join(v) } else { PathBuf::from(v) })).collect();
+    // The case's own data folder has no icons: rustytsc's, installed for this user only,
+    // stays found in the usual one.
+    if case.env.contains_key("XDG_DATA_HOME") && !case.env.contains_key("XDG_DATA_DIRS") {
+        if let Some(usual) = rdpfile::folders::xdg("XDG_DATA_HOME", ".local/share") {
+            let others = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+            env.push(("XDG_DATA_DIRS".into(), format!("{}:{others}", usual.display()).into()));
+        }
+    }
+    env
 }
 
 /// Run a launcher case's `before` command, its output added to the case's log.

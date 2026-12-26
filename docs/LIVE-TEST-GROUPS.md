@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 115 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 59 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 116 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 59 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/115: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/116: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -13,7 +13,7 @@ The whole live test in run order: 115 groups, one connection each. Each group li
 - **Retry** repeats the case, reconnecting if the session had ended.
 - A session that ends too soon fails that case's "session still open" check; the runner reconnects for the rest.
 - Groups marked *On the test server* connect to FreeRDP's Sample server, which the runner starts on 127.0.0.1:33890: any account signs in and its certificate is accepted ahead (except where a case asks about it). The runner answers the session's terminal questions where a case says so. A run of only these cases asks for no computer or account: `bash tests/live/run.sh --only …`.
-- A case this machine can't do is skipped with the reason. On WSLg: B9, D8, D10, E6, E5, K11, the multi-monitor groups with one monitor.
+- A case this machine can't do is skipped with the reason. On WSLg: B9, D8, E6, E5, K11, the multi-monitor groups with one monitor.
 
 ## Have ready
 - For groups 90 to 105, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Each of groups 100 to 105 runs only on its own kind of server; with no VNC server, Enter at the runner's question skips them all.
@@ -21,7 +21,7 @@ The whole live test in run order: 115 groups, one connection each. Each group li
 - The launcher, for groups 46 to 72, 82 to 88 and 97 to 99: `bash scripts/cargo.sh build -p rustytsc`.
 - rustytsc's desktop entry, for B10, and on GNOME for every full-screen case (without it GNOME asks about shortcuts for every window): `bash scripts/install-desktop.sh --user`; on WSL `sudo bash scripts/install-desktop.sh`, then `wsl --shutdown` once.
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
-- For D10, a GPU decoding with VA-API (Intel or AMD) and sudo: it resets the GPU, so it runs last.
+- For D10, a GPU that decodes H.264 (NVDEC or VA-API).
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).
 - For groups 36 to 40, a keyring service (on WSLg: `sudo apt install gnome-keyring`).
 - On the remote: a YouTube video, music for 10 minutes, Word with a formatted table, two files in Explorer.
@@ -53,10 +53,9 @@ The whole live test in run order: 115 groups, one connection each. Each group li
   18. **D2** AVC444 video, GPU decoding
   19. **D6** Frame pacing
   20. **D7** Hidden cursor over idle video
-  21. **D8** Zero-copy H.264 (issue #2)
-  22. **G6** Microphone
-  23. **G5** Long playback stays steady
-  24. **A14** The server ends the session *(terminal)*
+  21. **G6** Microphone
+  22. **G5** Long playback stays steady
+  23. **A14** The server ends the session *(terminal)*
 
 ## 2. `wrong-password`: a wrong password, then the right one
 - Automatic; you sign in at the second prompt (the runner sends a wrong password first).
@@ -677,6 +676,12 @@ The whole live test in run order: 115 groups, one connection each. Each group li
   1. **D11** Sharper colour in H.264 video
 
 ## 115. `decoder-fallback`: the hardware decoder fails mid-stream
-- Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
+- Setup: a 1600×900 window, `--stats`; `--test-decoder-fail` has the GPU's decoder fail once, some seconds into a video. Needs a GPU that decodes H.264.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails
+
+## 116. `zero-copy`: H.264 drawn from the decoder's memory
+- Setup: a 1600×900 window, `--stats`. Needs a GPU that decodes H.264 and draws too (not WSLg).
+- Without anyone: `crates/session/src/render/video.rs`'s tests hold the shaders to FreeRDP's own combine, and each picture drawn in place to its copy. Windows' encoder and the eye stay live.
+- Needs you, in order:
+  1. **D8** Zero-copy H.264 (issue #2)

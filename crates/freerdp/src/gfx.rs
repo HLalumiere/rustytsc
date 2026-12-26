@@ -23,6 +23,7 @@ use crate::sys;
 use crate::Rect;
 
 pub use remote::{GfxFrame, GfxOp, MAX_BATCH_BYTES, MAX_BATCH_COVER};
+use remote::{Held, Part, VideoPart};
 
 /// Largest side of the desktop and of a surface (as `layout::MAX_DESKTOP_DIM`, and
 /// FreeRDP's own limit; the protocol allows a surface 65535). A desktop may be many
@@ -41,9 +42,10 @@ const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
 /// Real updates cover a surface at most once or twice.
 const MAX_COVER: u64 = 16;
 /// Largest total of pixels in surfaces with an H.264 decoder: one 8K desktop, or eight
-/// 4K monitors. Each decoder keeps up to 17 pictures of its surface's size (16 references
-/// and the one being decoded, 1.5 bytes a pixel) plus our 4:4:4 planes (3 bytes a pixel),
-/// so this bounds what a server's streams can make us hold to about 2 GB, where the
+/// 4K monitors. Each decoder keeps up to 23 pictures of its surface's size (16 references,
+/// the one being decoded and those handed out to be drawn, 1.5 bytes a pixel) plus the
+/// GPU's 4:4:4 planes (3 bytes a pixel), so this bounds what a server's streams can make us
+/// hold to about 2.5 GB, where the
 /// surface budget alone would allow several times that.
 const MAX_H264_PIXELS: u64 = 8192 * 8192;
 /// Most H.264 decoders at once, however small their surfaces: each is a codec context
@@ -90,6 +92,60 @@ pub(crate) struct Pipeline {
     /// A copy's source, for a copy to several points of its own surface (kept up to
     /// [`SCRATCH_KEPT`] bytes between copies).
     scratch: Vec<u8>,
+    /// Our capabilities as the channel sent them (a whole PDU), to restart the pipeline
+    /// with ([`restart`]).
+    caps: Vec<u8>,
+    /// The capability version the server confirmed.
+    version: u32,
+    /// The pipeline was asked to restart: the next graphics reset starts from nothing.
+    restarting: bool,
+    recovery: Recovery,
+}
+
+/// What to do about an H.264 decoder that lost its reference pictures
+/// (`media::H264Decoder::lost`): nothing it is sent shows until a keyframe, and a server
+/// sends one only when a stream starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// Have the server start the graphics pipeline anew ([`restart`]).
+    Restart,
+    /// Have it draw the desktop afresh. Windows does, but without a keyframe (seen live on
+    /// 2026-12-26: 50 s of updates after it, none that a new decoder could take).
+    Refresh,
+    /// Connect again: every stream starts anew.
+    Reconnect,
+}
+
+/// The steps taken so far for a lost decoder: the next one when the last brought no
+/// keyframe within [`Recovery::PAUSE`], as updates it can't decode keep coming.
+#[derive(Default)]
+struct Recovery {
+    last: Option<(Step, std::time::Instant)>,
+}
+
+impl Recovery {
+    const PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+    /// After the last step, when to begin again.
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The step to take at `now`, if any. `restarts`: the server takes a [`restart`].
+    fn next(&mut self, now: std::time::Instant, restarts: bool) -> Option<Step> {
+        let first = if restarts { Step::Restart } else { Step::Refresh };
+        let step = match self.last {
+            None => first,
+            Some((last, at)) => {
+                let waited = now.saturating_duration_since(at);
+                match last {
+                    Step::Restart if waited >= Self::PAUSE => Step::Refresh,
+                    Step::Refresh if waited >= Self::PAUSE => Step::Reconnect,
+                    Step::Reconnect if waited >= Self::AGAIN => first,
+                    _ => return None,
+                }
+            }
+        };
+        self.last = Some((step, now));
+        Some(step)
+    }
 }
 
 /// Most bytes [`Pipeline::scratch`] keeps after a copy.
@@ -150,6 +206,25 @@ impl Pipeline {
         }
     }
 
+    /// Drop every surface and cache slot.
+    ///
+    /// # Safety
+    /// `gfx` must be the live rdpgfx client context, on the channel's thread.
+    unsafe fn forget_all(&mut self, gfx: *mut sys::RdpgfxClientContext) {
+        for id in surface_ids(gfx) {
+            if let Some(s) = surface(gfx, id) {
+                self.release(s);
+                drop_surface(gfx, id);
+                self.ops.push(GfxOp::Delete { id });
+            }
+        }
+        for slot in 1..=cache_slots(gfx) {
+            if free_cache_slot(gfx, self, slot) {
+                self.ops.push(GfxOp::Evict { slot });
+            }
+        }
+    }
+
     /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`] and
     /// [`MAX_DECODERS`]. False if it has none after all.
     fn decoder(&mut self, s: &mut Surface) -> bool {
@@ -163,7 +238,7 @@ impl Pipeline {
             }
             return false;
         }
-        match media::H264Decoder::new(s.width, s.height) {
+        match media::H264Decoder::keeping(s.width, s.height) {
             Ok(d) => {
                 s.h264 = Some(d);
                 self.h264_pixels += px;
@@ -214,10 +289,9 @@ struct Surface {
     /// BGRA, GDI's layout: `stride` = width·4 rounded to 16, plus 16 for SIMD over-reads.
     staging: Vec<u8>,
     stride: u32,
-    /// H.264 decoder and the YUV 4:4:4 planes it combines into (Y, U, V, each
-    /// [`yuv_layout`]), made on first use.
+    /// H.264 decoder, made on first use. (What it decodes is combined on the GPU, which
+    /// keeps the surface's YUV 4:4:4 planes: [`GfxOp::Video`].)
     h264: Option<media::H264Decoder>,
-    yuv: Vec<u8>,
     progressive: bool,
     /// ARGB: the alpha channel counts.
     alpha: bool,
@@ -238,6 +312,11 @@ struct CacheEntry {
 pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     let g = &mut *gfx;
     g.OnOpen = Some(on_open);
+    if let Some(send) = g.CapsAdvertise.filter(|&f| f as usize != caps_advertise as AdvertiseFn as usize) {
+        *ADVERTISE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(send);
+        g.CapsAdvertise = Some(caps_advertise);
+    }
+    g.CapsConfirm = Some(caps_confirm);
     g.ResetGraphics = Some(reset_graphics);
     g.StartFrame = Some(start_frame);
     g.EndFrame = Some(end_frame);
@@ -315,6 +394,19 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
 unsafe fn surface<'a>(gfx: *mut sys::RdpgfxClientContext, id: u16) -> Option<&'a mut Surface> {
     let get = (*gfx).GetSurfaceData?;
     (get(gfx, id) as *mut Surface).as_mut()
+}
+
+/// The ids of all surfaces in rdpgfx's table.
+unsafe fn surface_ids(gfx: *mut sys::RdpgfxClientContext) -> Vec<u16> {
+    let Some(ids) = (*gfx).GetSurfaceIds else { return Vec::new() };
+    let mut list: *mut u16 = std::ptr::null_mut();
+    let mut count = 0u16;
+    if ids(gfx, &mut list, &mut count) != OK || list.is_null() {
+        return Vec::new();
+    }
+    let all = std::slice::from_raw_parts(list, count as usize).to_vec();
+    libc_free(list as *mut c_void);
+    all
 }
 
 /// Surface `id`'s size (rounded up to 16).
@@ -439,23 +531,6 @@ impl Surface {
             s[at..at + row].copy_from_slice(src);
         }
     }
-
-    /// Copy `r` out of the YUV 4:4:4 planes as an upload (Y, then U, then V rows).
-    fn upload_yuv(&self, r: Rect, filter: bool) -> Option<GfxOp> {
-        if r.width <= 0 || r.height <= 0 || self.yuv.is_empty() {
-            return None;
-        }
-        let (stride, rows) = yuv_layout(self.width, self.height);
-        let mut yuv = Vec::with_capacity(r.width as usize * r.height as usize * 3);
-        for p in 0..3 {
-            let plane = &self.yuv[p * stride * rows..(p + 1) * stride * rows];
-            for y in r.y as usize..(r.y + r.height) as usize {
-                let at = y * stride + r.x as usize;
-                yuv.extend_from_slice(&plane[at..at + r.width as usize]);
-            }
-        }
-        Some(GfxOp::UploadYuv { id: self.id, rect: r, yuv, filter })
-    }
 }
 
 
@@ -481,17 +556,16 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         {
             return ERROR_INTERNAL_ERROR;
         }
+        // The server restarted the pipeline because we asked: it knows none of the old
+        // surfaces and cache slots any more, and won't delete them.
+        if std::mem::take(&mut p.restarting) {
+            p.forget_all(gfx);
+        }
+        p.recovery = Recovery::default();
         // Staging buffers start over white, like the GPU surfaces.
-        if let (Some(ids), Some(get)) = ((*gfx).GetSurfaceIds, (*gfx).GetSurfaceData) {
-            let mut list: *mut u16 = std::ptr::null_mut();
-            let mut count = 0u16;
-            if ids(gfx, &mut list, &mut count) == OK && !list.is_null() {
-                for &id in std::slice::from_raw_parts(list, count as usize) {
-                    if let Some(s) = (get(gfx, id) as *mut Surface).as_mut() {
-                        s.staging.fill(0xFF);
-                    }
-                }
-                libc_free(list as *mut c_void);
+        for id in surface_ids(gfx) {
+            if let Some(s) = surface(gfx, id) {
+                s.staging.fill(0xFF);
             }
         }
         if !(*gfx).codecs.is_null() {
@@ -545,6 +619,93 @@ unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys:
         wrap_close(gfx);
         OK
     })
+}
+
+/// Sends a CapsAdvertise.
+type AdvertiseFn = unsafe extern "C" fn(*mut sys::RdpgfxClientContext, *const sys::RDPGFX_CAPS_ADVERTISE_PDU) -> u32;
+
+/// rdpgfx's own, which [`caps_advertise`] stands in front of (the same for every channel).
+static ADVERTISE: Mutex<Option<AdvertiseFn>> = Mutex::new(None);
+
+/// Our capabilities go out: keep them for a [`restart`].
+unsafe extern "C" fn caps_advertise(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CAPS_ADVERTISE_PDU) -> u32 {
+    if !pdu.is_null() && !(*pdu).capsSets.is_null() {
+        let bytes = caps_pdu(std::slice::from_raw_parts((*pdu).capsSets, (*pdu).capsSetCount as usize));
+        with_pipeline(gfx, |p| {
+            p.caps = bytes;
+            OK
+        });
+    }
+    let send = *ADVERTISE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    send.map_or(ERROR_INTERNAL_ERROR, |f| f(gfx, pdu))
+}
+
+/// RDPGFX_CAPS_ADVERTISE_PDU (MS-RDPEGFX 2.2.2.18), as rdpgfx writes it.
+fn caps_pdu(sets: &[sys::RDPGFX_CAPSET]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0x0012u16.to_le_bytes()); // RDPGFX_CMDID_CAPSADVERTISE
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&[0; 4]); // the length, below
+    b.extend_from_slice(&(sets.len() as u16).to_le_bytes());
+    for s in sets {
+        let len = s.length.clamp(4, 64);
+        b.extend_from_slice(&s.version.to_le_bytes());
+        b.extend_from_slice(&len.to_le_bytes());
+        b.extend_from_slice(&s.flags.to_le_bytes());
+        b.resize(b.len() + len as usize - 4, 0);
+    }
+    let len = (b.len() as u32).to_le_bytes();
+    b[4..8].copy_from_slice(&len);
+    b
+}
+
+/// The server confirmed our capabilities, at the start or after a [`restart`]: frames are
+/// counted from here.
+unsafe extern "C" fn caps_confirm(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CAPS_CONFIRM_PDU) -> u32 {
+    with_pipeline(gfx, |p| {
+        let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
+        p.version = pdu.as_ref().and_then(|c| c.capsSet.as_ref()).map_or(0, |s| s.version);
+        state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acked = 0;
+        OK
+    })
+}
+
+/// Have the server start the graphics pipeline anew (new surfaces, new streams) by sending
+/// it our capabilities `caps` again. Servers that confirmed version 10.3 or later take
+/// that; Microsoft's client does it when its graphics fail. Written to the channel here:
+/// rdpgfx's own send would drop everything until the server confirms them, and one that
+/// doesn't answer would leave the picture still for good. Channel thread only.
+unsafe fn restart(gfx: *mut sys::RdpgfxClientContext, caps: &[u8]) -> bool {
+    let plugin = (*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN;
+    if caps.is_empty() || plugin.is_null() || (*plugin).listener_callback.is_null() {
+        return false;
+    }
+    let callback = (*(*plugin).listener_callback).channel_callback;
+    if callback.is_null() || (*callback).channel.is_null() {
+        return false;
+    }
+    let channel = (*callback).channel;
+    (*channel).Write.is_some_and(|write| write(channel, caps.len() as u32, caps.as_ptr(), std::ptr::null_mut()) == OK)
+}
+
+/// Take `step` for a lost decoder (outside the pipeline's lock).
+unsafe fn recover(gfx: *mut sys::RdpgfxClientContext, step: Step) {
+    let Some(ctx) = context(gfx) else { return };
+    match step {
+        Step::Restart => {
+            eprintln!("graphics: asking the server to start the graphics anew");
+            let caps = {
+                let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                p.restarting = true;
+                p.caps.clone()
+            };
+            if !restart(gfx, &caps) {
+                eprintln!("graphics: asking failed");
+            }
+        }
+        Step::Refresh => state(ctx).request_refresh(),
+        Step::Reconnect => state(ctx).request_reconnect(),
+    }
 }
 
 /// A channel callback's OnClose.
@@ -628,6 +789,8 @@ pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     p.ops.clear();
     (p.bytes, p.cover) = (0, 0);
     p.ended = None;
+    p.restarting = false;
+    p.recovery = Recovery::default();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -669,7 +832,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
         let alpha = pdu.pixelFormat == GFX_PIXEL_FORMAT_ARGB_8888;
-        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), shown: 0, staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha });
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), shown: 0, staging: Vec::new(), stride, h264: None, progressive: false, alpha });
         let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
         let raw = Box::into_raw(s);
         let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
@@ -920,6 +1083,14 @@ unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *
     })
 }
 
+/// How many cache slots rdpgfx has (as it counts them: it logs an error for one past them).
+unsafe fn cache_slots(gfx: *mut sys::RdpgfxClientContext) -> u16 {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    let Some(ctx) = context(gfx) else { return 0 };
+    let s = crate::settings::SettingsRef::from_raw((*ctx).settings);
+    if s.get_bool(B::FreeRDP_GfxSmallCache) { 4096 } else { 25600 }
+}
+
 /// Free cache slot `slot`'s entry, if any (rdpgfx keeps the pointer).
 unsafe fn free_cache_slot(gfx: *mut sys::RdpgfxClientContext, p: &mut Pipeline, slot: u16) -> bool {
     let (Some(get), Some(set)) = ((*gfx).GetCacheSlotData, (*gfx).SetCacheSlotData) else { return false };
@@ -957,7 +1128,8 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
         return ERROR_INVALID_DATA;
     }
     let cmd = &*cmd;
-    with_pipeline(gfx, |p| {
+    let mut step = None;
+    let rc = with_pipeline(gfx, |p| {
         let Ok(id) = u16::try_from(cmd.surfaceId) else { return ERROR_NOT_FOUND };
         let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
         let codecs = (*gfx).codecs;
@@ -1024,17 +1196,16 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 if !p.decoder(s) {
                     return OK;
                 }
-                let updated = avc(s, cmd);
+                let (parts, updated) = avc(s, cmd);
                 // A decoder that fell back to software without its reference pictures
-                // shows wrong pictures until a keyframe, which a server sends mainly when a
-                // stream starts: have it draw the desktop afresh (once per fall back).
-                if s.h264.as_mut().is_some_and(|d| d.take_keyframe_request()) {
-                    if let Some(ctx) = context(gfx) {
-                        state(ctx).request_refresh();
-                    }
+                // shows nothing right until a keyframe: get one (see `Step`).
+                if s.h264.as_ref().is_some_and(|d| d.lost()) {
+                    let restarts = !p.caps.is_empty() && p.version >= sys::RDPGFX_CAPVERSION::RDPGFX_CAPVERSION_103;
+                    step = p.recovery.next(std::time::Instant::now(), restarts);
                 }
-                if let Ok(rects) = updated.map(|r| disjoint(r, s.width, s.height)) {
-                    p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
+                if !parts.is_empty() {
+                    let rects = disjoint(updated, s.width, s.height);
+                    p.ops.push(GfxOp::Video { id, parts, rects, filter });
                 }
                 return OK;
             }
@@ -1070,7 +1241,11 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
             // session goes on.
             Err(_) => OK,
         }
-    })
+    });
+    if let Some(step) = step {
+        recover(gfx, step);
+    }
+    rc
 }
 
 /// Raw pixels in the command's format, converted into the staging buffer.
@@ -1145,101 +1320,67 @@ unsafe fn progressive(s: &mut Surface, prog: *mut sys::PROGRESSIVE_CONTEXT, cmd:
     if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(rects) }
 }
 
-/// H.264 (AVC420, AVC444, AVC444v2): our own decoder, then FreeRDP's combine into the
-/// surface's YUV 4:4:4 planes, over each stream's region rectangles (as FreeRDP's
-/// `avc444_decompress` does). The GPU converts to RGB. Returns the updated rectangles.
-unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
-    use sys::avc444_frame_type as T;
-    use sys::RDPGFX_CODECID as C;
-    // (data, length, rects, count, how to combine) per stream, as FreeRDP orders them.
-    let mut streams = Vec::with_capacity(2);
-    if cmd.codecId == C::RDPGFX_CODECID_AVC420 {
-        let bs = cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM;
-        let bs = bs.as_ref().ok_or(ERROR_INTERNAL_ERROR)?;
-        streams.push((bs.data, bs.length, bs.meta.regionRects, bs.meta.numRegionRects, T::AVC444_LUMA));
-    } else {
-        let bs = cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM;
-        let bs = bs.as_ref().ok_or(ERROR_INTERNAL_ERROR)?;
-        let chroma = if cmd.codecId == C::RDPGFX_CODECID_AVC444 { T::AVC444_CHROMAv1 } else { T::AVC444_CHROMAv2 };
-        let (a, b) = (&bs.bitstream[0], &bs.bitstream[1]);
-        let one = |st: &sys::RDPGFX_AVC420_BITMAP_STREAM, t| (st.data, st.length, st.meta.regionRects, st.meta.numRegionRects, t);
-        match bs.LC {
-            0 => streams.extend([one(a, T::AVC444_LUMA), one(b, chroma)]),
-            1 => streams.push(one(a, T::AVC444_LUMA)),
-            2 => streams.push(one(a, chroma)),
-            _ => return Err(ERROR_INVALID_DATA),
+/// H.264 (AVC420, AVC444, AVC444v2): our own decoder's pictures, each with what it holds
+/// and its stream's region rectangles, for the GPU to combine (as FreeRDP's
+/// `avc444_decompress` does) and convert. And the rectangles to show: all of theirs, or
+/// none after a stream that failed (what came before it still counts for the next update).
+unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> (Vec<VideoPart>, Vec<Rect>) {
+    let mut parts = Vec::with_capacity(2);
+    match avc_parts(s, cmd, &mut parts) {
+        Some(()) => {
+            let shown = parts.iter().flat_map(|p| p.rects.iter().copied()).collect();
+            (parts, shown)
         }
+        None => (parts, Vec::new()),
     }
-    let (w, h) = (s.width, s.height);
-    let (ystride, rows) = yuv_layout(w, h);
-    if s.yuv.is_empty() {
-        s.yuv = vec![0; ystride * rows * 3];
-    }
-    let prims = sys::primitives_get();
-    let combine = prims.as_ref().and_then(|p| p.YUV420CombineToYUV444).ok_or(ERROR_INTERNAL_ERROR)?;
-    let mut updated = Vec::new();
-    let mut cover = Cover::new(w, h);
-    for (data, len, rects, n, ty) in streams {
-        if data.is_null() || len == 0 {
-            continue;
-        }
-        let rects = rects16(rects, n, w, h);
-        // Each rectangle is combined in turn: their count comes from the server.
-        if !rects.iter().all(|r| cover.add(r.width as u32, r.height as u32, 1)) {
-            return Err(ERROR_INVALID_DATA);
-        }
-        let Surface { h264, yuv, .. } = &mut *s;
-        // Made by the caller, within the decoders' budget.
-        let dec = h264.as_mut().ok_or(ERROR_INTERNAL_ERROR)?;
-        // The combine reads only the rectangles' rows: a hardware picture's chroma is
-        // split only there.
-        let top = rects.iter().map(|r| r.y as u32).min().unwrap_or(0);
-        let bottom = rects.iter().map(|r| (r.y + r.height) as u32).max().unwrap_or(0);
-        let pic = match dec.decode_rows(std::slice::from_raw_parts(data, len as usize), top..bottom) {
-            Ok(Some(p)) => p,
-            Ok(None) => continue,
-            // Skipped like GDI skips an undecodable update. The decoder goes on with the
-            // next unit: libavcodec conceals what it lost. A hardware decoder that failed
-            // was replaced by a software one, given the stream since its keyframe when it
-            // was kept and replays quickly enough; otherwise the caller asks the server
-            // for a fresh picture (see `surface_command`).
-            Err(_) => return Err(ERROR_INTERNAL_ERROR),
-        };
-        // FreeRDP's alignment for the combine: width to 32 (but within the decoded
-        // stride), height to 16.
-        let aligned_w = w.div_ceil(32).saturating_mul(32).min(pic.strides[0]);
-        let aligned_h = h.div_ceil(16) * 16;
-        let mut src = [pic.planes[0].as_ptr(), pic.planes[1].as_ptr(), pic.planes[2].as_ptr()];
-        let plane = ystride * rows;
-        let base = yuv.as_mut_ptr();
-        let mut dst = [base, base.add(plane), base.add(2 * plane)];
-        let dst_step = [ystride as u32; 3];
-        for r in rects {
-            // Only what the decoded picture covers (a server may send a smaller one).
-            if (r.x + r.width) as u32 > pic.width || (r.y + r.height) as u32 > pic.height {
-                continue;
-            }
-            // AVC444v2 reads chroma at an offset of a quarter of the aligned width (and
-            // luma at half of it): keep those reads inside the decoded planes.
-            if ty == T::AVC444_CHROMAv2 {
-                let right = (r.x + r.width) as u32;
-                if aligned_w / 4 + right.div_ceil(4) + 1 > pic.strides[1].min(pic.strides[2]) || aligned_w / 2 + right.div_ceil(2) > pic.strides[0] {
-                    continue;
-                }
-            }
-            let roi = sys::RECTANGLE_16 { left: r.x as u16, top: r.y as u16, right: (r.x + r.width) as u16, bottom: (r.y + r.height) as u16 };
-            if combine(ty, src.as_mut_ptr(), pic.strides.as_ptr(), aligned_w, aligned_h, dst.as_mut_ptr(), dst_step.as_ptr(), &roi) == 0 {
-                updated.push(r);
-            }
-        }
-    }
-    Ok(updated)
 }
 
-/// Stride and rows of each YUV 4:4:4 plane for a `w`×`h` surface, with room for the
-/// combine's writes just past a rectangle's edge.
-fn yuv_layout(w: u32, h: u32) -> (usize, usize) {
-    (w as usize + 32, h as usize + 16)
+/// [`avc`]'s pictures, one a stream. `None` if one is malformed or doesn't decode: it is
+/// skipped, as GDI skips an undecodable update.
+unsafe fn avc_parts(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, parts: &mut Vec<VideoPart>) -> Option<()> {
+    use sys::RDPGFX_CODECID as C;
+    let (w, h) = (s.width, s.height);
+    // (The stream, what it holds), as FreeRDP orders them.
+    let mut streams = Vec::with_capacity(2);
+    if cmd.codecId == C::RDPGFX_CODECID_AVC420 {
+        streams.push(((cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM).as_ref()?, Part::Luma));
+    } else {
+        let bs = (cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM).as_ref()?;
+        // FreeRDP's alignment for the combine: width to 32.
+        let chroma = if cmd.codecId == C::RDPGFX_CODECID_AVC444 { Part::ChromaV1 } else { Part::ChromaV2 { wide: w.div_ceil(32).saturating_mul(32) } };
+        let (a, b) = (&bs.bitstream[0], &bs.bitstream[1]);
+        match bs.LC {
+            0 => streams.extend([(a, Part::Luma), (b, chroma)]),
+            1 => streams.push((a, Part::Luma)),
+            2 => streams.push((a, chroma)),
+            _ => return None,
+        }
+    }
+    let mut cover = Cover::new(w, h);
+    for (stream, part) in streams {
+        if stream.data.is_null() || stream.length == 0 {
+            continue;
+        }
+        let mut rects = rects16(stream.meta.regionRects, stream.meta.numRegionRects, w, h);
+        // Each rectangle is combined in turn: their count comes from the server.
+        if !rects.iter().all(|r| cover.add(r.width as u32, r.height as u32, 1)) {
+            return None;
+        }
+        // Made by the caller, within the decoders' budget. After an error it goes on with
+        // the next unit: libavcodec conceals what it lost. A hardware decoder that failed
+        // was replaced by a software one, given the stream since its keyframe when it was
+        // kept and replays quickly enough; otherwise the caller asks the server for a
+        // fresh picture (see `surface_command`).
+        let Some(picture) = s.h264.as_mut()?.decode_kept(std::slice::from_raw_parts(stream.data, stream.length as usize)).ok()? else { continue };
+        // Only what the decoded picture covers (a server may send a smaller one).
+        let (pw, ph) = picture.size();
+        rects.retain(|r| (r.x + r.width) as u32 <= pw && (r.y + r.height) as u32 <= ph);
+        if !rects.is_empty() {
+            let bytes = picture.bytes();
+            parts.push(VideoPart { held: Held { picture: std::sync::Arc::new(picture), bytes }, part, rects });
+        }
+    }
+    Some(())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1644,7 +1785,7 @@ mod tests {
 
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
-        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, progressive: false, alpha: false };
         let stride = s.stride as usize;
         let buf = s.staging();
         buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue
@@ -1656,7 +1797,7 @@ mod tests {
 
     #[test]
     fn fills_and_copies_reach_the_staging_buffer_too() {
-        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, progressive: false, alpha: false };
         let px = |s: &mut Surface, x, y| s.read_staging(Rect { x, y, width: 1, height: 1 });
         let red = [0, 0, 0xFF, 0xFF];
         s.fill_staging(&[Rect { x: 2, y: 3, width: 4, height: 2 }], red);
@@ -1674,7 +1815,40 @@ mod tests {
 
     fn surface16(id: u16, width: u32, height: u32) -> Surface {
         let stride = (width * 4).div_ceil(16) * 16 + 16;
-        Surface { id, width, height, mapped: (width, height), shown: 0, staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha: false }
+        Surface { id, width, height, mapped: (width, height), shown: 0, staging: Vec::new(), stride, h264: None, progressive: false, alpha: false }
+    }
+
+    /// A lost decoder: the pipeline restarted where the server takes that, then the desktop
+    /// drawn afresh, then a new connection, each after a pause and only while it stays lost.
+    #[test]
+    fn a_lost_decoder_is_brought_back_step_by_step() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut r = Recovery::default();
+        assert_eq!(r.next(at(0), true), Some(Step::Restart));
+        assert_eq!((r.next(at(30), true), r.next(at(2999), true)), (None, None), "asked once");
+        assert_eq!(r.next(at(3000), true), Some(Step::Refresh));
+        assert_eq!(r.next(at(3030), true), None);
+        assert_eq!(r.next(at(6000), true), Some(Step::Reconnect));
+        assert_eq!(r.next(at(60_000), true), None);
+        assert_eq!(r.next(at(66_000), true), Some(Step::Restart), "over again");
+        let mut old = Recovery::default();
+        assert_eq!(old.next(at(0), false), Some(Step::Refresh), "a server before 10.3");
+        assert_eq!(old.next(at(3000), false), Some(Step::Reconnect));
+    }
+
+    /// Our capabilities sent again are the PDU rdpgfx writes.
+    #[test]
+    fn capabilities_are_written_as_rdpgfx_does() {
+        let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
+        let pdu = caps_pdu(&[set(0x000A_0701, 0x20), set(0x0008_0105, 0x10)]);
+        let expected = [
+            &[0x12, 0, 0, 0, 34, 0, 0, 0, 2, 0][..],
+            &[1, 7, 0x0A, 0, 4, 0, 0, 0, 0x20, 0, 0, 0],
+            &[5, 1, 8, 0, 4, 0, 0, 0, 0x10, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(pdu, expected);
     }
 
     /// H.264 decoders count against their own budget, given back with their surface.

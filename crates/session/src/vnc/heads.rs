@@ -301,14 +301,13 @@ fn moved(op: GfxOp, dx: i32) -> Option<GfxOp> {
     let at = |r: Rect| Rect { x: r.x + dx, ..r };
     Some(match op {
         GfxOp::Upload { rect, bgra, .. } => GfxOp::Upload { id: SURFACE, rect: at(rect), bgra },
-        GfxOp::UploadYuv { rect, yuv, filter, .. } => GfxOp::UploadYuv { id: SURFACE, rect: at(rect), yuv, filter },
         GfxOp::UploadPlanes { rect, yuv, planes, .. } => GfxOp::UploadPlanes { id: SURFACE, rect: at(rect), yuv, planes },
         GfxOp::UploadAlpha { rect, alpha, .. } => GfxOp::UploadAlpha { id: SURFACE, rect: at(rect), alpha },
         GfxOp::Fill { rects, bgra, .. } => GfxOp::Fill { id: SURFACE, rects: rects.into_iter().map(at).collect(), bgra },
         GfxOp::Copy { rect, to, .. } => GfxOp::Copy { src: SURFACE, dst: SURFACE, rect: at(rect), to: to.into_iter().map(|(x, y)| (x + dx, y)).collect() },
         // A screen's own surface, and what our connections never send (a cache, a
-        // window of its own).
-        GfxOp::Reset { .. } | GfxOp::Create { .. } | GfxOp::Delete { .. } | GfxOp::Map { .. } | GfxOp::MapWindow { .. } | GfxOp::ToCache { .. } | GfxOp::FromCache { .. } | GfxOp::Evict { .. } => return None,
+        // window of its own, pictures left with their decoder).
+        GfxOp::Reset { .. } | GfxOp::Create { .. } | GfxOp::Delete { .. } | GfxOp::Map { .. } | GfxOp::MapWindow { .. } | GfxOp::ToCache { .. } | GfxOp::FromCache { .. } | GfxOp::Evict { .. } | GfxOp::Video { .. } => return None,
     })
 }
 
@@ -784,7 +783,6 @@ mod tests {
                 GfxOp::Fill { id: 0, rects: vec![rect(x, 0, 8, 8), rect(x + 600, 300, 40, 100)], bgra: [1, 2, 3, 0xff] },
                 GfxOp::Copy { src: 0, dst: 0, rect: rect(x + 10, 20, 30, 40), to: vec![(x + 50, 60), (x, 0)] },
                 GfxOp::UploadPlanes { id: 0, rect: rect(x + 8, 8, 16, 16), yuv: vec![9; 16 * 16 + 2 * 64], planes },
-                GfxOp::UploadYuv { id: 0, rect: rect(x + 8, 8, 2, 2), yuv: vec![9; 12], filter: false },
             ]
         };
         // The first screen's stay where they are; the second's go 720 to the right.

@@ -22,11 +22,28 @@ pub(super) struct ToplevelIcons {
     manager: Option<XdgToplevelIconManagerV1>,
     /// Said whether the remote computer's icons can be shown.
     told: bool,
+    /// The app_id of the windows given icons (see [`app_id`]).
+    app_id: String,
+}
+
+/// The app_id of `program`'s windows once they have its icon: not our own, whose desktop
+/// entry's icon Plasma's taskbar shows whatever icon the window has (6.6). One for each
+/// program, by which the taskbar groups windows, as Windows' does. (A dash, not a dot: a
+/// desktop may look the part after the last dot up as a program of this computer.)
+fn app_id(program: &str) -> String {
+    let name = program.trim_start_matches('|').rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let name: String = name.strip_suffix(".exe").unwrap_or(&name).chars().filter(char::is_ascii_alphanumeric).take(64).collect();
+    format!("{}-{}", super::caps::app_id(), if name.is_empty() { "remoteapp" } else { &name })
 }
 
 impl ToplevelIcons {
     pub(super) fn new(globals: &GlobalList, qh: &QueueHandle<App>) -> Self {
-        Self { manager: globals.bind(qh, 1..=1, ()).ok(), told: false }
+        Self { manager: globals.bind(qh, 1..=1, ()).ok(), told: false, app_id: app_id("") }
+    }
+
+    /// The windows are those of RemoteApp program `program`.
+    pub(super) fn set_program(&mut self, program: &str) {
+        self.app_id = app_id(program);
     }
 
     /// The compositor takes window icons from pixels.
@@ -61,6 +78,7 @@ impl ToplevelIcons {
         // Applied with the window's next commit.
         manager.set_icon(window.xdg_toplevel(), Some(&icon));
         icon.destroy();
+        window.set_app_id(self.app_id.as_str());
         buffers
     }
 }
@@ -119,6 +137,15 @@ impl Dispatch<XdgToplevelIconV1, ()> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_programs_windows_have_an_app_id_of_their_own() {
+        let own = super::super::caps::app_id();
+        for (program, name) in [("||Word", "word"), ("notepad", "notepad"), ("C:\\Windows\\System32\\Notepad.EXE", "notepad"), ("||My App (2)", "myapp2"), ("", "remoteapp"), ("||\u{65e5}\n", "remoteapp")] {
+            assert_eq!(app_id(program), format!("{own}-{name}"), "{program}");
+        }
+        assert!(app_id(&"x".repeat(10_000)).len() < 200);
+    }
 
     #[test]
     fn icons_are_centred_in_a_square_and_premultiplied() {

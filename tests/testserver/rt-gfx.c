@@ -73,6 +73,10 @@
  *   gfx suppress honour|ignore    the play stops while the client has display updates
  *                                 off (Suppress Output), or goes on as a server without it
  *                                 does: paced by the acknowledgements alone
+ *   gfx caps honour|ignore        a client that advertises its capabilities again (it lost
+ *                                 its pictures) gets a new pipeline: they are confirmed and
+ *                                 the desktop made and drawn anew; or no answer, as from a
+ *                                 server that doesn't take that
  */
 #include <stdio.h>
 #include <string.h>
@@ -124,6 +128,7 @@ typedef struct
 	BYTE* ref;    /* the reference, BGRX, w x h */
 	enum codec codec;
 	BOOL broken, ignore_acks, ignore_suppress, off;
+	BOOL restart, ignore_caps; /* the client advertised again: start anew, or don't answer */
 	UINT64 off_ms;
 	UINT32 frame; /* the next frame's id */
 	UINT64 sent, acked, max_in_flight;
@@ -269,6 +274,11 @@ static UINT on_caps(RdpgfxServerContext* ctx, const RDPGFX_CAPS_ADVERTISE_PDU* p
 	}
 	rt_say("connection %u: graphics: the client advertises %s", g->c->id,
 	       pdu->capsSetCount ? line : "nothing");
+	if (g->confirmed && g->ignore_caps)
+	{
+		rt_say("connection %u: graphics: advertised again: not answered", g->c->id);
+		return CHANNEL_RC_OK;
+	}
 	const RDPGFX_CAPSET* pick = NULL;
 	for (size_t k = 0; k < ARRAYSIZE(known) && !pick; k++)
 		for (UINT16 i = 0; i < pdu->capsSetCount && !pick; i++)
@@ -289,6 +299,7 @@ static UINT on_caps(RdpgfxServerContext* ctx, const RDPGFX_CAPS_ADVERTISE_PDU* p
 		       version_name(set.version), rc);
 		return rc;
 	}
+	g->restart = g->confirmed;
 	g->version = set.version;
 	g->flags = set.flags;
 	/* 8.1: AVC420 if the client says so; 10.0 on: unless it says it can't. */
@@ -896,6 +907,16 @@ static BOOL gfx_poll(rtPeerContext* c)
 	/* Just confirmed: the desktop on the pipeline from now on. */
 	if (!was && g->confirmed && !g->failed && !desktop(g))
 		g->failed = TRUE;
+	/* Advertised again (a client that lost its pictures, as mstsc does): the pipeline
+	 * starts anew, no frame of the old one in flight. */
+	if (g->restart && !g->failed)
+	{
+		g->restart = FALSE;
+		g->acked = g->sent;
+		rt_say("connection %u: graphics: advertised again: starting anew", c->id);
+		if (!desktop(g))
+			g->failed = TRUE;
+	}
 	if (g->playing)
 		play_tick(g);
 	return TRUE;
@@ -1096,6 +1117,13 @@ static BOOL gfx_command(rtPeerContext* c, const char* line)
 	         (strcmp(word, "honour") == 0 || strcmp(word, "ignore") == 0))
 	{
 		g->ignore_suppress = strcmp(word, "ignore") == 0;
+		rt_say("connection %u: %s", c->id, line);
+		return TRUE;
+	}
+	else if (sscanf(what, "caps %6s %1s", word, extra) == 1 &&
+	         (strcmp(word, "honour") == 0 || strcmp(word, "ignore") == 0))
+	{
+		g->ignore_caps = strcmp(word, "ignore") == 0;
 		rt_say("connection %u: %s", c->id, line);
 		return TRUE;
 	}

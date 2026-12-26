@@ -127,12 +127,14 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.6.0**; the latest release is 1.5.1 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.5.1)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.6.1**, the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.1)); the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory;
 - connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
+
+New in 1.6.1: H.264 video is drawn straight from the video decoder's memory, by NVDEC and VA-API, for about 40 % less processor time in our measurements; a picture no longer stays frozen when the graphics card's decoder fails; on KDE Plasma, the primary monitor is the one Plasma says, and each RemoteApp window has its program's icon in the taskbar.
 
 New in 1.6.0: tabs share their picture with the app on the GPU, for a fraction of the processor time (where the driver can); relative mouse (Ctrl+Alt+M) works in tabs, and lets go while the remote computer shows its pointer; with Location on, the remote computer gets where this one is from the desktop's location service; rustytsc knows which monitor is the primary one, or asks where the desktop doesn't say; on GNOME, RemoteApp windows can be maximized and tiled as local ones.
 
@@ -146,7 +148,7 @@ New in 1.3.0: a VNC picture that stands still is made exact. What came as JPEG i
 
 New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the list left of "Computer" or type `vnc://host` in it; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; KDE Plasma and Intel and AMD GPUs are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 

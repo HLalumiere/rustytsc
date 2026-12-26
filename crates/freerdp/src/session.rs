@@ -360,6 +360,9 @@ pub(crate) struct State {
     /// A graphics decoder lost its reference pictures: the session loop asks the server
     /// to draw the desktop afresh ([`State::request_refresh`]).
     refresh: AtomicBool,
+    /// Nothing the server sent brought that decoder back: the session loop connects again
+    /// ([`State::request_reconnect`]).
+    reconnect: AtomicBool,
     /// A graphics surface we couldn't take: the session ends with it.
     refused_surface: Mutex<Option<(u16, u16)>>,
     /// The session loop's command event, to wake it for those.
@@ -371,6 +374,12 @@ impl State {
     /// thread; see [`refresh`]).
     pub(crate) fn request_refresh(&self) {
         self.refresh.store(true, Ordering::SeqCst);
+        unsafe { sys::SetEvent(self.wake.0) };
+    }
+
+    /// Have the session thread connect again (from any thread), as after a network break.
+    pub(crate) fn request_reconnect(&self) {
+        self.reconnect.store(true, Ordering::SeqCst);
         unsafe { sys::SetEvent(self.wake.0) };
     }
 
@@ -453,6 +462,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
+        reconnect: AtomicBool::new(false),
         refused_surface: Mutex::new(None),
         wake: Handle(shared.wake.0),
     }));
@@ -661,7 +671,8 @@ unsafe fn session_loop(
         }
 
         state(ctx).redirections.begin();
-        if sys::freerdp_check_event_handles(ctx) == 0 {
+        let again = state(ctx).reconnect.swap(false, Ordering::SeqCst) && reconnects(ctx);
+        if again || sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
             // Reconnect with the monitors there are now, not those at the start.
@@ -899,6 +910,18 @@ unsafe fn refresh(ctx: *mut sys::rdpContext) {
     if send(ctx, 1, &area) == 0 {
         eprintln!("refresh rect: not sent");
     }
+}
+
+/// Whether FreeRDP would connect again now, rather than end the session: automatic
+/// reconnecting is on, and the server hasn't said why it is ending the connection.
+///
+/// # Safety
+/// As for [`suppress_output`].
+unsafe fn reconnects(ctx: *mut sys::rdpContext) -> bool {
+    let on = SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AutoReconnectionEnabled);
+    let yes = on && sys::freerdp_error_info((*ctx).instance) == 0;
+    eprintln!("graphics: still no picture; {}", if yes { "connecting again" } else { "automatic reconnecting is off, so it stays" });
+    yes
 }
 
 /// Pause between reconnect attempts (the first one goes at once).

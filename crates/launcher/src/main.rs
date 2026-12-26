@@ -168,11 +168,13 @@ fn quiet_driver_probing() {
 /// picture is drawn with GL (GtkGLArea), and GTK's own choice, Vulkan where the GPU has
 /// it, takes each one over from GL: about 4 ms of CPU a frame with NVIDIA's driver, six
 /// times what the rest of a tab costs. Where there is no GL, GTK goes on to its other
-/// renderers. Called before any thread exists.
+/// renderers. GTK before 4.16 doesn't choose Vulkan, and is left to its own choice (Ubuntu
+/// 24.04 has 4.14). Called before any thread exists.
 fn prefer_gl() {
-    if std::env::var_os("GSK_RENDERER").is_none() {
+    let gtk = (gtk::major_version(), gtk::minor_version());
+    if gtk >= (4, 16) && std::env::var_os("GSK_RENDERER").is_none() {
         // GTK 4.18 has the one GL renderer, "gl"; before, that was the old one's name.
-        let gl = if (gtk::major_version(), gtk::minor_version()) >= (4, 18) { "gl" } else { "ngl" };
+        let gl = if gtk >= (4, 18) { "gl" } else { "ngl" };
         std::env::set_var("GSK_RENDERER", gl);
     }
 }
