@@ -1,0 +1,167 @@
+{
+  "stamp": "2026-12-26_173808",
+  "utc_offset": "-05:00",
+  "commit": "3f2e2a3",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      true,
+      "GPU (VA-API)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      true,
+      "xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "gnome",
+      false,
+      "the desktop isn't GNOME"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-A-2",
+    "1: 2560x1440 at 4560,344 (logical 2560x1440, scale 1.00) primary DP-4",
+    "2: 1920x1080 at 7120,495 (logical 1920x1080, scale 1.00) DP-6",
+    "3: 720x480 at 0,794 (logical 720x480, scale 1.00) DP-5"
+  ],
+  "results": [
+    {
+      "id": "D8",
+      "area": "graphics",
+      "title": "Zero-copy H.264 (issue #2)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"drawn from the decoder's memory\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"can't be drawn from its memory\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"decoding in software\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 125,
+      "cpu_percent": null
+    }
+  ]
+}
