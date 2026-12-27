@@ -1113,8 +1113,9 @@ impl Launcher {
             }
             return then(false);
         }
-        // Once locked, only its password opens it again.
-        let locked = self.locked.get();
+        // Once locked, only its password opens it again; the keyring if it has none any
+        // more (removed meanwhile by `rustytsc --directory-password`).
+        let locked = self.locked.get() && !opens_without_password(&path);
         let open = move |password: Option<&str>| {
             let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
             directory::Store::open(&path, keyring, password)
@@ -1190,8 +1191,7 @@ impl Launcher {
         match r {
             Ok(s) => {
                 *self.directory.borrow_mut() = Some(s);
-                if locked {
-                    self.locked.set(false);
+                if self.locked.replace(false) {
                     eprintln!("directory: unlocked");
                 }
                 // Counted from now. (Not `touch`: the time before was the lock's own.)
@@ -1591,6 +1591,13 @@ enum CopyKeys {
     KeyringOnly([u8; 16], crate::prefs::Fetched),
 }
 
+/// Whether the directory at `path` has no password: only the keyring opens it. One that
+/// can't be read counts as having one (opening it says what is wrong).
+fn opens_without_password(path: &std::path::Path) -> bool {
+    let bytes = directory::read_capped(path, directory::store::MAX_FILE, "a connections directory").ok();
+    bytes.and_then(|b| directory::format::parse_header(&b).ok()).is_some_and(|(h, _)| h.password_slot().is_none())
+}
+
 /// How Disconnect in the manager ends a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
@@ -1740,7 +1747,7 @@ fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, log_end, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
+    use super::{always_asks, directory_account, ending, first_open, log_end, opens_without_password, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
     use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
 
@@ -1895,6 +1902,37 @@ prompt for credentials:i:0
         assert!(!same_dialog(pc, &[], Some(Path::new("/home/me/other.rdp")), &[]));
         assert!(!same_dialog(None, &[], pc, &[]));
         assert!(same_dialog(None, &[], None, &[]));
+    }
+
+    #[test]
+    fn a_lock_needs_the_password_only_while_there_is_one() {
+        // Review 2026-12-26 #49: with its password removed elsewhere, a locked directory
+        // couldn't be opened again: the keyring wasn't asked.
+        use directory::crypto::{Cost, KEY_LEN};
+        struct Any;
+        impl directory::Secrets for Any {
+            fn get(&self, _: &[u8; 16]) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, String> {
+                Ok(Some(Zeroizing::new([7; KEY_LEN])))
+            }
+            fn put(&self, _: &[u8; 16], _: &[u8; KEY_LEN]) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear(&self, _: &[u8; 16]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("rustytsc-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cheap = Cost { m_kib: 8, t: 1, p: 1 };
+        for (name, password, without) in [("keyring", None, true), ("both", Some("pw"), false)] {
+            let path = dir.join(name);
+            directory::Store::create_with_cost(&path, directory::Directory::new(), Some(&Any), password, cheap).unwrap().save().unwrap();
+            assert_eq!(opens_without_password(&path), without, "{name}");
+        }
+        // One that can't be read stays locked.
+        std::fs::write(dir.join("damaged"), b"RTSCDIR").unwrap();
+        assert!(!opens_without_password(&dir.join("damaged")) && !opens_without_password(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
