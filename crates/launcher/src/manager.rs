@@ -1546,6 +1546,9 @@ impl Manager {
                     }
                 }
             }
+            // The user's own first: a group of theirs is then here when someone else's of the
+            // same name comes, and doesn't join that one, its gateway included.
+            opened.sort_by_key(|(_, _, trusted)| !trusted);
             // Each file merges into the directory: entries already there are replaced or
             // kept beside, as the user says (asked once per file that has any).
             let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
@@ -1592,14 +1595,21 @@ impl Manager {
                 let groups = if diffs.is_empty() {
                     directory::import::GroupSettings::Mine
                 } else {
+                    let only_mine = !trusted && crate::dircli::too_many_to_judge(&diffs);
+                    let note = match (trusted, only_mine) {
+                        (true, _) => String::new(),
+                        (_, true) => format!(" {}", crate::dircli::TOO_MANY),
+                        _ => format!(" {}", crate::dircli::FOREIGN_GROUPS),
+                    };
                     let body = format!(
                         "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.{}",
                         crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n"),
-                        if trusted { String::new() } else { format!(" {}", crate::dircli::FOREIGN_GROUPS) }
+                        note
                     );
                     let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
                     d.set_body_use_markup(false);
                     d.add_responses(&[("cancel", "_Don't Import"), ("theirs", "_Use Imported"), ("mine", "_Keep Mine")]);
+                    d.set_response_enabled("theirs", !only_mine);
                     d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
                     d.set_default_response(Some("mine"));
                     d.set_close_response("cancel");
