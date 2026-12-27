@@ -50,6 +50,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.4" date="2026-12-27" type="stable">
+      <description>
+        <p>The remote computer draws at your monitor's scale, and connections set to full screen open so from the manager.</p>
+        <ul>
+          <li>On a scaled monitor, remote text is as large as your own. A scale set in the connection wins.</li>
+          <li>Tabs are sharp at 125 % and other fractional scales.</li>
+          <li>Connect opens a connection set to full screen in full screen. One with no size set opens in a tab, as before.</li>
+          <li>Importing over a connection with Replace no longer keeps an open editor from saving it.</li>
+          <li>A session sent on to another server, or reconnecting, keeps its size.</li>
+          <li>Sessions take less memory.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.6.3" date="2026-12-26" type="stable">
       <description>
         <p>The fixes of a full review of the code: security, lost changes and crashes.</p>

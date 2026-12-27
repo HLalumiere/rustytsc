@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.6.3, the latest release and the sixth, after 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.6.4, the latest release and the seventh, after 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## On bare metal (since 2026-12-25, merged 2026-12-26 as 1.6.0 and 1.6.1)
 The first runs on Ubuntu 26.04 with GNOME 50, an NVIDIA GPU and four monitors:
@@ -116,7 +116,8 @@ The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90
   - Each has a check in the smoke tests that fails on the code before it.
 - **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
 - **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
-- **Not checked:** the new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
+- **The scale, live on Windows** ([D1](live-results/2026-12-27_133803.md), KDE, a monitor at 125 %): passed. The window went between monitors at 125 % and 100 % and to full screen, and the desktop followed.
+- **Not checked:** the other new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
 ## GTK's crates raised together (2026-12-27)
 Dependabot's two proposals still open, the ones not taken on 2026-12-24.
