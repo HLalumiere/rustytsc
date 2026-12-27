@@ -1034,29 +1034,36 @@ unsafe extern "C" fn surface_to_cache(gfx: *mut sys::RdpgfxClientContext, pdu: *
         if rect.width == 0 || rect.height == 0 {
             return ERROR_INVALID_DATA;
         }
-        // Replaces whatever the slot held (rdpgfx checks the slot number). Its texture
-        // goes too, even if the new picture is then refused: otherwise it would stay on
-        // the GPU uncounted, past MAX_CACHE_PIXELS.
-        if free_cache_slot(gfx, p, pdu.cacheSlot) {
-            p.ops.push(GfxOp::Evict { slot: pdu.cacheSlot });
-        }
-        let px = rect.width as u64 * rect.height as u64;
-        if p.cache_pixels + px > MAX_CACHE_PIXELS {
-            return ERROR_NOT_ENOUGH_MEMORY;
-        }
-        let (Some(set), entry) = ((*gfx).SetCacheSlotData, Box::new(CacheEntry { width: rect.width as u32, height: rect.height as u32 })) else {
-            return ERROR_INTERNAL_ERROR;
-        };
-        let raw = Box::into_raw(entry);
-        let rc = set(gfx, pdu.cacheSlot, raw as *mut c_void);
-        if rc != OK {
-            drop(Box::from_raw(raw));
-            return rc;
-        }
-        p.cache_pixels += px;
-        p.ops.push(GfxOp::ToCache { id: pdu.surfaceId, rect, slot: pdu.cacheSlot });
-        OK
+        store(gfx, p, pdu.surfaceId, rect, pdu.cacheSlot)
     })
+}
+
+/// Store `rect` of surface `id` in cache slot `slot` (rdpgfx checks the number), in place
+/// of whatever it held. That one's texture is used again if it fits, so it isn't evicted
+/// first; it is if the new picture is refused: otherwise it would stay on the GPU
+/// uncounted, past MAX_CACHE_PIXELS.
+unsafe fn store(gfx: *mut sys::RdpgfxClientContext, p: &mut Pipeline, id: u16, rect: Rect, slot: u16) -> u32 {
+    let replaces = free_cache_slot(gfx, p, slot);
+    let px = rect.width as u64 * rect.height as u64;
+    let rc = match (*gfx).SetCacheSlotData {
+        _ if p.cache_pixels + px > MAX_CACHE_PIXELS => ERROR_NOT_ENOUGH_MEMORY,
+        None => ERROR_INTERNAL_ERROR,
+        Some(set) => {
+            let raw = Box::into_raw(Box::new(CacheEntry { width: rect.width as u32, height: rect.height as u32 }));
+            let rc = set(gfx, slot, raw as *mut c_void);
+            if rc != OK {
+                drop(Box::from_raw(raw));
+            }
+            rc
+        }
+    };
+    if rc == OK {
+        p.cache_pixels += px;
+        p.ops.push(GfxOp::ToCache { id, rect, slot });
+    } else if replaces {
+        p.ops.push(GfxOp::Evict { slot });
+    }
+    rc
 }
 
 unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CACHE_TO_SURFACE_PDU) -> u32 {
@@ -1736,6 +1743,42 @@ mod tests {
             assert_eq!(close(&mut callback.iface), 7);
         }
         assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A slot stored again isn't evicted first (its texture is used again); one whose new
+    /// picture is refused is, and counts no more.
+    #[test]
+    fn a_cache_slot_is_evicted_only_if_its_new_picture_is_refused() {
+        // Slot 1, and whether to refuse what is set there.
+        static SLOT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+        static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::SeqCst;
+        unsafe extern "C" fn get(_: *mut sys::RdpgfxClientContext, _: u16) -> *mut c_void {
+            SLOT.load(SeqCst)
+        }
+        unsafe extern "C" fn set(_: *mut sys::RdpgfxClientContext, _: u16, data: *mut c_void) -> u32 {
+            if !data.is_null() && REFUSE.load(SeqCst) {
+                return ERROR_NOT_FOUND;
+            }
+            SLOT.store(data, SeqCst);
+            OK
+        }
+        let mut gfx = sys::RdpgfxClientContext { GetCacheSlotData: Some(get), SetCacheSlotData: Some(set), ..Default::default() };
+        let mut p = Pipeline::default();
+        let r = |width, height| Rect { x: 0, y: 0, width, height };
+        let mut put = |p: &mut Pipeline, rect| (unsafe { store(&mut gfx, p, 7, rect, 1) }, std::mem::take(&mut p.ops), p.cache_pixels);
+        let stored = |rect| vec![GfxOp::ToCache { id: 7, rect, slot: 1 }];
+        assert_eq!(put(&mut p, r(64, 64)), (OK, stored(r(64, 64)), 64 * 64));
+        assert_eq!(put(&mut p, r(64, 64)), (OK, stored(r(64, 64)), 64 * 64));
+        assert_eq!(put(&mut p, r(32, 16)), (OK, stored(r(32, 16)), 32 * 16));
+        // Past the budget: the old one goes, and there is nothing more to evict.
+        assert_eq!(put(&mut p, r(32768, 32768)), (ERROR_NOT_ENOUGH_MEMORY, vec![GfxOp::Evict { slot: 1 }], 0));
+        assert_eq!(put(&mut p, r(32768, 32768)), (ERROR_NOT_ENOUGH_MEMORY, vec![], 0));
+        // Refused by rdpgfx.
+        assert_eq!(put(&mut p, r(8, 8)).0, OK);
+        REFUSE.store(true, SeqCst);
+        assert_eq!(put(&mut p, r(8, 8)), (ERROR_NOT_FOUND, vec![GfxOp::Evict { slot: 1 }], 0));
+        assert!(SLOT.load(SeqCst).is_null());
     }
 
     /// GDI's persistent cache callbacks don't stay behind ours: they would read our cache
