@@ -940,7 +940,7 @@ impl Launcher {
             }
         };
         match waiting {
-            Some(w) => self.question_changed(keys, parent, w),
+            Some(w) => self.question_changed(keys, None, parent, w),
             None => {
                 if let Some(w) = shows.and_then(|d| d.root()).and_downcast::<gtk::Window>() {
                     w.present();
@@ -949,8 +949,8 @@ impl Launcher {
         }
     }
 
-    /// The question itself; `waiting` for its answer.
-    fn question_changed(self: &Rc<Self>, keys: bool, parent: Option<&gtk::Window>, waiting: Vec<Saved>) {
+    /// The question itself; `waiting` for its answer. `trouble`: what became of the last one.
+    fn question_changed(self: &Rc<Self>, keys: bool, trouble: Option<&str>, parent: Option<&gtk::Window>, waiting: Vec<Saved>) {
         // The password may have been changed because it leaked: the copy is then opened by
         // the keyring alone, under a key of its own. Without a keyring slot, only the
         // password from before can open it, and the dialog says so.
@@ -971,13 +971,15 @@ impl Launcher {
                 "Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy.",
             )
         };
-        let d = adw::AlertDialog::new(Some(title), Some(body));
+        let body = trouble.map_or_else(|| body.to_string(), |t| format!("{t}\n\n{body}"));
+        let d = adw::AlertDialog::new(Some(title), Some(&body));
+        d.set_body_use_markup(false);
         // A password changed elsewhere: keeping this version would bring the old password
         // back, so it is not offered.
         if keys {
             d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload")]);
             d.set_response_appearance("reload", adw::ResponseAppearance::Suggested);
-            d.set_default_response(Some("reload"));
+            d.set_default_response(Some(if trouble.is_some() { "copy" } else { "reload" }));
         } else {
             d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
             d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
@@ -990,7 +992,7 @@ impl Launcher {
         self.put_question(&d, parent, move |l, answer| match answer {
             "keep" => l.keep_mine(over.as_ref()),
             "copy" if keyring_copy => l.save_keyring_copy(id, over.clone()),
-            "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }),
+            "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }, over.as_ref()),
             "reload" => l.reload_directory(),
             // Closed (as its window's close button does too): not an answer. Reload would
             // lose the change, so it stays here, and the next save asks again.
@@ -1032,6 +1034,11 @@ impl Launcher {
         self.question.borrow().as_ref().is_some_and(|q| q.id == id)
     }
 
+    /// The question goes, and what waits for it with it: asked in another way, or answered.
+    fn take_waiting(&self) -> Vec<Saved> {
+        self.question.borrow_mut().take().map(|q| q.waiting).unwrap_or_default()
+    }
+
     /// The question is settled, if there is one: what waits for it learns whether it was
     /// `saved`.
     fn settle(&self, saved: bool) {
@@ -1057,8 +1064,8 @@ impl Launcher {
             }
             // Its password changed too, since the question.
             Some(Err(directory::Error::KeysChangedOnDisk)) => {
-                let waiting = self.question.borrow_mut().take().map(|q| q.waiting).unwrap_or_default();
-                self.question_changed(true, parent, waiting)
+                let waiting = self.take_waiting();
+                self.question_changed(true, None, parent, waiting)
             }
             Some(Err(e)) => {
                 self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
@@ -1075,7 +1082,7 @@ impl Launcher {
     /// the changes in a copy that the password from before opens. For question `question`.
     fn save_keyring_copy(self: &Rc<Self>, question: u32, parent: Option<gtk::Window>) {
         let Some(id) = self.directory.borrow().as_ref().map(|s| s.id()) else {
-            return self.save_copy_then_reload(CopyKeys::OldPassword);
+            return self.save_copy_then_reload(CopyKeys::OldPassword, parent.as_ref());
         };
         let me = self.me.clone();
         glib::spawn_future_local(async move {
@@ -1083,7 +1090,7 @@ impl Launcher {
             // (Settled meanwhile: the directory was locked.)
             let Some(l) = me.upgrade().filter(|l| l.asks(question)) else { return };
             let why = match fetched {
-                Ok(Some(key)) => return l.save_copy_then_reload(CopyKeys::KeyringOnly(id, crate::prefs::Fetched(Ok(Some(key))))),
+                Ok(Some(key)) => return l.save_copy_then_reload(CopyKeys::KeyringOnly(id, crate::prefs::Fetched(Ok(Some(key)))), parent.as_ref()),
                 Ok(None) => "the keyring doesn't have this directory's key".to_string(),
                 Err(e) => e,
             };
@@ -1094,8 +1101,9 @@ impl Launcher {
             d.set_body_use_markup(false);
             d.add_responses(&[("reload", "_Reload"), ("copy", "Save a _Copy")]);
             d.set_default_response(Some("copy"));
-            l.put_question(&d, parent.as_ref(), |l, answer| match answer {
-                "copy" => l.save_copy_then_reload(CopyKeys::OldPassword),
+            let over = parent.clone();
+            l.put_question(&d, parent.as_ref(), move |l, answer| match answer {
+                "copy" => l.save_copy_then_reload(CopyKeys::OldPassword, over.as_ref()),
                 "reload" => l.reload_directory(),
                 _ => l.settle(false),
             });
@@ -1103,7 +1111,9 @@ impl Launcher {
     }
 
     /// Save the open directory as a copy beside it, say where, and reload the directory.
-    fn save_copy_then_reload(self: &Rc<Self>, copy: CopyKeys) {
+    /// Without the copy it isn't reloaded, which would lose the changes: the question comes
+    /// back, saying why.
+    fn save_copy_then_reload(self: &Rc<Self>, copy: CopyKeys, parent: Option<&gtk::Window>) {
         let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
         let r = self.directory.borrow().as_ref().map(|s| match &copy {
             // Another directory open meanwhile: its key would wrap this one's.
@@ -1112,7 +1122,11 @@ impl Launcher {
             CopyKeys::OldPassword | CopyKeys::Same => s.save_copy(&path),
         });
         match r {
-            Some(Err(e)) => self.show_error(&format!("Couldn't save a copy: {e}"), None, None),
+            Some(Err(e)) => {
+                let waiting = self.take_waiting();
+                let keys = !matches!(copy, CopyKeys::Same);
+                return self.question_changed(keys, Some(&format!("Couldn't save a copy: {e}")), parent, waiting);
+            }
             Some(Ok(written)) => {
                 // Imported again, unchanged, it is the user's own.
                 if let Err(e) = crate::store::record_saved(&path, &written) {
@@ -1125,7 +1139,8 @@ impl Launcher {
                 };
                 self.show_error(&text, None, None)
             }
-            None => self.show_error("Couldn't save a copy: the directory isn't open.", None, None),
+            // (Locked: that settled the question.)
+            None => return self.settle(false),
         }
         self.reload_directory();
     }
@@ -1135,7 +1150,7 @@ impl Launcher {
     /// saved, once the other version is there (or couldn't be opened).
     fn reload_directory(self: &Rc<Self>) {
         // No longer asked: its dialog for the password may stay unanswered.
-        let waiting = self.question.borrow_mut().take().map(|q| q.waiting).unwrap_or_default();
+        let waiting = self.take_waiting();
         self.directory.borrow_mut().take();
         let me = self.me.clone();
         self.open_directory(
