@@ -1060,7 +1060,17 @@ impl Launcher {
         let path = directory::default_path();
         let work = {
             let path = path.clone();
-            move || directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None).and_then(|mut s| s.save().map(|_| s))
+            move || {
+                let mut s = directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None)?;
+                match s.save() {
+                    Ok(()) => Ok(s),
+                    Err(e) => {
+                        // Its key goes with it: nothing would ever use it.
+                        let _ = directory::Secrets::clear(&directory::keyring::Keyring, &s.id());
+                        Err(e)
+                    }
+                }
+            }
         };
         self.off_main(work, move |l, r| match r {
             Ok(s) => {

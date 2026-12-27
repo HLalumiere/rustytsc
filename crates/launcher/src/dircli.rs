@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use directory::keyring::Keyring;
-use directory::{import, Directory, Error, Kind, NodeId, Store};
+use directory::{import, Directory, Error, Kind, NodeId, Secrets, Store};
 use rdpfile::trust::Redirection;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -272,25 +272,37 @@ fn new_password(prompt: &str) -> Option<Zeroizing<String>> {
     Some(a)
 }
 
-/// Open the directory, or create it: with the keyring, else with a password typed here.
-fn open_or_create(path: &Path) -> Result<Store, String> {
+/// Open the directory, or make a new one: with the keyring, else with a password typed
+/// here. A new one isn't there until it is saved: what opens it comes with it, for
+/// [`settle_new`] once that is tried.
+fn open_or_create(path: &Path) -> Result<(Store, Option<&'static str>), String> {
     if path.exists() {
-        return open(path);
+        return open(path).map(|s| (s, None));
     }
     match Store::create(path, Directory::new(), Some(&Keyring), None) {
-        Ok(s) => {
-            eprintln!("Created the connections directory {}, opened by your desktop keyring.", path.display());
-            Ok(s)
-        }
+        Ok(s) => Ok((s, Some("your desktop keyring"))),
         Err(Error::Keyring(why)) => {
             eprintln!("The desktop keyring can't hold the directory's key ({why}), so it needs a password.");
             let pw = new_password("New directory password: ").filter(|p| !p.is_empty()).ok_or("no password, no directory")?;
             let s = Store::create(path, Directory::new(), None, Some(&pw)).map_err(|e| e.to_string())?;
-            eprintln!("Created the connections directory {}, opened by its password.", path.display());
-            Ok(s)
+            Ok((s, Some("its password")))
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// A new directory that `opener` opens was `saved`, or not: say that it is there, or take
+/// the key made for it out of the keyring again, where nothing would ever use it.
+fn settle_new(s: &Store, opener: &str, saved: bool, keyring: &dyn Secrets) -> Option<String> {
+    if saved {
+        return Some(format!("Created the connections directory {}, opened by {opener}.", s.path().display()));
+    }
+    if s.has_keyring() {
+        if let Err(e) = keyring.clear(&s.id()) {
+            eprintln!("rustytsc: couldn't remove the key of a directory that wasn't created from the keyring: {}", shown(e));
+        }
+    }
+    None
 }
 
 fn save(s: &mut Store) -> Result<(), String> {
@@ -400,17 +412,28 @@ pub fn allowed(switches: &[String]) -> Result<Vec<Redirection>, String> {
 
 /// `--import`: each path into `into` (a group path, else the top).
 pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> ExitCode {
-    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
-    let path = directory::default_path();
-    let mut s = match open_or_create(&path) {
+    let (mut s, new) = match open_or_create(&directory::default_path()) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
+    let r = import_into(&mut s, paths, into, allow);
+    if let Some(line) = new.and_then(|opener| settle_new(&s, opener, r.is_ok(), &Keyring)) {
+        eprintln!("{line}");
+    }
+    match r {
+        Ok(out) => print(&out),
+        Err(e) => fail(e),
+    }
+}
+
+/// [`import`] into the open directory, saved: what to print.
+fn import_into(s: &mut Store, paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> Result<String, String> {
+    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
     let group = match into.map(|g| s.dir.find(g)) {
         None => s.dir.root,
         Some(Ok(g)) if s.dir.get(g).is_some_and(|n| n.kind == Kind::Group) => g,
-        Some(Ok(_)) => return fail(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
-        Some(Err(e)) => return fail(e.to_string()),
+        Some(Ok(_)) => return Err(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
+        Some(Err(e)) => return Err(e.to_string()),
     };
     let one = |dir: &mut Directory, p: &Path| {
         if p.is_dir() {
@@ -427,16 +450,11 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         }
     };
     // All or nothing: a path that fails saves none of them, so no line says otherwise.
-    let (lines, total) = match import_all(&mut s.dir, paths, one) {
-        Ok(done) => done,
-        Err(e) => return fail(e),
-    };
-    if let Err(e) = save(&mut s) {
-        return fail(format!("{e} (nothing was imported)"));
-    }
+    let (lines, total) = import_all(&mut s.dir, paths, one)?;
+    save(s).map_err(|e| format!("{e} (nothing was imported)"))?;
     let mut out: String = lines.iter().map(|l| format!("{l}\n")).collect();
     out.push_str(&format!("{total} connection{} added.\n", if total == 1 { "" } else { "s" }));
-    print(&out)
+    Ok(out)
 }
 
 /// Each of `paths` into `dir` by `one`: the line to print for each, and how many
@@ -710,6 +728,30 @@ mod tests {
         assert!(d.find("web01").is_ok());
         // Another keyring doesn't open it (and no password is asked for: it has none).
         assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_new_directory_is_said_once_it_is_there() {
+        // Review 2026-12-26 #50: `--import=missing.rdp` with no directory yet said that it
+        // created one, and left the key of none in the keyring.
+        let t = std::env::temp_dir().join(format!("rustytsc-dircli-new-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let path = t.join("connections.rtd");
+        let k = MemKeyring::default();
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        let e = import_into(&mut s, &[t.join("missing.rdp")], None, &[]).unwrap_err();
+        assert!(e.ends_with("(nothing was imported)"), "{e}");
+        assert_eq!(settle_new(&s, "your desktop keyring", false, &k), None);
+        assert!(k.0.borrow().is_empty() && !path.exists());
+        // A group that isn't there.
+        assert!(import_into(&mut s, &[], Some("Lab"), &[]).is_err());
+        // Saved: said, and its key stays.
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        import_into(&mut s, &[], None, &[]).unwrap();
+        let line = settle_new(&s, "your desktop keyring", true, &k).unwrap();
+        assert!(line.starts_with("Created the connections directory ") && path.exists(), "{line}");
+        assert!(Store::open(&path, Some(&k), None).is_ok());
         std::fs::remove_dir_all(&t).unwrap();
     }
 
