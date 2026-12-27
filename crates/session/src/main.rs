@@ -553,8 +553,10 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     }
     // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
     let ended = app.ended.take();
+    // A RemoteApp program that didn't start is why it ended, whoever ended it.
+    let lost = lost.or_else(|| app.rail_not_started());
     let (code, ok, message) = match ended.unwrap_or(EndReason::Local) {
-        EndReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        _ if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
         EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
         EndReason::Server { note, unexpected } => {
             if let Some(note) = &note {

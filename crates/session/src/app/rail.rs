@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use freerdp::{RailCommand, RailEvent, RailWindow};
+use freerdp::{RailCommand, RailEvent, RailSession, RailWindow};
 use remote::Rect;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
@@ -67,6 +67,8 @@ pub(crate) struct Remote {
     icons: [Option<freerdp::RailIcon>; 2],
     /// Windows cloaked it: hidden, whatever its show state.
     cloaked: bool,
+    /// When it was last asked back from minimized (see [`Remote::ask_back`]).
+    asked_back: Option<std::time::Instant>,
     /// Its toplevel was on screen once: deleted, even hidden first, it may have been the
     /// last.
     was_shown: bool,
@@ -83,6 +85,7 @@ impl Remote {
         }
         if let Some(s) = w.show {
             self.show = s;
+            self.asked_back = None;
         }
         if let Some(t) = &w.title {
             self.title = crate::prompt::title(t);
@@ -96,6 +99,17 @@ impl Remote {
         if let Some((width, height)) = w.size {
             self.size = (width.min(max as u32), height.min(max as u32));
         }
+    }
+
+    /// Whether to ask the server to restore it, now that the user came to it: it is
+    /// minimized there, and wasn't just asked back. (Asked twice, one that comes back
+    /// maximized would then lose that too.)
+    fn ask_back(&mut self, now: std::time::Instant) -> bool {
+        let ask = self.show == SW_MINIMIZE && self.asked_back.is_none_or(|t| now.saturating_duration_since(t) >= AWAIT_SIZE_MAX);
+        if ask {
+            self.asked_back = Some(now);
+        }
+        ask
     }
 
     /// Whether it should be on screen: shown, not cloaked, of some size, not a child
@@ -253,6 +267,15 @@ fn resize_limits(kind: u16, offset: (i32, i32), size: (u32, u32), area: Edges, e
     // a window at its smallest would grow by them at a click on its edge.
     let min_size = (min.0.min(size.0).clamp(1, max_size.0), min.1.min(size.1).clamp(1, max_size.1));
     (min_size, max_size)
+}
+
+/// The size limits the server gave (its MinMax's 16-bit numbers), as [`resize_limits`]
+/// takes them. A largest size of 0 or less is a program's "no limit" that didn't fit
+/// (0xFFFF comes as -1).
+fn size_limits(min: (i16, i16), max: (i16, i16)) -> ((u32, u32), (u32, u32)) {
+    let least = |v: i16| v.max(0) as u32;
+    let most = |v: i16| if v > 0 { v as u32 } else { u32::MAX };
+    ((least(min.0), least(min.1)), (most(max.0), most(max.1)))
 }
 
 /// Hold `window` at `size` (logical pixels), or, `free`, let the desktop size it
@@ -435,6 +458,9 @@ const LOGOFF_WAIT: Duration = Duration::from_secs(15);
 /// How many times more LOGOFF_AFTER passes, at most, while a window waits for its first
 /// frame: one the server never draws doesn't keep the session.
 const FIRST_FRAME_ROUNDS: u32 = 4;
+/// How long the session must show a screen that isn't the program's before the user hears:
+/// it may only pass through one, as when it logs off, or signs in again after a reconnect.
+const OTHER_SCREEN_AFTER: Duration = Duration::from_secs(5);
 /// The program and arguments that log the session off: `logoff.exe` in a console host
 /// that shows no window.
 const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
@@ -714,6 +740,9 @@ pub(crate) struct Rail {
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
+    /// The server was told that focus left, and of no window active since: what it last
+    /// said is active may be from before that.
+    let_go: bool,
     /// Some window was shown once (the session then ends when the last one goes).
     shown_once: bool,
     /// The last window closed and the session is being logged off (until a window shows
@@ -754,8 +783,49 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// The connection was made again and the desktop isn't hooked yet: what was there
+    /// before, to tell whether the session is still the same one.
+    back: Option<Back>,
+    /// The program was started again, in a new session, and has shown nothing yet: the
+    /// old session's windows going is no reason to log off.
+    starting_again: bool,
+    /// The session shows a screen that isn't the program's desktop.
+    other_screen: bool,
+    /// Counts those screens, so that an OTHER_SCREEN_AFTER timer acts only on its own.
+    other_round: u32,
+    /// The notice that says so, while it lasts.
+    other_notice: Option<crate::notify::Notice>,
+    /// Why the program didn't start, while no window is shown: the session ends with it.
+    not_started: Option<String>,
     /// [`MAX_WINDOWS`] was reached, and said (once).
     full_said: bool,
+}
+
+/// What we had when the connection was made again, and heard since ([`Rail::back`]).
+#[derive(Default)]
+struct Back {
+    /// The windows known then.
+    earlier: HashSet<u32>,
+    /// One of them had been on screen.
+    shown: bool,
+    /// The server has named one of them since: it is the same session.
+    named: bool,
+    /// The server has sent every window it has.
+    resynced: bool,
+}
+
+/// Whether the program is to be started again, the desktop being hooked on a new
+/// connection: only in a session that is clearly a new one, or two copies would run in the
+/// old one. That is one the server gives another number, or, if it gives none, one that
+/// was sent whole and has none of the windows that were on screen, nor any other to see
+/// (`any`: the program may have swapped its windows meanwhile).
+fn starts_again(session: RailSession, back: &Back, any: bool) -> bool {
+    !back.named
+        && match session {
+            RailSession::Same => false,
+            RailSession::Another => true,
+            RailSession::Unknown => back.resynced && back.shown && !any,
+        }
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -817,6 +887,9 @@ impl Rail {
 
     /// The server named window `id` (an order for it): it is still there.
     fn heard(&mut self, id: u32) {
+        if let Some(back) = self.back.as_mut() {
+            back.named |= back.earlier.contains(&id);
+        }
         if let Some(seen) = self.resync.as_mut().filter(|_| self.windows.contains_key(&id)) {
             seen.insert(id);
         }
@@ -843,11 +916,70 @@ impl Rail {
         self.windows.remove(&id)
     }
 
+    /// Whether the server has window `id` active, as far as we know.
+    fn has_active(&self, id: u32) -> bool {
+        self.server_active == Some(id) && !self.let_go
+    }
+
+    /// The server is told that window `id` is active.
+    fn activates(&mut self, id: u32) {
+        self.server_active = Some(id);
+        self.let_go = false;
+    }
+
+    /// Whether the user waits for a screen that can't be shown: the program has windows, or
+    /// none yet (it may ask for permission to start). With the last one gone, the session
+    /// is ending.
+    fn waits_on_other_screen(&self) -> bool {
+        self.other_screen && !self.logging_off && !self.backgrounded && (self.toplevels() > 0 || !self.shown_once)
+    }
+
+    /// The server's answer to a program's start: whether it failed with nothing on screen,
+    /// which ends the session. (The logoff is started as a program too: its LOGOFF_WAIT
+    /// sees to that one.)
+    fn start_failed(&mut self, program: &str, code: u16, raw: u32) -> bool {
+        let failed = code != 0 && !self.logging_off && self.toplevels() == 0;
+        if failed {
+            self.not_started = Some(crate::bridge::not_started(program, code, raw));
+        }
+        failed
+    }
+
+    /// The connection was made again: what the server tells from here on is of the session
+    /// it leads to, perhaps another.
+    fn reconnected(&mut self) {
+        self.resync = None;
+        let shown = self.windows.values().any(|r| r.was_shown);
+        self.back = Some(Back { earlier: self.windows.keys().copied().collect(), shown, ..Back::default() });
+        // The server tells anew which windows are cloaked, and may say nothing of one that
+        // no longer is. Forgotten here, before anything of the new connection, since those
+        // messages and the window orders come on two channels, in any order. (One that
+        // still is and isn't told would show only if the server draws it.)
+        self.windows.values_mut().for_each(|r| r.cloaked = false);
+    }
+
+    /// The desktop is hooked, in `session`. After a reconnect to a new session: the
+    /// windows of the old one still here, the program being started again.
+    fn hooked(&mut self, session: RailSession) -> Option<Vec<u32>> {
+        let back = self.back.take()?;
+        let any = self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX)));
+        if self.logging_off || self.backgrounded || !starts_again(session, &back, any) {
+            return None;
+        }
+        self.starting_again = true;
+        self.shown_once = false;
+        self.server_active = None;
+        Some(back.earlier.into_iter().filter(|id| self.windows.contains_key(id)).collect())
+    }
+
     /// The server finished sending every window again: those it didn't send, which
     /// closed while the connection was down (no delete comes for them). None if it
     /// never began.
     fn resync_end(&mut self) -> Vec<u32> {
         let Some(seen) = self.resync.take() else { return Vec::new() };
+        if let Some(back) = self.back.as_mut() {
+            back.resynced = true;
+        }
         let mut gone: Vec<u32> = self.windows.keys().copied().filter(|k| !seen.contains(k)).collect();
         gone.sort_unstable();
         gone
@@ -1045,7 +1177,7 @@ impl App {
     fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
-            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } | RailEvent::WindowDeleted(id) => rail.heard(*id),
             RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
             _ => {}
         }
@@ -1110,8 +1242,23 @@ impl App {
             }
             RailEvent::MinMax { id, min, max } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
-                    let u = |(w, h): (i16, i16)| (w.max(0) as u32, h.max(0) as u32);
-                    r.min_max = Some((u(min), u(max)));
+                    r.min_max = Some(size_limits(min, max));
+                }
+            }
+            RailEvent::Monitored(on) => {
+                rail.other_screen = !on;
+                rail.other_round = rail.other_round.wrapping_add(1);
+                if on {
+                    if rail.other_notice.take().is_some() {
+                        eprintln!("remoteapp: the remote computer shows the program's windows again");
+                    }
+                } else {
+                    self.rail_other_screen();
+                }
+            }
+            RailEvent::ExecResult { code, raw, program } => {
+                if rail.start_failed(&program, code, raw) {
+                    self.rail_end_unstarted();
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
@@ -1140,11 +1287,17 @@ impl App {
                     w.commit();
                 }
             }
-            RailEvent::Rehooked => {
+            RailEvent::Reconnected => rail.reconnected(),
+            RailEvent::Rehooked { session } => {
+                let old = rail.hooked(session);
                 // Asked for while the connection was down, the logoff never got there.
                 if rail.logging_off {
                     eprintln!("remoteapp: logging off again, after the reconnect");
                     self.rail_log_off();
+                } else if let Some(old) = old {
+                    eprintln!("remoteapp: the connection came back to a new session; starting the program again");
+                    old.into_iter().for_each(|id| self.rail_window_deleted(id));
+                    self.rail_send(RailCommand::Start);
                 }
                 self.rail_relearn_work_areas();
             }
@@ -1194,9 +1347,12 @@ impl App {
         let at = loop_point(kind, at, r.offset, rail.origin());
         let maximized = r.show == SW_MAXIMIZE;
         if kind == RAIL_WMSZ_MOVE {
-            if let (Some(Local { role: Role::Toplevel(w), .. }), Some(seat)) = (&r.local, self.seat_state.seats().next()) {
-                w.move_(&seat, self.last_serial);
-            }
+            let (Some(Local { role: Role::Toplevel(w), .. }), Some(seat)) = (&r.local, self.seat_state.seats().next()) else {
+                // A popup (a borderless toolbar, say) is no window the compositor could
+                // move: Windows' own loop moves it, with the pointer we go on sending.
+                return;
+            };
+            w.move_(&seat, self.last_serial);
             if maximized {
                 // Windows restores a dragged maximized window only once the pointer moves
                 // in its loop, and here the compositor has the pointer: its loop ends, and
@@ -1550,12 +1706,17 @@ impl App {
         // A popup's toplevel stays active (activating the popup would close a menu).
         let id = rail.windows.iter().find(|(_, r)| matches!(&r.local, Some(l) if l.surface() == surface && matches!(l.role, Role::Toplevel(_)))).map(|(k, _)| *k);
         let Some(id) = id else { return };
+        // Minimized there, but still on screen here: some desktops (sway) don't minimize.
+        let back = rail.windows.get_mut(&id).is_some_and(|r| r.ask_back(std::time::Instant::now()));
         // Compared with what the server last said, not with what we asked: it may not
         // have followed, or moved on since.
-        if rail.server_active == Some(id) {
+        if rail.has_active(id) && !back {
             return;
         }
-        rail.server_active = Some(id);
+        rail.activates(id);
+        if back {
+            self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
+        }
         self.rail_send(RailCommand::Activate { id, active: true });
     }
 
@@ -1994,6 +2155,8 @@ impl App {
                         }
                         committed.push(*id);
                         r.was_shown = true;
+                        rail.not_started = None;
+                        rail.starting_again = false;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -2339,7 +2502,7 @@ impl App {
         let mut rounds = 0;
         let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
-            if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
+            if rail.toplevels() > 0 || rail.logging_off || rail.starting_again || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
             if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
@@ -2363,6 +2526,42 @@ impl App {
             });
             TimeoutAction::Drop
         });
+    }
+
+    /// The remote session switched to a screen the server tells no windows of: ours are
+    /// frozen, and nothing in them could say why. If it lasts, a desktop notice does,
+    /// until the session is back.
+    fn rail_other_screen(&mut self) {
+        let Some(round) = self.rail.as_ref().map(|r| r.other_round) else { return };
+        let _ = self.loop_handle.insert_source(Timer::from_duration(OTHER_SCREEN_AFTER), move |_, _, app: &mut App| {
+            if let Some(rail) = app.rail.as_mut().filter(|r| r.other_round == round && r.waits_on_other_screen()) {
+                eprintln!("remoteapp: the remote computer shows a screen that isn't the program's (locked, or asking for permission, say)");
+                let (summary, body) = crate::notify::OTHER_SCREEN;
+                rail.other_notice = crate::notify::Notice::show(summary, body);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// The program didn't start and nothing is on screen: end the session, or it would
+    /// stay behind unseen. A window waiting for its first frame (another program's, in a
+    /// session that was there already) has as long as in `rail_last_closed` to show.
+    fn rail_end_unstarted(&mut self) {
+        let mut rounds = 0;
+        let _ = self.loop_handle.insert_source(Timer::immediate(), move |_, _, app: &mut App| {
+            let Some(rail) = app.rail.as_ref().filter(|r| r.not_started.is_some()) else { return TimeoutAction::Drop };
+            if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
+                rounds += 1;
+                return TimeoutAction::ToDuration(LOGOFF_AFTER);
+            }
+            app.ended.get_or_insert(remote::EndReason::Local);
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Why the session ends, if it is that the program didn't start.
+    pub fn rail_not_started(&mut self) -> Option<String> {
+        self.rail.as_mut()?.not_started.take()
     }
 
     /// Log the remote session off ([`LOGOFF_COMMAND`]).
@@ -2461,12 +2660,12 @@ impl App {
             // Back (from one of its menus, say) to the window the server has active: an
             // activate now would close its menus, and the click that brought it here with
             // them.
-            (_, Some(n)) if rail.server_active == Some(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
+            (_, Some(n)) if rail.has_active(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
             (_, Some(n)) => {
-                rail.server_active = Some(n);
+                rail.activates(n);
                 // Brought back from the taskbar: restored remotely too.
-                let minimized = rail.windows.get(&n).is_some_and(|r| r.show == SW_MINIMIZE);
-                if minimized {
+                let back = rail.windows.get_mut(&n).is_some_and(|r| r.ask_back(std::time::Instant::now()));
+                if back {
                     self.rail_send(RailCommand::SysCommand { id: n, command: SC_RESTORE });
                 }
                 self.rail_send(RailCommand::Activate { id: n, active: true });
@@ -2477,7 +2676,8 @@ impl App {
             (Some(o), None) => {
                 let timer = Timer::from_duration(DEACTIVATE_AFTER);
                 let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
-                    if app.rail.as_ref().is_some_and(|r| r.focused.is_none()) {
+                    if let Some(rail) = app.rail.as_mut().filter(|r| r.focused.is_none()) {
+                        rail.let_go = true;
                         app.rail_send(RailCommand::Activate { id: o, active: false });
                     }
                     TimeoutAction::Drop
@@ -2491,6 +2691,138 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second copy in the same session is worse than none: only a session that is
+    /// clearly a new one gets the program again.
+    #[test]
+    fn only_a_new_session_gets_the_program_again() {
+        use RailSession::{Another, Same, Unknown};
+        let back = |shown, named, resynced| Back { shown, named, resynced, ..Back::default() };
+        assert!(starts_again(Another, &back(true, false, true), false));
+        // Whatever it shows already, and if nothing was shown before the cut.
+        assert!(starts_again(Another, &back(false, false, false), true));
+        // The windows are back: whatever the number, it is the same.
+        assert!(!starts_again(Another, &back(true, true, true), false));
+        // The program closed while the connection was down.
+        assert!(!starts_again(Same, &back(true, false, true), false));
+        // No number to go by: all the windows gone, and nothing else to see.
+        assert!(starts_again(Unknown, &back(true, false, true), false));
+        assert!(!starts_again(Unknown, &back(true, false, true), true));
+        assert!(!starts_again(Unknown, &back(true, false, false), false));
+        assert!(!starts_again(Unknown, &back(false, false, true), false));
+    }
+
+    #[test]
+    fn a_reconnect_tells_a_new_session_from_the_old() {
+        let known = |ids: &[u32]| {
+            let mut rail = Rail::default();
+            for &id in ids {
+                rail.entry(id).unwrap().was_shown = true;
+            }
+            rail
+        };
+        // Sent again, one of the two: the same session, and the other closed meanwhile.
+        let mut rail = known(&[1, 2]);
+        rail.reconnected();
+        rail.resync = Some(HashSet::new());
+        rail.entry(1);
+        assert_eq!(rail.resync_end(), [2]);
+        assert_eq!(rail.hooked(RailSession::Unknown), None);
+        assert!(!rail.starting_again);
+        // A window named only as it goes was there too.
+        let mut rail = known(&[1]);
+        rail.reconnected();
+        rail.heard(1);
+        rail.forget(1);
+        assert_eq!(rail.hooked(RailSession::Another), None);
+        // Another session, whose server sends no list: the old windows are to go.
+        let mut rail = known(&[1]);
+        rail.reconnected();
+        assert_eq!(rail.hooked(RailSession::Another), Some(vec![1]));
+        assert!(rail.starting_again);
+        // Hooked again later on the same connection (a monitor layout): nothing to do.
+        assert_eq!(rail.hooked(RailSession::Same), None);
+        // The old one was being logged off: this one is too.
+        let mut rail = known(&[1]);
+        rail.logging_off = true;
+        rail.reconnected();
+        assert_eq!(rail.hooked(RailSession::Another), None);
+    }
+
+    /// Uncloaked while the connection was down, a window shows again; one the server says
+    /// is cloaked stays hidden, whether it says so before its list of windows or after.
+    #[test]
+    fn a_reconnect_forgets_which_windows_were_cloaked() {
+        let mut rail = Rail::default();
+        for id in [1, 2] {
+            rail.entry(id).unwrap().cloaked = true;
+        }
+        rail.reconnected();
+        rail.entry(2).unwrap().cloaked = true;
+        rail.resync = Some(HashSet::new());
+        rail.entry(1);
+        rail.entry(2);
+        rail.resync_end();
+        rail.hooked(RailSession::Same);
+        assert_eq!([1, 2].map(|id| rail.windows[&id].cloaked), [false, true]);
+    }
+
+    #[test]
+    fn a_session_that_ends_is_no_other_screen_to_wait_on() {
+        let rail = |other_screen, shown_once, logging_off| Rail { other_screen, shown_once, logging_off, ..Rail::default() };
+        // Asking for permission as the program starts.
+        assert!(rail(true, false, false).waits_on_other_screen());
+        // The program's screen; its last window closed; the logoff.
+        assert!(!rail(false, false, false).waits_on_other_screen());
+        assert!(!rail(true, true, false).waits_on_other_screen());
+        assert!(!rail(true, false, true).waits_on_other_screen());
+    }
+
+    #[test]
+    fn a_program_that_didnt_start_is_why_the_session_ends() {
+        let mut rail = Rail::default();
+        assert!(!rail.start_failed("||notepad", 0, 0) && rail.not_started.is_none());
+        assert!(rail.start_failed("||note\u{202e}pad", 3, 5));
+        assert_eq!(rail.not_started.as_deref(), Some("||note?pad didn't start: the program isn't on the server's RemoteApp allow list (code 3, 0x5)"));
+        // The logoff's own program.
+        let mut rail = Rail { logging_off: true, ..Rail::default() };
+        assert!(!rail.start_failed("conhost.exe", 3, 5) && rail.not_started.is_none());
+    }
+
+    /// Back before the server answered that focus left (or with its word from before
+    /// that still coming in): the window is activated again.
+    #[test]
+    fn a_window_let_go_is_activated_again() {
+        let mut rail = Rail::default();
+        rail.activates(7);
+        assert!(rail.has_active(7) && !rail.has_active(8));
+        rail.let_go = true;
+        assert!(!rail.has_active(7));
+        rail.server_active = Some(7);
+        assert!(!rail.has_active(7));
+        rail.activates(7);
+        assert!(rail.has_active(7));
+    }
+
+    /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
+    /// restore, not two.
+    #[test]
+    fn a_minimized_window_is_asked_back_once() {
+        let at = std::time::Instant::now();
+        let show = |s| RailWindow { show: Some(s), ..Default::default() };
+        let mut r = Remote::default();
+        r.merge(&show(5));
+        assert!(!r.ask_back(at));
+        r.merge(&show(SW_MINIMIZE));
+        assert!(r.ask_back(at) && !r.ask_back(at));
+        // Never answered: asked again.
+        assert!(r.ask_back(at + AWAIT_SIZE_MAX));
+        // Back, then minimized again.
+        r.merge(&show(SW_MAXIMIZE));
+        assert!(!r.ask_back(at));
+        r.merge(&show(SW_MINIMIZE));
+        assert!(r.ask_back(at));
+    }
 
     #[test]
     fn a_size_the_server_never_answers_stops_being_awaited() {
@@ -2695,6 +3027,15 @@ mod tests {
         let min = Some(((414, 207), (1920, 1080)));
         assert_eq!(resize_limits(8, (0, 0), (400, 200), area, (1920, 1080), min), ((400, 200), (1920, 1080)));
         assert_eq!(resize_limits(8, (0, 0), (800, 600), area, (1920, 1080), min), ((414, 207), (1920, 1080)));
+    }
+
+    /// A program that sets no largest size (0xFFFF, or 0x10000) can still be resized.
+    #[test]
+    fn a_largest_size_past_16_bits_is_no_limit() {
+        assert_eq!(size_limits((100, -5), (-1, 0)), ((100, 0), (u32::MAX, u32::MAX)));
+        assert_eq!(size_limits((0, 0), (800, -1)), ((0, 0), (800, u32::MAX)));
+        let limits = resize_limits(8, (0, 0), (400, 200), (0, 0, 1920, 1080), (1920, 1080), Some(size_limits((100, 50), (-1, 0))));
+        assert_eq!(limits, ((100, 50), (1920, 1080)));
     }
 
     /// The button goes up where it went down, on a desktop with monitors left of and above

@@ -56,7 +56,7 @@ pub use clipfiles::{ClipFiles, Copying, FILE_LIST_FORMAT};
 pub use settings::{drives_for_linux, drives_for_untrusted, Drives, FileTrust, Settings, SettingsRef};
 pub use stats::{codec_name, Stats, Timing, Transport};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
-pub use rail::{exec_error, RailCommand, RailEvent, RailIcon, RailWindow};
+pub use rail::{exec_error, RailCommand, RailEvent, RailIcon, RailSession, RailWindow};
 
 pub use freerdp_sys as sys;
 

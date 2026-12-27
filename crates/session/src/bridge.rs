@@ -474,6 +474,11 @@ impl KeyringState {
     }
 }
 
+/// Why RemoteApp program `program` (as the server names it) didn't start.
+pub fn not_started(program: &str, code: u16, raw: u32) -> String {
+    format!("{} didn't start: {} (code {code}, 0x{raw:x})", prompt::clean(program, false), freerdp::exec_error(code))
+}
+
 impl Handler for Bridge {
     /// Graphics as GPU ops when the client draws with EGL.
     fn location(&mut self, tell: freerdp::TellPosition) -> Option<Box<dyn Send>> {
@@ -546,7 +551,7 @@ impl Handler for Bridge {
         use freerdp::RailEvent as R;
         match &ev {
             R::ExecResult { code, raw, program } if *code != 0 => {
-                eprintln!("remoteapp: {} didn't start: {} (code {code}, 0x{raw:x})", prompt::clean(program, false), freerdp::exec_error(*code));
+                eprintln!("remoteapp: {}", not_started(program, *code, *raw));
             }
             R::Started => eprintln!("remoteapp: the server is ready; starting the program"),
             _ => {}
