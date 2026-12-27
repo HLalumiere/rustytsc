@@ -224,7 +224,7 @@ After an upgrade to another release of Ubuntu or Debian, run these again.
 **Fedora 45:** add the dnf repository, then install.
 
 ```sh
-# Add the repository (dnf asks once whether to take its key)
+# Add the repository (dnf asks whether to take its key)
 sudo dnf config-manager addrepo --from-repofile=https://hlalumiere.github.io/rustytsc/rpm/rustytsc.repo
 # Install; later, "sudo dnf upgrade" updates it
 sudo dnf install rustytsc
