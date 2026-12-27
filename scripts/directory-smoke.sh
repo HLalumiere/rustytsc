@@ -374,12 +374,28 @@ case_U12() {
     row 2; ui wait 5 "test (password saved)" && pass "U12: its account and password are back" || { fail "U12: no saved account"; picture no-account; }
     row 1; ui wait 5 "1 set here, for everything in it" && pass "U12: the group has the imported setting" || fail "U12: the group's setting isn't back"
 
+    # The entry's own editor, open while an import replaces the entry: it is the same entry
+    # still, so its Save asks, and can keep what was typed.
+    row 2; act "$M" edit; wait_title '^rustytsc - U12$' 10; sleep 0.5
+    computer '^rustytsc - U12$' mine.invalid
+    press Save; wait_gone '^rustytsc - U12$' 10 || fail "U12: the entry's editor stays"
+    row 2; act "$M" edit; wait_title '^rustytsc - U12$' 10; sleep 0.5
+    row 1; import_from import-here "$one" abcd || return
+    asked "Some entries are already there" "the entry's editor open, the entry is asked about" || return
+    press Replace; ui wait 10 "1 connection imported (1 replaced)" || fail "U12: not replaced again"
+    computer '^rustytsc - U12$' typed.invalid
+    press Save
+    if asked "This entry changed meanwhile" "the replaced entry's editor, open since before: its Save asks"; then
+        press "Keep Mine"; wait_gone '^rustytsc - U12$' 10 || fail "U12: the entry's editor stays after Keep Mine"
+    fi
+    tree_is "Lab/"$'\n'"  U12  (typed.invalid)" "and Keep Mine saves what was typed there"
+
     import_from import-here "$one" abcd || return
     # (The next question at once: none about the group, whose settings are the same.)
     asked "Some entries are already there" "Import Files Here: only the entry is asked about" || return
     press "Keep Both"
     ui wait 10 "1 connection imported (1 kept beside)" || fail "U12: not '1 connection imported (1 kept beside)'"
-    tree_is "Lab/"$'\n'"  U12  (first.invalid)"$'\n'"  U12 (2)  (first.invalid)" "Keep Both: U12 (2) in Lab"
+    tree_is "Lab/"$'\n'"  U12  (typed.invalid)"$'\n'"  U12 (2)  (first.invalid)" "Keep Both: U12 (2) in Lab"
     import_from import "$all" abcd || return
     asked "Some entries are already there" "the whole directory again: the same groups join without a question" || return
     press "Keep Both"; ui wait 10 "kept beside"

@@ -620,6 +620,22 @@ impl Directory {
         }
     }
 
+    /// Each connection of `by` (old to new) goes, and the one that replaces it takes its id:
+    /// what is open on the old one (an editor, a session) goes on with the new.
+    pub(crate) fn replace_all(&mut self, by: &HashMap<NodeId, NodeId>) {
+        if by.is_empty() {
+            return;
+        }
+        let ids: HashMap<NodeId, NodeId> = by.iter().map(|(old, new)| (*new, *old)).collect();
+        self.nodes.retain(|n| !by.contains_key(&n.id));
+        for n in &mut self.nodes {
+            if let Some(old) = ids.get(&n.id) {
+                n.id = *old;
+            }
+        }
+        self.reindex();
+    }
+
     /// A copy of `id` and its subtree with fresh ids, placed after it.
     pub fn duplicate(&mut self, id: NodeId) -> Result<NodeId, Error> {
         let parent = self.get(id).and_then(|n| n.parent).ok_or_else(|| Error::Invalid("the root can't be copied".into()))?;
