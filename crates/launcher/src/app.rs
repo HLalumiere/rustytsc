@@ -86,8 +86,8 @@ pub struct Launcher {
     /// While the directory is opened or created with a password off the main thread:
     /// the calls that came meanwhile, run again in order once that is done.
     opening: RefCell<Option<Vec<Waiting>>>,
-    /// The last input in one of our windows, for the auto-lock.
-    active: Cell<std::time::Instant>,
+    /// When one of our windows last had input, for the auto-lock ([`crate::prefs::since_boot`]).
+    active: Cell<std::time::Duration>,
     /// The notification area's icon, while windows are hidden there.
     tray: RefCell<Option<crate::tray::Tray>>,
     me: Weak<Launcher>,
@@ -132,7 +132,7 @@ impl Launcher {
             prefs: Cell::new(crate::prefs::Prefs::load()),
             locked: Cell::new(false),
             opening: Default::default(),
-            active: Cell::new(std::time::Instant::now()),
+            active: Cell::new(crate::prefs::since_boot()),
             tray: Default::default(),
             me: me.clone(),
         });
@@ -163,9 +163,12 @@ impl Launcher {
         eprint!("{line}");
     }
 
-    /// Input in one of our windows: the app is in use.
+    /// Input in one of our windows: the app is in use. Whether it was left too long is
+    /// looked at first: after a night asleep, the first motion over a window would
+    /// otherwise start the count again before the auto-lock's timer runs.
     pub fn touch(&self) {
-        self.active.set(std::time::Instant::now());
+        self.check_lock();
+        self.active.set(crate::prefs::since_boot());
     }
 
     /// Whether the directory was locked (and not opened again since).
@@ -178,7 +181,7 @@ impl Launcher {
         let has_password = self.directory.borrow().as_ref().is_some_and(|s| s.has_password());
         // An entry being edited keeps it open (also one hidden in the notification area).
         let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some());
-        if crate::prefs::should_lock(self.prefs.get().lock_minutes, self.active.get().elapsed(), has_password, busy) {
+        if crate::prefs::should_lock(self.prefs.get().lock_minutes, crate::prefs::since_boot().saturating_sub(self.active.get()), has_password, busy) {
             self.lock_directory();
         }
     }
@@ -1191,7 +1194,8 @@ impl Launcher {
                     self.locked.set(false);
                     eprintln!("directory: unlocked");
                 }
-                self.touch();
+                // Counted from now. (Not `touch`: the time before was the lock's own.)
+                self.active.set(crate::prefs::since_boot());
                 then(true)
             }
             Err(e @ (directory::Error::NeedPassword | directory::Error::WrongPassword)) => {

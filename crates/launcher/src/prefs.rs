@@ -90,6 +90,15 @@ impl Prefs {
     }
 }
 
+/// The time since the computer started, asleep or awake. (`Instant` stands still while it
+/// is suspended, so a night asleep wouldn't count as time without use.)
+pub fn since_boot() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: it writes the timespec it is given. (It can't fail: Linux has this clock.)
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// Whether to lock the directory now: an idle time is set, a password is needed to
 /// open it again (with the keyring alone, locking would change nothing), nothing is
 /// editing it, and the app went that long without use.
@@ -431,6 +440,18 @@ mod tests {
         assert!(!should_lock(0, 600 * min, true, false), "never");
         assert!(!should_lock(5, 600 * min, false, false), "the keyring alone");
         assert!(!should_lock(5, 600 * min, true, true), "an entry being edited");
+    }
+
+    #[test]
+    fn time_asleep_counts_as_time_without_use() {
+        // Review 2026-12-26 #17: `Instant`, which stands still while the computer sleeps.
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: as in `since_boot`.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+        let awake = Duration::new(t.tv_sec as u64, t.tv_nsec as u32);
+        let first = since_boot();
+        assert!(first >= awake, "{first:?} {awake:?}");
+        assert!(since_boot() >= first);
     }
 
     #[test]
