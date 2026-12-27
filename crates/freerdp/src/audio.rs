@@ -186,7 +186,7 @@ unsafe extern "C" fn play_ex(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUD
         // aligned for i16.
         let bytes = std::slice::from_raw_parts(data, size);
         dev.samples.clear();
-        dev.samples.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        dev.samples.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])));
         dev.output.play(&dev.samples)
     })
 }

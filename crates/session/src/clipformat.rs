@@ -392,8 +392,8 @@ pub fn rgba_to_dib(img: &Rgba) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes()); // compression, size, 72 dpi, palette
     }
     for y in (0..h).rev() {
-        for px in img.pixels[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
-            out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        for &[r, g, b, a] in img.pixels[y * w * 4..(y + 1) * w * 4].as_chunks().0 {
+            out.extend_from_slice(&[b, g, r, a]);
         }
     }
     out
@@ -436,7 +436,7 @@ pub fn png_to_rgba(png_bytes: &[u8]) -> Option<Rgba> {
     buf.truncate(frame.buffer_size());
     let pixels = match frame.color_type {
         png::ColorType::Rgba => buf,
-        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.as_chunks().0.iter().flat_map(|&[grey, a]| [grey, grey, grey, a]).collect(),
         _ => return None,
     };
     (pixels.len() == w as usize * h as usize * 4).then_some(Rgba { width: w, height: h, pixels })

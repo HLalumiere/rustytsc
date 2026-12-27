@@ -665,7 +665,7 @@ pub(crate) mod alloc_count {
     }
 
     fn count() {
-        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+        let _ = COUNT.try_with(|c| c.update(|n| n + 1));
     }
 
     // SAFETY: each call goes on to the system's allocator unchanged.

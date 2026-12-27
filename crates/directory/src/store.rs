@@ -468,19 +468,12 @@ fn lock(path: &Path) -> Result<fs::File, Error> {
     name.push(".lock");
     let name = PathBuf::from(name);
     let f = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&name).map_err(|e| Error::Io(name.clone(), e))?;
-    // flock(2), waiting (File::lock is newer than the MSRV): it goes with the file.
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    const LOCK_EX: i32 = 2;
-    use std::os::fd::AsRawFd;
+    // It waits, and goes with the file. (A signal ends the wait: it is taken up again.)
     loop {
-        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } == 0 {
-            return Ok(f);
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(Error::Io(name, e));
+        match f.lock() {
+            Ok(()) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(Error::Io(name, e)),
         }
     }
 }

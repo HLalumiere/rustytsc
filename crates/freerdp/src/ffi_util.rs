@@ -80,7 +80,7 @@ pub(crate) unsafe fn wide_to_string(p: *const u16) -> String {
 /// Decode little-endian UTF-16 held in `bytes` (lossy). The bytes need no alignment, so
 /// this suits text inside a network buffer; an odd last byte is ignored.
 pub(crate) fn utf16le_lossy(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     String::from_utf16_lossy(&units)
 }
 

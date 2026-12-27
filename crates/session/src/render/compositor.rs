@@ -616,7 +616,7 @@ impl Gpu {
             gl.delete_texture(to);
         }
         let first = [px[0], px[1], px[2]];
-        px.chunks_exact(4).all(|p| p.iter().zip(first).all(|(a, b)| a.abs_diff(b) <= 3))
+        px.as_chunks::<4>().0.iter().all(|p| p.iter().zip(first).all(|(a, b)| a.abs_diff(b) <= 3))
     }
 
     /// Run one frame of graphics-pipeline ops and composite what changed into the

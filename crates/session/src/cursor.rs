@@ -55,9 +55,9 @@ impl CursorImage {
             return None;
         }
         let mut argb = img.bgra.to_vec();
-        for px in argb.chunks_exact_mut(4) {
-            let a = px[3] as u32;
-            for c in &mut px[..3] {
+        for [colour @ .., a] in argb.as_chunks_mut::<4>().0 {
+            let a = *a as u32;
+            for c in colour {
                 *c = ((*c as u32 * a + 127) / 255) as u8;
             }
         }
@@ -68,7 +68,7 @@ impl CursorImage {
     /// other opaque, partly transparent), and the shape drawn in characters (`.`, `#`,
     /// `o`, `+`, `:` in that order), at most 32 × 32.
     pub fn describe(&self) -> String {
-        let kind = |px: &[u8]| match (px[3], px[0].max(px[1]).max(px[2]), px[0].min(px[1]).min(px[2])) {
+        let kind = |&[b, g, r, a]: &[u8; 4]| match (a, b.max(g).max(r), b.min(g).min(r)) {
             (0, _, _) => 0,
             (255, 0, _) => 1,
             (255, _, 255) => 2,
@@ -76,7 +76,8 @@ impl CursorImage {
             _ => 4,
         };
         let mut counts = [0usize; 5];
-        for px in self.argb.chunks_exact(4) {
+        let pixels = self.argb.as_chunks().0;
+        for px in pixels {
             counts[kind(px)] += 1;
         }
         let mut out = format!("{}x{} hotspot {},{}; transparent {}, black {}, white {}, other {}, partial {}", self.width, self.height, self.hotspot_x, self.hotspot_y, counts[0], counts[1], counts[2], counts[3], counts[4]);
@@ -84,8 +85,8 @@ impl CursorImage {
             out.push_str("
   ");
             for x in 0..self.width.min(32) {
-                let i = ((y * self.width + x) * 4) as usize;
-                out.push(['.', '#', 'o', '+', ':'][kind(&self.argb[i..i + 4])]);
+                let i = (y * self.width + x) as usize;
+                out.push(['.', '#', 'o', '+', ':'][kind(&pixels[i])]);
             }
         }
         out
@@ -95,7 +96,7 @@ impl CursorImage {
     /// video player when idle). Shown as no cursor: WSLg turns a fully transparent cursor
     /// into a black square.
     pub fn is_invisible(&self) -> bool {
-        self.argb.chunks_exact(4).all(|px| px[3] == 0)
+        self.argb.as_chunks::<4>().0.iter().all(|px| px[3] == 0)
     }
 }
 

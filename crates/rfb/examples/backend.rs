@@ -108,7 +108,7 @@ impl Handler for Printer {
                 let _ = self.tx.send(Told::Formats(formats.to_vec()));
             }
             ClipboardEvent::RemoteData { format, data, .. } => {
-                let text = data.map(|d| String::from_utf16_lossy(&d.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>()));
+                let text = data.map(|d| String::from_utf16_lossy(&d.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>()));
                 println!("clipboard data: format {format}: {text:?}");
             }
             ClipboardEvent::DataRequest { format } => {
@@ -368,7 +368,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let digest = openssl::sha::sha256(&canvas.bgra);
     println!("picture: {} updates, SHA-256 {}", run.frames, digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
     if let Some(path) = ppm {
-        let rgb: Vec<u8> = canvas.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+        let rgb: Vec<u8> = canvas.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
         std::fs::write(&path, [format!("P6\n{} {}\n255\n", canvas.width, canvas.height).as_bytes(), &rgb].concat())?;
     }
     Ok(alive && !run.broken)

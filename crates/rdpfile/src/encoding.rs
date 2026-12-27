@@ -111,7 +111,7 @@ fn decode_utf16le(bytes: &[u8]) -> Result<String, Error> {
     if !bytes.len().is_multiple_of(2) {
         return Err(Error::InvalidUtf16);
     }
-    let units = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+    let units = bytes.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c));
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| Error::InvalidUtf16)
@@ -124,6 +124,6 @@ fn looks_like_utf16le(bytes: &[u8]) -> bool {
     }
     let sample = &bytes[..bytes.len().min(512)];
     let pairs = sample.len() / 2;
-    let high_nul = sample.chunks_exact(2).filter(|c| c[1] == 0 && c[0] != 0).count();
+    let high_nul = sample.as_chunks().0.iter().filter(|[low, high]| *high == 0 && *low != 0).count();
     high_nul * 10 >= pairs * 9
 }

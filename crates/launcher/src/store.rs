@@ -137,11 +137,9 @@ impl SessionFile {
 
     fn new_in(dir: &Path, what: &str, data: &[u8]) -> std::io::Result<Self> {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
         let (path, file) = create_new(dir, 0o600, |r| format!("{what}-{r}.rdp"))?;
         let mut f = Self { path, file };
-        // SAFETY: flock on a descriptor we own.
-        unsafe { libc::flock(f.file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        let _ = f.file.try_lock_shared();
         f.file.write_all(data)?;
         Ok(f)
     }

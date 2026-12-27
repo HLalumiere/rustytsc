@@ -65,7 +65,7 @@ pub enum Audio {
 
 /// A data message's bytes as samples, low byte first.
 pub(crate) fn samples(bytes: &[u8]) -> Vec<i16> {
-    bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+    bytes.as_chunks().0.iter().map(|b| i16::from_le_bytes(*b)).collect()
 }
 
 #[cfg(test)]

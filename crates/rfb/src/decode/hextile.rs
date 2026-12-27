@@ -14,18 +14,22 @@ const SUBRECTS_COLOURED: u8 = 16;
 /// One rectangle of `width`×`height`.
 pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -> Result<Decoded> {
     let mut painter = Painter::blank(width, height);
-    let mut raw = [0; 16 * 16 * 4];
+    // A tile is made here, its rows packed, and put in its place once: most of a film's
+    // rectangles are a pixel or two.
+    let mut tile: [Colour; 16 * 16] = [[0; 4]; 16 * 16];
+    // A tile's rectangles, read at once: up to 255, of a colour, a place and a size.
+    let mut list = [0; 255 * 6];
     // "The same as the last tile": of this rectangle. A first tile that says so has none.
     let (mut background, mut foreground): (Option<Colour>, Option<Colour>) = (None, None);
     for ty in (0..height).step_by(16) {
         for tx in (0..width).step_by(16) {
             let (tw, th) = ((width - tx).min(16), (height - ty).min(16));
+            let tile = &mut tile[..tw * th];
             let mask = wire.u8("a Hextile tile")?;
             if mask & RAW != 0 {
-                let raw = &mut raw[..tw * th * 4];
-                wire.fill(raw, "a Hextile tile")?;
-                raw.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
-                painter.put(tx, ty, tw, th, raw);
+                wire.fill(tile.as_flattened_mut(), "a Hextile tile")?;
+                tile.iter_mut().for_each(|p| p[3] = 0xff);
+                painter.put(tx, ty, tw, th, tile.as_flattened());
                 continue;
             }
             if mask & BACKGROUND_SPECIFIED != 0 {
@@ -37,24 +41,33 @@ pub(crate) fn decode<S: Read>(wire: &mut Wire<S>, width: usize, height: usize) -
             let Some(background) = background else {
                 return protocol("a Hextile tile with the background of the tile before, where none was before");
             };
-            let _inside = painter.fill(tx, ty, tw, th, background);
             if mask & ANY_SUBRECTS == 0 {
+                let _inside = painter.fill(tx, ty, tw, th, background);
                 continue;
             }
-            for _ in 0..wire.u8("a Hextile tile")? {
-                let colour = match (mask & SUBRECTS_COLOURED != 0, foreground) {
-                    (true, _) => pixel(wire, "a Hextile tile")?,
-                    (false, Some(foreground)) => foreground,
-                    (false, None) => return protocol("a Hextile tile with the foreground of the tile before, where none was before"),
-                };
+            tile.fill(background);
+            let count = usize::from(wire.u8("a Hextile tile")?);
+            let coloured = mask & SUBRECTS_COLOURED != 0;
+            if !coloured && foreground.is_none() && count > 0 {
+                return protocol("a Hextile tile with the foreground of the tile before, where none was before");
+            }
+            let each = if coloured { 6 } else { 2 };
+            let list = &mut list[..count * each];
+            wire.fill(list, "a Hextile tile")?;
+            for one in list.chunks_exact(each) {
                 // Two bytes: x and y in one, width and height, each less one, in the other.
-                let [xy, wh] = wire.array("a Hextile tile")?;
+                let (colour, xy, wh) = match (one, foreground) {
+                    (&[b, g, r, _, xy, wh], _) => ([b, g, r, 0xff], xy, wh),
+                    (&[xy, wh], Some(foreground)) => (foreground, xy, wh),
+                    _ => unreachable!("of two bytes or six, and with a foreground for two"),
+                };
                 let (x, y, w, h) = (usize::from(xy >> 4), usize::from(xy & 15), usize::from(wh >> 4) + 1, usize::from(wh & 15) + 1);
                 if x + w > tw || y + h > th {
                     return protocol(format!("a Hextile rectangle {w}×{h} at {x},{y}, outside its tile of {tw}×{th}"));
                 }
-                let _inside = painter.fill(tx + x, ty + y, w, h, colour);
+                tile.chunks_exact_mut(tw).skip(y).take(h).for_each(|row| row[x..x + w].fill(colour));
             }
+            painter.put(tx, ty, tw, th, tile.as_flattened());
         }
     }
     Ok(painter.done())

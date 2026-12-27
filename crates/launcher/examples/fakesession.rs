@@ -117,7 +117,7 @@ fn main() {
                 for i in 0..POOL {
                     let fd = shm::create(&format!("fake-tab-{i}"), len).expect("a buffer");
                     let mut map = shm::Mapping::new(std::os::fd::AsFd::as_fd(&fd), len, true).expect("a mapping");
-                    for px in map.as_mut_slice().chunks_exact_mut(4) {
+                    for px in map.as_mut_slice().as_chunks_mut::<4>().0 {
                         px.copy_from_slice(&fill);
                     }
                     maps.push(map);

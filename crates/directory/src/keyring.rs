@@ -246,7 +246,7 @@ fn decode_key(hex: &[u8]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
         return None;
     }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    for (out, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+    for (out, pair) in key.iter_mut().zip(hex.as_chunks::<2>().0.iter()) {
         *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(key)

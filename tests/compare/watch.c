@@ -161,10 +161,12 @@ static struct rgb pixel(int x, int y) {
     struct rgb c = { 0, 0, 0 };
     if (x < 0 || y < 0 || x >= (int)pic.width || y >= (int)pic.height) return c;
     if (upside_down) y = (int)pic.height - 1 - y;
-    const uint8_t *p = pic.data + (size_t)y * pic.stride + (size_t)x * 4;
+    // Three bytes a pixel is what NVIDIA's GPU gives (SMOKE_RENDERER=gles2).
+    const size_t bytes = pic.format == WL_SHM_FORMAT_BGR888 || pic.format == WL_SHM_FORMAT_RGB888 ? 3 : 4;
+    const uint8_t *p = pic.data + (size_t)y * pic.stride + (size_t)x * bytes;
     switch (pic.format) {
-    case WL_SHM_FORMAT_XRGB8888: case WL_SHM_FORMAT_ARGB8888: c.r = p[2], c.g = p[1], c.b = p[0]; break;
-    case WL_SHM_FORMAT_XBGR8888: case WL_SHM_FORMAT_ABGR8888: c.r = p[0], c.g = p[1], c.b = p[2]; break;
+    case WL_SHM_FORMAT_XRGB8888: case WL_SHM_FORMAT_ARGB8888: case WL_SHM_FORMAT_RGB888: c.r = p[2], c.g = p[1], c.b = p[0]; break;
+    case WL_SHM_FORMAT_XBGR8888: case WL_SHM_FORMAT_ABGR8888: case WL_SHM_FORMAT_BGR888: c.r = p[0], c.g = p[1], c.b = p[2]; break;
     default: fprintf(stderr, "watch: the output's pixels come in a format this doesn't read (0x%x)\n", pic.format); exit(2);
     }
     return c;

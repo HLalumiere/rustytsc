@@ -607,8 +607,8 @@ fn the_levels_are_asked_for_again_with_everything_else_as_it_was() {
         c.request_update(false).unwrap();
         frame(&mut c, &mut canvas);
         assert_eq!((c.asked_levels(), c.last_area()), (Levels::default(), 128 * 64));
-        c.levels(Levels { jpeg: Some(6), compress: Some(4) }).unwrap();
-        assert_eq!(c.asked_levels(), Levels { jpeg: Some(6), compress: Some(4) });
+        c.levels(Levels { jpeg: Some(6), compress: Some(4), hextile: false }).unwrap();
+        assert_eq!(c.asked_levels(), Levels { jpeg: Some(6), compress: Some(4), hextile: false });
         c.request_update(true).unwrap();
         frame(&mut c, &mut canvas);
         assert_eq!(c.last_area(), (SIZE.0 * SIZE.1) as u64);
