@@ -1916,11 +1916,9 @@ impl App {
         } else {
             // Applies the new viewport size; the buffer stays attached.
             win.window.commit();
-            // On the GPU path the picture is drawn at the window's size: redraw it (or
-            // the pending frame callback will, as the size no longer matches).
-            if win.gl.is_some() {
-                self.present(qh);
-            }
+            // On the GPU path the picture is drawn at the window's size: redraw it. And
+            // what waited for the frame that brought us here is drawn on either path.
+            self.present(qh);
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
