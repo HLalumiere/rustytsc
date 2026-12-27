@@ -234,6 +234,11 @@ pub trait Handler: Ask + Send + 'static {
     fn text_too_long(&mut self, bytes: usize) {
         let _ = bytes;
     }
+    /// The server's clipboard has a text of this many bytes, which isn't taken: longer
+    /// than [`crate::MAX_CUT_TEXT`]. (Its clipboard then holds nothing for us.)
+    fn their_text_too_long(&mut self, bytes: usize) {
+        let _ = bytes;
+    }
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
     fn paced(&mut self, continuous: bool) {
@@ -757,6 +762,8 @@ struct Driver<'a, S> {
     caps: Capabilities,
     /// Our SetDesktopSize came back "prohibited": no more are sent.
     prohibited: bool,
+    /// How many of our SetDesktopSizes the server hasn't answered yet.
+    sizes_out: usize,
     /// [`Options::view_only`]: nothing of ours changes anything on the server.
     view_only: bool,
     /// [`Options::clipboard`].
@@ -951,6 +958,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             shared,
             caps: carried.caps,
             prohibited: false,
+            sizes_out: 0,
             view_only: opts.view_only,
             clipboard: opts.clipboard,
             shown: carried.shown,
@@ -1358,7 +1366,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
     fn event<H: Handler>(&mut self, handler: &mut H, event: Event) -> Result<()> {
         // A clipboard that isn't shared: the server's is dropped. Looking only: ours
         // isn't given either, asked for or not.
-        let theirs = matches!(event, Event::CutText(_) | Event::ClipboardFormats(_) | Event::Clipboard(_) | Event::CutTextTooLong(_));
+        let theirs = matches!(event, Event::CutText(_) | Event::ClipboardFormats(_) | Event::Clipboard(_) | Event::CutTextTooLong(_) | Event::ClipboardTooLong(_));
         let wants_ours = matches!(event, Event::ClipboardRequest(_));
         if (theirs || wants_ours) && !self.clipboard || wants_ours && self.view_only {
             return Ok(());
@@ -1465,8 +1473,17 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     }
                 }
             }
+            // Copied there, and too long to keep. What was copied before it is gone from
+            // the server's clipboard: a paste here mustn't give that.
+            Event::CutTextTooLong(bytes) => {
+                self.unanswered(handler);
+                self.theirs = Theirs::Nothing;
+                self.list += 1;
+                handler.clipboard(ClipboardEvent::RemoteFormats(&[]));
+                handler.their_text_too_long(bytes);
+            }
             // Too long to keep: a request for it has failed, and nothing else is said.
-            Event::CutTextTooLong(_) => self.other_answer(handler, |_| true)?,
+            Event::ClipboardTooLong(_) => self.other_answer(handler, |_| true)?,
             Event::ClipboardRequest(formats) => {
                 let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(asked_as).filter(|(f, _)| formats.has(*f)).collect();
                 self.begin_giving(Some(Giving::Formats(wanted, Clip::default())));
@@ -1492,6 +1509,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             Event::Layout(layout) => {
                 if layout.cause == Cause::Us && layout.outcome == Outcome::Prohibited {
                     self.prohibited = true;
+                }
+                // (Passed on to someone: what comes of it is still to come.)
+                if layout.cause == Cause::Us && layout.outcome != Outcome::Forwarded {
+                    self.sizes_out = self.sizes_out.saturating_sub(1);
                 }
                 handler.screens(&layout);
             }
@@ -1624,12 +1645,14 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             Command::Resize(width, height) => {
                 let side = |v: u32| v.clamp(1, MAX_SIDE) as u16;
                 let (width, height) = (side(width), side(height));
-                if self.prohibited || (width, height) == self.c.size() {
+                // The size it has already isn't asked for, unless another is on its way:
+                // the desktop would stay at that one.
+                if self.prohibited || self.sizes_out == 0 && (width, height) == self.c.size() {
                     return Ok(());
                 }
                 // One screen, the server's first where it has one: its number is kept.
                 let first = self.c.screens().first().copied().unwrap_or(Screen { id: 0, x: 0, y: 0, width, height, flags: 0 });
-                dropped(self.c.set_desktop_size(width, height, &[Screen { x: 0, y: 0, width, height, ..first }]))
+                self.ask_size(width, height, &[Screen { x: 0, y: 0, width, height, ..first }])
             }
             Command::Layout(layout) => {
                 if self.prohibited {
@@ -1651,7 +1674,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     );
                     screens.push(Screen { id, x: side(m.left - layout.desktop_left), y: side(m.top - layout.desktop_top), width: side(m.width()), height: side(m.height()), flags });
                 }
-                dropped(self.c.set_desktop_size(side(layout.desktop_width), side(layout.desktop_height), &screens))
+                self.ask_size(side(layout.desktop_width), side(layout.desktop_height), &screens)
             }
             Command::Offer(formats) => {
                 self.ours = formats;
@@ -1724,6 +1747,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 Ok(())
             }
         }
+    }
+
+    /// Ask for a size of the desktop, with these screens, where the server takes one.
+    fn ask_size(&mut self, width: u16, height: u16, screens: &[Screen]) -> Result<()> {
+        let asked = self.c.set_desktop_size(width, height, screens);
+        self.sizes_out += usize::from(asked.is_ok());
+        dropped(asked)
     }
 
     /// A key, down or up, by scancode where the server takes them and else by keysym.

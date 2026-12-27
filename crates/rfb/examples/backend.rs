@@ -129,6 +129,9 @@ impl Handler for Printer {
     fn text_too_long(&mut self, bytes: usize) {
         println!("clipboard: our text of {bytes} bytes wasn't sent: too long");
     }
+    fn their_text_too_long(&mut self, bytes: usize) {
+        println!("clipboard: the server's text of {bytes} bytes was dropped: too long");
+    }
     fn pointer_mode(&mut self, relative: bool) {
         println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" });
     }

@@ -10,11 +10,53 @@ use std::io::{self, Read, Write};
 pub enum Stream<S> {
     Plain(S),
     /// Inside TLS (VeNCrypt's X509 types, and its TLS types, which show no certificate).
-    Tls(Box<SslStream<S>>),
+    Tls(Box<TlsStream<S>>),
     /// As AES-EAX messages (the RSA-AES types).
     Aes(Box<AesStream<S>>),
     /// Between the two, while TLS is being set up; and after it failed.
     Gone,
+}
+
+/// The most one record of TLS holds.
+const RECORD: usize = 16 * 1024;
+
+/// A stream inside TLS, with a buffer for what it decrypted: the parser asks for a field
+/// at a time, and OpenSSL takes many times as long over a small read as a copy does.
+pub struct TlsStream<S> {
+    inner: SslStream<S>,
+    /// What was decrypted last, read as far as `at`.
+    plain: Box<[u8]>,
+    at: usize,
+    end: usize,
+}
+
+impl<S> TlsStream<S> {
+    fn new(inner: SslStream<S>) -> Self {
+        Self { inner, plain: vec![0; RECORD].into(), at: 0, end: 0 }
+    }
+    /// Decrypted bytes not read yet, here or in OpenSSL.
+    fn pending(&self) -> usize {
+        self.end - self.at + self.inner.ssl().pending()
+    }
+}
+
+impl<S: Read + Write> Read for TlsStream<S> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.end {
+            // What takes a whole record goes past the buffer.
+            if buf.len() >= self.plain.len() {
+                return self.inner.read(buf);
+            }
+            (self.at, self.end) = (0, 0);
+            // (One record at the most: this waits for no more than a small read would.)
+            self.end = self.inner.read(&mut self.plain)?;
+        }
+        let n = buf.len().min(self.end - self.at);
+        buf[..n].copy_from_slice(&self.plain[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 /// A server's certificate that OpenSSL didn't verify, for the user to judge.
@@ -54,7 +96,7 @@ impl<S: Read + Write> Write for Stream<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => s.write(buf),
-            Stream::Tls(s) => s.write(buf),
+            Stream::Tls(s) => s.inner.write(buf),
             Stream::Aes(s) => s.write(buf),
             Stream::Gone => Err(gone()),
         }
@@ -62,7 +104,7 @@ impl<S: Read + Write> Write for Stream<S> {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Plain(s) => s.flush(),
-            Stream::Tls(s) => s.flush(),
+            Stream::Tls(s) => s.inner.flush(),
             Stream::Aes(s) => s.flush(),
             Stream::Gone => Err(gone()),
         }
@@ -116,7 +158,7 @@ impl<S: Read + Write> Stream<S> {
     /// Bytes already taken off the stream and decrypted, not read yet.
     pub(crate) fn pending(&self) -> usize {
         match self {
-            Stream::Tls(s) => s.ssl().pending(),
+            Stream::Tls(s) => s.pending(),
             Stream::Aes(s) => s.pending(),
             Stream::Plain(_) | Stream::Gone => 0,
         }
@@ -124,7 +166,7 @@ impl<S: Read + Write> Stream<S> {
     pub(crate) fn inner(&self) -> Option<&S> {
         match self {
             Stream::Plain(s) => Some(s),
-            Stream::Tls(s) => Some(s.get_ref()),
+            Stream::Tls(s) => Some(s.inner.get_ref()),
             Stream::Aes(s) => Some(s.get_ref()),
             Stream::Gone => None,
         }
@@ -198,7 +240,7 @@ impl<S: Read + Write> Stream<S> {
             }
             None => return Err(Error::Tls("the server showed no certificate".into())),
         };
-        *self = Stream::Tls(Box::new(stream));
+        *self = Stream::Tls(Box::new(TlsStream::new(stream)));
         Ok(found)
     }
 
@@ -229,7 +271,7 @@ impl<S: Read + Write> Stream<S> {
         if stream.ssl().peer_certificate().is_some() {
             return Err(Error::Tls("a certificate in a key exchange that has none".into()));
         }
-        *self = Stream::Tls(Box::new(stream));
+        *self = Stream::Tls(Box::new(TlsStream::new(stream)));
         Ok(())
     }
 
@@ -239,7 +281,87 @@ impl<S: Read + Write> Stream<S> {
         let Stream::Plain(plain) = std::mem::replace(self, Stream::Gone) else {
             return Err("TLS was started twice".into());
         };
-        *self = Stream::Tls(Box::new(acceptor.accept(plain).map_err(said)?));
+        *self = Stream::Tls(Box::new(TlsStream::new(acceptor.accept(plain).map_err(said)?)));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testserver::{Identity, Server};
+    use std::os::unix::net::UnixStream;
+
+    /// Both ends of a TLS connection.
+    fn tls_pair() -> (Stream<UnixStream>, Stream<UnixStream>) {
+        let (ours, theirs) = Server::pair();
+        let serving = std::thread::spawn(move || {
+            let mut server = Stream::Plain(theirs);
+            server.serve_tls(&Identity::self_signed("rfb.test").acceptor()).unwrap();
+            server
+        });
+        let mut client = Stream::Plain(ours);
+        client.start_tls("rfb.test", &[]).unwrap();
+        (client, serving.join().unwrap())
+    }
+
+    #[test]
+    fn what_tls_has_decrypted_is_pending_until_it_is_read() {
+        let (mut client, mut server) = tls_pair();
+        assert_eq!(client.pending(), 0);
+        let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        server.write_all(&sent[..10]).unwrap();
+        server.write_all(&sent[10..30]).unwrap();
+        // A small read takes its record and no more: the next isn't waited for, and
+        // what is left of this one is known to be there.
+        let mut got = vec![0; sent.len()];
+        assert_eq!(client.read(&mut got[..4]).unwrap(), 4);
+        assert_eq!(client.pending(), 6);
+        assert_eq!(client.read(&mut got[4..14]).unwrap(), 6);
+        assert_eq!(client.pending(), 0);
+        client.read_exact(&mut got[10..30]).unwrap();
+        // Small reads and large ones in turn, across the records' ends: in order.
+        let rest = sent[30..].to_vec();
+        let sending = std::thread::spawn(move || {
+            server.write_all(&rest).unwrap();
+            server
+        });
+        let mut at = 30;
+        for size in [1, 40_000, 3, RECORD - 1, RECORD, 7].into_iter().cycle() {
+            let to = (at + size).min(got.len());
+            client.read_exact(&mut got[at..to]).unwrap();
+            at = to;
+            if at == got.len() {
+                break;
+            }
+        }
+        assert!(got == sent);
+        assert_eq!(client.pending(), 0);
+        // The end comes after the last bytes, and stays.
+        let mut server = sending.join().unwrap();
+        server.write_all(b"end").unwrap();
+        drop(server);
+        assert_eq!(client.read(&mut got[..2]).unwrap(), 2);
+        assert_eq!(client.pending(), 1);
+        assert_eq!(client.read(&mut got[..2]).unwrap(), 1);
+        for _ in 0..2 {
+            assert!(!matches!(client.read(&mut got[..2]), Ok(1..)));
+            assert_eq!(client.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn a_tls_read_that_ran_out_of_patience_loses_nothing() {
+        let (mut client, mut server) = tls_pair();
+        client.inner().unwrap().set_read_timeout(Some(std::time::Duration::from_millis(30))).unwrap();
+        server.write_all(b"abc").unwrap();
+        let mut got = [0; 2];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(client.read(&mut got).unwrap(), 1);
+        assert_eq!(client.read(&mut got).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(client.pending(), 0);
+        server.write_all(b"de").unwrap();
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"de");
     }
 }

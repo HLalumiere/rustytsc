@@ -655,8 +655,9 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     threads' commands together (`poll` on the socket and on a wake-up pair; `libc` is
     the crate's one new dependency) and reads an update a rectangle at a time
     (`Connection::advance`), so input goes out between the rectangles of a long update.
-    Under the parser sits a read buffer of 64 KiB that counts what came in; what TLS
-    or AES-EAX has decrypted already is read before any wait. `disconnect` ends the
+    Under the parser sits a read buffer of 64 KiB that counts what came in, and above
+    TLS one of 16 KiB, a record; what TLS or AES-EAX has decrypted already is read
+    before any wait. `disconnect` ends the
     socket both ways, which ends a sign-in that waits and a read in the middle of a
     rectangle alike.
   - **What comes back** goes to a `Handler`, on that thread: the sign-in's questions,
@@ -684,10 +685,12 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     "provide" nobody asked for, up to the length the server says it takes; longer
     text, or a server without the extension, gets ClientCutText in Latin-1, up to a
     megabyte: libvncserver closes the connection of a client that sends more). A plain
-    ServerCutText is "the clipboard holds text", kept for whoever asks.
+    ServerCutText is "the clipboard holds text", kept for whoever asks; one too long
+    to keep empties what was kept.
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent
     before the server has reported its screens, nor again once it said "prohibited".
+    The size the desktop has is asked for only while another is on its way.
   - **Capabilities** begin at none and grow with what the server confirms: `resize`
     and `monitors` (ExtendedDesktopSize seen, and not prohibited), `rich_clipboard`
     (the Extended Clipboard with a format beyond text). `Handler::capabilities` says

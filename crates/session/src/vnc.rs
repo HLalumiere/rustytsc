@@ -985,6 +985,11 @@ impl rfb::Handler for Glue {
         eprintln!("The copied text ({} KB) wasn't given to the remote computer: this server takes up to {} KB.", bytes.div_ceil(1024), rfb::MAX_OUR_CUT_TEXT / 1024);
     }
 
+    /// And the other way: a paste here gives nothing.
+    fn their_text_too_long(&mut self, bytes: usize) {
+        eprintln!("The text copied on the remote computer ({} KB) can't be pasted here: up to {} KB is taken.", bytes.div_ceil(1024), rfb::MAX_CUT_TEXT / 1024);
+    }
+
     /// Said where anyone reads the session's lines, not only with `--debug`: with a
     /// mouse that takes motion the remote pointer drifts from ours until ours is locked.
     fn pointer_mode(&mut self, relative: bool) {

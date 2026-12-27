@@ -81,8 +81,12 @@ pub enum Event {
     Bell,
     /// ServerCutText (7.6.4): the server's clipboard, Latin-1 text.
     CutText(String),
-    /// A clipboard text of this many bytes, past [`MAX_CUT_TEXT`]: read, and dropped.
+    /// The server's clipboard holds a text of this many bytes, past [`MAX_CUT_TEXT`]:
+    /// read, and dropped.
     CutTextTooLong(usize),
+    /// A message of the Extended Clipboard of this many bytes, too long to keep: read, and
+    /// dropped.
+    ClipboardTooLong(usize),
     /// The pointer's shape, to draw here.
     Cursor(Cursor),
     /// The desktop's size and screens, as the server reports them; where the size
@@ -696,7 +700,7 @@ impl<S: Read + Write> Connection<S> {
                                 Request(formats) => return Ok(Some(Event::ClipboardRequest(formats))),
                                 Notify(formats) => return Ok(Some(Event::ClipboardFormats(formats))),
                                 Provide(clip) => return Ok(Some(Event::Clipboard(clip))),
-                                TooLong(bytes) => return Ok(Some(Event::CutTextTooLong(bytes))),
+                                TooLong(bytes) => return Ok(Some(Event::ClipboardTooLong(bytes))),
                             }
                             return Ok(None);
                         }
