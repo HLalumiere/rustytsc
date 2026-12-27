@@ -491,11 +491,21 @@ impl Directory {
         names.join("/")
     }
 
-    /// The node at `path` ("Group/Subgroup/Name", names compared without case).
+    /// The node at `path` ("Group/Subgroup/Name", names compared without case). Spaces
+    /// around a name count only where they tell two entries apart: what
+    /// [`path`](Self::path) gives finds the entry even when its name ends with one.
     pub fn find(&self, path: &str) -> Result<NodeId, Error> {
         let mut at = self.root;
-        for name in path.split('/').map(str::trim).filter(|s| !s.is_empty()) {
-            let found: Vec<&Node> = self.children(at).into_iter().filter(|n| n.name.eq_ignore_ascii_case(name)).collect();
+        for part in path.split('/').filter(|s| !s.trim().is_empty()) {
+            let (name, kids) = (part.trim(), self.children(at));
+            let named = |is: &dyn Fn(&str) -> bool| kids.iter().copied().filter(|n| is(&n.name)).collect::<Vec<&Node>>();
+            let mut found = named(&|n| n.eq_ignore_ascii_case(part));
+            if found.is_empty() {
+                found = named(&|n| n.eq_ignore_ascii_case(name));
+            }
+            if found.is_empty() {
+                found = named(&|n| n.trim().eq_ignore_ascii_case(name));
+            }
             at = match found.as_slice() {
                 [one] => one.id,
                 [] => return Err(Error::NotFound(path.into())),
@@ -799,6 +809,24 @@ mod tests {
         assert_eq!(d.find(" Production / EU ").unwrap(), eu);
         assert_eq!(d.find("").unwrap(), d.root);
         assert!(matches!(d.find("Production/US"), Err(Error::NotFound(_))));
+    }
+
+    /// From a file named `pc .rdp`, say.
+    #[test]
+    fn a_name_with_spaces_around_it_is_found() {
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, " Lab").unwrap();
+        let pc = d.add(g, Kind::Connection, "pc ").unwrap();
+        for path in [d.path(pc).as_str(), "Lab/pc", "lab / PC"] {
+            assert_eq!(d.find(path).unwrap(), pc, "{path:?}");
+        }
+        // Beside the same name without the space, each is found by its own.
+        let bare = d.add(g, Kind::Connection, "pc").unwrap();
+        assert_eq!((d.find("Lab/pc ").unwrap(), d.find("Lab/pc").unwrap(), d.find("Lab/ pc").unwrap()), (pc, bare, bare));
+        d.remove(bare).unwrap();
+        d.add(g, Kind::Connection, " pc").unwrap();
+        assert!(matches!(d.find("Lab/pc"), Err(Error::Ambiguous(_))));
+        assert_eq!(d.find("Lab/pc ").unwrap(), pc);
     }
 
     #[test]
