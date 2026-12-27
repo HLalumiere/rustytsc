@@ -85,6 +85,8 @@ pub struct Entry {
     /// The settings it set itself when the editor opened.
     pub own_settings: std::collections::BTreeMap<String, directory::Value>,
     pub password: adw::PasswordEntryRow,
+    /// Shown in `password` while Save would keep the saved one.
+    pub forget_button: gtk::Button,
     /// Set by Forget: the saved password goes on save.
     pub forget: Cell<bool>,
     /// What Save would write when the editor opened: anything else is a change.
@@ -103,6 +105,15 @@ impl Entry {
         let (mut own, account) = entry_changes(file, &self.base, self.own_account.as_ref(), &typed, self.forget.get());
         keep_off(&mut own, &self.own_settings, file);
         (own, account)
+    }
+
+    /// Say in the password's row whether Save would keep the saved one, with `file` the
+    /// settings shown: not for another user, nor after Forget.
+    fn show_password_kept(&self, file: &RdpFile) {
+        let account = directory::import::from_rdp(file).1.unwrap_or_default();
+        let kept = kept_password(self.own_account.as_ref(), &account.user, &account.domain, self.forget.get()).is_some();
+        self.password.set_title(if kept { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" });
+        self.forget_button.set_visible(kept);
     }
 }
 
@@ -419,7 +430,8 @@ impl Dialog {
                 }
                 None => (RdpFile::new(), Default::default()),
             };
-            let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
+            let password = adw::PasswordEntryRow::new();
+            let forget_button = gtk::Button::builder().label("Forget").valign(gtk::Align::Center).tooltip_text("Remove the saved password (it will be asked for)").css_classes(["flat"]).build();
             let mut entry = Entry {
                 node,
                 group: n.kind == NodeKind::Group,
@@ -428,11 +440,13 @@ impl Dialog {
                 own_account: n.server.clone(),
                 own_settings: n.settings.clone(),
                 password,
+                forget_button,
                 forget: Cell::new(false),
                 initial: Default::default(),
                 seen: RefCell::new(vec![(n.settings.clone(), n.server.clone())]),
             };
             entry.initial = entry.changes(&file);
+            entry.show_password_kept(&file);
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
             (file, entry, name)
         };
@@ -647,21 +661,16 @@ impl Dialog {
             // A group's computer would be every connection's in it: not offered.
             self.computer.set_visible(!e.group);
             recent_button.set_visible(false);
-            let forget = gtk::Button::builder().label("Forget").valign(gtk::Align::Center).tooltip_text("Remove the saved password (it will be asked for)").build();
-            forget.add_css_class("flat");
-            forget.set_visible(e.own_account.as_ref().is_some_and(|c| !c.password.is_empty()));
-            {
-                let me = Rc::downgrade(self);
-                forget.connect_clicked(move |b| {
-                    if let Some(e) = me.upgrade().as_ref().and_then(|d| d.entry.as_ref()) {
-                        e.forget.set(true);
-                        e.password.set_text("");
-                        e.password.set_title("Password (asked when connecting if empty)");
-                        b.set_visible(false);
-                    }
-                });
-            }
-            e.password.add_suffix(&forget);
+            let me = Rc::downgrade(self);
+            e.forget_button.connect_clicked(move |_| {
+                let Some(d) = me.upgrade() else { return };
+                if let Some(e) = &d.entry {
+                    e.forget.set(true);
+                    e.password.set_text("");
+                    e.show_password_kept(&d.doc.borrow().file);
+                }
+            });
+            e.password.add_suffix(&e.forget_button);
             compact.add(&e.password);
         }
         {
@@ -1421,6 +1430,10 @@ impl Dialog {
     /// Change the file through `f`. A signed file loses its signature once edited.
     fn edit(&self, f: impl FnOnce(&mut RdpFile)) {
         model::edit(&mut self.doc.borrow_mut().file, f);
+        // (The user may have changed, here or in the options.)
+        if let Some(e) = &self.entry {
+            e.show_password_kept(&self.doc.borrow().file);
+        }
     }
 
     /// [`refresh`](Self::refresh) shortly, once for all the keys typed meanwhile.
@@ -2037,10 +2050,16 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     // Forget takes only the password: the account stays the entry's own, so it is asked
     // for. A user name cleared leaves an empty account of its own too.
     let still_own = own.filter(|c| same(c) || (user.is_empty() && domain.is_empty()));
-    let kept = own.filter(|c| !forget && same(c)).map(|c| c.password.clone()).unwrap_or_default();
+    let kept = kept_password(own, &user, &domain, forget).cloned().unwrap_or_default();
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
     let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
+}
+
+/// The password saved in an entry's `own` account, if a save keeps it: it doesn't follow to
+/// another user, nor stay after Forget.
+fn kept_password<'a>(own: Option<&'a directory::Credentials>, user: &str, domain: &str, forget: bool) -> Option<&'a zeroize::Zeroizing<String>> {
+    own.filter(|c| !forget && !c.password.is_empty() && (c.user.as_str(), c.domain.as_str()) == (user, domain)).map(|c| &c.password)
 }
 
 /// Keep in `own` (what an entry sets itself) each redirection the entry had turned off
@@ -2288,6 +2307,16 @@ mod entry_tests {
         assert_eq!((forgot.user.as_str(), forgot.password.as_str()), ("alice", ""));
         // Another user: the old password doesn't follow.
         assert_eq!(entry_changes(&bob, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some(String::new()));
+        // And the editor's row says "saved" only while it does (found in the review of
+        // 2026-12-26): back with the first user, it is kept again.
+        let says_saved = |own, user, forget| kept_password(own, user, "", forget).is_some();
+        assert!(says_saved(Some(&saved), "alice", false));
+        assert!(!says_saved(Some(&saved), "bob", false));
+        assert!(!says_saved(Some(&saved), "", false));
+        assert!(!says_saved(Some(&saved), "alice", true));
+        let without = directory::Credentials { user: "alice".into(), ..Default::default() };
+        assert!(!says_saved(Some(&without), "alice", false));
+        assert!(!says_saved(None, "alice", false));
     }
 
     #[test]
