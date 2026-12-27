@@ -50,6 +50,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.2" date="2026-12-26" type="stable">
+      <description>
+        <p>VNC sessions take much less processor time.</p>
+        <ul>
+          <li>Where the network has room, a moving picture is asked for in a form that is lighter to unpack, and just as exact. A compression or an encoding you chose stays.</li>
+          <li>Compressed VNC pictures are unpacked faster.</li>
+          <li>With compression level 0, x11vnc and servers like it no longer end the session.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.6.1" date="2026-12-26" type="stable">
       <description>
         <p>H.264 video without copies, and the first round of checks on KDE Plasma.</p>
