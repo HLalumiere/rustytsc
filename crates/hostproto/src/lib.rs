@@ -1197,14 +1197,14 @@ impl Channel {
         self.out.borrow().iter().map(Vec::len).sum::<usize>() - self.out_at.get()
     }
 
-    /// Whether the other end has read all that was written to it.
-    pub fn all_read(&self) -> io::Result<bool> {
+    /// How much of what was written the other end has yet to read: nothing (0), or a
+    /// measure of it that only grows with a write and shrinks with a read (the kernel's
+    /// memory for it, not its bytes). 0 too where the kernel doesn't say.
+    pub fn unread(&self) -> usize {
         let mut left: libc::c_int = 0;
         // SAFETY: SIOCOUTQ (unix(7)'s, under its terminal name) writes one int.
-        if unsafe { libc::ioctl(self.sock.as_raw_fd(), libc::TIOCOUTQ, &mut left) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(left == 0)
+        let r = unsafe { libc::ioctl(self.sock.as_raw_fd(), libc::TIOCOUTQ, &mut left) };
+        if r < 0 { 0 } else { left.max(0) as usize }
     }
 
     /// Read what has arrived (blocking if the socket blocks): bytes and descriptors.
@@ -1448,11 +1448,11 @@ mod tests {
     fn a_peer_that_reads_is_told_from_one_that_doesnt() {
         let (app, sock) = Channel::pair().unwrap();
         let mut session = Channel::new(sock);
-        assert!(app.all_read().unwrap());
+        assert_eq!(app.unread(), 0);
         app.send(&ToSession::Attach).unwrap();
-        assert!(!app.all_read().unwrap());
+        assert!(app.unread() > 0);
         assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
-        assert!(app.all_read().unwrap());
+        assert_eq!(app.unread(), 0);
     }
 
     fn round_app(m: ToApp) -> ToApp {
