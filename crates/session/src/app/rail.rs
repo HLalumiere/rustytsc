@@ -1230,9 +1230,12 @@ impl App {
         let at = loop_point(kind, at, r.offset, rail.origin());
         let maximized = r.show == SW_MAXIMIZE;
         if kind == RAIL_WMSZ_MOVE {
-            if let (Some(Local { role: Role::Toplevel(w), .. }), Some(seat)) = (&r.local, self.seat_state.seats().next()) {
-                w.move_(&seat, self.last_serial);
-            }
+            let (Some(Local { role: Role::Toplevel(w), .. }), Some(seat)) = (&r.local, self.seat_state.seats().next()) else {
+                // A popup (a borderless toolbar, say) is no window the compositor could
+                // move: Windows' own loop moves it, with the pointer we go on sending.
+                return;
+            };
+            w.move_(&seat, self.last_serial);
             if maximized {
                 // Windows restores a dragged maximized window only once the pointer moves
                 // in its loop, and here the compositor has the pointer: its loop ends, and
