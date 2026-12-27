@@ -990,6 +990,48 @@ mod tests {
         }
     }
 
+    /// Review 2026-12-26 #39: two screens' connections are made again and both want a
+    /// password, one question at a time, when the window is closed. Neither may wait for
+    /// an answer (the session waits for both), and the second doesn't ask any more.
+    #[test]
+    fn the_sessions_end_cancels_the_question_and_asks_no_other() {
+        use crate::launcher::tests::{alone, detach, fake_launcher};
+        use rfb::Ask;
+        use smithay_client_toolkit::reexports::calloop::channel;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _g = alone();
+        let _signals = crate::signals::install().expect("install");
+        let (tx, _rx) = channel::channel();
+        let shared = Shared::for_tests();
+        let joint = Joint::new(shared.clone(), tx.clone(), 2, true);
+        let (seen, asked) = mpsc::channel();
+        // A dialog that nobody answers.
+        let launcher = fake_launcher(move |m| {
+            let _ = seen.send(matches!(m, promptproto::ToLauncher::Credentials { .. }));
+            None
+        });
+        let (done, answers) = mpsc::channel();
+        for i in 0..2 {
+            let sign_in = super::super::SignIn { host: "heads-a.example".into(), port: 5901 + i as u16, public: true, ..Default::default() };
+            let mut glue = super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i)) };
+            let done = done.clone();
+            std::thread::spawn(move || done.send(glue.credentials(rfb::security::VNC_AUTHENTICATION, false).is_none()));
+        }
+        let wait = Duration::from_secs(20);
+        assert!(asked.recv_timeout(wait).expect("a question"));
+        assert!(answers.recv_timeout(Duration::from_millis(50)).is_err(), "an end without an answer");
+        crate::signals::end_questions();
+        for _ in 0..2 {
+            assert!(answers.recv_timeout(wait).expect("a screen that still waits"), "a password from nobody");
+        }
+        assert!(crate::signals::cancelled() && !crate::signals::received(), "ended, and by no signal");
+        crate::signals::tests::no_questions_pipe();
+        detach();
+        assert_eq!(launcher.join().unwrap().len(), 1, "the second screen asked too");
+    }
+
     #[test]
     fn with_one_tablet_everything_goes_through_the_first_screen() {
         use InputEvent::{Key, MouseButton as Button, MouseMove, Wheel};

@@ -134,7 +134,7 @@ fn main() -> ExitCode {
     let ended = run(opts, file);
     // What the user asked to remember may still be on its way to the keyring. (Less time
     // for a session that a signal ends: see `signals::GRACE_S`.)
-    keyring::finish(std::time::Duration::from_secs(if signals::cancelled() { 1 } else { 5 }));
+    keyring::finish(std::time::Duration::from_secs(if signals::received() { 1 } else { 5 }));
     match ended {
         Ok(code) => code,
         Err(e) => {
@@ -547,6 +547,8 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     // No more frames run from here on: the channel thread must not wait for room in the
     // queue (the session can't finish tearing down while it does).
     shared.closing.store(true, Ordering::Release);
+    // Nor for an answer: however the session ended, no question of it is left to answer.
+    signals::end_questions();
     if let Some(s) = app.session.take() {
         s.disconnect();
         s.join();

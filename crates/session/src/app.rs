@@ -1165,9 +1165,7 @@ impl App {
         if !self.gpu_lost {
             self.gpu_lost = true;
             eprintln!("{why}; the session can't go on without the GPU");
-            if let Some(s) = &self.session {
-                s.disconnect();
-            }
+            self.disconnect();
         }
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             win.gl = None;
@@ -1820,10 +1818,24 @@ impl App {
     /// A signal asked the session to end (`signals`): disconnect, as closing the window
     /// does, or end at once before there is a session.
     pub fn end_by_signal(&mut self) {
-        match &self.session {
-            Some(s) => s.disconnect(),
-            None => self.ended = Some(EndReason::Local),
+        self.end_session();
+    }
+
+    /// End the session as the user asked: disconnect, or end at once before there is a
+    /// session.
+    fn end_session(&mut self) {
+        if !self.disconnect() {
+            self.ended = Some(EndReason::Local);
         }
+    }
+
+    /// Disconnect the session, if there is one, and cancel the question it may be waiting
+    /// on (a password, to sign in again): it couldn't end before that has its answer.
+    fn disconnect(&self) -> bool {
+        let Some(s) = &self.session else { return false };
+        s.disconnect();
+        crate::signals::end_questions();
+        true
     }
 }
 
@@ -1833,10 +1845,7 @@ impl WindowHandler for App {
         if self.rail_close(window) {
             return;
         }
-        match &self.session {
-            Some(s) => s.disconnect(),
-            None => self.ended = Some(EndReason::Local),
-        }
+        self.end_session();
     }
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).

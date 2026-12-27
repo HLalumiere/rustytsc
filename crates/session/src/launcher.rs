@@ -19,8 +19,8 @@ struct Link {
     next_id: std::sync::atomic::AtomicU32,
 }
 
-/// The launcher's answers, waited for until a signal asks the session to end: a dialog
-/// left open mustn't hold up its end.
+/// The launcher's answers, waited for until the session is asked to end: a dialog left open
+/// mustn't hold up its end (the launcher closes it once we have exited).
 struct Answers {
     stream: UnixStream,
     cancel: fn() -> Option<RawFd>,
@@ -87,10 +87,14 @@ pub fn notify(m: &ToLauncher) {
 
 /// Ask the launcher, `make` building the request from its id, and wait for the answer
 /// to it. `None` without a launcher, or if it went away or answered nonsense: the caller
-/// treats that as a cancel (fail closed).
+/// treats that as a cancel (fail closed). Nor is anything asked once the session is ending.
 pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
     let l = link()?;
     let mut reader = l.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // (Looked at now: another thread's question may have been waited for.)
+    if crate::signals::cancelled() {
+        return None;
+    }
     let id = l.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !send(&l, &make(id)) {
         eprintln!("launcher: gone; the question counts as cancelled");
