@@ -754,6 +754,11 @@ impl Viewport {
                 // Before the size: its first pool is then the right one.
                 inner.exports.set(dmabuf);
                 self.offer_sharing();
+                // An answer in any case, at once: the session knows by it that we took its
+                // version, however long the tab then takes to be laid out.
+                if !inner.shares.get() {
+                    self.send(&ToSession::Dmabuf(false));
+                }
                 // It may have missed a size sent before it listened: send it again.
                 inner.sent_size.set((0, 0));
                 self.send_size();

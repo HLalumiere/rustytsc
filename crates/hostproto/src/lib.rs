@@ -347,8 +347,9 @@ pub enum ToSession {
     /// The lock keys changed while the viewport has the keyboard.
     Locks(Locks),
     /// The app can draw a pool of dmabufs, sent once it knows and only to a session that
-    /// can export them ([`ToApp::Hello`]): a new pool follows. `false`: drawing one
-    /// failed, and the next pool is shared memory again.
+    /// can export them ([`ToApp::Hello`]): a new pool follows. `false`: it can't, or not
+    /// yet, or drawing one failed; the next pool is shared memory (again). The app answers
+    /// each Hello of its own version with one or the other at once.
     Dmabuf(bool),
     /// The pointer is held as [`ToApp::HoldPointer`] asked, or not any more, or can't be
     /// ([`Hold::Free`]: the session must ask again). While it is locked, motion comes as
