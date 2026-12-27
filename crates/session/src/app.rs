@@ -147,6 +147,37 @@ enum Turn {
     Wait,
 }
 
+/// Whether the last picture is kept on screen ([`App::hold_picture`], or a connection being
+/// made again), and what the desktop has meanwhile. While nothing was drawn on it since, that
+/// is the last picture, whole: whatever has to draw then shows it (a window made while the
+/// connection is broken, for minutes maybe).
+struct Hold {
+    on: bool,
+    /// The desktop is being drawn anew, or never was drawn. Stays so if the connection
+    /// breaks before it is whole.
+    half_made: bool,
+}
+
+impl Hold {
+    /// Before the first picture: nothing to keep, and nothing to show.
+    const START: Self = Self { on: false, half_made: true };
+
+    /// A frame's steps are about to be drawn on the desktop.
+    fn draws(&mut self, frame: &remote::GfxFrame) {
+        self.half_made |= self.on && !frame.ops.is_empty();
+    }
+
+    /// The desktop is shown from now on.
+    fn over(&mut self) {
+        *self = Self { on: false, half_made: false };
+    }
+
+    /// Whether the desktop mustn't be drawn.
+    fn hides(&self) -> bool {
+        self.on && self.half_made
+    }
+}
+
 /// See [`Turn`]. `held`: the desktop is being drawn anew ([`App::picture_held`]);
 /// `drawn`: the window has a picture.
 fn turn(held: bool, drawn: bool) -> Turn {
@@ -412,7 +443,7 @@ pub struct App {
     /// From a broken connection until the new one draws: graphics frames run but the
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
-    hold_frames: bool,
+    hold: Hold,
     /// The time limit of the current hold ([`HOLD_MAX`]): a new hold replaces it.
     hold_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// A picture of the session has reached the screen (a graphics reset before that
@@ -581,7 +612,7 @@ impl App {
             always_lock: false,
             reconnecting: None,
             notice: None,
-            hold_frames: false,
+            hold: Hold::START,
             hold_timer: None,
             shown_once: false,
             frames_to_log: 0,
@@ -695,7 +726,7 @@ impl App {
             Event::Reconnecting(attempt, max) => {
                 // Frames of the old connection are void: nothing of it is acknowledged.
                 self.pending_acks.clear();
-                self.hold_frames = true;
+                self.hold.on = true;
                 self.reconnecting = Some((attempt, max));
                 self.update_notice();
             }
@@ -1019,7 +1050,7 @@ impl App {
     /// recreates every surface): until about the whole desktop is drawn again, or for
     /// [`HOLD_MAX`] at most.
     fn hold_picture(&mut self, why: &str) {
-        self.hold_frames = true;
+        self.hold.on = true;
         self.held_area = 0;
         if crate::flags::debug("frames") {
             self.frames_to_log = FRAMES_TO_LOG;
@@ -1031,8 +1062,8 @@ impl App {
         }
         self.hold_timer = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
             app.hold_timer = None;
-            if app.hold_frames && app.reconnecting.is_none() {
-                app.hold_frames = false;
+            if app.hold.on && app.reconnecting.is_none() {
+                app.hold.over();
                 if crate::flags::debug("frames") {
                     eprintln!("frames: hold released after {} ms (time limit)", HOLD_MAX.as_millis());
                 }
@@ -1043,12 +1074,13 @@ impl App {
         }).ok();
     }
 
-    /// Whether the last picture stays on screen for now ([`hold_picture`](Self::hold_picture),
-    /// or a connection being made again): whatever has a window or the tab draw meanwhile
-    /// (a new size, a frame callback, a buffer back) mustn't show the desktop half made.
+    /// Whether the last picture stays on screen for now, the desktop being drawn anew under
+    /// it ([`Hold`]): whatever has a window or the tab draw meanwhile (a new size, a frame
+    /// callback, a buffer back) mustn't show the desktop half made. Everything that draws
+    /// the desktop asks this first.
     /// Only what graphics frames draw is held: they end it ([`frame_drawn`](Self::frame_drawn)).
     pub(super) fn picture_held(&self) -> bool {
-        self.hold_frames
+        self.hold.hides()
             && self.rail.is_none()
             && match &self.gpu {
                 Some(g) => g.pipeline_active(),
@@ -1065,14 +1097,15 @@ impl App {
                 self.desktop_size_seen((*width, *height));
                 // A resize (fullscreen and back, a dynamic resolution change) resets
                 // the pipeline: the desktop would show black until it is redrawn.
-                if self.shown_once && !self.hold_frames {
+                if self.shown_once && !self.hold.on {
                     self.hold_picture(&format!("graphics reset to {width}x{height}"));
                 }
             }
         }
+        self.hold.draws(frame);
         if self.frames_to_log > 0 {
             self.frames_to_log -= 1;
-            let line = format!("{:9.3} frames: {}{}\n", crate::flags::elapsed(), describe_frame(frame), if self.hold_frames { " (held)" } else { "" });
+            let line = format!("{:9.3} frames: {}{}\n", crate::flags::elapsed(), describe_frame(frame), if self.hold.on { " (held)" } else { "" });
             eprint!("{line}");
         }
         self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
@@ -1127,7 +1160,7 @@ impl App {
     /// A frame's steps are drawn: show the picture, unless the last one is held until
     /// about the whole desktop is drawn again (see [`hold_picture`](Self::hold_picture)).
     fn frame_drawn(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
-        if self.hold_frames && self.reconnecting.is_none() {
+        if self.hold.on && self.reconnecting.is_none() {
             // Released once the new connection has drawn about the whole desktop,
             // not on its first small fill, which flashed.
             let desk = {
@@ -1138,18 +1171,19 @@ impl App {
             self.held_area += drawn_area(frame, desk, |id, r| gpu.as_mut().is_some_and(|g| g.plain(id, r)));
             // (A frame that says it is the whole desktop is, a plain colour or not.)
             if frame.whole {
-                self.hold_frames = false;
+                self.hold.over();
                 if self.frames_to_log > 0 {
                     eprintln!("frames: hold released, the whole desktop drawn anew");
                 }
             } else if self.held_area * 10 >= desk * 9 {
-                self.hold_frames = false;
+                self.hold.over();
                 if self.frames_to_log > 0 {
                     eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
                 }
             }
         }
-        if !self.hold_frames {
+        if !self.hold.on {
+            self.hold.over();
             self.shown_once = true;
             self.present(qh);
         }
@@ -2650,6 +2684,58 @@ mod tests {
         assert_eq!(turn(true, true), Turn::Wait, "the last picture stays");
         // A window made meanwhile maps only with a picture.
         assert_eq!(turn(true, false), Turn::Blank);
+    }
+
+    #[test]
+    fn a_window_made_while_the_connection_is_broken_shows_the_last_picture() {
+        // Review 2026-12-26 #12, second round.
+        use super::{turn, Hold, Turn};
+        let frame = |ops| remote::GfxFrame { ops, frame_id: None, started: None, whole: false };
+        let new_window = |h: &Hold| turn(h.hides(), false);
+        let mut h = Hold::START;
+        // The first picture, held: there is none before it.
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.over();
+        // The connection breaks. An empty frame draws nothing.
+        h.on = true;
+        h.draws(&frame(Vec::new()));
+        assert_eq!(new_window(&h), Turn::Picture);
+        // Made again, it draws the desktop anew; and breaks before that is done.
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        assert_eq!((new_window(&h), turn(h.hides(), true)), (Turn::Blank, Turn::Wait));
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.over();
+        // Frames that aren't held leave it whole.
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Picture);
+    }
+
+    /// Read from the source, since no window can be made here: whatever draws the desktop
+    /// asks first whether it may (review 2026-12-26 #12, second round).
+    #[test]
+    fn what_draws_the_desktop_asks_whether_it_is_held() {
+        let sources = [include_str!("app.rs"), include_str!("app/multi.rs"), include_str!("app/host.rs")];
+        let draws = ["g.draw(", "g.draw_unscaled(", "g.start_read(", "desk.copy_to(", "copy_scaled(&desk"];
+        let mut found = Vec::new();
+        for source in sources {
+            let code = source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+            // The methods: indented once.
+            for f in code.split("\n    fn ").flat_map(|s| s.split("\n    pub(super) fn ")) {
+                let Some(at) = draws.iter().filter_map(|d| f.find(d)).min() else { continue };
+                let name = f.split('(').next().unwrap_or_default();
+                assert!(f[..at].contains("self.picture_held()"), "{name} draws the desktop without asking");
+                // And goes by the answer.
+                let goes = f[..at].contains("turn(held, ") && f[..at].contains("Turn::Wait") || f[..at].contains("if self.picture_held() {\n            return;");
+                assert!(goes, "{name} asks, and draws all the same");
+                found.push(name);
+            }
+        }
+        assert_eq!(found, ["present_main", "present_extra", "host_present"]);
     }
 
     #[test]
