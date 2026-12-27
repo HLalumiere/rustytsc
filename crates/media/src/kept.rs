@@ -133,8 +133,9 @@ impl H264Decoder {
         if self.backend != Backend::Vaapi {
             return self.hold(self.frame, None).map(Some);
         }
-        match unsafe { share(self.frame) } {
-            Ok(shared) => self.hold(self.frame, Some(shared)).map(Some),
+        // (Shared, but in a way that can't be drawn from, is no better than not shared.)
+        match unsafe { share(self.frame) }.and_then(|shared| self.hold(self.frame, Some(shared))) {
+            Ok(kept) => Ok(Some(kept)),
             Err(e) => {
                 eprintln!("H.264: {e}; pictures are copied through memory");
                 keep(self.backend, false);
@@ -144,23 +145,54 @@ impl H264Decoder {
         }
     }
 
+    /// All that was decoded of the latest picture, which shows `size`. In the GPU's memory
+    /// it is what was made room for: the GPU reads that much, so it has to be this
+    /// picture's own and not what the stream has come to say since.
+    fn coded(&self, size: (u32, u32)) -> (u32, u32) {
+        let side = |v: i32| u32::try_from(v).unwrap_or(0);
+        // SAFETY: our own frame and context; a hardware frame's context is an
+        // `AVHWFramesContext`, alive while the frame is.
+        unsafe {
+            match (*self.frame).hw_frames_ctx.as_ref() {
+                Some(b) => {
+                    let room = &*b.data.cast::<sys::AVHWFramesContext>();
+                    (side(room.width), side(room.height))
+                }
+                None => {
+                    let c = &*self.ctx;
+                    coded_of(size, (side(c.width), side(c.height)), (side(c.coded_width), side(c.coded_height)))
+                }
+            }
+        }
+    }
+
     fn hold(&self, frame: *const sys::AVFrame, shared: Option<Frame>) -> Result<Kept, String> {
         let copied = std::ptr::eq(frame, self.sw);
         let side = |v: i32| u32::try_from(v).unwrap_or(0);
         unsafe {
             let f = &*frame;
+            let size = (side(f.width), side(f.height));
             let kept = Kept {
                 shared,
                 frame: Frame::of(frame)?,
                 on: (!copied && !self.in_software).then_some(self.backend).filter(|b| *b != Backend::Software),
-                size: (side(f.width), side(f.height)),
-                coded: (side((*self.ctx).coded_width).max(side(f.width)), side((*self.ctx).coded_height).max(side(f.height))),
+                size,
+                coded: self.coded(size),
                 _out: self.out.clone(),
             };
             kept.check()?;
             Ok(kept)
         }
     }
+}
+
+/// All that was decoded of a picture that shows `size`, where the stream's latest header
+/// says `shows` and `coded`. A picture may come out after the header that follows it (a
+/// stream that reorders its pictures): the header isn't its own then, and it was decoded
+/// in whole macroblocks.
+fn coded_of(size: (u32, u32), shows: (u32, u32), coded: (u32, u32)) -> (u32, u32) {
+    let whole = (size.0.next_multiple_of(16), size.1.next_multiple_of(16));
+    if size == shows { (coded.0.max(size.0), coded.1.max(size.1)) } else { whole }
 }
 
 /// The memory of VA-API's picture `f` as descriptors, once it is decoded (this waits).
@@ -220,7 +252,7 @@ impl Kept {
 
     fn read(&self) -> Result<Memory<'_>, String> {
         let f = unsafe { &*self.frame.0 };
-        if self.size.0 == 0 || self.size.1 == 0 {
+        if self.size.0 == 0 || self.size.1 == 0 || self.size.0 > self.coded.0 || self.size.1 > self.coded.1 {
             return Err("bad picture layout".into());
         }
         match self.on {
@@ -268,18 +300,25 @@ impl Kept {
         if d.nb_layers != 2 {
             return Err(format!("the decoder's memory has {} layers, not a plane each", d.nb_layers));
         }
-        let layer = |i: usize| {
+        // (Rows of the brightness, and of the colours.)
+        let layer = |i: usize, rows: u32| {
             let l = &d.layers[i];
             let mut layer = Layer { fourcc: l.format, modifier: 0, parts: Vec::new() };
             for p in l.planes.get(..usize::try_from(l.nb_planes).unwrap_or(0)).unwrap_or(&[]) {
                 let o = usize::try_from(p.object_index).ok().filter(|&o| o < d.nb_objects.max(0) as usize).and_then(|o| d.objects.get(o)).ok_or("bad descriptors")?;
                 let (Ok(offset), Ok(pitch)) = (u32::try_from(p.offset), u32::try_from(p.pitch)) else { return Err("bad descriptors") };
+                // Who imports it is told its size: it must be there. (Of a layer's parts only
+                // the first is pixels; some memory's size isn't known.)
+                let end = u64::from(offset) + u64::from(pitch) * u64::from(rows);
+                if layer.parts.is_empty() && o.size > 0 && end > o.size as u64 {
+                    return Err("the decoder's memory is smaller than its picture");
+                }
                 layer.modifier = o.format_modifier;
                 layer.parts.push((o.fd, offset, pitch));
             }
             if layer.parts.is_empty() { Err("bad descriptors") } else { Ok(layer) }
         };
-        Ok(Memory::DmaBuf { layers: [layer(0)?, layer(1)?] })
+        Ok(Memory::DmaBuf { layers: [layer(0, self.coded.1)?, layer(1, self.coded.1.div_ceil(2))?] })
     }
 }
 
@@ -332,5 +371,42 @@ mod tests {
             assert_eq!(Arc::strong_count(&d.out), 1);
             assert_eq!(d.decode_kept(units[0]).unwrap().unwrap().on().is_some(), in_place > 0);
         }
+    }
+
+    /// A 320×180 stream that reorders its pictures and goes on at 640×360, made with
+    /// x264: its last small pictures come out after the header of the large ones.
+    const REORDERED: &[u8] = include_bytes!("../testdata/reordered-size-change.h264");
+
+    /// A picture is as large as its own memory, whatever the stream has said since: the
+    /// GPU copies and imports that much. (Only sizes are looked at: none is drawn.)
+    #[test]
+    fn a_pictures_size_is_its_own_when_the_stream_changes() {
+        for b in [Backend::Software, Backend::Cuda, Backend::Vaapi] {
+            keep(b, true);
+            for spare in [0, SPARE] {
+                let Ok(mut d) = H264Decoder::open_limited(b, 0, spare) else { continue };
+                let (mut late, mut in_place, mut large) = (0, 0, 0);
+                for u in crate::access_units(REORDERED) {
+                    let Some(k) = d.decode_kept(u).unwrap() else { continue };
+                    let coded = if k.size() == (320, 180) { (320, 192) } else { (640, 368) };
+                    assert_eq!((k.coded(), k.bytes()), (coded, (coded.0 * coded.1 * 3 / 2) as usize), "{}", b.name());
+                    let now = unsafe { ((*d.ctx).coded_width, (*d.ctx).coded_height) };
+                    late += usize::from(now != (coded.0 as i32, coded.1 as i32));
+                    in_place += usize::from(k.on().is_some());
+                    large += usize::from(k.size() == (640, 360));
+                }
+                println!("{}, {spare} spare: {late} late, {in_place} on the GPU, {large} large", b.name());
+                assert!(late > 0 && large > 0, "the stream is what the test needs");
+                assert!(spare > 0 || in_place == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_picture_is_whole_macroblocks_of_its_own() {
+        // The stream's own header: what it says, more than one macroblock of it unseen too.
+        assert_eq!(coded_of((1680, 1050), (1680, 1050), (1696, 1056)), (1696, 1056));
+        assert_eq!(coded_of((640, 480), (1280, 720), (1280, 720)), (640, 480));
+        assert_eq!(coded_of((1366, 768), (640, 480), (640, 480)), (1376, 768));
     }
 }

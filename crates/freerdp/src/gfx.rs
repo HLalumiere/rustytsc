@@ -64,6 +64,8 @@ const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 #[derive(Default)]
 pub(crate) struct Pipeline {
     in_frame: bool,
+    /// The channel is closing: its ops are gathered until it has ([`Pipeline::close`]).
+    closing: bool,
     frame_id: u32,
     ops: Vec<GfxOp>,
     /// Bytes in `ops` (for [`MAX_BATCH_BYTES`]).
@@ -97,9 +99,37 @@ pub(crate) struct Pipeline {
     caps: Vec<u8>,
     /// The capability version the server confirmed.
     version: u32,
-    /// The pipeline was asked to restart: the next graphics reset starts from nothing.
-    restarting: bool,
+    restarting: Restarting,
     recovery: Recovery,
+}
+
+/// How far a [`restart`] has come. Only the graphics reset that follows the server's
+/// answer starts from nothing: one before it (a resize), or after a request that never got
+/// one, leaves the server the surfaces and cache slots it goes on using.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Restarting {
+    #[default]
+    No,
+    Asked,
+    Confirmed,
+}
+
+impl Restarting {
+    /// The server confirmed our capabilities.
+    fn confirmed(&mut self) {
+        if *self == Self::Asked {
+            *self = Self::Confirmed;
+        }
+    }
+
+    /// A graphics reset: whether it starts from nothing.
+    fn reset(&mut self) -> bool {
+        let anew = *self == Self::Confirmed;
+        if anew {
+            *self = Self::No;
+        }
+        anew
+    }
 }
 
 /// What to do about an H.264 decoder that lost its reference pictures
@@ -154,16 +184,17 @@ const SCRATCH_KEPT: usize = 16 << 20;
 impl Pipeline {
     /// The ops to hand on now, if any. A frame that ended goes out (to be acknowledged
     /// once shown), and updates outside a frame go out at once (as GDI's inter-frame
-    /// update). A batch past MAX_BATCH_BYTES or MAX_BATCH_COVER goes out mid-frame
-    /// (unacknowledged; the frame's end will be).
+    /// update), but those of the channel's close together. A batch past MAX_BATCH_BYTES or
+    /// MAX_BATCH_COVER goes out mid-frame (unacknowledged; the frame's end will be).
     fn batch(&mut self) -> Option<GfxFrame> {
         let full = self.bytes > MAX_BATCH_BYTES || self.cover > MAX_BATCH_COVER;
-        if !((!self.in_frame && (!self.ops.is_empty() || self.ended.is_some())) || full) {
+        let held = self.in_frame || self.closing;
+        if !((!held && (!self.ops.is_empty() || self.ended.is_some())) || full) {
             return None;
         }
         let ops = std::mem::take(&mut self.ops);
         (self.bytes, self.cover) = (0, 0);
-        let (frame_id, started) = if self.in_frame { (None, None) } else { (self.ended.take(), self.started.take()) };
+        let (frame_id, started) = if held { (None, None) } else { (self.ended.take(), self.started.take()) };
         Some(GfxFrame { ops, frame_id, started, whole: false })
     }
 
@@ -189,10 +220,18 @@ impl Pipeline {
     /// The channel is closing: a frame it started will never end. Its ops go out as
     /// updates outside a frame, and so do the deletes and evictions of the close, which
     /// would otherwise be held for an EndFrame and dropped when the channel disconnects:
-    /// the compositor would keep those surfaces and cache slots, uncounted.
-    fn close_frame(&mut self) {
+    /// the compositor would keep those surfaces and cache slots, uncounted. rdpgfx makes
+    /// those one by one, thousands with a full cache: they are gathered until
+    /// [`Pipeline::closed`], to go out as one.
+    fn close(&mut self) {
         self.in_frame = false;
         self.started = None;
+        self.closing = true;
+    }
+
+    /// The channel has closed: what it gathered may go out.
+    fn closed(&mut self) {
+        self.closing = false;
     }
 
     /// Surface `s` is going: give back what it counted against the budgets.
@@ -545,6 +584,9 @@ fn desktop_fits(w: u32, h: u32) -> bool {
 unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_RESET_GRAPHICS_PDU) -> u32 {
     let (w, h) = ((*pdu).width, (*pdu).height);
     if !desktop_fits(w, h) {
+        if w > 0 && h > 0 {
+            guard((), || refuse(gfx, "desktop", w, h));
+        }
         return ERROR_INVALID_DATA;
     }
     with_pipeline(gfx, |p| {
@@ -558,7 +600,7 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         // The server restarted the pipeline because we asked: it knows none of the old
         // surfaces and cache slots any more, and won't delete them.
-        if std::mem::take(&mut p.restarting) {
+        if p.restarting.reset() {
             p.forget_all(gfx);
         }
         p.recovery = Recovery::default();
@@ -616,7 +658,7 @@ unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys:
         a.channel = Channel(gfx);
         a.acked = 0;
         drop(a);
-        wrap_close(gfx);
+        wrap_channel(gfx);
         OK
     })
 }
@@ -665,6 +707,7 @@ unsafe extern "C" fn caps_confirm(gfx: *mut sys::RdpgfxClientContext, pdu: *cons
     with_pipeline(gfx, |p| {
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
         p.version = pdu.as_ref().and_then(|c| c.capsSet.as_ref()).map_or(0, |s| s.version);
+        p.restarting.confirmed();
         state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acked = 0;
         OK
     })
@@ -694,12 +737,12 @@ unsafe fn recover(gfx: *mut sys::RdpgfxClientContext, step: Step) {
     match step {
         Step::Restart => {
             eprintln!("graphics: asking the server to start the graphics anew");
-            let caps = {
-                let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                p.restarting = true;
-                p.caps.clone()
-            };
-            if !restart(gfx, &caps) {
+            let pipeline = || state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let caps = pipeline().caps.clone();
+            // (The answer comes on this thread, so not before this has noted the request.)
+            if restart(gfx, &caps) {
+                pipeline().restarting = Restarting::Asked;
+            } else {
                 eprintln!("graphics: asking failed");
             }
         }
@@ -715,10 +758,18 @@ type CloseFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback) -> u32
 /// rdpgfx's; the same for every channel).
 static CLOSE: Mutex<Option<CloseFn>> = Mutex::new(None);
 
+/// A channel callback's OnDataReceived.
+type DataFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback, *mut sys::wStream) -> u32;
+
+/// The OnDataReceived [`on_data`] stands in front of (rdpgfx's; the same for every
+/// channel).
+static DATA: Mutex<Option<DataFn>> = Mutex::new(None);
+
 /// Put [`on_close`] in front of the open channel's OnClose. rdpgfx frees the channel
 /// callback there, which [`ack`] writes through, and only reports the channel
 /// disconnected afterwards (on the channel thread, while acks come from the session's).
-unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
+/// And [`on_data`] in front of its OnDataReceived.
+unsafe fn wrap_channel(gfx: *mut sys::RdpgfxClientContext) {
     let plugin = (*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN;
     if plugin.is_null() || (*plugin).listener_callback.is_null() {
         return;
@@ -732,18 +783,42 @@ unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
         *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(close);
         iface.OnClose = Some(on_close);
     }
+    if let Some(data) = iface.OnDataReceived.filter(|&f| f as usize != on_data as DataFn as usize) {
+        *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data);
+        iface.OnDataReceived = Some(on_data);
+    }
+}
+
+/// The rdpgfx context a channel callback belongs to, or null.
+unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> *mut sys::RdpgfxClientContext {
+    let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
+    if plugin.is_null() { std::ptr::null_mut() } else { (*plugin).pInterface.cast() }
+}
+
+/// Graphics arrived. On an error, ours or rdpgfx's own, FreeRDP closes the channel and
+/// goes on without: nothing would show from then on, so the session is told. (A close the
+/// server asks for, or the session's end, doesn't come through here.)
+unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, data: *mut sys::wStream) -> u32 {
+    let receive = *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rc = receive.map_or(OK, |f| f(callback, data));
+    if rc != OK {
+        guard((), || {
+            eprintln!("graphics: the server's message can't be followed (error {rc})");
+            let gfx = gfx_of(callback);
+            if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
+                state(ctx).graphics_failed();
+            }
+        });
+    }
+    rc
 }
 
 /// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
-/// none starts after), leave any frame it started ([`Pipeline::close_frame`]), then close
-/// it as before.
+/// none starts after), leave any frame it started ([`Pipeline::close`]), then close it
+/// as before and hand on what that deleted.
 unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
     let gfx = guard(std::ptr::null_mut(), || {
-        let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
-        if plugin.is_null() {
-            return std::ptr::null_mut();
-        }
-        let gfx = (*plugin).pInterface as *mut sys::RdpgfxClientContext;
+        let gfx = gfx_of(callback);
         if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
             let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if a.channel.0 == gfx {
@@ -752,14 +827,20 @@ unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) ->
         }
         gfx
     });
-    if !gfx.is_null() {
-        with_pipeline(gfx, |p| {
-            p.close_frame();
-            OK
-        });
-    }
+    let with = |f: fn(&mut Pipeline)| {
+        if !gfx.is_null() {
+            with_pipeline(gfx, |p| {
+                f(p);
+                OK
+            });
+        }
+    };
+    with(Pipeline::close);
     let close = *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    close.map_or(OK, |f| f(callback))
+    let rc = close.map_or(OK, |f| f(callback));
+    // (`callback` is freed now; the context behind `gfx` lives as long as the plugin.)
+    with(Pipeline::closed);
+    rc
 }
 
 /// Acknowledge frame `frame_id` (session thread). Nothing if the channel is gone.
@@ -785,11 +866,12 @@ pub(crate) fn ack(acks: &Mutex<Acks>, frame_id: u32) {
 pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel = Channel::default();
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    p.close_frame();
+    p.close();
+    p.closed();
     p.ops.clear();
     (p.bytes, p.cover) = (0, 0);
     p.ended = None;
-    p.restarting = false;
+    p.restarting = Restarting::No;
     p.recovery = Recovery::default();
 }
 
@@ -801,12 +883,12 @@ fn surface_fits(w: u32, h: u32) -> bool {
     (1..=MAX_DESKTOP_SIDE).contains(&w) && (1..=MAX_DESKTOP_SIDE).contains(&h)
 }
 
-/// A surface we can't take: rdpgfx closes the graphics channel on it, and nothing would
-/// show from then on, so the session ends and says why.
-unsafe fn refuse(gfx: *mut sys::RdpgfxClientContext, pdu: &sys::RDPGFX_CREATE_SURFACE_PDU) {
-    eprintln!("graphics: the server's {}x{} surface is more than this client takes", pdu.width, pdu.height);
+/// A surface or desktop (`what`) we can't take: rdpgfx closes the graphics channel on it,
+/// and nothing would show from then on, so the session ends and says why.
+unsafe fn refuse(gfx: *mut sys::RdpgfxClientContext, what: &str, width: u32, height: u32) {
+    eprintln!("graphics: the server's {width}x{height} {what} is more than this client takes");
     if let Some(ctx) = context(gfx) {
-        state(ctx).refuse_surface(pdu.width, pdu.height);
+        state(ctx).refuse_picture(width, height);
     }
 }
 
@@ -816,7 +898,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         let align = |v: u32| v.div_ceil(16) * 16;
         let (w, h) = (align(u32::from(pdu.width)), align(u32::from(pdu.height)));
         if !surface_fits(pdu.width.into(), pdu.height.into()) {
-            refuse(gfx, pdu);
+            refuse(gfx, "surface", pdu.width.into(), pdu.height.into());
             return ERROR_INVALID_DATA;
         }
         // A surface with this id already exists: drop it first.
@@ -827,7 +909,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let px = u64::from(w) * u64::from(h);
         if p.pixels + px > MAX_PIXELS {
-            refuse(gfx, pdu);
+            refuse(gfx, "surface", pdu.width.into(), pdu.height.into());
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
@@ -1034,29 +1116,36 @@ unsafe extern "C" fn surface_to_cache(gfx: *mut sys::RdpgfxClientContext, pdu: *
         if rect.width == 0 || rect.height == 0 {
             return ERROR_INVALID_DATA;
         }
-        // Replaces whatever the slot held (rdpgfx checks the slot number). Its texture
-        // goes too, even if the new picture is then refused: otherwise it would stay on
-        // the GPU uncounted, past MAX_CACHE_PIXELS.
-        if free_cache_slot(gfx, p, pdu.cacheSlot) {
-            p.ops.push(GfxOp::Evict { slot: pdu.cacheSlot });
-        }
-        let px = rect.width as u64 * rect.height as u64;
-        if p.cache_pixels + px > MAX_CACHE_PIXELS {
-            return ERROR_NOT_ENOUGH_MEMORY;
-        }
-        let (Some(set), entry) = ((*gfx).SetCacheSlotData, Box::new(CacheEntry { width: rect.width as u32, height: rect.height as u32 })) else {
-            return ERROR_INTERNAL_ERROR;
-        };
-        let raw = Box::into_raw(entry);
-        let rc = set(gfx, pdu.cacheSlot, raw as *mut c_void);
-        if rc != OK {
-            drop(Box::from_raw(raw));
-            return rc;
-        }
-        p.cache_pixels += px;
-        p.ops.push(GfxOp::ToCache { id: pdu.surfaceId, rect, slot: pdu.cacheSlot });
-        OK
+        store(gfx, p, pdu.surfaceId, rect, pdu.cacheSlot)
     })
+}
+
+/// Store `rect` of surface `id` in cache slot `slot` (rdpgfx checks the number), in place
+/// of whatever it held. That one's texture is used again if it fits, so it isn't evicted
+/// first; it is if the new picture is refused: otherwise it would stay on the GPU
+/// uncounted, past MAX_CACHE_PIXELS.
+unsafe fn store(gfx: *mut sys::RdpgfxClientContext, p: &mut Pipeline, id: u16, rect: Rect, slot: u16) -> u32 {
+    let replaces = free_cache_slot(gfx, p, slot);
+    let px = rect.width as u64 * rect.height as u64;
+    let rc = match (*gfx).SetCacheSlotData {
+        _ if p.cache_pixels + px > MAX_CACHE_PIXELS => ERROR_NOT_ENOUGH_MEMORY,
+        None => ERROR_INTERNAL_ERROR,
+        Some(set) => {
+            let raw = Box::into_raw(Box::new(CacheEntry { width: rect.width as u32, height: rect.height as u32 }));
+            let rc = set(gfx, slot, raw as *mut c_void);
+            if rc != OK {
+                drop(Box::from_raw(raw));
+            }
+            rc
+        }
+    };
+    if rc == OK {
+        p.cache_pixels += px;
+        p.ops.push(GfxOp::ToCache { id, rect, slot });
+    } else if replaces {
+        p.ops.push(GfxOp::Evict { slot });
+    }
+    rc
 }
 
 unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CACHE_TO_SURFACE_PDU) -> u32 {
@@ -1691,51 +1780,134 @@ mod tests {
         assert_eq!((p.shown, p.pixels), (0, 0));
     }
 
-    /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
-    /// and the deletes of its close go out at once instead of waiting for an EndFrame
-    /// that never comes.
+    /// Only a reset after the server's answer to a restart starts from nothing, and once.
+    #[test]
+    fn a_restart_counts_from_the_servers_answer() {
+        let mut r = Restarting::default();
+        r.confirmed();
+        assert!(!r.reset(), "the first capabilities, and the first reset");
+        r = Restarting::Asked;
+        assert!(!r.reset() && !r.reset(), "a resize, not the answer");
+        r.confirmed();
+        assert!(r.reset());
+        r.confirmed();
+        assert!(!r.reset(), "the next one is a resize again");
+    }
+
+    /// A frame's ops are held until it ends; a channel closing mid-frame hands them on
+    /// with the deletes of its close, together (they went out one by one before), instead
+    /// of waiting for an EndFrame that never comes.
     #[test]
     fn closing_mid_frame_hands_the_held_ops_on() {
         let mut p = Pipeline { in_frame: true, frame_id: 9, started: Some(std::time::Instant::now()), ..Default::default() };
-        p.ops.push(GfxOp::Fill { id: 1, rects: Vec::new(), bgra: [0; 4] });
-        assert!(p.batch().is_none(), "held for the frame's end");
-        p.close_frame();
+        let add = |p: &mut Pipeline, op: GfxOp| {
+            let before = p.ops.len();
+            p.ops.push(op);
+            p.count(before);
+            p.batch()
+        };
+        assert!(add(&mut p, GfxOp::Fill { id: 1, rects: Vec::new(), bgra: [0; 4] }).is_none(), "held for the frame's end");
+        p.close();
+        assert!(p.batch().is_none(), "held for the rest of the close");
+        // A full cache and the most surfaces there may be go out as one frame.
+        for slot in 1..=25600 {
+            assert!(add(&mut p, GfxOp::Evict { slot }).is_none());
+        }
+        assert!(add(&mut p, GfxOp::Delete { id: 1 }).is_none());
+        p.closed();
         let frame = p.batch().expect("handed on");
-        assert_eq!(frame.ops.len(), 1);
+        assert_eq!(frame.ops.len(), 25602);
+        assert_eq!(frame.ops.last(), Some(&GfxOp::Delete { id: 1 }));
         assert!(frame.frame_id.is_none() && frame.started.is_none(), "not acknowledged: the frame never ended");
-        // The close then deletes the surfaces: each goes out at once.
-        p.ops.push(GfxOp::Delete { id: 1 });
-        assert_eq!(p.batch().map(|f| f.ops), Some(vec![GfxOp::Delete { id: 1 }]));
-        assert!(p.batch().is_none());
+        assert!(p.batch().is_none() && p.bytes == 0 && p.cover == 0);
+        // A batch too large still goes out in parts, none of them acknowledged.
+        p.close();
+        let mut parts = Vec::new();
+        for id in 0..=u16::MAX {
+            parts.extend(add(&mut p, GfxOp::Delete { id }));
+            parts.extend(add(&mut p, GfxOp::Evict { slot: id }));
+            parts.extend(add(&mut p, GfxOp::Delete { id }));
+        }
+        p.closed();
+        parts.extend(p.batch());
+        assert!(parts.len() > 1 && parts.iter().all(|f| f.frame_id.is_none() && f.cover() <= MAX_BATCH_COVER + 4096));
+        assert_eq!(parts.iter().map(|f| f.ops.len()).sum::<usize>(), 3 * 65536);
+        // The next channel's updates go out at once again.
+        assert!(add(&mut p, GfxOp::Delete { id: 1 }).is_some());
     }
 
-    /// The channel's close goes through ours once however often it opens, and on to the
-    /// one it had.
+    /// The channel's data and its close go through ours once however often it opens, and
+    /// on to those it had, whose answer counts.
     #[test]
-    fn channel_close_is_wrapped_once() {
+    fn the_channel_is_wrapped_once() {
         static CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         unsafe extern "C" fn generic(_: *mut sys::IWTSVirtualChannelCallback) -> u32 {
             CLOSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             7
+        }
+        static RECEIVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "C" fn receive(_: *mut sys::IWTSVirtualChannelCallback, _: *mut sys::wStream) -> u32 {
+            // The first message is followed, the second not.
+            if RECEIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { OK } else { ERROR_NOT_FOUND }
         }
         let mut gfx = sys::RdpgfxClientContext::default();
         let mut plugin = sys::GENERIC_DYNVC_PLUGIN::default();
         let mut listener = sys::GENERIC_LISTENER_CALLBACK::default();
         let mut callback = sys::GENERIC_CHANNEL_CALLBACK::default();
         callback.iface.OnClose = Some(generic);
+        callback.iface.OnDataReceived = Some(receive);
         callback.plugin = &mut plugin.iface;
         listener.channel_callback = &mut callback;
         plugin.listener_callback = &mut listener;
         plugin.iface.pInterface = (&mut gfx as *mut sys::RdpgfxClientContext).cast();
         gfx.handle = (&mut plugin as *mut sys::GENERIC_DYNVC_PLUGIN).cast();
         unsafe {
-            wrap_close(&mut gfx);
-            wrap_close(&mut gfx);
+            wrap_channel(&mut gfx);
+            wrap_channel(&mut gfx);
+            let data = callback.iface.OnDataReceived.unwrap();
+            assert_eq!(data as usize, on_data as DataFn as usize);
+            assert_eq!([(); 2].map(|()| data(&mut callback.iface, std::ptr::null_mut())), [OK, ERROR_NOT_FOUND]);
             let close = callback.iface.OnClose.unwrap();
             assert_eq!(close as usize, on_close as CloseFn as usize);
             assert_eq!(close(&mut callback.iface), 7);
         }
-        assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!((CLOSED.load(std::sync::atomic::Ordering::SeqCst), RECEIVED.load(std::sync::atomic::Ordering::SeqCst)), (1, 2));
+    }
+
+    /// A slot stored again isn't evicted first (its texture is used again); one whose new
+    /// picture is refused is, and counts no more.
+    #[test]
+    fn a_cache_slot_is_evicted_only_if_its_new_picture_is_refused() {
+        // Slot 1, and whether to refuse what is set there.
+        static SLOT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+        static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::SeqCst;
+        unsafe extern "C" fn get(_: *mut sys::RdpgfxClientContext, _: u16) -> *mut c_void {
+            SLOT.load(SeqCst)
+        }
+        unsafe extern "C" fn set(_: *mut sys::RdpgfxClientContext, _: u16, data: *mut c_void) -> u32 {
+            if !data.is_null() && REFUSE.load(SeqCst) {
+                return ERROR_NOT_FOUND;
+            }
+            SLOT.store(data, SeqCst);
+            OK
+        }
+        let mut gfx = sys::RdpgfxClientContext { GetCacheSlotData: Some(get), SetCacheSlotData: Some(set), ..Default::default() };
+        let mut p = Pipeline::default();
+        let r = |width, height| Rect { x: 0, y: 0, width, height };
+        let mut put = |p: &mut Pipeline, rect| (unsafe { store(&mut gfx, p, 7, rect, 1) }, std::mem::take(&mut p.ops), p.cache_pixels);
+        let stored = |rect| vec![GfxOp::ToCache { id: 7, rect, slot: 1 }];
+        assert_eq!(put(&mut p, r(64, 64)), (OK, stored(r(64, 64)), 64 * 64));
+        assert_eq!(put(&mut p, r(64, 64)), (OK, stored(r(64, 64)), 64 * 64));
+        assert_eq!(put(&mut p, r(32, 16)), (OK, stored(r(32, 16)), 32 * 16));
+        // Past the budget: the old one goes, and there is nothing more to evict.
+        assert_eq!(put(&mut p, r(32768, 32768)), (ERROR_NOT_ENOUGH_MEMORY, vec![GfxOp::Evict { slot: 1 }], 0));
+        assert_eq!(put(&mut p, r(32768, 32768)), (ERROR_NOT_ENOUGH_MEMORY, vec![], 0));
+        // Refused by rdpgfx.
+        assert_eq!(put(&mut p, r(8, 8)).0, OK);
+        REFUSE.store(true, SeqCst);
+        assert_eq!(put(&mut p, r(8, 8)), (ERROR_NOT_FOUND, vec![GfxOp::Evict { slot: 1 }], 0));
+        assert!(SLOT.load(SeqCst).is_null());
     }
 
     /// GDI's persistent cache callbacks don't stay behind ours: they would read our cache
