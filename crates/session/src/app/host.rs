@@ -83,6 +83,9 @@ pub struct Hosted {
     /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
     /// isn't showing the tab. None once it draws one.
     undrawn_since: Option<Instant>,
+    /// The app has drawn a picture of ours in the tab: it keeps the last one, whatever the
+    /// tab's size.
+    pictured: bool,
     /// The app's lock keys (RDP toggle flags) while its view has the keyboard.
     locks: Option<u16>,
     /// The lock keys last set on the server from the app's, and whether a focus-in
@@ -353,7 +356,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, pictured: false, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -531,6 +534,7 @@ impl App {
         h.bufs.clear();
         h.unsent.clear();
         h.undrawn_since = None;
+        h.pictured = false;
         h.cursor = None;
         let scaling = h.scaling;
         self.host_send(ToApp::Attached);
@@ -741,6 +745,7 @@ impl App {
             ToSession::Drawn { pool, .. } => {
                 if let Some(h) = self.hosted.as_mut().filter(|h| h.pool == pool) {
                     h.undrawn_since = None;
+                    h.pictured = true;
                 }
                 // On screen (again): everything run so far is acknowledged.
                 if !self.pending_acks.is_empty() {
@@ -1058,7 +1063,7 @@ impl App {
                 }
             }
             // Ours. (Several monitors: the layout fixes each one's size.)
-            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && self.layout_asked.is_none(),
+            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && !self.layout_asked.waits(),
         }
     }
 
@@ -1164,6 +1169,11 @@ impl App {
             }
         }
         if !self.host_finish_read(false) {
+            return;
+        }
+        // The app shows the last picture, or says that we are connecting; only a session
+        // that comes back to it from a window of its own has neither there.
+        if self.picture_held() && !(self.shown_once && self.hosted.as_ref().is_some_and(|h| !h.pictured)) {
             return;
         }
         let shown = self.host_shows();

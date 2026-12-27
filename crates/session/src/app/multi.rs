@@ -8,7 +8,7 @@
 //! entering it again brings them back.
 //!
 //! Extra windows draw only through the GPU renderer, so multi-monitor needs EGL; without
-//! it the session falls back to one window.
+//! it, or once it is lost, the session falls back to one window.
 //!
 //! Monitors plugged in, removed or changed while connected (with `dynamic resolution`
 //! on) give a new layout, sent over Display Control; the server resizes the desktop and
@@ -32,9 +32,9 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::QueueHandle;
+use wayland_client::{Proxy, QueueHandle};
 
-use super::{size_win, App};
+use super::{size_win, turn, App, Turn};
 use crate::outputs::LocalOutput;
 
 
@@ -45,15 +45,25 @@ pub struct Plan {
     pub primary: u32,
     /// Every placed output's id and Wayland object.
     pub outputs: Vec<(u32, WlOutput)>,
+    /// The monitors of those, to find them again ([`find_outputs`](Self::find_outputs)).
+    known: Vec<Known>,
     /// The desktop isn't ours to lay out: the layout says which part of it, as its server
     /// has it, each output shows ([`fixed_plan`]), and is never sent.
     pub fixed: bool,
 }
 
 impl Plan {
-    /// The Wayland output for monitor `id`.
+    /// The Wayland output for monitor `id`, if it is still there: a request that names one
+    /// that went away never leaves (full screen would do nothing).
     pub fn output(&self, id: u32) -> Option<&WlOutput> {
-        self.outputs.iter().find(|(i, _)| *i == id).map(|(_, o)| o)
+        self.outputs.iter().find(|(i, _)| *i == id).map(|(_, o)| o).filter(|o| o.is_alive())
+    }
+
+    /// The layout stays, but a monitor that went and came back has another Wayland object:
+    /// take those there are now.
+    fn find_outputs(&mut self, outs: &[LocalOutput]) {
+        let wl = |id: u32| outs.iter().find(|o| o.info.id == id).map(|o| o.wl.clone());
+        self.outputs = found_again(&self.known, &Known::all(outs)).into_iter().filter_map(|(id, now)| Some((id, wl(now)?))).collect();
     }
 
     /// `span monitors`: the server sees one monitor covering all the outputs.
@@ -112,6 +122,24 @@ impl Known {
     }
 }
 
+/// Where the monitors `known` are among `outs` now, those that are there: the ID each had
+/// and the one it has. By name first, so that none is taken for another of its kind.
+fn found_again(known: &[Known], outs: &[Known]) -> Vec<(u32, u32)> {
+    // Without names (an old compositor), the IDs are all there is.
+    let named = known.iter().all(|k| !k.name.is_empty());
+    let same = |k: &Known, o: &Known| if named { o.name == k.name } else { o.id == k.id };
+    let mut found: Vec<(u32, u32)> = known.iter().filter_map(|k| Some((k.id, outs.iter().find(|o| same(k, o))?.id))).collect();
+    if named {
+        for k in known {
+            let mut alike = outs.iter().filter(|o| !k.model.is_empty() && o.model == k.model && !found.iter().any(|(_, now)| *now == o.id));
+            if let (false, Some(o), None) = (found.iter().any(|(id, _)| *id == k.id), alike.next(), alike.next()) {
+                found.push((k.id, o.id));
+            }
+        }
+    }
+    found
+}
+
 impl Selected {
     /// The monitors `ids` stand for among the outputs there are at the start.
     pub fn new(ids: &[u32], outs: &[LocalOutput]) -> Self {
@@ -155,6 +183,44 @@ impl Selected {
     }
 }
 
+/// The layout asked of the server and not in force yet.
+#[derive(Default)]
+pub(super) struct Asked {
+    plan: Option<Plan>,
+    /// The server hasn't answered in time ([`LAYOUT_ANSWER`]): nothing waits for it any
+    /// more, but it is taken if the desktop gets its size after all.
+    late: bool,
+}
+
+impl Asked {
+    fn ask(&mut self, plan: Plan) {
+        *self = Self { plan: Some(plan), late: false };
+    }
+
+    /// Whether the desktop is about to be laid out: it is left alone meanwhile.
+    pub(super) fn waits(&self) -> bool {
+        self.plan.is_some() && !self.late
+    }
+
+    /// The time for an answer is over. True if one was waited for.
+    fn give_up(&mut self) -> bool {
+        let waited = self.waits();
+        self.late = true;
+        waited
+    }
+
+    /// The layout asked for, if the desktop has its size, and whether it is late.
+    /// `resized`: the desktop has just got that size. Only that tells of a late layout:
+    /// the server's answers are then to the sizes asked for since.
+    fn arrived(&mut self, desktop: (i32, i32), resized: bool) -> Option<(Plan, bool)> {
+        let there = self.plan.as_ref().is_some_and(|p| (p.layout.desktop_width, p.layout.desktop_height) == desktop);
+        if !there || self.late && !resized {
+            return None;
+        }
+        self.plan.take().map(|p| (p, self.late))
+    }
+}
+
 /// Quiet time after the last output event before re-laying out (a monitor coming or
 /// going sends several events, and the compositor may rearrange the others too).
 const SETTLE: Duration = Duration::from_millis(500);
@@ -178,12 +244,10 @@ fn plan_of(layout: layout::Layout, outs: Vec<LocalOutput>, primary: u32, fixed: 
     // The layout may have another primary if ours isn't among its outputs.
     let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
     let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
-    let outputs = outs
-        .into_iter()
-        .filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id))
-        .map(|o| (o.info.id, o.wl))
-        .collect();
-    Plan { layout, primary, outputs, fixed }
+    let placed: Vec<LocalOutput> = outs.into_iter().filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id)).collect();
+    let known = Known::all(&placed);
+    let outputs = placed.into_iter().map(|o| (o.info.id, o.wl)).collect();
+    Plan { layout, primary, outputs, known, fixed }
 }
 
 /// The plan for a desktop that isn't ours to lay out (its server takes no layout), over
@@ -263,14 +327,19 @@ fn fixed_layout(outputs: &[layout::Output], primary: u32, span: bool, selected: 
 /// before our monitors show the desktop as it is.
 const LAYOUT_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a layout asked for may take to come. A server may pass it on to something
+/// else (a virtual machine's own system) and never hear of it again.
+const LAYOUT_ANSWER: Duration = Duration::from_secs(5);
+
 impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
-    /// session out again once things settle.
+    /// session out again once things settle. (Without dynamic resolution the layout
+    /// stays, for the monitors as they come back.)
     pub(super) fn outputs_changed(&mut self) {
         // (Several monitors asked for, whether or not a layout is in force just now: a
         // desktop that isn't ours to lay out may show in one window for want of a second.)
-        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow);
-        if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
+        let follow = self.rail_follows_outputs() || self.hotplug.as_ref().is_some_and(|h| h.follow);
+        if !(follow || self.hotplug.is_some()) || self.session.is_none() {
             return;
         }
         if let Some(t) = self.hotplug_timer.take() {
@@ -278,9 +347,16 @@ impl App {
         }
         self.hotplug_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(SETTLE), |_, _, app: &mut App| {
+            .insert_source(Timer::from_duration(SETTLE), move |_, _, app: &mut App| {
                 app.hotplug_timer = None;
-                app.relayout();
+                if follow {
+                    app.relayout();
+                } else {
+                    let outs = app.outputs();
+                    for plan in app.plan.iter_mut().chain(app.layout_asked.plan.iter_mut()) {
+                        plan.find_outputs(&outs);
+                    }
+                }
                 TimeoutAction::Drop
             })
             .ok();
@@ -318,7 +394,7 @@ impl App {
         // asked for the one they make now.
         if self.plan.as_ref().is_none_or(|p| p.fixed) {
             let had = self.plan.is_some();
-            self.layout_asked = None;
+            self.layout_asked = Asked::default();
             if had || !self.caps.monitors {
                 self.fixed_layout();
             }
@@ -417,7 +493,7 @@ impl App {
     /// session: ours is asked of it, where several monitors were asked for. It is in
     /// force once the desktop has its size ([`layout_arrived`](Self::layout_arrived)).
     pub(super) fn layout_begins(&mut self) {
-        if self.session.is_none() || self.rail.is_some() || self.layout_asked.is_some() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
+        if self.session.is_none() || self.rail.is_some() || self.layout_asked.waits() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
             return;
         }
         let plan = match self.plan_now() {
@@ -432,7 +508,36 @@ impl App {
         if let Some(s) = &self.session {
             s.send_layout(&plan.layout);
         }
-        self.layout_asked = Some(plan);
+        self.layout_asked.ask(plan);
+        self.layout_wait(LAYOUT_ANSWER);
+    }
+
+    /// Wait `time` for the server's word on layouts, then do without
+    /// ([`layout_unanswered`](Self::layout_unanswered)).
+    fn layout_wait(&mut self, time: Duration) {
+        if let Some(t) = self.layout_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        self.layout_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(time), |_, _, app: &mut App| {
+                app.layout_timer = None;
+                app.layout_unanswered();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// The server has said nothing in time, of the layout asked for or of taking any:
+    /// our monitors show its desktop as it is.
+    fn layout_unanswered(&mut self) {
+        if self.layout_asked.give_up() {
+            eprintln!("monitors: the server hasn't answered our layout; its desktop shows as it is until it does");
+            self.fixed_layout();
+            self.one_window_follows();
+        } else if !self.caps.monitors {
+            self.fixed_layout();
+        }
     }
 
     /// The connection takes no layout any more (its server said so): one of ours is
@@ -442,6 +547,7 @@ impl App {
             return;
         }
         self.layout_refused();
+        self.layout_asked = Asked::default();
         // Several monitors that waited for the server's word: this is it.
         self.fixed_layout();
     }
@@ -449,7 +555,7 @@ impl App {
     /// The server's word on a size or a layout we asked for.
     pub(super) fn layout_answered(&mut self, taken: bool) {
         if taken {
-            self.layout_arrived();
+            self.layout_arrived(false);
         } else {
             self.layout_refused();
         }
@@ -459,7 +565,8 @@ impl App {
     /// it takes none any more, in either order: the first says it): the desktop is its
     /// own from here on.
     fn layout_refused(&mut self) {
-        if self.layout_asked.take().is_some() {
+        if self.layout_asked.waits() {
+            self.layout_asked = Asked::default();
             eprintln!("monitors: the server didn't take our layout; its desktop stays as it is");
         } else if self.plan.as_ref().is_some_and(|p| !p.fixed) {
             // Our monitors changed, and the server didn't take the new layout.
@@ -473,17 +580,19 @@ impl App {
     }
 
     /// The layout asked for is in force, if the desktop has its size by now. (It gets
-    /// there by a frame and the server says so by its answer, in either order; where
-    /// the desktop already had that size, only the answer comes.)
-    pub(super) fn layout_arrived(&mut self) {
+    /// there by a frame (`resized`) and the server says so by its answer, in either
+    /// order; where the desktop already had that size, only the answer comes.)
+    fn layout_arrived(&mut self, resized: bool) {
         let size = {
             let d = self.shared.desktop();
             (d.width as i32, d.height as i32)
         };
-        if self.layout_asked.as_ref().is_none_or(|p| (p.layout.desktop_width, p.layout.desktop_height) != size) {
-            return;
+        let Some((plan, late)) = self.layout_asked.arrived(size, resized) else { return };
+        // The desktop followed its window meanwhile: a size asked for since may still
+        // come, so the layout is asked for again, after it.
+        if let Some(s) = self.session.as_ref().filter(|_| late) {
+            s.send_layout(&plan.layout);
         }
-        let Some(plan) = self.layout_asked.take() else { return };
         eprintln!("monitors: {} monitor(s), {}x{} desktop", plan.layout.monitors.len(), plan.layout.desktop_width, plan.layout.desktop_height);
         self.set_plan(Some(plan));
     }
@@ -491,11 +600,11 @@ impl App {
     /// The desktop has a new size: a layout that waited for it, or one that goes by the
     /// desktop's own screens, follows once the frame that brought it is done with.
     pub(super) fn layout_follows_desktop(&mut self) {
-        if self.layout_asked.is_none() && self.plan.as_ref().is_none_or(|p| !p.fixed) {
+        if self.layout_asked.plan.is_none() && self.plan.as_ref().is_none_or(|p| !p.fixed) {
             return;
         }
         let _ = self.loop_handle.insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
-            app.layout_arrived();
+            app.layout_arrived(true);
             if app.plan.as_ref().is_some_and(|p| p.fixed) {
                 app.fixed_layout();
             }
@@ -520,23 +629,14 @@ impl App {
         if self.hotplug.is_none() || self.rail.is_some() || self.caps.monitors || self.layout_timer.is_some() {
             return;
         }
-        self.layout_timer = self
-            .loop_handle
-            .insert_source(Timer::from_duration(LAYOUT_WAIT), |_, _, app: &mut App| {
-                app.layout_timer = None;
-                if !app.caps.monitors {
-                    app.fixed_layout();
-                }
-                TimeoutAction::Drop
-            })
-            .ok();
+        self.layout_wait(LAYOUT_WAIT);
     }
 
     /// Where the desktop isn't ours to lay out and several monitors were asked for: our
     /// monitors show its own screens, or the whole picture spanned ([`fixed_plan`]), as
     /// the desktop and our monitors are now. One window where there is nothing to spread.
     pub(super) fn fixed_layout(&mut self) {
-        if self.session.is_none() || self.rail.is_some() || self.layout_asked.is_some() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
+        if self.session.is_none() || self.rail.is_some() || self.layout_asked.waits() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
             return;
         }
         let Some(h) = &self.hotplug else { return };
@@ -571,13 +671,31 @@ impl App {
     /// No layout is in force or asked for: the desktop follows its one window again,
     /// where the settings ask and the connection can.
     fn one_window_follows(&mut self) {
-        if self.plan.is_some() || self.layout_asked.is_some() {
+        if self.plan.is_some() || self.layout_asked.waits() {
             return;
         }
         self.settle_resizing();
         if self.dynamic_resolution {
             self.follow_window_size();
         }
+    }
+
+    /// The GPU was lost: only it draws the other monitors' windows, and a part of the
+    /// desktop in the main one, so several monitors end here, for good.
+    pub(super) fn one_window_without_gpu(&mut self) {
+        if self.hotplug.take().is_none() {
+            return;
+        }
+        self.layout_asked = Asked::default();
+        // Once the picture being drawn just now is done with: this draws, too.
+        let _ = self.loop_handle.insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
+            if app.plan.is_some() {
+                eprintln!("monitors: without the GPU, the remote desktop shows in one window");
+                app.set_plan(None);
+            }
+            app.one_window_follows();
+            TimeoutAction::Drop
+        });
     }
 
     /// Put a layout in force, or none (the main window shows the whole desktop): the
@@ -736,10 +854,15 @@ impl App {
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
     /// renderer can't be set up stays black (and says so once).
     pub(super) fn present_extra(&mut self, i: usize, qh: &QueueHandle<Self>) {
+        let held = self.picture_held();
         let Self { extras, shared, gpu, compositor, .. } = self;
         let Some(g) = gpu.as_mut() else { return };
         let Some(win) = extras.get_mut(i) else { return };
         if !win.configured || win.frame_pending || win.size.0 == 0 || win.size.1 == 0 {
+            return;
+        }
+        let turn = turn(held, win.drawn_at.is_some());
+        if turn == Turn::Wait {
             return;
         }
         let desk = shared.desktop();
@@ -775,10 +898,14 @@ impl App {
         // Only that part of the window goes to the compositor again.
         t.set_damage(&damage);
         super::debug_window(|| format!("monitor window {i}: draws {}x{} at {},{} as {}x{} (was {:?})", view.width, view.height, view.x, view.y, out.0, out.1, t.output_size()));
-        match g.draw(t, view, out) {
+        let drawn = if turn == Turn::Blank { g.draw_blank(t, out) } else { g.draw(t, view, out) };
+        match drawn {
             Ok(()) => {
                 win.frame_pending = true;
                 win.drawn_at = Some(std::time::Instant::now());
+                if turn == Turn::Blank {
+                    win.damage = vec![view];
+                }
             }
             Err(e) => eprintln!("monitor window: {e}"),
         }
@@ -872,6 +999,24 @@ mod tests {
         assert_eq!(now(&Selected::of(&[0, 2], &outs(&["", "", ""])), &["", ""]), [0]);
     }
 
+    /// Review 2026-12-26 #35: a layout that stays finds its monitors again.
+    #[test]
+    fn a_layouts_monitors_are_found_again() {
+        let known = |id: u32, name: &str, model: &str| Known { id, name: name.into(), model: model.into() };
+        let plan = [known(0, "DP-1", "x"), known(1, "DP-2", "x")];
+        assert_eq!(found_again(&plan, &plan), [(0, 0), (1, 1)]);
+        // One went, and the other has its ID now: it isn't taken for the one that went,
+        // though it is of the same kind.
+        assert_eq!(found_again(&plan, &[known(0, "DP-2", "x")]), [(1, 0)]);
+        // Back in another place, or under another name.
+        assert_eq!(found_again(&plan, &[known(0, "DP-2", "x"), known(1, "DP-1", "x")]), [(0, 1), (1, 0)]);
+        assert_eq!(found_again(&plan, &[known(0, "DP-7", "x"), known(1, "DP-2", "x")]), [(1, 1), (0, 0)]);
+        // Two of a kind under new names: which is which isn't known.
+        assert!(found_again(&plan, &[known(0, "DP-7", "x"), known(1, "DP-8", "x")]).is_empty());
+        // Without names, by ID.
+        assert_eq!(found_again(&[known(0, "", ""), known(1, "", "")], &[known(0, "", "")]), [(0, 0)]);
+    }
+
     fn output(id: u32, x: i32, width: i32, height: i32) -> layout::Output {
         layout::Output {
             id,
@@ -895,6 +1040,38 @@ mod tests {
 
     fn shown(l: &layout::Layout) -> Vec<(u32, (i32, i32, i32, i32))> {
         l.outputs.iter().map(|p| (p.output_id, l.framebuffer_rect(p.output_id).unwrap())).collect()
+    }
+
+    /// Review 2026-12-26 #36: a layout the server never answers doesn't hold up the rest
+    /// for good, and is taken if it comes after all.
+    #[test]
+    fn a_layout_is_waited_for_a_while_and_taken_whenever_it_comes() {
+        let plan = || {
+            let outs = [output(0, 0, 1920, 1080), output(1, 1920, 1920, 1080)];
+            let layout = layout::build(&outs, 0, &layout::Mode::Multimon { selected: Vec::new() }).unwrap();
+            Plan { layout, primary: 0, outputs: Vec::new(), known: Vec::new(), fixed: false }
+        };
+        let mut asked = Asked::default();
+        assert!(!asked.waits() && !asked.give_up(), "nothing asked");
+        // In time: by its frame or by the server's word, once the size is there.
+        for resized in [true, false] {
+            asked.ask(plan());
+            assert!(asked.waits());
+            assert!(asked.arrived((1920, 1080), resized).is_none() && asked.waits());
+            assert!(asked.arrived((3840, 1080), resized).is_some_and(|(_, late)| !late));
+            assert!(!asked.waits() && !asked.give_up(), "it is there");
+        }
+        // Late: nothing waits for it, and an answer (to another size) isn't its own.
+        asked.ask(plan());
+        assert!(asked.give_up() && !asked.waits() && !asked.give_up());
+        assert!(asked.arrived((3840, 1080), false).is_none());
+        assert!(asked.arrived((3840, 1080), true).is_some_and(|(_, late)| late));
+        assert!(asked.arrived((3840, 1080), true).is_none(), "once");
+        // Asked again (our monitors changed): waited for as the first time.
+        asked.ask(plan());
+        asked.give_up();
+        asked.ask(plan());
+        assert!(asked.waits());
     }
 
     #[test]
