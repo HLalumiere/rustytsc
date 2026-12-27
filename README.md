@@ -207,24 +207,30 @@ Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise s
 
 ## Installing
 
-rustytsc has [repositories of its own](https://hlalumiere.github.io/rustytsc/), signed, for x86-64. Installed from there, it is updated with the rest of your system.
+rustytsc has [repositories of its own](https://hlalumiere.github.io/rustytsc/), signed, for x86-64. Add yours once, and rustytsc is updated with the rest of your system. If you installed a downloaded package before, add the repository the same way: the next update takes it from there.
 
-**Ubuntu 24.04 and 26.04, Debian 13:**
+**Ubuntu 24.04 and 26.04, Debian 13:** add the apt repository, then install.
 
 ```sh
+# Add the repository for your release (its key is in the file)
 sudo wget -O /etc/apt/sources.list.d/rustytsc.sources "https://hlalumiere.github.io/rustytsc/apt/$(. /etc/os-release; echo $VERSION_CODENAME).sources"
 sudo apt update
+# Install; later, "sudo apt upgrade" updates it
 sudo apt install rustytsc
 ```
 
-**Fedora 45:**
+After an upgrade to another release of Ubuntu or Debian, run these again.
+
+**Fedora 45:** add the dnf repository, then install.
 
 ```sh
+# Add the repository (dnf asks once whether to take its key)
 sudo dnf config-manager addrepo --from-repofile=https://hlalumiere.github.io/rustytsc/rpm/rustytsc.repo
+# Install; later, "sudo dnf upgrade" updates it
 sudo dnf install rustytsc
 ```
 
-**Any other desktop, with Flatpak:**
+**Any other desktop, with Flatpak:** this adds the Flatpak repository and installs from it; later, `flatpak update` updates it.
 
 ```sh
 flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref
