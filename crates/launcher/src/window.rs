@@ -1248,7 +1248,7 @@ impl Dialog {
                 let Some(d) = me.upgrade() else { return };
                 if let Some(l) = d.launcher.upgrade() {
                     // The session reads the monitors, asks through us and keeps the answer.
-                    let launch = Launch { file: None, trusted: false, switches: vec!["--arrange".into()] };
+                    let launch = Launch { file: None, trust: Trust::None, switches: vec!["--arrange".into()] };
                     l.start_session(launch, "monitors", None, Some(&d), false);
                 }
             });
@@ -1721,7 +1721,7 @@ Only when {}", why.join(" and "));
             Ok(t) => t,
             Err(e) => return self.toast(&format!("Couldn't write the connection file: {e}")),
         };
-        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: trust.trusted(), switches: self.switches.clone() };
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trust, switches: self.switches.clone() };
         if launcher.start(launch, &file, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
