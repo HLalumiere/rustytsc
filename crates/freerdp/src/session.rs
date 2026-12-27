@@ -1339,6 +1339,8 @@ unsafe fn channel_connected(context: *mut c_void, e: *const sys::ChannelConnecte
         // GDI has set the channel up; on the GPU path our callbacks replace its drawing.
         if state(ctx).handler().gpu_pipeline() {
             crate::gfx::install((*e).pInterface as *mut sys::RdpgfxClientContext);
+        } else {
+            crate::gfx::watch((*e).pInterface as *mut sys::RdpgfxClientContext);
         }
         crate::stats::hook_gfx(&state(ctx).stats, (*e).pInterface as *mut sys::RdpgfxClientContext);
     }
@@ -2377,6 +2379,60 @@ mod tests {
             on_activated(ctx as *mut c_void, &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
             assert!(state(ctx).refused_picture().is_none());
         });
+    }
+
+    /// Review 2026-12-26 #30 (second round): with the GPU and without, a message that can't
+    /// be followed is the session's to know, and a connection that is going isn't one.
+    #[test]
+    fn a_graphics_channel_that_fails_is_noticed_with_and_without_the_gpu() {
+        struct Draws(bool);
+        impl Handler for Draws {
+            fn gpu_pipeline(&self) -> bool {
+                self.0
+            }
+        }
+        static ANSWER: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn receive(_: *mut sys::IWTSVirtualChannelCallback, _: *mut sys::wStream) -> u32 {
+            ANSWER.load(Ordering::SeqCst)
+        }
+        let _alone = crate::gfx::WRAPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        for gpu in [true, false] {
+            with_context(settings_for("192.0.2.1", 3389), Draws(gpu), |ctx| unsafe {
+                let mut gdi = sys::rdpGdi { context: ctx, ..Default::default() };
+                let mut plugin = sys::GENERIC_DYNVC_PLUGIN::default();
+                let mut listener = sys::GENERIC_LISTENER_CALLBACK::default();
+                let mut callback = sys::GENERIC_CHANNEL_CALLBACK::default();
+                let mut gfx = sys::RdpgfxClientContext { custom: (&mut gdi as *mut sys::rdpGdi).cast(), ..Default::default() };
+                callback.iface.OnDataReceived = Some(receive);
+                callback.plugin = &mut plugin.iface;
+                listener.channel_callback = &mut callback;
+                plugin.listener_callback = &mut listener;
+                plugin.iface.pInterface = (&mut gfx as *mut sys::RdpgfxClientContext).cast();
+                gfx.handle = (&mut plugin as *mut sys::GENERIC_DYNVC_PLUGIN).cast();
+                let name = sys::RDPGFX_DVC_CHANNEL_NAME;
+                let connected = sys::ChannelConnectedEventArgs { name: name.as_ptr().cast(), pInterface: plugin.iface.pInterface, ..Default::default() };
+                channel_connected(ctx.cast(), &connected);
+                // FreeRDP goes on acknowledging frames only where it draws them.
+                let (mut caps, mut acks) = (1, 1);
+                assert_eq!(gfx.OnOpen.unwrap()(&mut gfx, &mut caps, &mut acks), 0);
+                assert_eq!((caps, acks), (1, i32::from(!gpu)));
+                let data = callback.iface.OnDataReceived.unwrap();
+                let mut failed = |rc: u32| {
+                    ANSWER.store(rc, Ordering::SeqCst);
+                    assert_eq!(data(&mut callback.iface, std::ptr::null_mut()), rc);
+                    state(ctx).graphics_failed.swap(false, Ordering::SeqCst)
+                };
+                assert!(!failed(sys::CHANNEL_RC_OK));
+                for gone in [sys::CHANNEL_RC_NOT_CONNECTED, sys::CHANNEL_RC_BAD_CHANNEL_HANDLE, sys::CHANNEL_RC_BAD_INIT_HANDLE, sys::CHANNEL_RC_NOT_OPEN] {
+                    assert!(!failed(gone), "gpu {gpu}: {gone}");
+                }
+                // ERROR_INVALID_DATA, ERROR_INTERNAL_ERROR, a codec that isn't allowed.
+                for rc in [13, 1359, sys::CHANNEL_RC_NULL_DATA] {
+                    assert!(failed(rc), "gpu {gpu}: {rc}");
+                }
+                crate::gfx::disconnected(&state(ctx).gfx, &state(ctx).gfx_acks);
+            });
+        }
     }
 
     #[test]

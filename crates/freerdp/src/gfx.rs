@@ -765,24 +765,48 @@ type DataFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback, *mut sy
 /// channel).
 static DATA: Mutex<Option<DataFn>> = Mutex::new(None);
 
+/// Without the GPU, FreeRDP's GDI draws what the channel brings and acknowledges it: only
+/// watch the channel, once it opens, for a message that can't be followed ([`on_data`]).
+///
+/// # Safety
+/// As for [`install`].
+pub(crate) unsafe fn watch(gfx: *mut sys::RdpgfxClientContext) {
+    (*gfx).OnOpen = Some(on_open_watched);
+}
+
+/// The channel opened, on the way without the GPU: capabilities and acknowledgements stay
+/// FreeRDP's.
+unsafe extern "C" fn on_open_watched(gfx: *mut sys::RdpgfxClientContext, _caps: *mut sys::BOOL, _acks: *mut sys::BOOL) -> u32 {
+    guard(ERROR_INTERNAL_ERROR, || {
+        if let Some(iface) = open_channel(gfx) {
+            wrap_data(iface);
+        }
+        OK
+    })
+}
+
+/// The callbacks of the open channel, if there is one.
+unsafe fn open_channel<'a>(gfx: *mut sys::RdpgfxClientContext) -> Option<&'a mut sys::IWTSVirtualChannelCallback> {
+    let plugin = ((*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN).as_ref()?;
+    let callback = plugin.listener_callback.as_ref()?.channel_callback.as_mut()?;
+    Some(&mut callback.iface)
+}
+
 /// Put [`on_close`] in front of the open channel's OnClose. rdpgfx frees the channel
 /// callback there, which [`ack`] writes through, and only reports the channel
 /// disconnected afterwards (on the channel thread, while acks come from the session's).
 /// And [`on_data`] in front of its OnDataReceived.
 unsafe fn wrap_channel(gfx: *mut sys::RdpgfxClientContext) {
-    let plugin = (*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN;
-    if plugin.is_null() || (*plugin).listener_callback.is_null() {
-        return;
-    }
-    let callback = (*(*plugin).listener_callback).channel_callback;
-    if callback.is_null() {
-        return;
-    }
-    let iface = &mut (*callback).iface;
+    let Some(iface) = open_channel(gfx) else { return };
     if let Some(close) = iface.OnClose.filter(|&f| f as usize != on_close as CloseFn as usize) {
         *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(close);
         iface.OnClose = Some(on_close);
     }
+    wrap_data(iface);
+}
+
+/// Put [`on_data`] in front of the channel's OnDataReceived.
+unsafe fn wrap_data(iface: &mut sys::IWTSVirtualChannelCallback) {
     if let Some(data) = iface.OnDataReceived.filter(|&f| f as usize != on_data as DataFn as usize) {
         *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data);
         iface.OnDataReceived = Some(on_data);
@@ -797,11 +821,12 @@ unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> *mut sys::Rd
 
 /// Graphics arrived. On an error, ours or rdpgfx's own, FreeRDP closes the channel and
 /// goes on without: nothing would show from then on, so the session is told. (A close the
-/// server asks for, or the session's end, doesn't come through here.)
+/// server asks for, or the session's end, doesn't come through here; nor does a connection
+/// that is going count, see [`connection_gone`].)
 unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, data: *mut sys::wStream) -> u32 {
     let receive = *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let rc = receive.map_or(OK, |f| f(callback, data));
-    if rc != OK {
+    if rc != OK && !connection_gone(rc) {
         guard((), || {
             eprintln!("graphics: the server's message can't be followed (error {rc})");
             let gfx = gfx_of(callback);
@@ -811,6 +836,15 @@ unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, dat
         });
     }
     rc
+}
+
+/// Whether an error says that what the channel runs on is gone, as an answer to the server
+/// (GDI acknowledges a frame as part of following it) may find: that is the connection's
+/// end, not the graphics'. FreeRDP itself takes `NOT_CONNECTED` as sent, and takes the
+/// channels' thread down while they still count as connected, so none of these is
+/// expected. Neither rdpgfx nor what draws gives one for a message.
+fn connection_gone(rc: u32) -> bool {
+    matches!(rc, sys::CHANNEL_RC_NOT_CONNECTED | sys::CHANNEL_RC_BAD_CHANNEL_HANDLE | sys::CHANNEL_RC_BAD_INIT_HANDLE | sys::CHANNEL_RC_NOT_OPEN)
 }
 
 /// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
@@ -1625,6 +1659,10 @@ pub(crate) fn new_pipeline() -> Mutex<Pipeline> {
     Mutex::new(Pipeline::default())
 }
 
+/// For a test that wraps a channel: [`DATA`] and [`CLOSE`] are the process's.
+#[cfg(test)]
+pub(crate) static WRAPPING: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
 
@@ -1840,6 +1878,7 @@ mod tests {
     /// on to those it had, whose answer counts.
     #[test]
     fn the_channel_is_wrapped_once() {
+        let _alone = WRAPPING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         static CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         unsafe extern "C" fn generic(_: *mut sys::IWTSVirtualChannelCallback) -> u32 {
             CLOSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
