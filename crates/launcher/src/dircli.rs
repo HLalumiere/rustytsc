@@ -164,21 +164,21 @@ fn confirm(question: &str) -> bool {
 }
 
 /// Group setting differences as lines for a question: `Work: Use all my monitors (use
-/// multimon): not set → 1`. Those that matter come first, all of them (accounts, what is
-/// shared with the computer, security, where a connection goes and what it starts), then
-/// others up to `max` lines: a file can hold any number of settings nobody knows, which
-/// would otherwise fill the list.
+/// multimon): not set → 1`. Those that matter come first, up to [`MOST_THAT_MATTER`]
+/// (accounts, the protocol, what is shared with the computer, security, where a connection
+/// goes and what it starts), then others up to `max` lines: a file can hold any number of
+/// settings nobody knows, which would otherwise fill the list.
 pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: usize) -> Vec<String> {
-    use rdpfile::catalog::{find, steers, Page, Trust};
-    let matters = |key: &str| matches!(key, "account" | "gateway account") || find(key).is_some_and(|s| s.trust != Trust::Applied || s.page == Page::Security || steers(key));
     let all = || diffs.iter().flat_map(|d| d.changes.iter().map(move |c| (d, c)));
     let (first, rest): (Vec<_>, Vec<_>) = all().partition(|(_, c)| matters(&c.0));
     let (total, room) = (first.len() + rest.len(), max.saturating_sub(first.len()));
+    let unseen = first.len().saturating_sub(MOST_THAT_MATTER);
     let mut lines: Vec<String> = first
         .into_iter()
+        .take(MOST_THAT_MATTER)
         .chain(rest.into_iter().take(room))
         .map(|(d, (key, mine, theirs))| {
-            let name = match find(key) {
+            let name = match rdpfile::catalog::find(key) {
                 Some(s) => format!("{} ({key})", s.label),
                 None => brief(key),
             };
@@ -186,11 +186,35 @@ pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: u
             format!("{}: {name}: {} → {}", shown(&d.path), v(mine), v(theirs))
         })
         .collect();
-    if total > lines.len() {
+    if unseen > 0 {
+        lines.push(format!("… and {} more, {unseen} of them about accounts, sharing, security or routes", total - lines.len()));
+    } else if total > lines.len() {
         lines.push(format!("… and {} more", total - lines.len()));
     }
     lines
 }
+
+/// The most differences that matter shown in a question.
+const MOST_THAT_MATTER: usize = 40;
+
+/// Whether a difference between groups in `key` may hand over an account, share something
+/// of this computer, weaken a check, or lead a connection elsewhere.
+fn matters(key: &str) -> bool {
+    use rdpfile::catalog::{find, steers, Page, Trust, PROTOCOL_KEY};
+    matches!(key, "account" | "gateway account")
+        || key == PROTOCOL_KEY
+        || rdpfile::trust::Redirection::keys().any(|k| k == key)
+        || find(key).is_some_and(|s| s.trust != Trust::Applied || s.page == Page::Security || steers(key))
+}
+
+/// Whether more differences matter than a question shows: someone else's group settings
+/// then don't come in, as nobody could see what they are.
+pub fn too_many_to_judge(diffs: &[import::GroupDiff]) -> bool {
+    diffs.iter().flat_map(|d| &d.changes).filter(|c| matters(&c.0)).count() > MOST_THAT_MATTER
+}
+
+/// What is said then.
+pub const TOO_MANY: &str = "That is too much to look through, so your groups can only keep their own settings.";
 
 /// A file's text as part of a line of a question: on one line, and not so long that it
 /// pushes the other lines out of sight.
@@ -204,7 +228,7 @@ fn brief(s: &str) -> String {
 }
 
 /// What isn't asked about groups in someone else's directory ([`import::merge`]).
-pub const FOREIGN_GROUPS: &str = "The gateways, ports and programs your groups set stay as they are either way.";
+pub const FOREIGN_GROUPS: &str = "The protocol, gateways, ports and programs your groups set stay as they are either way.";
 
 /// Ask whose settings same-named groups keep when they differ: `None` skips the file.
 /// With no terminal, this directory's are kept. `foreign`: the file is someone else's.
@@ -213,8 +237,9 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff], foreign: bool) -
     for l in describe_group_differences(diffs, 30) {
         eprintln!("  {}", shown(l));
     }
+    let only_mine = foreign && too_many_to_judge(diffs);
     if foreign {
-        eprintln!("{FOREIGN_GROUPS}");
+        eprintln!("{}", if only_mine { TOO_MANY } else { FOREIGN_GROUPS });
     }
     if !interactive() {
         eprintln!("Keeping this directory's group settings (nobody to ask: standard input isn't a terminal).");
@@ -223,11 +248,12 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff], foreign: bool) -
     let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return Some(import::GroupSettings::Mine) };
     loop {
         let mut out = &tty;
-        let _ = write!(out, "[m]ine (keep these groups' settings), [t]heirs (use the file's), or [s]kip this file? ");
+        let theirs = if only_mine { "" } else { " [t]heirs (use the file's)," };
+        let _ = write!(out, "[m]ine (keep these groups' settings),{theirs} or [s]kip this file? ");
         let _ = out.flush();
         match answer(&tty)?.trim() {
             "m" | "M" => return Some(import::GroupSettings::Mine),
-            "t" | "T" => return Some(import::GroupSettings::Theirs),
+            "t" | "T" if !only_mine => return Some(import::GroupSettings::Theirs),
             "s" | "S" => return None,
             _ => {}
         }
@@ -695,6 +721,13 @@ mod tests {
             }
             assert_eq!(lines.last().unwrap(), &format!("… and {} more", 51 - others));
         }
+        // What turns the clipboard or printers back on, and whose account it is, too.
+        assert!(["disableclipboardredirection", "disableprinterredirection", "rustytsc protocol", "account"].into_iter().all(super::matters));
+        // Of a great many that matter, not all are shown, and that is said.
+        let many = |n: usize| (0..n).map(|i| directory::import::GroupDiff { path: format!("G{i}"), changes: vec![set("account", "x")] }).collect::<Vec<_>>();
+        assert!(!too_many_to_judge(&many(40)) && too_many_to_judge(&many(41)) && !too_many_to_judge(&d));
+        let lines = describe_group_differences(&many(3000), 10);
+        assert_eq!((lines.len(), lines[40].as_str()), (41, "… and 2960 more, 2960 of them about accounts, sharing, security or routes"));
         let all = describe_group_differences(&d, 100);
         assert!(all.len() == 55 && all.iter().all(|l| l.len() < 300 && !l.contains('\n')));
     }

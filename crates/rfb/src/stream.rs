@@ -43,6 +43,10 @@ impl<S> TlsStream<S> {
 impl<S: Read + Write> Read for TlsStream<S> {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // (Nothing asked for: nothing waited for.)
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.at == self.end {
             // What takes a whole record goes past the buffer.
             if buf.len() >= self.plain.len() {
