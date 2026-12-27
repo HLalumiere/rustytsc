@@ -64,6 +64,8 @@ const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 #[derive(Default)]
 pub(crate) struct Pipeline {
     in_frame: bool,
+    /// The channel is closing: its ops are gathered until it has ([`Pipeline::close`]).
+    closing: bool,
     frame_id: u32,
     ops: Vec<GfxOp>,
     /// Bytes in `ops` (for [`MAX_BATCH_BYTES`]).
@@ -182,16 +184,17 @@ const SCRATCH_KEPT: usize = 16 << 20;
 impl Pipeline {
     /// The ops to hand on now, if any. A frame that ended goes out (to be acknowledged
     /// once shown), and updates outside a frame go out at once (as GDI's inter-frame
-    /// update). A batch past MAX_BATCH_BYTES or MAX_BATCH_COVER goes out mid-frame
-    /// (unacknowledged; the frame's end will be).
+    /// update), but those of the channel's close together. A batch past MAX_BATCH_BYTES or
+    /// MAX_BATCH_COVER goes out mid-frame (unacknowledged; the frame's end will be).
     fn batch(&mut self) -> Option<GfxFrame> {
         let full = self.bytes > MAX_BATCH_BYTES || self.cover > MAX_BATCH_COVER;
-        if !((!self.in_frame && (!self.ops.is_empty() || self.ended.is_some())) || full) {
+        let held = self.in_frame || self.closing;
+        if !((!held && (!self.ops.is_empty() || self.ended.is_some())) || full) {
             return None;
         }
         let ops = std::mem::take(&mut self.ops);
         (self.bytes, self.cover) = (0, 0);
-        let (frame_id, started) = if self.in_frame { (None, None) } else { (self.ended.take(), self.started.take()) };
+        let (frame_id, started) = if held { (None, None) } else { (self.ended.take(), self.started.take()) };
         Some(GfxFrame { ops, frame_id, started, whole: false })
     }
 
@@ -217,10 +220,18 @@ impl Pipeline {
     /// The channel is closing: a frame it started will never end. Its ops go out as
     /// updates outside a frame, and so do the deletes and evictions of the close, which
     /// would otherwise be held for an EndFrame and dropped when the channel disconnects:
-    /// the compositor would keep those surfaces and cache slots, uncounted.
-    fn close_frame(&mut self) {
+    /// the compositor would keep those surfaces and cache slots, uncounted. rdpgfx makes
+    /// those one by one, thousands with a full cache: they are gathered until
+    /// [`Pipeline::closed`], to go out as one.
+    fn close(&mut self) {
         self.in_frame = false;
         self.started = None;
+        self.closing = true;
+    }
+
+    /// The channel has closed: what it gathered may go out.
+    fn closed(&mut self) {
+        self.closing = false;
     }
 
     /// Surface `s` is going: give back what it counted against the budgets.
@@ -764,8 +775,8 @@ unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
 }
 
 /// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
-/// none starts after), leave any frame it started ([`Pipeline::close_frame`]), then close
-/// it as before.
+/// none starts after), leave any frame it started ([`Pipeline::close`]), then close it
+/// as before and hand on what that deleted.
 unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
     let gfx = guard(std::ptr::null_mut(), || {
         let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
@@ -781,14 +792,20 @@ unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) ->
         }
         gfx
     });
-    if !gfx.is_null() {
-        with_pipeline(gfx, |p| {
-            p.close_frame();
-            OK
-        });
-    }
+    let with = |f: fn(&mut Pipeline)| {
+        if !gfx.is_null() {
+            with_pipeline(gfx, |p| {
+                f(p);
+                OK
+            });
+        }
+    };
+    with(Pipeline::close);
     let close = *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    close.map_or(OK, |f| f(callback))
+    let rc = close.map_or(OK, |f| f(callback));
+    // (`callback` is freed now; the context behind `gfx` lives as long as the plugin.)
+    with(Pipeline::closed);
+    rc
 }
 
 /// Acknowledge frame `frame_id` (session thread). Nothing if the channel is gone.
@@ -814,7 +831,8 @@ pub(crate) fn ack(acks: &Mutex<Acks>, frame_id: u32) {
 pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel = Channel::default();
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    p.close_frame();
+    p.close();
+    p.closed();
     p.ops.clear();
     (p.bytes, p.cover) = (0, 0);
     p.ended = None;
@@ -1741,22 +1759,46 @@ mod tests {
         assert!(!r.reset(), "the next one is a resize again");
     }
 
-    /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
-    /// and the deletes of its close go out at once instead of waiting for an EndFrame
-    /// that never comes.
+    /// A frame's ops are held until it ends; a channel closing mid-frame hands them on
+    /// with the deletes of its close, together (they went out one by one before), instead
+    /// of waiting for an EndFrame that never comes.
     #[test]
     fn closing_mid_frame_hands_the_held_ops_on() {
         let mut p = Pipeline { in_frame: true, frame_id: 9, started: Some(std::time::Instant::now()), ..Default::default() };
-        p.ops.push(GfxOp::Fill { id: 1, rects: Vec::new(), bgra: [0; 4] });
-        assert!(p.batch().is_none(), "held for the frame's end");
-        p.close_frame();
+        let add = |p: &mut Pipeline, op: GfxOp| {
+            let before = p.ops.len();
+            p.ops.push(op);
+            p.count(before);
+            p.batch()
+        };
+        assert!(add(&mut p, GfxOp::Fill { id: 1, rects: Vec::new(), bgra: [0; 4] }).is_none(), "held for the frame's end");
+        p.close();
+        assert!(p.batch().is_none(), "held for the rest of the close");
+        // A full cache and the most surfaces there may be go out as one frame.
+        for slot in 1..=25600 {
+            assert!(add(&mut p, GfxOp::Evict { slot }).is_none());
+        }
+        assert!(add(&mut p, GfxOp::Delete { id: 1 }).is_none());
+        p.closed();
         let frame = p.batch().expect("handed on");
-        assert_eq!(frame.ops.len(), 1);
+        assert_eq!(frame.ops.len(), 25602);
+        assert_eq!(frame.ops.last(), Some(&GfxOp::Delete { id: 1 }));
         assert!(frame.frame_id.is_none() && frame.started.is_none(), "not acknowledged: the frame never ended");
-        // The close then deletes the surfaces: each goes out at once.
-        p.ops.push(GfxOp::Delete { id: 1 });
-        assert_eq!(p.batch().map(|f| f.ops), Some(vec![GfxOp::Delete { id: 1 }]));
-        assert!(p.batch().is_none());
+        assert!(p.batch().is_none() && p.bytes == 0 && p.cover == 0);
+        // A batch too large still goes out in parts, none of them acknowledged.
+        p.close();
+        let mut parts = Vec::new();
+        for id in 0..=u16::MAX {
+            parts.extend(add(&mut p, GfxOp::Delete { id }));
+            parts.extend(add(&mut p, GfxOp::Evict { slot: id }));
+            parts.extend(add(&mut p, GfxOp::Delete { id }));
+        }
+        p.closed();
+        parts.extend(p.batch());
+        assert!(parts.len() > 1 && parts.iter().all(|f| f.frame_id.is_none() && f.cover() <= MAX_BATCH_COVER + 4096));
+        assert_eq!(parts.iter().map(|f| f.ops.len()).sum::<usize>(), 3 * 65536);
+        // The next channel's updates go out at once again.
+        assert!(add(&mut p, GfxOp::Delete { id: 1 }).is_some());
     }
 
     /// The channel's close goes through ours once however often it opens, and on to the
