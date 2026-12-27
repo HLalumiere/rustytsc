@@ -7,6 +7,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::store::Trust;
+
 /// The descriptor the session finds its socket on: the lowest from 3 up that isn't open
 /// here, so descriptors this process was handed to pass on (the live test runner's 3, 4
 /// and 5) reach the session untouched. Everything this process opens itself is
@@ -26,8 +28,9 @@ fn free_fd(from: i32) -> i32 {
 pub struct Launch {
     /// The connection file (absent with `/v:` and no settings at all).
     pub file: Option<PathBuf>,
-    /// Apply the file as written: one rustytsc saved, or the dialog's own settings.
-    pub trusted: bool,
+    /// How far the file is trusted: applied as written, or asked about first; and whether
+    /// it is the user's own, or someone else's still.
+    pub trust: Trust,
     /// The user's switches, in order.
     pub switches: Vec<String>,
 }
@@ -38,8 +41,12 @@ impl Launch {
     /// `host`: the app's host socket's descriptor, for a session shown in a tab.
     pub fn args_hosted(&self, fd: i32, host: Option<i32>) -> Vec<OsString> {
         let mut v: Vec<OsString> = self.switches.iter().map(OsString::from).collect();
-        if self.trusted {
-            v.push("--trust-file".into());
+        match self.trust {
+            Trust::Own => v.push("--trust-file".into()),
+            // Applied as written, but it isn't the user who chose the computers it names.
+            Trust::Answered => v.extend(["--trust-file".into(), "--from-elsewhere".into()]),
+            // (The session takes a file it isn't told to trust as someone else's.)
+            Trust::None => {}
         }
         v.push(format!("{}={fd}", promptproto::OPTION).into());
         if let Some(h) = host {
@@ -173,11 +180,15 @@ mod tests {
 
     #[test]
     fn arguments_put_ours_last() {
-        let l = Launch { file: Some("/run/user/1000/rustytsc/c1.rdp".into()), trusted: true, switches: vec!["/f".into(), "--allow=clipboard".into()] };
+        let l = Launch { file: Some("/run/user/1000/rustytsc/c1.rdp".into()), trust: Trust::Own, switches: vec!["/f".into(), "--allow=clipboard".into()] };
         assert_eq!(l.args_hosted(3, None), ["/f", "--allow=clipboard", "--trust-file", "--prompt-fd=3", "--", "/run/user/1000/rustytsc/c1.rdp"].map(OsString::from));
-        let l = Launch { file: None, trusted: false, switches: vec!["/v:pc".into()] };
+        // Review 2026-12-26 #6 (second round): trusted by the user's answer, and still
+        // someone else's.
+        let l = Launch { file: Some("/x.rdp".into()), trust: Trust::Answered, switches: vec![] };
+        assert_eq!(l.args_hosted(3, None), ["--trust-file", "--from-elsewhere", "--prompt-fd=3", "--", "/x.rdp"].map(OsString::from));
+        let l = Launch { file: None, trust: Trust::None, switches: vec!["/v:pc".into()] };
         assert_eq!(l.args_hosted(7, None), ["/v:pc", "--prompt-fd=7"].map(OsString::from));
-        let l = Launch { file: Some("/x.rdp".into()), trusted: false, switches: vec![] };
+        let l = Launch { file: Some("/x.rdp".into()), trust: Trust::None, switches: vec![] };
         assert_eq!(l.args_hosted(3, Some(4)), ["--prompt-fd=3", "--host-fd=4", "--", "/x.rdp"].map(OsString::from));
     }
 
@@ -198,7 +209,7 @@ mod tests {
     fn the_child_gets_its_socket_where_it_is_told() {
         // A shell stands in for the session (bash: dash redirects only to 0-9): it writes a line to the descriptor named in
         // --prompt-fd (its $0 here).
-        let launch = Launch { file: None, trusted: false, switches: vec![] };
+        let launch = Launch { file: None, trust: Trust::None, switches: vec![] };
         let mut s = start(Path::new("/bin/bash"), &Launch { switches: vec!["-c".into(), "eval \"echo hello >&${0#--prompt-fd=}\"".into()], ..launch.clone() }, None, false).unwrap();
         let mut r = promptproto::LineReader::new(s.socket.try_clone().unwrap());
         assert_eq!(r.read_line().unwrap().unwrap().as_str(), "hello");
