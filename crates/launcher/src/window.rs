@@ -89,6 +89,10 @@ pub struct Entry {
     pub forget: Cell<bool>,
     /// What Save would write when the editor opened: anything else is a change.
     pub initial: EntryChanges,
+    /// What the directory may have for the entry without anyone else having changed it: what
+    /// it had when the editor opened (or last saved it), and what Save wrote since, though
+    /// it couldn't be saved.
+    pub seen: RefCell<Vec<EntryChanges>>,
 }
 
 impl Entry {
@@ -423,6 +427,7 @@ impl Dialog {
                 password,
                 forget: Cell::new(false),
                 initial: Default::default(),
+                seen: RefCell::new(vec![(n.settings.clone(), n.server.clone())]),
             };
             entry.initial = entry.changes(&file);
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
@@ -1859,34 +1864,102 @@ Only when {}", why.join(" and "));
         });
     }
 
-    /// Write the entry into the directory and save it, then `then(saved)`.
+    /// Write the entry into the directory and save it, then `then(saved)`. Changed there by
+    /// someone else since the editor opened, it is asked about first.
     fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
         let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
-        let (own, account) = e.changes(&self.doc.borrow().file);
-        {
-            let mut store = l.store_mut();
-            let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
-                drop(store);
-                self.toast(if l.is_locked() { "The directory is locked: unlock it in the connection manager, then save again." } else { "This entry is no longer in the directory." });
+        let new = e.changes(&self.doc.borrow().file);
+        // `Err`: what someone else made of it.
+        let written = l.store_mut().as_mut().and_then(|s| s.dir.get_mut(e.node)).map(|n| {
+            let now = (n.settings.clone(), n.server.clone());
+            if changed_elsewhere(&now, &e.seen.borrow(), &new) {
+                return Err(now);
+            }
+            (n.settings, n.server) = new.clone();
+            Ok(())
+        });
+        match written {
+            Some(Ok(())) => e.seen.borrow_mut().push(new.clone()),
+            Some(Err(theirs)) => return self.ask_changed(theirs, Box::new(then)),
+            None => {
+                self.toast(if l.is_locked() {
+                    "The directory is locked: unlock it in the connection manager, then save again."
+                } else if l.store().is_none() {
+                    "The directory isn't open: open it in the connection manager, then save again."
+                } else {
+                    "This entry is no longer in the directory."
+                });
                 return then(false);
-            };
-            n.settings = own.clone();
-            n.server = account.clone();
+            }
         }
         let l2 = l.clone();
         let me = Rc::downgrade(self);
         l.save_directory(Some(&self.window()), move |ok| {
             l2.refresh_manager();
             let Some(d) = me.upgrade() else { return then(ok) };
+            let Some(e) = d.entry.as_ref().filter(|_| ok) else { return then(false) };
             // Changed since: a question about the directory may show over another window,
             // and leave this one to go on in.
-            let more = ok && d.entry.as_ref().is_some_and(|e| e.changes(&d.doc.borrow().file) != (own, account));
+            let more = e.changes(&d.doc.borrow().file) != new;
             if more {
                 d.toast("Saved, without what was changed here since.");
             }
-            then(ok && !more);
+            *e.seen.borrow_mut() = vec![new];
+            then(!more);
         });
     }
+
+    /// The entry is `theirs` in the directory now, which isn't what the editor opened with:
+    /// ask whose version stays, then `then(saved)`.
+    fn ask_changed(self: &Rc<Self>, theirs: EntryChanges, then: Box<dyn FnOnce(bool)>) {
+        let what = match &self.entry {
+            Some(e) if !self.node_has_parent(e) => "The directory's defaults",
+            Some(e) if e.group => "This group",
+            _ => "This entry",
+        };
+        let d = adw::AlertDialog::new(
+            Some(&format!("{what} changed meanwhile")),
+            Some("Another rustytsc, a sync or an import changed the settings in the directory since this editor opened. Reload the editor to see them (the changes made here are lost), or keep what it shows (the other version stays in the directory's newest backup)."),
+        );
+        d.add_responses(&[("cancel", "_Cancel"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+        d.set_response_appearance("keep", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let me = Rc::downgrade(self);
+        let answer = RefCell::new(Some((theirs, then)));
+        d.connect_response(None, move |_, r| {
+            let Some((theirs, then)) = answer.borrow_mut().take() else { return };
+            let (me, r) = (me.clone(), r.to_string());
+            // From the main loop: this window may be closed by it.
+            glib::idle_add_local_once(move || {
+                let Some((d, e)) = me.upgrade().and_then(|d| d.node().map(|n| (d, n))) else { return then(false) };
+                match r.as_str() {
+                    // (Looked at again: it may have changed once more.)
+                    "keep" => {
+                        if let Some(e) = &d.entry {
+                            e.seen.borrow_mut().push(theirs);
+                        }
+                        d.save_then(then);
+                    }
+                    "reload" => {
+                        then(false);
+                        d.win.close();
+                        if let Some(l) = d.launcher.upgrade() {
+                            l.edit_node(e);
+                        }
+                    }
+                    _ => then(false),
+                }
+            });
+        });
+        d.present(Some(&self.win));
+    }
+}
+
+/// Whether someone else changed an entry whose settings and account the directory has as
+/// `now`: they are neither among those an editor has `seen` there, nor what it would write.
+fn changed_elsewhere(now: &EntryChanges, seen: &[EntryChanges], new: &EntryChanges) -> bool {
+    now != new && !seen.contains(now)
 }
 
 /// The compact dialog's width (with its options, `fit` gives it the width they need).
@@ -2087,6 +2160,28 @@ mod entry_tests {
         assert!(f.get("alternate full address").is_none());
         assert!(!model::set_computer(&mut f, "new-host2"));
         assert_eq!(model::computer(&f).as_deref(), Some("new-host2"));
+    }
+
+    #[test]
+    fn an_entry_changed_by_someone_else_is_told_from_the_editors_own_changes() {
+        // Review 2026-12-26 #3: after a reload, Save wrote the editor's version over
+        // another one, a new password included.
+        let version = |user: &str, pw: &str| -> EntryChanges {
+            let settings = [("full address".to_string(), directory::Value::Str("web01".into()))].into();
+            (settings, Some(directory::Credentials { user: user.into(), domain: String::new(), password: zeroize::Zeroizing::new(pw.into()) }))
+        };
+        let (opened, mine, theirs) = (version("alice", "old"), version("bob", "old"), version("alice", "new"));
+        let seen = [opened.clone(), mine.clone()];
+        assert!(changed_elsewhere(&theirs, &seen[..1], &mine));
+        assert!(changed_elsewhere(&theirs, &seen, &version("carol", "")));
+        // As it was, or as an earlier Save that failed left it; or the same change.
+        assert!(!changed_elsewhere(&opened, &seen[..1], &mine));
+        assert!(!changed_elsewhere(&mine, &seen, &version("carol", "")));
+        assert!(!changed_elsewhere(&theirs, &seen[..1], &theirs));
+        // A setting of its own counts too.
+        let mut other = opened.clone();
+        other.0.insert("audiomode".into(), directory::Value::Int(2));
+        assert!(changed_elsewhere(&other, &seen, &mine));
     }
 
     #[test]
