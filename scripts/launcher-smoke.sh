@@ -287,8 +287,13 @@ rdp() {
 decoded() {
     if [ "$(head -c 2 "$1" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16 -t UTF-8 "$1"; else sed '1s/^\xef\xbb\xbf//' "$1"; fi | tr -d '\r'
 }
-# close_session: close the session's window ("NAME - rustytsc") as its button does.
-close_session() { swaymsg '[title=" - rustytsc$"] kill' > /dev/null 2>&1; }
+# close_session: close the session's window ("NAME - rustytsc") as its button does. Waited
+# for first: it opens a moment after the log says "connected", and sway's kill does
+# nothing, and says nothing, while no window matches.
+close_session() {
+    wait_title ' - rustytsc$' 10
+    swaymsg '[title=" - rustytsc$"] kill' > /dev/null 2>&1
+}
 run() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
 
 # Keys (evdev): Esc 1, Tab 15, Return 28, Space 57; mnemonics A 30, C 46, D 32, E 18,
@@ -1053,8 +1058,9 @@ case_R16() {
             decoded "$c/Default.rdp" | grep -q bravo && echo "  (Default.rdp now has bravo.invalid: the bug that was fixed)"
         fi
         want "session 1: started"
-        swaymsg '[title="^Bravo - rustytsc$"] kill' > /dev/null
-        sleep 1
+        wait_title '^Bravo - rustytsc$' 10 && pass "R16: the session's window" || fail "R16: windows: $(titles | tr '\n' ';')"
+        close_session
+        wait_line "session 1: exited (status 0)" 10 && pass "R16: closing it ends the session (exit 0)" || fail "R16: the session goes on (windows: $(titles | tr '\n' ';'))"
         swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
         ends 15
     else

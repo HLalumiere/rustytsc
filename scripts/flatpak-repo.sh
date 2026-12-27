@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Turn a Flatpak bundle into rustytsc's own Flatpak repository, signed, ready to serve as
-# static files (CI publishes it on GitHub Pages at each release):
+# static files (scripts/package-repos.sh adds apt's and dnf's, and CI publishes all three on
+# GitHub Pages at each release):
 #
 #   OUT/repo/                  the OSTree repository, GPG-signed, with its appstream data
 #   OUT/rustytsc.flatpakref    `flatpak install URL/rustytsc.flatpakref` installs the app,
 #                              adds this repository for updates, and Flathub for the runtime
 #   OUT/rustytsc.flatpakrepo   `flatpak remote-add rustytsc URL/rustytsc.flatpakrepo`
-#   OUT/index.html             a short page saying the above
 #
 # Usage: FLATPAK_GPG_KEY="$(cat private-key.asc)" scripts/flatpak-repo.sh BUNDLE OUT URL
 # FLATPAK_GPG_KEY is the armored private signing key, without a passphrase (CI takes it
@@ -65,19 +65,4 @@ Comment=rustytsc, a Wayland-native Remote Desktop (RDP) and VNC client for Linux
 GPGKey=$PUBLIC
 EOF
 
-cat > "$OUT/index.html" <<EOF
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>rustytsc Flatpak repository</title>
-<style>body { font: 16px/1.5 sans-serif; max-width: 46em; margin: 3em auto; padding: 0 1em; } code, pre { background: #eee; padding: .2em .4em; border-radius: 4px; } pre { padding: .8em; overflow-x: auto; }</style>
-</head>
-<body>
-<h1>rustytsc Flatpak repository</h1>
-<p><a href="https://github.com/HLalumiere/rustytsc">rustytsc</a> is a Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers too. This repository has its Flatpak, signed. To install it, and get its updates with <code>flatpak update</code>:</p>
-<pre>flatpak install --user $URL/rustytsc.flatpakref</pre>
-<p>The GNOME runtime it needs comes from Flathub, which this adds if you don't have it.</p>
-<p>To add only the repository: <code>flatpak remote-add --user rustytsc $URL/rustytsc.flatpakrepo</code></p>
-</body>
-</html>
-EOF
 echo "$APP//$BRANCH signed with $KEY into $OUT"

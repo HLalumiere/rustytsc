@@ -32,6 +32,10 @@
 #        app is left alone on another workspace for its idle minute while the others run;
 #   W2   a click on a monitor in "Arrange your monitors" with a place half typed (review
 #        2026-12-26 #1). With the real session, which is only asked, not connected.
+#   W3   (no live case) an open connection saved to the directory, from its window's menu
+#        and from its tab's button: the user's own (/v: with switches) with no question,
+#        someone else's file asked about; it is the entry's session from then on, and what
+#        a session of the entry gets later. One that couldn't be saved can be saved again.
 #
 # Usage: scripts/directory-smoke.sh [--keep]
 #   CASES="U12 U29" runs only those. It runs itself inside tests/smoke/headless-env.sh (a
@@ -52,7 +56,7 @@ if [ -z "${CASES:-}" ] && [ -z "${RT_HEADLESS_DIR:-}" ] && [ "${1:-}" != --keep 
     # (Each stops what it started, and says so.)
     trap 'kill "${PARTS[@]}" 2> /dev/null; wait; cat "$W"/[123].log; exit 130' INT TERM HUP
     n=0
-    for c in "U12" "U25 U26 U29" "W1 U6 W2"; do
+    for c in "U12 W3" "U25 U26 U29" "W1 U6 W2"; do
         n=$(( n + 1 ))
         CASES=$c SMOKE_DIR=$W/$n bash "$0" > "$W/$n.log" 2>&1 &
         PARTS+=($!)
@@ -646,8 +650,85 @@ case_W2() {
     swaymsg "output HEADLESS-2 disable" > /dev/null
 }
 
+# to_directory PLACE WHOSE: a connection open in a window or a tab, the user's own or
+# someone else's, saved to the directory.
+to_directory() {
+    local host=$1-$2.invalid what="$2 in a $1" action=save-directory at entry f=$W/W3/$1-$2.rdp n
+    : > "$LOG"
+    echo "files_open = \"$1\"" > "$W/W3/config/rustytsc/app.toml"
+    if [ "$2" = own ]; then
+        start_app "/v:$host" --set=redirectclipboard:i:0 /admin
+    else
+        rdp "$f" "full address:s:$host" "drivestoredirect:s:work(/tmp)" "redirectclipboard:i:0"
+        start_app "$f"
+    fi
+    wait_line "fake $host: connected" 15 || { fail "W3: $what doesn't connect"; return; }
+    [ "$1" = tab ] && action=tab-save-directory
+    if [ "$1" = tab ]; then wait_title "$MANAGER" 10; else wait_title "^$host - rustytsc\$" 10; fi
+    sleep 0.5
+    at=$(bus_path $action) && enabled "$at" $action && pass "W3: $what can be saved" || { fail "W3: $what can't be saved"; return; }
+    if [ "$1" = tab ]; then ui state "Save to Directory" > /dev/null && pass "W3: its button shows" || fail "W3: no button for it"; fi
+    act "$at" $action
+    if [ "$2" = theirs ]; then
+        asked "Allow what this file asks for?" "$what is asked about" || return
+        ui text | grep -a "^label.*ask for access to: [^.]*Drives" > /dev/null && pass "W3: it names the drives" || fail "W3: the question doesn't name the drives"
+        picture "$1-question"
+        press Cancel; ui gone 5 "Allow what this file asks for?"
+        ! listed | grep -q "$host" && enabled "$at" $action && pass "W3: Cancel saves nothing" || fail "W3: after Cancel the directory has $(listed | tr '\n' ';')"
+        act "$at" $action; ui wait 5 "Allow what this file asks for?"
+        press "Don't Allow"
+    elif [ "$1" = tab ]; then
+        # (Saved below once more: the first time, its folder can't be written.)
+        asked "Couldn't save the connections directory" "a directory that can't be saved says so" || return
+        press OK; ui gone 5 "Couldn't save"
+        enabled "$at" $action && ! has "saved to the directory" && pass "W3: $what isn't the entry's then" || fail "W3: $what is taken for saved"
+        chmod u+w "$W/W3/data/rustytsc"
+        act "$at" $action
+    fi
+    wait_line "session 1: saved to the directory" 10 && wait_title "$MANAGER" 10 || { fail "W3: $what isn't saved"; picture "$1-$2-not-saved"; return; }
+    sleep 0.5; picture "$1-$2-saved"
+    n=$(listed | grep -c "$host")
+    [ "$n" = 1 ] && pass "W3: $what is in the directory, once" || fail "W3: the directory has $(listed | tr '\n' ';')"
+    enabled "$at" $action && fail "W3: $what can be saved again" || pass "W3: and can't be saved again"
+    [ "$1" = tab ] && { ui state "Save to Directory" > /dev/null && fail "W3: its button stays" || pass "W3: its button goes"; }
+    # The entry, chosen in the manager, has this session: Connect shows it, no second one.
+    n=$(grep -ac "error shown:" "$LOG")
+    M=$(bus_path lock); act "$M" connect; sleep 1
+    [ "$(grep -ac "^fake .*: connected" "$LOG")" = 1 ] && [ "$(grep -ac "error shown:" "$LOG")" = "$n" ] && pass "W3: Connect on the entry shows the open session" || fail "W3: Connect on the entry: $(grep -a "connected\|error" "$LOG" | tr '\n' ';')"
+    if [ "$1" = tab ]; then
+        act "$M" tab-to-window; wait_title "^$host - rustytsc\$" 10
+        entry=$(bus_path save-directory) && ! enabled "$entry" save-directory && pass "W3: nor from the window it moves to" || fail "W3: moved to a window it can be saved again"
+    fi
+    close_window "^$host - rustytsc\$"; wait_gone "^$host - rustytsc\$" 10; wait_line "fake $host: ended" 10; sleep 0.5
+    # A session of the entry: what it gets.
+    rm -f "$W/W3/given.rdp" "$W/W3/given.args"
+    act "$M" connect-window
+    for _ in $(seq 100); do [ "$(grep -ac "^fake .*: connected" "$LOG")" = 2 ] && break; sleep 0.1; done
+    wait_title "^$host - rustytsc\$" 10
+    decoded "$W/W3/given.rdp" > "$W/W3/given.txt"
+    grep -qx "full address:s:$host" "$W/W3/given.txt" && grep -qx "redirectclipboard:i:0" "$W/W3/given.txt" && pass "W3: a session of the entry gets its computer and settings" || fail "W3: the entry gives $(tr '\n' ';' < "$W/W3/given.txt")"
+    if [ "$2" = own ]; then
+        grep -qx "administrative session:i:1" "$W/W3/given.txt" && ! grep -qx -- --from-elsewhere "$W/W3/given.args" && pass "W3: the switches' too, as the user's own" || fail "W3: given $(tr '\n' ';' < "$W/W3/given.txt") with $(tr '\n' ' ' < "$W/W3/given.args")"
+    else
+        ! grep -qF "work(/tmp)" "$W/W3/given.txt" && grep -qx -- --from-elsewhere "$W/W3/given.args" && pass "W3: without the drive, as someone else's" || fail "W3: given $(tr '\n' ';' < "$W/W3/given.txt") with $(tr '\n' ' ' < "$W/W3/given.args")"
+    fi
+    close_window "^$host - rustytsc\$"; wait_gone "^$host - rustytsc\$" 10
+    close_window "$MANAGER"; ends 10
+    clean_log
+}
+case_W3() {
+    case_dirs W3
+    mkdir -p "$W/W3/config/rustytsc"
+    to_directory window own; settle
+    to_directory window theirs; settle
+    chmod a-w "$W/W3/data/rustytsc"
+    to_directory tab own; settle
+    chmod u+w "$W/W3/data/rustytsc"
+    to_directory tab theirs
+}
+
 START=$SECONDS
-for c in W1 U12 U25 U26 U29 U6 W2; do
+for c in W1 U12 U25 U26 U29 U6 W2 W3; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

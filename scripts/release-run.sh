@@ -37,7 +37,7 @@ while read -r id result; do
     [ "$result" = success ] || { why="run $id: $result"; continue; }
     kept=$(gh api "repos/$repo/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
     missing=
-    for name in deb rpm rustytsc-x86_64.flatpak; do
+    for name in notices deb-ubuntu24.04 deb-ubuntu26.04 deb-debian13 rpm rustytsc-x86_64.flatpak; do
         grep -qxF "$name" <<< "$kept" || missing+=" $name"
     done
     [ -z "$missing" ] && { scanned; echo "$id"; exit 0; }
