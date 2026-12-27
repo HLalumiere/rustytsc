@@ -10,7 +10,7 @@
 //! channel's thread. Client messages are sent from the session thread (queued through
 //! `SessionHandle`).
 
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::session::{guard, state};
 use crate::sys;
@@ -66,6 +66,9 @@ pub enum RailEvent {
     /// or finished (MS-RDPERP's ARC began and completed). A window it didn't send is
     /// gone, closed while the connection was down.
     Resync { begin: bool },
+    /// Once the program was started: the session shows a screen RemoteApp can't
+    /// (`false`: the lock screen, a permission prompt), or its windows again (`true`).
+    Monitored(bool),
     /// The program could not be started (MS-RDPERP `RAIL_EXEC_E_*`), or started (0).
     ExecResult { code: u16, raw: u32, program: String },
     /// The user started moving or resizing a window from its remote frame (`start`), or
@@ -131,7 +134,10 @@ pub(crate) struct Channel {
     ptr: AtomicPtr<sys::RailClientContext>,
     /// The program was started. Once per session: the server says the desktop is ready
     /// again (after a monitor layout, or a reconnect), with the program still running.
-    started: std::sync::atomic::AtomicBool,
+    started: AtomicBool,
+    /// The session shows a screen that isn't the program's desktop, and the handler was
+    /// told ([`RailEvent::Monitored`]).
+    unmonitored: AtomicBool,
     /// The server's cached icons (window orders only arrive on the session thread; the
     /// lock is for the type).
     icons: std::sync::Mutex<std::collections::HashMap<(u32, u32), RailIcon>>,
@@ -139,7 +145,7 @@ pub(crate) struct Channel {
 
 impl Channel {
     pub(crate) fn new() -> Self {
-        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: std::sync::atomic::AtomicBool::new(false), icons: Default::default() }
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: AtomicBool::new(false), unmonitored: AtomicBool::new(false), icons: Default::default() }
     }
 
     fn icons(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<(u32, u32), RailIcon>> {
@@ -167,6 +173,9 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
     window.WindowIcon = Some(window_icon);
     window.WindowCachedIcon = Some(window_cached_icon);
     window.MonitoredDesktop = Some(monitored_desktop);
+    window.NonMonitoredDesktop = Some(non_monitored_desktop);
+    // A new connection says anew what the session shows.
+    monitored(ctx, true);
     state(ctx).rail.ptr.store(rail, Ordering::Release);
 }
 
@@ -390,6 +399,26 @@ unsafe extern "C" fn window_delete(ctx: *mut sys::rdpContext, info: *const sys::
     })
 }
 
+/// The session shows a desktop whose windows the server doesn't tell of. Before the
+/// program is started that is the sign-in, as always.
+unsafe extern "C" fn non_monitored_desktop(ctx: *mut sys::rdpContext, _info: *const sys::WINDOW_ORDER_INFO) -> sys::BOOL {
+    guard(1, || {
+        if state(ctx).rail.started.load(Ordering::Acquire) {
+            monitored(ctx, false);
+        }
+        1
+    })
+}
+
+/// Tell the handler that the session shows the program's desktop (`on`) or another, if
+/// that changed.
+fn monitored(ctx: *mut sys::rdpContext, on: bool) {
+    // Safety: callers pass the live context.
+    if unsafe { state(ctx) }.rail.unmonitored.swap(!on, Ordering::AcqRel) == on {
+        emit(ctx, RailEvent::Monitored(on));
+    }
+}
+
 /// The server's window list. Its "desktop hooked" (ARC completed) flag says RemoteApp
 /// is ready: then the program is started (client status, system parameters, execute).
 unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const sys::WINDOW_ORDER_INFO, d: *const sys::MONITORED_DESKTOP_ORDER) -> sys::BOOL {
@@ -398,6 +427,7 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
         let d = &*d;
         let began = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_BEGAN != 0;
         let completed = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0;
+        monitored(ctx, true);
         // Both in one order: no window was sent in between, so none can be told gone.
         if began && !completed {
             emit(ctx, RailEvent::Resync { begin: true });

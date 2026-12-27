@@ -458,6 +458,9 @@ const LOGOFF_WAIT: Duration = Duration::from_secs(15);
 /// How many times more LOGOFF_AFTER passes, at most, while a window waits for its first
 /// frame: one the server never draws doesn't keep the session.
 const FIRST_FRAME_ROUNDS: u32 = 4;
+/// How long the session must show a screen that isn't the program's before the user hears:
+/// it may only pass through one, as when it logs off, or signs in again after a reconnect.
+const OTHER_SCREEN_AFTER: Duration = Duration::from_secs(5);
 /// The program and arguments that log the session off: `logoff.exe` in a console host
 /// that shows no window.
 const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
@@ -780,6 +783,12 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// The session shows a screen that isn't the program's desktop.
+    other_screen: bool,
+    /// Counts those screens, so that an OTHER_SCREEN_AFTER timer acts only on its own.
+    other_round: u32,
+    /// The notice that says so, while it lasts.
+    other_notice: Option<crate::notify::Notice>,
     /// Why the program didn't start, while no window is shown: the session ends with it.
     not_started: Option<String>,
     /// [`MAX_WINDOWS`] was reached, and said (once).
@@ -880,6 +889,13 @@ impl Rail {
     fn activates(&mut self, id: u32) {
         self.server_active = Some(id);
         self.let_go = false;
+    }
+
+    /// Whether the user waits for a screen that can't be shown: the program has windows, or
+    /// none yet (it may ask for permission to start). With the last one gone, the session
+    /// is ending.
+    fn waits_on_other_screen(&self) -> bool {
+        self.other_screen && !self.logging_off && !self.backgrounded && (self.toplevels() > 0 || !self.shown_once)
     }
 
     /// The server's answer to a program's start: whether it failed with nothing on screen,
@@ -1161,6 +1177,17 @@ impl App {
             RailEvent::MinMax { id, min, max } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
                     r.min_max = Some(size_limits(min, max));
+                }
+            }
+            RailEvent::Monitored(on) => {
+                rail.other_screen = !on;
+                rail.other_round = rail.other_round.wrapping_add(1);
+                if on {
+                    if rail.other_notice.take().is_some() {
+                        eprintln!("remoteapp: the remote computer shows the program's windows again");
+                    }
+                } else {
+                    self.rail_other_screen();
                 }
             }
             RailEvent::ExecResult { code, raw, program } => {
@@ -2428,6 +2455,21 @@ impl App {
         });
     }
 
+    /// The remote session switched to a screen the server tells no windows of: ours are
+    /// frozen, and nothing in them could say why. If it lasts, a desktop notice does,
+    /// until the session is back.
+    fn rail_other_screen(&mut self) {
+        let Some(round) = self.rail.as_ref().map(|r| r.other_round) else { return };
+        let _ = self.loop_handle.insert_source(Timer::from_duration(OTHER_SCREEN_AFTER), move |_, _, app: &mut App| {
+            if let Some(rail) = app.rail.as_mut().filter(|r| r.other_round == round && r.waits_on_other_screen()) {
+                eprintln!("remoteapp: the remote computer shows a screen that isn't the program's (locked, or asking for permission, say)");
+                let (summary, body) = crate::notify::OTHER_SCREEN;
+                rail.other_notice = crate::notify::Notice::show(summary, body);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
     /// The program didn't start and nothing is on screen: end the session, or it would
     /// stay behind unseen. A window waiting for its first frame (another program's, in a
     /// session that was there already) has as long as in `rail_last_closed` to show.
@@ -2576,6 +2618,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_that_ends_is_no_other_screen_to_wait_on() {
+        let rail = |other_screen, shown_once, logging_off| Rail { other_screen, shown_once, logging_off, ..Rail::default() };
+        // Asking for permission as the program starts.
+        assert!(rail(true, false, false).waits_on_other_screen());
+        // The program's screen; its last window closed; the logoff.
+        assert!(!rail(false, false, false).waits_on_other_screen());
+        assert!(!rail(true, true, false).waits_on_other_screen());
+        assert!(!rail(true, false, true).waits_on_other_screen());
+    }
 
     #[test]
     fn a_program_that_didnt_start_is_why_the_session_ends() {
