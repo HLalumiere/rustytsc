@@ -1058,7 +1058,7 @@ impl App {
                 }
             }
             // Ours. (Several monitors: the layout fixes each one's size.)
-            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && self.layout_asked.is_none(),
+            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && !self.layout_asked.waits(),
         }
     }
 

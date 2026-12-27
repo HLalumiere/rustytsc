@@ -291,9 +291,9 @@ pub struct App {
     one_window_said: bool,
     /// A layout of our monitors asked of a connection that says only during the session
     /// whether it takes one: in force (`plan`) once the desktop has its size.
-    layout_asked: Option<multi::Plan>,
+    layout_asked: multi::Asked,
     /// Pending: what to do with several monitors when the server says nothing of a
-    /// layout (see `multi.rs`).
+    /// layout, or of the one asked for (see `multi.rs`).
     layout_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Pending re-layout after a monitor change.
     hotplug_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
@@ -511,7 +511,7 @@ impl App {
             hotplug_timer: None,
             remote_screens: Vec::new(),
             one_window_said: false,
-            layout_asked: None,
+            layout_asked: Default::default(),
             layout_timer: None,
             bar_enabled: true,
             bar_pinned: true,
