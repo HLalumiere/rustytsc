@@ -56,8 +56,9 @@ pub struct Hosted {
     /// How it was asked to (the file, then the app's menu): `scaling` is that as far as
     /// the connection can do it, which may change while the session runs.
     wanted: Scaling,
-    /// The cursor last sent (the server repeats the same one often).
-    cursor: Option<CursorShape>,
+    /// The cursor last sent (the server repeats the same one often), and its scale (see
+    /// [`cursor_scale`]).
+    cursor: Option<(CursorShape, f64)>,
     /// Moved to a window of our own: no more frames to the app, and its going away no
     /// longer ends the session.
     detached: bool,
@@ -131,6 +132,16 @@ pub(super) struct HostPerf {
     /// From starting a read-back to sending its frame.
     pub ready_ns: u64,
     pub ready_max_ns: u64,
+}
+
+/// The tab's pixels for one of the pointer's, `side` its longer side: the pointer is
+/// scaled as the desktop is, as in our own window. It grows to no more than 1024 pixels.
+fn cursor_scale(shown: Shown, side: u32) -> f64 {
+    if shown.view.width <= 0 || shown.place.width <= 0 {
+        return 1.0;
+    }
+    let most = (1024.0 / f64::from(side.max(1))).clamp(1.0, hostproto::CURSOR_SCALE_MAX);
+    (f64::from(shown.place.width) / f64::from(shown.view.width)).clamp(hostproto::CURSOR_SCALE_MIN, most)
 }
 
 /// Whether two cursor shapes look the same.
@@ -449,7 +460,7 @@ impl App {
     /// remote's cursor comes back with [`App::host_cursor`].
     pub(super) fn host_cursor_default(&mut self) {
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
-        h.cursor = Some(CursorShape::Default);
+        h.cursor = Some((CursorShape::Default, 1.0));
         self.host_send(ToApp::CursorNamed("default".into()));
     }
 
@@ -1189,6 +1200,10 @@ impl App {
         }
         let shown = self.host_shows();
         let Shown { view, place, .. } = shown;
+        // Scaled otherwise, or back in the app: so is the pointer.
+        if self.host_size().is_some() && self.hosted.as_ref().is_some_and(|h| h.cursor.is_none() || h.drawn_as != Some(shown)) {
+            self.host_cursor();
+        }
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
@@ -1404,7 +1419,11 @@ impl App {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
         // Relative mouse mode hides the local cursor while the pointer is locked.
         let shape = if self.rel.locked() { CursorShape::Hidden } else { self.cursor.clone() };
-        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &shape)) {
+        let scale = match &shape {
+            CursorShape::Image(img) => cursor_scale(self.host_shows(), img.width.max(img.height)),
+            _ => 1.0,
+        };
+        if h.cursor.as_ref().is_some_and(|(c, s)| same_cursor(c, &shape) && *s == scale) {
             return;
         }
         let m = match &shape {
@@ -1413,11 +1432,11 @@ impl App {
             CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
             // Too large for a message: an arrow is better than the shape before it.
             CursorShape::Image(img) if !hostproto::image_fits(img.width, img.height) => ToApp::CursorNamed("default".into()),
-            CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
+            CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), scale, pixels: img.argb.clone() },
         };
         if self.host_send(m) {
             if let Some(h) = self.hosted.as_mut() {
-                h.cursor = Some(shape);
+                h.cursor = Some((shape, scale));
             }
         }
     }
@@ -1642,6 +1661,18 @@ mod tests {
             }
             assert_eq!(dst[y * stride + ow * 4..(y + 1) * stride], [0xAA; 8], "past the row, untouched");
         }
+    }
+
+    /// The pointer is scaled with the desktop (review 2026-12-26 #42).
+    #[test]
+    fn the_pointer_is_scaled_as_the_desktop() {
+        let shown = |from: i32, to: i32| Shown { view: Rect { x: 0, y: 0, width: from, height: 100 }, place: Rect { x: 0, y: 0, width: to, height: 100 }, gpu: true };
+        assert_eq!(cursor_scale(shown(1920, 1920), 32), 1.0);
+        assert_eq!(cursor_scale(shown(1920, 960), 32), 0.5);
+        assert_eq!(cursor_scale(shown(800, 1600), 32), 2.0);
+        assert_eq!(cursor_scale(shown(0, 1600), 32), 1.0);
+        assert_eq!(cursor_scale(shown(800, 1600), 2000), 1.0);
+        assert_eq!(cursor_scale(shown(8000, 2), 32), hostproto::CURSOR_SCALE_MIN);
     }
 
     #[test]

@@ -189,6 +189,8 @@ struct Inner {
     area: gtk::GLArea,
     /// "Reconnecting…", while the session tries to bring its connection back.
     notice: gtk::Label,
+    /// The remote pointer's image, while it has one of its own.
+    cursor: RefCell<Option<crate::cursor::Image>>,
     /// The attempt it is at, of how many.
     reconnecting: Cell<Option<(u32, u32)>>,
     chan: RefCell<Channel>,
@@ -332,6 +334,7 @@ impl Viewport {
             frame,
             area: area.clone(),
             notice,
+            cursor: RefCell::new(None),
             reconnecting: Cell::new(None),
             chan: RefCell::new(Channel::new(sock)),
             pool: Cell::new(0),
@@ -585,7 +588,16 @@ impl Viewport {
     /// cursor a removed widget set until the pointer moves onto another (seen live: no
     /// cursor after closing a tab; likely the remote one, hidden as the session ended).
     pub fn reset_cursor(&self) {
+        self.inner.cursor.take();
         self.inner.area.set_cursor(None);
+    }
+
+    /// The remote pointer's image on the view, for the scale of the screen it is on.
+    fn show_cursor(&self) {
+        let inner = &self.inner;
+        if let Some(image) = inner.cursor.borrow().as_ref() {
+            inner.area.set_cursor(Some(&image.cursor(inner.size.get().2)));
+        }
     }
 
     /// Ask the session to end.
@@ -796,20 +808,23 @@ impl Viewport {
                 *inner.pending.borrow_mut() = Some((buffer, all));
                 inner.area.queue_render();
             }
-            ToApp::Cursor { width, height, hot_x, hot_y, pixels } => {
-                let bytes = glib::Bytes::from_owned(pixels);
-                let tex = gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, width as usize * 4);
-                inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, hot_x as i32, hot_y as i32, None)));
+            ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels } => {
+                *inner.cursor.borrow_mut() = Some(crate::cursor::Image { width, height, hotspot: (hot_x, hot_y), pixels: pixels.into(), scale });
+                self.show_cursor();
             }
             ToApp::HoldPointer(Hold::Free) => {
                 inner.pointer_held.set(Hold::Free);
                 inner.pointer_lock.take();
             }
             ToApp::HoldPointer(how) => self.hold_pointer(how),
-            ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
+            ToApp::CursorNamed(name) => {
+                inner.cursor.take();
+                inner.area.set_cursor_from_name(Some(&name));
+            }
             // A single transparent pixel, not GTK's "none" (no cursor), which WSLg
             // ignores: the last one stayed. The same on every compositor.
             ToApp::CursorHidden => {
+                inner.cursor.take();
                 let tex = gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::B8g8r8a8Premultiplied, &glib::Bytes::from_static(&[0; 4]), 4);
                 inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, 0, 0, None)));
             }
@@ -1052,7 +1067,9 @@ impl Viewport {
         let surface = a.native().and_then(|n| n.surface());
         let scale = surface.as_ref().map_or(a.scale_factor() as f64, |s| s.scale());
         let (w, h) = device_size((a.width(), a.height()), scale);
-        inner.size.set((w, h, scale));
+        if inner.size.replace((w, h, scale)).2 != scale {
+            self.show_cursor();
+        }
         // Follow the surface's scale (the window may move to another monitor).
         let watched = inner.scale_watch.borrow().as_ref().map(|(s, _)| s.clone());
         if surface != watched {

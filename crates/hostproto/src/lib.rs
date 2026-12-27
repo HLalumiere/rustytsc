@@ -147,8 +147,9 @@ pub enum ToApp {
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
     /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
     Frame { pool: u32, buffer: u8, damage: Vec<Rect> },
-    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot.
-    Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, pixels: Vec<u8> },
+    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot, one
+    /// of its pixels `scale` device pixels large (as the desktop's are in the view).
+    Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, scale: f64, pixels: Vec<u8> },
     /// A system cursor by its CSS name (`text`, `pointer`, ...).
     CursorNamed(String),
     CursorHidden,
@@ -585,6 +586,10 @@ const IMAGE_REST: usize = 64;
 /// The most an image may be a side.
 const IMAGE_SIDE: u32 = 4096;
 
+/// How small and how large a cursor's pixels may be shown ([`ToApp::Cursor`]).
+pub const CURSOR_SCALE_MIN: f64 = 0.05;
+pub const CURSOR_SCALE_MAX: f64 = 16.0;
+
 /// Whether an image of this size goes in one message: a larger one can't be sent.
 pub fn image_fits(width: u32, height: u32) -> bool {
     width <= IMAGE_SIDE && height <= IMAGE_SIDE && width as usize * height as usize * 4 <= MAX_MESSAGE - IMAGE_REST
@@ -635,10 +640,11 @@ impl Encode for ToApp {
                 }
                 3
             }
-            ToApp::Cursor { width, height, hot_x, hot_y, pixels } => {
+            ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels } => {
                 for v in [*width, *height, *hot_x, *hot_y] {
                     w.u32(v);
                 }
+                w.f64(*scale);
                 w.bytes(pixels);
                 4
             }
@@ -770,7 +776,7 @@ impl Message for ToApp {
                 ToApp::Frame { pool, buffer, damage }
             }
             4 => {
-                let (width, height, hot_x, hot_y) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let (width, height, hot_x, hot_y, scale) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.f64()?);
                 let pixels = r.bytes()?;
                 check_image(width, height, &pixels)?;
                 // An empty image is no cursor (GTK makes no texture of it): the session
@@ -781,7 +787,10 @@ impl Message for ToApp {
                 if hot_x >= width || hot_y >= height {
                     return bad("cursor hotspot outside the image");
                 }
-                ToApp::Cursor { width, height, hot_x, hot_y, pixels }
+                if !(CURSOR_SCALE_MIN..=CURSOR_SCALE_MAX).contains(&scale) {
+                    return bad("cursor scale out of range");
+                }
+                ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels }
             }
             5 => ToApp::CursorNamed(r.str()?),
             6 => ToApp::CursorHidden,
@@ -1394,7 +1403,7 @@ mod tests {
     /// doesn't fit is neither sent nor taken.
     #[test]
     fn images_that_fit_can_be_sent() {
-        let cursor = |width: u32, height: u32| ToApp::Cursor { width, height, hot_x: 0, hot_y: 0, pixels: vec![0; (width * height * 4) as usize] };
+        let cursor = |width: u32, height: u32| ToApp::Cursor { width, height, hot_x: 0, hot_y: 0, scale: 1.0, pixels: vec![0; (width * height * 4) as usize] };
         assert!(image_fits(1024, 1023) && !image_fits(1024, 1024) && !image_fits(u32::MAX, u32::MAX));
         assert!(matches!(round_app(cursor(1024, 1023)), ToApp::Cursor { height: 1023, .. }));
         assert!(frame(&cursor(1024, 1024)).is_err());
@@ -1522,7 +1531,7 @@ mod tests {
         let damage = vec![Rect { x: 1, y: 2, width: 3, height: 4 }];
         assert!(matches!(round_app(ToApp::Frame { pool: 3, buffer: 1, damage: damage.clone() }), ToApp::Frame { pool: 3, buffer: 1, damage: d } if d == damage));
         let px = vec![7u8; 2 * 3 * 4];
-        assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, pixels, .. } if pixels == px));
+        assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, scale: 0.5, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, scale: 0.5, pixels, .. } if pixels == px));
         assert!(matches!(round_app(ToApp::CursorNamed("text".into())), ToApp::CursorNamed(n) if n == "text"));
         assert!(matches!(round_app(ToApp::CursorHidden), ToApp::CursorHidden));
         assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));

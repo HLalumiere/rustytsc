@@ -24,6 +24,7 @@ macro_rules! eprintln {
 mod app;
 mod appearance;
 mod clipboard;
+mod cursor;
 mod args;
 mod devices;
 mod dircli;
