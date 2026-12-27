@@ -84,7 +84,7 @@ The whole live test in run order: 65 groups, one connection each. **35 cases nee
 - Needs you: **L3** One USB device by its ID
 
 ## 11. `tabs`: the app on Windows
-- Setup: `rustytsc --manager`, the case's file imported into a throwaway directory; the clipboard allowed, shortcuts to the remote.
+- Setup: `rustytsc --manager`, the case's file (windowed) imported into a throwaway directory; the clipboard allowed, shortcuts to the remote.
 - You turn this computer's network off for 20 seconds near its end.
 - Needs you: **U14** The app on Windows: a tab, a window, and the network cut
 
