@@ -50,6 +50,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.3" date="2026-12-26" type="stable">
+      <description>
+        <p>The fixes of a full review of the code: security, lost changes and crashes.</p>
+        <ul>
+          <li>A file from someone else no longer gets your saved gateway password without asking, and a directory from someone else can't change where your own connections go.</li>
+          <li>Changes to your connections are no longer lost when they couldn't be saved, or were made elsewhere at the same time.</li>
+          <li>Arranging your monitors no longer ends the app when a place is half typed.</li>
+          <li>While a session reconnects or changes size, the last picture stays until the new one is whole.</li>
+          <li>RemoteApp says why a program didn't start, and starts it again after the remote computer restarted.</li>
+          <li>A session started while rustytsc is being updated no longer runs without a window.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.6.2" date="2026-12-26" type="stable">
       <description>
         <p>VNC sessions take much less processor time.</p>

@@ -184,9 +184,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.6.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.1)); the first, 1.0.0, came out 2026-12-21.
+Version **1.6.3** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.3)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **A full review of the code** (1.6.3): 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
+- **Lighter VNC** (1.6.2): a film takes a fifth of the processor time it took, where the network has room.
 - **Video without copies:** H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
 - **Tabs without copies:** a tab's picture is shared with the app on the GPU, where the driver can.
 - **Relative mouse in tabs,** which lets go while the remote computer shows its pointer.
