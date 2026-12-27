@@ -1,0 +1,131 @@
+# More packages: the plan
+
+Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
+apt and dnf repositories, the AppImage, then Arch's AUR. **Nothing is built yet.** What is
+marked *assumed* was not tried. It takes in the AppImage's own plan of 2026-12-26 (until
+then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
+
+Each step stands on its own and can be released without the next. A new package raises the
+minor version (docs/PLAN.md, "Versions"). Merging, tagging and releasing wait for the user's
+word. README, the wiki's Installing page and docs/STATUS.md follow with each release.
+
+## 1. The .deb for Ubuntu 26.04 and Debian 13
+
+One `.deb` can't serve them all: `scripts/package.sh` reads the dependencies from the
+libraries it linked, and FFmpeg's differ (the distributions' package lists, 2026-12-27):
+
+| | FFmpeg | GTK | libadwaita | Rust |
+|---|---|---|---|---|
+| Ubuntu 24.04 (today's) | libavcodec60 | 4.14 | 1.5 | 1.75 |
+| Debian 13 | libavcodec61 | 4.18 | 1.7 | 1.85 |
+| Ubuntu 26.04 | libavcodec62 | 4.22 | 1.9 | 1.93 |
+
+All have the GTK 4.14 and libadwaita 1.5 the launcher asks for. Rust comes from CI's
+pinned toolchain, not from the distribution.
+
+1. **CI.** The `deb` and `deb-install` jobs once per distribution, each in a container
+   pinned by digest, each with an artifact of its own. The `rpm` job takes the notices from
+   the `deb` artifact: keep that working.
+2. **Versions.** All three files would have the same name now. Give the package's version a
+   suffix, such as `1.7.0+ubuntu26.04`, that sorts so that an upgrade of the distribution
+   upgrades rustytsc too (check with `dpkg --compare-versions`, also against the releases
+   without one), and that GitHub keeps in an asset's name.
+3. **Release.** `scripts/release-run.sh` has the list of artifacts a release needs, and the
+   release job looks for `rustytsc_VERSION_*.deb`: both have to know all three, so that none
+   can be left out.
+
+**Done when** each installs in a clean container and both programs give their version there,
+and one session has run from the 26.04 package on a real desktop.
+
+## 2. The apt and dnf repositories
+
+Beside the Flatpak repository on GitHub Pages (`gh-pages`: about 8 MB now; a package is
+about 5 MB). They give the `.deb` and `.rpm` updates; today each release is downloaded by
+hand.
+
+1. **Publishing.** The `flatpak-repo` job replaces the whole `gh-pages` branch, so one job
+   has to make all three repositories, with its rule that only the newest release is
+   published. Newest build only, as for the Flatpak.
+2. **apt.** A suite each for `noble`, `resolute` and `trixie`, with `InRelease` signed, and
+   a `.sources` file whose `Signed-By` names our key alone.
+3. **dnf.** A folder per Fedora release (45 is the only one built), the packages and
+   `repomd.xml` signed, and a `.repo` file with both checks on.
+4. **The key.** The Flatpak's (`FLATPAK_GPG_KEY`), if apt on all three and rpm take its type
+   (*assumed*): one secret to guard, though losing it would touch all three repositories.
+   Otherwise one more, made as `scripts/flatpak-key.sh` does.
+5. **Tests on every merge,** with a key made for the run and the repository served locally:
+   install from it; upgrade from an older version; an index that was tampered with is
+   refused.
+
+**Done when** `apt upgrade` and `dnf upgrade` take an installed release to the next one.
+
+## 3. The AppImage
+
+### What it is for
+
+People who don't want Flatpak, or want USB devices and drives without its sandbox, on a
+distribution the .deb and the .rpm aren't for. Against it: a much bigger download (a guess:
+60 to 100 MB, against 5 MB), and the libraries inside get security fixes only when we
+release.
+
+### Settle first, with a test build
+
+1. **Sessions that outlive the app.** `rustytsc-session` is a process of its own, started
+   from beside the launcher (`session_binary` in `crates/launcher/src/spawn.rs`), so from
+   inside the AppImage's mount. If the mount goes when the launcher ends (*assumed*, to be
+   tried), an open session loses its files. Ways out: the launcher starts sessions through
+   `$APPIMAGE` itself, so each has a mount of its own; or the start script stays until the
+   last session ends.
+2. **FFmpeg's licence.** Ubuntu's build is GPL (*assumed*; `ffmpeg -L` says), which would
+   count for the whole bundle. Otherwise build a small LGPL one, with only the codecs used:
+   H.264 decoding in `crates/media`, and what FreeRDP takes from it (sound, video, camera
+   and scaling; list them from `crates/freerdp-sys/build.rs` and FreeRDP's sources).
+   H.264's patents are a separate question, for the user.
+3. **VA-API.** libva has to fit the user's driver, which is outside the bundle. Try with
+   the system's libva, and with ours, on another distribution than the build's.
+
+If 1 or 2 has no good answer, stop there and go on with Arch.
+
+### Then
+
+1. **`scripts/package.sh --appimage`.** The staged folder (`dist/stage`) can be moved
+   already: FreeRDP is found through `$ORIGIN/../lib/rustytsc`. Add GTK 4, libadwaita,
+   OpenSSL, FFmpeg and the rest of what `ldd` names, and GTK's data: GSettings schemas,
+   gdk-pixbuf loaders, icons. Built on Ubuntu 24.04, for that glibc or newer.
+2. **Left to the system:** glibc, the graphics drivers with EGL and Wayland's client
+   libraries, NVIDIA's `libcuda.so.1`, `libpipewire-0.3.so.0`. libsecret is loaded at run
+   time too, so `ldd` doesn't name it: bundle it.
+3. **A start script of our own.** linuxdeploy's GTK plugin is said to force X11
+   (*assumed*); rustytsc needs Wayland. No environment of the bundle may reach programs
+   that rustytsc opens, such as the browser.
+4. **Desktop integration.** An AppImage installs no menu entry, icon or file types, and
+   GNOME asks again for every window about shortcuts when it finds no entry (see
+   `scripts/install-desktop.sh`). An "Add to my desktop" choice, whose entry names the
+   AppImage's own path, and a way to take it out again.
+5. **CI.** A build job; then `--version` and a start under a headless compositor on clean
+   Ubuntu, Fedora, Debian and Arch. Pin the AppImage tools by digest, as the actions are.
+   Whether FUSE is needed to start it belongs in the install instructions.
+6. **Release.** The file among the release's assets and in `SHA256SUMS`, the notices of
+   what it bundles in `THIRD-PARTY-NOTICES.md`, a signature and update information, and
+   README, wiki and release notes.
+7. **Live:** a session each on GNOME and KDE, with NVDEC and VA-API, sound, a saved
+   password, and closing the launcher while the session runs.
+
+## 4. Arch (AUR)
+
+1. **A trial build in an Arch container.** Arch has FFmpeg 9.1 (2026-12-27), newer than any
+   in the table above: our FreeRDP and `crates/media` may need changes for it (*assumed*).
+2. **The recipe.** `rustytsc`, built from source (the name was free on 2026-12-27). Not a
+   `-bin`: it would break each time Arch moves FFmpeg to a new library version. With our own
+   FreeRDP in `/usr/lib/rustytsc`, as the other packages: it is a git submodule, which
+   GitHub's source archives leave out, so the recipe names it as a second source, at its
+   exact commit.
+3. **CI.** Built and installed in an Arch container once a week and by hand before a
+   release. Arch changes all the time, so its failure doesn't hold up a merge.
+4. **Updating.** A script writes the version, the checksums and `.SRCINFO`; the user pushes
+   them to the AUR. By CI later, if wanted, with a key of its own.
+
+**From the user:** an AUR account with an SSH key, and first a look at the AUR's rules of the
+day on AI-written recipes (Flathub's ruled it out: docs/STATUS.md, "Packages").
+
+**Done when** it builds in a clean Arch container, and the smoke tests that can run there pass.
