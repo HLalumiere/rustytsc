@@ -118,6 +118,12 @@ The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90
 - **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
 - **Not checked:** the new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
+## GTK's crates raised together (2026-12-27)
+Dependabot's two proposals still open, the ones not taken on 2026-12-24.
+- **Taken, for gio 0.22:** gtk4 and gdk4-wayland 0.11, libadwaita 0.9, and glib, gio, cairo, pango and pangocairo 0.22, all at once, so there is one glib in the build. glib's watches on file descriptors are in a crate of their own now (`glib-unix`; three calls, the same behaviour). The system's libraries may be as old as before (GTK 4.14, libadwaita 1.5), and Rust 1.93 is enough.
+- **Not taken, still:** libloading 0.9. The latest khronos-egl, dlib and clang-sys keep 0.8, so it would only be in the build twice.
+- **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks; gfx's H4 skipped: no system build here), and the lock file against the RustSec advisories: nothing new. Not yet on CI, whose GTK is 4.14.
+
 ## Left to do
 On this machine:
 - **Speed on bare metal:** `scripts/compare-tab.sh` on GNOME with the tabs' shared pictures; video with the host at 60 (`DWMFRAMEINTERVAL` 15), against WSLg's figures of 2026-12-17: a tab at 2560x1360 33 to 50 frames a second (held back by the copies that are gone now), a tab at 1080p 60 to 62, the session's own full screen 37 to 57. And UDP over Wi-Fi.
