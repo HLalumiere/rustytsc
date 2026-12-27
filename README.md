@@ -184,9 +184,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.6.4** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.6.4)); the first, 1.0.0, came out 2026-12-21.
+Version **1.7.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.7.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
+- **Save an open connection** (1.7.0) to the directory, from its tab or its window.
 - **Your monitor's scale** (1.6.4): the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
 - **Full screen from the manager** (1.6.4): a connection set to full screen opens so, not in a tab.
 - **A full review of the code** (1.6.3): 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
@@ -205,18 +207,30 @@ Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise s
 
 ## Installing
 
-The [releases](https://github.com/HLalumiere/rustytsc/releases) have packages for x86-64. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
+rustytsc has [repositories of its own](https://hlalumiere.github.io/rustytsc/), signed, for x86-64. Installed from there, it is updated with the rest of your system.
+
+**Ubuntu 24.04 and 26.04, Debian 13:**
 
 ```sh
-sudo apt install ./rustytsc_VERSION_amd64.deb             # Ubuntu 24.04
-sudo dnf install ./rustytsc-VERSION-1.fc45.x86_64.rpm     # Fedora 45
+sudo wget -O /etc/apt/sources.list.d/rustytsc.sources "https://hlalumiere.github.io/rustytsc/apt/$(. /etc/os-release; echo $VERSION_CODENAME).sources"
+sudo apt update
+sudo apt install rustytsc
 ```
 
-On any other desktop with Flatpak, install it from rustytsc's own Flatpak repository, which `flatpak update` then keeps up to date:
+**Fedora 45:**
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://hlalumiere.github.io/rustytsc/rpm/rustytsc.repo
+sudo dnf install rustytsc
+```
+
+**Any other desktop, with Flatpak:**
 
 ```sh
 flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref
 ```
+
+The [releases](https://github.com/HLalumiere/rustytsc/releases) have the same packages as files. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
 
 Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](https://github.com/HLalumiere/rustytsc/wiki/Installing) has the details, and how to build it from source.
 

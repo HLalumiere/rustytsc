@@ -50,6 +50,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.7.0" date="2026-12-27" type="stable">
+      <description>
+        <p>An open connection can be saved to the directory, and rustytsc has packages and repositories for more systems.</p>
+        <ul>
+          <li>Save to Directory, on the tab bar and in the session window's menu, keeps a connection that is already open.</li>
+          <li>Packages for Ubuntu 26.04 and Debian 13, beside Ubuntu 24.04 and Fedora 45.</li>
+          <li>Signed apt and dnf repositories, so rustytsc is updated with the rest of the system.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.6.4" date="2026-12-27" type="stable">
       <description>
         <p>The remote computer draws at your monitor's scale, and connections set to full screen open so from the manager.</p>

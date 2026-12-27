@@ -1,8 +1,8 @@
 # More packages: the plan
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
-apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are built, on the
-branch `packages`, and not released; the others aren't begun.** What is marked *assumed* was not
+apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
+1.7.0; the others aren't begun.** What is marked *assumed* was not
 tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
@@ -36,17 +36,14 @@ pinned toolchain, not from the distribution.
 3. **Release.** `scripts/release-run.sh` and the release job both ask for all three, so that
    none can be left out. A release from before this has the old artifacts: to publish one
    again, start the run on its own tag.
-4. **Left for the release:** the version (a new package: 1.7.0), and README's and the wiki's
-   install lines, whose file names change.
-
 **Done when** each installs in a clean container and both programs give their version there,
 and one session has run from the 26.04 package on a real desktop. Both done on 2026-12-27.
 
 ## 2. The apt and dnf repositories
 
 Beside the Flatpak repository on GitHub Pages (`gh-pages`: about 8 MB with the Flatpak
-alone, about 27 MB with these). They give the `.deb` and `.rpm` updates; until now each
-release is downloaded by hand.
+alone, about 27 MB with these). They give the `.deb` and `.rpm` updates; before 1.7.0 each
+release was downloaded by hand.
 
 1. **Publishing.** `scripts/package-repos.sh` makes all three from one run's packages, with
    Ubuntu 26.04's tools, and a page that says how to use them; the `publish-repos` job (it
@@ -66,8 +63,8 @@ release is downloaded by hand.
    locally (`scripts/repos-test.sh`), in a clean container of each release: a changed index,
    one signed by someone else and a changed package are refused, and `apt upgrade` or `dnf
    upgrade` takes an older version to this one.
-6. **Left for the release:** README's and the wiki's install lines; and once it is out,
-   the published repositories tried on this machine, before the release is announced.
+6. **Left:** once 1.7.0 is out, the published repositories, signed with the real key, tried
+   on this machine.
 
 After an upgrade of the distribution, Ubuntu's upgrader turns other people's repositories
 off, and each release has a suite of its own: the `.sources` file is fetched again (the page
