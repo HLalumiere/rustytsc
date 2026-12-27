@@ -1889,9 +1889,10 @@ what builds on what: the measured link first, the figures last):
     bytes for each of its pixels, or 1 MiB (more is a protocol error), and all the
     contexts' pictures together at most twice the largest desktop.
   - **A frame that can't be decoded** (or a frame after one, until a key frame) isn't
-    drawn; the log says so once, and all of the picture is asked for again, which has
-    a server start anew. The text recommends ignoring it and waiting, and leaves it to
-    the client.
+    drawn; the log says so, and all of the picture is asked for again, which has
+    a server start anew. While more comes that can't be decoded, that is done again
+    every three seconds, three times in all; then H.264 isn't asked for any more on this
+    connection. The text recommends ignoring it and waiting, and leaves it to the client.
   - **Checked, for H.264:** the contexts (found by place and size, the 65th, the two
     resets, the message without data, frames larger and smaller than the rectangle,
     the limits); the encoding asked for only with a decoder, and its place in the

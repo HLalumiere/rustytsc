@@ -516,7 +516,7 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
                             })
                             .collect::<Vec<_>>();
                     }
-                    Event::Undecoded(why) => said.push(why),
+                    Event::Undecoded { why, given_up } => said.push((why, given_up)),
                     other => panic!("{other:?}"),
                 }
             };
@@ -540,10 +540,48 @@ fn h264_rectangles_are_decoded_in_their_contexts_and_drawn() {
         let report = report.strict();
         assert!(report.played);
         assert!(canvas.bgra == report.framebuffer, "planes {planes}, guided {guided}");
-        assert_eq!(said.len(), 2, "{said:?}");
+        // (Said of the first alone: the second came within the pause after it.)
+        assert!(matches!(&said[..], [(_, false)]), "{said:?}");
         let whole = report.messages.iter().filter(|m| matches!(m, Message::UpdateRequest { incremental: false, .. })).count();
         assert_eq!(whole, 2, "the first picture, and the one after what wasn't decoded");
     }
+}
+
+/// Review 2026-12-26 #40.
+#[test]
+fn h264_that_never_comes_right_isnt_asked_for_any_more() {
+    use crate::decode::h264::tests::body;
+    use crate::video::fake::FAKE;
+    // One update of one rectangle that can't be decoded, sent twice: the second is on its
+    // way when the server hears that H.264 isn't wanted.
+    let bad = [&[0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8, 0, 0, 0, 50][..], &body(0, b"X\0\0\0")].concat();
+    let script = vec![Step::Sent([&bad[..], &bad].concat()), Step::UntilEncodings(2)];
+    let (said, report) = against(Server { script, ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &Options { video: Some(FAKE), encoding: Some(50), ..OPEN }, &mut Nobody).unwrap();
+        c.video_tried();
+        let mut canvas = Canvas::default();
+        canvas.apply(&c.desktop()).unwrap();
+        let (mut said, mut frames) = (Vec::new(), 0);
+        while frames < 2 {
+            match c.read().unwrap() {
+                Event::Undecoded { given_up, .. } => said.push(given_up),
+                Event::Frame(_) => frames += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        // All of the picture, in what is asked for now.
+        assert!(c.stale() && c.video_due().is_none());
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        said
+    });
+    let report = report.strict();
+    assert_eq!(said, [true]);
+    let lists: Vec<&[i32]> = report.messages.iter().filter_map(|m| if let Message::SetEncodings(e) = m { Some(&e[..]) } else { None }).collect();
+    let [before, after] = lists[..] else { panic!("{lists:?}") };
+    assert_eq!((&before[..3], &after[..2]), (&[1, 50, 7][..], &[1, 7][..]));
+    assert!(after.iter().eq(before.iter().filter(|e| **e != 50)), "nothing else changed: {after:?}");
+    assert!(report.messages.iter().any(|m| matches!(m, Message::UpdateRequest { incremental: false, .. })));
 }
 
 #[test]

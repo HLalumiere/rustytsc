@@ -123,8 +123,8 @@ impl Handler for Printer {
     fn bell(&mut self) {
         println!("bell");
     }
-    fn undecoded(&mut self, why: &str) {
-        println!("H.264 not decoded: {why}");
+    fn undecoded(&mut self, why: &str, given_up: bool) {
+        println!("H.264 not decoded: {why}{}", if given_up { " (not asked for any more)" } else { "" });
     }
     fn text_too_long(&mut self, bytes: usize) {
         println!("clipboard: our text of {bytes} bytes wasn't sent: too long");
