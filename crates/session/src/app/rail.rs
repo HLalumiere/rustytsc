@@ -67,6 +67,8 @@ pub(crate) struct Remote {
     icons: [Option<freerdp::RailIcon>; 2],
     /// Windows cloaked it: hidden, whatever its show state.
     cloaked: bool,
+    /// When it was last asked back from minimized (see [`Remote::ask_back`]).
+    asked_back: Option<std::time::Instant>,
     /// Its toplevel was on screen once: deleted, even hidden first, it may have been the
     /// last.
     was_shown: bool,
@@ -83,6 +85,7 @@ impl Remote {
         }
         if let Some(s) = w.show {
             self.show = s;
+            self.asked_back = None;
         }
         if let Some(t) = &w.title {
             self.title = crate::prompt::title(t);
@@ -96,6 +99,17 @@ impl Remote {
         if let Some((width, height)) = w.size {
             self.size = (width.min(max as u32), height.min(max as u32));
         }
+    }
+
+    /// Whether to ask the server to restore it, now that the user came to it: it is
+    /// minimized there, and wasn't just asked back. (Asked twice, one that comes back
+    /// maximized would then lose that too.)
+    fn ask_back(&mut self, now: std::time::Instant) -> bool {
+        let ask = self.show == SW_MINIMIZE && self.asked_back.is_none_or(|t| now.saturating_duration_since(t) >= AWAIT_SIZE_MAX);
+        if ask {
+            self.asked_back = Some(now);
+        }
+        ask
     }
 
     /// Whether it should be on screen: shown, not cloaked, of some size, not a child
@@ -1558,12 +1572,17 @@ impl App {
         // A popup's toplevel stays active (activating the popup would close a menu).
         let id = rail.windows.iter().find(|(_, r)| matches!(&r.local, Some(l) if l.surface() == surface && matches!(l.role, Role::Toplevel(_)))).map(|(k, _)| *k);
         let Some(id) = id else { return };
+        // Minimized there, but still on screen here: some desktops (sway) don't minimize.
+        let back = rail.windows.get_mut(&id).is_some_and(|r| r.ask_back(std::time::Instant::now()));
         // Compared with what the server last said, not with what we asked: it may not
         // have followed, or moved on since.
-        if rail.server_active == Some(id) {
+        if rail.server_active == Some(id) && !back {
             return;
         }
         rail.server_active = Some(id);
+        if back {
+            self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
+        }
         self.rail_send(RailCommand::Activate { id, active: true });
     }
 
@@ -2473,8 +2492,8 @@ impl App {
             (_, Some(n)) => {
                 rail.server_active = Some(n);
                 // Brought back from the taskbar: restored remotely too.
-                let minimized = rail.windows.get(&n).is_some_and(|r| r.show == SW_MINIMIZE);
-                if minimized {
+                let back = rail.windows.get_mut(&n).is_some_and(|r| r.ask_back(std::time::Instant::now()));
+                if back {
                     self.rail_send(RailCommand::SysCommand { id: n, command: SC_RESTORE });
                 }
                 self.rail_send(RailCommand::Activate { id: n, active: true });
@@ -2499,6 +2518,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
+    /// restore, not two.
+    #[test]
+    fn a_minimized_window_is_asked_back_once() {
+        let at = std::time::Instant::now();
+        let show = |s| RailWindow { show: Some(s), ..Default::default() };
+        let mut r = Remote::default();
+        r.merge(&show(5));
+        assert!(!r.ask_back(at));
+        r.merge(&show(SW_MINIMIZE));
+        assert!(r.ask_back(at) && !r.ask_back(at));
+        // Never answered: asked again.
+        assert!(r.ask_back(at + AWAIT_SIZE_MAX));
+        // Back, then minimized again.
+        r.merge(&show(SW_MAXIMIZE));
+        assert!(!r.ask_back(at));
+        r.merge(&show(SW_MINIMIZE));
+        assert!(r.ask_back(at));
+    }
 
     #[test]
     fn a_size_the_server_never_answers_stops_being_awaited() {
