@@ -813,10 +813,11 @@ unsafe fn wrap_data(iface: &mut sys::IWTSVirtualChannelCallback) {
     }
 }
 
-/// The rdpgfx context a channel callback belongs to, or null.
-unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> *mut sys::RdpgfxClientContext {
-    let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
-    if plugin.is_null() { std::ptr::null_mut() } else { (*plugin).pInterface.cast() }
+/// The rdpgfx context a channel callback belongs to, if it has one (never null).
+unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> Option<*mut sys::RdpgfxClientContext> {
+    let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin.as_ref()?;
+    let gfx: *mut sys::RdpgfxClientContext = plugin.pInterface.cast();
+    (!gfx.is_null()).then_some(gfx)
 }
 
 /// Graphics arrived. On an error, ours or rdpgfx's own, FreeRDP closes the channel and
@@ -829,8 +830,7 @@ unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, dat
     if rc != OK && !connection_gone(rc) {
         guard((), || {
             eprintln!("graphics: the server's message can't be followed (error {rc})");
-            let gfx = gfx_of(callback);
-            if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
+            if let Some(ctx) = gfx_of(callback).and_then(|gfx| context(gfx)) {
                 state(ctx).graphics_failed();
             }
         });
@@ -851,18 +851,18 @@ fn connection_gone(rc: u32) -> bool {
 /// none starts after), leave any frame it started ([`Pipeline::close`]), then close it
 /// as before and hand on what that deleted.
 unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
-    let gfx = guard(std::ptr::null_mut(), || {
-        let gfx = gfx_of(callback);
-        if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
+    let gfx = guard(None, || {
+        let gfx = gfx_of(callback)?;
+        if let Some(ctx) = context(gfx) {
             let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if a.channel.0 == gfx {
                 a.channel = Channel::default();
             }
         }
-        gfx
+        Some(gfx)
     });
     let with = |f: fn(&mut Pipeline)| {
-        if !gfx.is_null() {
+        if let Some(gfx) = gfx {
             with_pipeline(gfx, |p| {
                 f(p);
                 OK
