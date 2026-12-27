@@ -100,6 +100,7 @@ A review of all our code at 1.6.2 (test code left out): 58 findings, 1 high, 14 
 - **Tabs:** "Reconnecting…" shows over the picture; the remote pointer has the right size on a scaled screen (sharp from GTK 4.16, softer on 4.14); a session of another version than the running app moves to a window of its own, or ends if it has something to ask, and the app says why (one of 1.6.2 shows the session's own words). The host protocol is 12, the prompts' 5.
 - **Graphics:** a graphics message we can't follow reconnects once, and the second within 10 minutes ends the session with "the picture stopped"; with the GPU and without. An error inside FreeRDP's channel layer itself (a bad fragment) isn't seen.
 - **Pictures during a resize or reconnect** are held until the new one is whole; a window made meanwhile (full screen left, a monitor back) shows the last one.
+- **Checked:** 1,217 unit tests, clippy, all 20 smoke scripts (gfx's H4 skipped: no system build here).
 - **To check live:** A36 (a real gateway), K16, K17 and U30 are new; B2 and B3 again for the held pictures, C2 and B4 for full screen, U24 and U29 for the directory's questions. Without a case: a farm that redirects after the monitors changed (#27, #28), VNC resizes on a slow link (#15), QEMU's screens with a key held (#38), GTK 4.14's pointer (Ubuntu 24.04).
 
 ## Left to do
