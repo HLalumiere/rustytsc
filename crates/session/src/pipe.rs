@@ -61,6 +61,12 @@ pub fn take_credentials() -> Option<std::fs::File> {
     INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credentials.take()
 }
 
+/// Back again after an account was read from it: another may follow, for when that one is
+/// refused.
+pub fn return_credentials(file: std::fs::File) {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credentials = Some(file);
+}
+
 /// The runner's test panel pipes (commands in, replies out), once.
 pub fn take_test_pipes() -> Option<(std::fs::File, std::fs::File)> {
     INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test.take()

@@ -55,6 +55,7 @@ What helps a change go in:
 - **One change per pull request**, in small commits that each build.
 - **Tests:**
   - a unit test where the logic allows it;
+  - a smoke test (`scripts/*-smoke.sh`) for what our own test servers can show;
   - for something only a live session shows, a case in `docs/LIVE-TESTS.md` (the live test
     suite, run against a real host) and in `docs/LIVE-TEST-GROUPS.md`.
 - **Docs with the change.** The [wiki](https://github.com/HLalumiere/rustytsc/wiki) describes

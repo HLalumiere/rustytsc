@@ -346,21 +346,28 @@ pub fn yes(question: &str) -> bool {
 /// The live test runner's credentials (`tests/live/run.sh`): with
 /// `--credentials-fd=N`, the first sign-in reads `DOMAIN\user` and the password
 /// (one line each) from descriptor N, a pipe the runner fills from a shell builtin, so
-/// they appear in no command line, environment value or file. Used once; later requests
-/// (a rejected password) prompt as usual.
+/// they appear in no command line, environment value or file. Each is used once: a later
+/// request (a rejected password) takes the next account in the pipe, as the runner's
+/// "wrong-then-right" cases give them, and with none left prompts as usual.
 pub fn from_runner() -> Option<Credentials> {
-    // Claimed at start-up (only if it is a pipe), and taken once.
+    // Claimed at start-up (only if it is a pipe), and kept until it has no more.
     let mut file = crate::pipe::take_credentials()?;
-    // Two lines, read without a BufReader (whose buffer isn't wiped), then wiped.
+    let c = next_credentials(&mut file)?;
+    crate::pipe::return_credentials(file);
+    Some(c)
+}
+
+/// The next two lines, and no byte past them. Read without a BufReader (whose buffer isn't
+/// wiped), then wiped.
+fn next_credentials(r: &mut impl Read) -> Option<Credentials> {
     let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 256];
-    while buf.len() < 4096 && buf.iter().filter(|&&b| b == b'\n').count() < 2 {
-        match file.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n.min(4096 - buf.len())]),
-        }
+    let mut byte = [0u8; 1];
+    let mut lines = 0;
+    while buf.len() < 4096 && lines < 2 && r.read_exact(&mut byte).is_ok() {
+        lines += usize::from(byte[0] == b'\n');
+        buf.push(byte[0]);
     }
-    chunk.zeroize();
+    byte.zeroize();
     let c = read_credentials(&buf[..]);
     buf.zeroize();
     c
@@ -582,6 +589,14 @@ mod tests {
         assert_eq!((c.domain.as_deref(), c.username.as_deref(), c.password.as_deref()), (None, Some("bob@realm"), Some("pw")));
         assert!(read_credentials(&b"alice\n\n"[..]).is_none());
         assert!(read_credentials(&b""[..]).is_none());
+    }
+
+    /// A wrong account, then the right one, as the live test runner gives them.
+    #[test]
+    fn the_runners_accounts_come_one_at_a_time() {
+        let mut pipe = &b"CORP\\alice\nwrong\nCORP\\alice\nright\n"[..];
+        let mut password = || super::next_credentials(&mut pipe).and_then(|c| c.password.clone());
+        assert_eq!((password().as_deref(), password().as_deref(), password()), (Some("wrong"), Some("right"), None));
     }
 
     #[test]
