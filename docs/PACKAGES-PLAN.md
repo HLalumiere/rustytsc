@@ -40,7 +40,7 @@ pinned toolchain, not from the distribution.
    install lines, whose file names change.
 
 **Done when** each installs in a clean container and both programs give their version there,
-and one session has run from the 26.04 package on a real desktop.
+and one session has run from the 26.04 package on a real desktop. Both done on 2026-12-27.
 
 ## 2. The apt and dnf repositories
 
