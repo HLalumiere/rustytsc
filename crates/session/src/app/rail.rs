@@ -255,6 +255,15 @@ fn resize_limits(kind: u16, offset: (i32, i32), size: (u32, u32), area: Edges, e
     (min_size, max_size)
 }
 
+/// The size limits the server gave (its MinMax's 16-bit numbers), as [`resize_limits`]
+/// takes them. A largest size of 0 or less is a program's "no limit" that didn't fit
+/// (0xFFFF comes as -1).
+fn size_limits(min: (i16, i16), max: (i16, i16)) -> ((u32, u32), (u32, u32)) {
+    let least = |v: i16| v.max(0) as u32;
+    let most = |v: i16| if v > 0 { v as u32 } else { u32::MAX };
+    ((least(min.0), least(min.1)), (most(max.0), most(max.1)))
+}
+
 /// Hold `window` at `size` (logical pixels), or, `free`, let the desktop size it
 /// ([`Remote::sized_by_desktop`]). Takes effect with the next commit.
 fn hold(window: &Window, free: bool, size: (u32, u32)) {
@@ -1110,8 +1119,7 @@ impl App {
             }
             RailEvent::MinMax { id, min, max } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
-                    let u = |(w, h): (i16, i16)| (w.max(0) as u32, h.max(0) as u32);
-                    r.min_max = Some((u(min), u(max)));
+                    r.min_max = Some(size_limits(min, max));
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
@@ -2695,6 +2703,15 @@ mod tests {
         let min = Some(((414, 207), (1920, 1080)));
         assert_eq!(resize_limits(8, (0, 0), (400, 200), area, (1920, 1080), min), ((400, 200), (1920, 1080)));
         assert_eq!(resize_limits(8, (0, 0), (800, 600), area, (1920, 1080), min), ((414, 207), (1920, 1080)));
+    }
+
+    /// A program that sets no largest size (0xFFFF, or 0x10000) can still be resized.
+    #[test]
+    fn a_largest_size_past_16_bits_is_no_limit() {
+        assert_eq!(size_limits((100, -5), (-1, 0)), ((100, 0), (u32::MAX, u32::MAX)));
+        assert_eq!(size_limits((0, 0), (800, -1)), ((0, 0), (800, u32::MAX)));
+        let limits = resize_limits(8, (0, 0), (400, 200), (0, 0, 1920, 1080), (1920, 1080), Some(size_limits((100, 50), (-1, 0))));
+        assert_eq!(limits, ((100, 50), (1920, 1080)));
     }
 
     /// The button goes up where it went down, on a desktop with monitors left of and above
