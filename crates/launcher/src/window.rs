@@ -183,6 +183,9 @@ pub struct Dialog {
     entry: Option<Entry>,
     /// A refresh is due after text typed in a setting (see [`refresh_soon`](Self::refresh_soon)).
     refresh_due: Cell<bool>,
+    /// Its next close asks nothing about changes that aren't saved: the user has said they
+    /// may go, or another editor takes its place.
+    pub closes_unasked: Cell<bool>,
 }
 
 /// While a text setting is typed in, its rows are filled again at most this often.
@@ -490,6 +493,7 @@ impl Dialog {
             fitted: Cell::new((0, 0)),
             entry,
             refresh_due: Cell::new(false),
+            closes_unasked: Cell::new(false),
         });
         d.build();
         d.fill_recent();
@@ -515,7 +519,7 @@ impl Dialog {
     }
 
     /// Show `text` in a toast, as plain text.
-    fn toast(&self, text: &str) {
+    pub fn toast(&self, text: &str) {
         self.toasts.add_toast(crate::prompts::toast(text));
     }
 
@@ -1943,18 +1947,25 @@ Only when {}", why.join(" and "));
                     }
                     "reload" => {
                         then(false);
+                        d.closes_unasked.set(true);
                         d.win.close();
                         if let Some(l) = d.launcher.upgrade() {
                             l.edit_node(e);
                         }
                     }
-                    _ => then(false),
+                    _ => {
+                        d.toast(NOT_SAVED);
+                        then(false);
+                    }
                 }
             });
         });
         d.present(Some(&self.win));
     }
 }
+
+/// Said when the user closes a question about changes made meanwhile without an answer.
+pub const NOT_SAVED: &str = "Not saved. The next save asks again.";
 
 /// Whether someone else changed an entry whose settings and account the directory has as
 /// `now`: they are neither among those an editor has `seen` there, nor what it would write.

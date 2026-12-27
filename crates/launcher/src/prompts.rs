@@ -464,6 +464,18 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     d
 }
 
+/// Closing `win` may end rustytsc, and with it the changes to the connections directory
+/// that couldn't be saved: ask first. `close` runs if they may go.
+pub fn unsaved(win: &impl IsA<gtk::Widget>, close: impl Fn() + 'static) {
+    let d = adw::AlertDialog::new(Some("Close without saving?"), Some("The directory has changes that couldn't be saved. They are lost when rustytsc closes."));
+    d.add_responses(&[("cancel", "_Cancel"), ("close", "C_lose")]);
+    d.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.connect_response(Some("close"), move |_, _| close());
+    d.present(Some(win));
+}
+
 /// Ask for the connections directory's password. `answer` gets it, or `None` for a
 /// cancel.
 pub fn directory_password(wrong: bool, locked: bool, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {

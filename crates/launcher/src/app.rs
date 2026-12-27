@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::args::Action;
 use crate::spawn::{self, Launch};
 use crate::viewport::Viewport;
-use crate::window::Dialog;
+use crate::window::{Dialog, NOT_SAVED};
 use crate::{prompts, store};
 
 /// What the user is told when a session is of another version than the app (it speaks
@@ -384,23 +384,41 @@ impl Launcher {
             return;
         }
         let d = Dialog::new(self, file, switches);
-        // Closed by the user (or by `tidy`): forgotten.
-        {
-            let me = self.me.clone();
-            let dw = Rc::downgrade(&d);
-            d.window().connect_close_request(move |_| {
-                if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
-                    if let Ok(mut v) = l.dialogs.try_borrow_mut() {
-                        v.retain(|x| !Rc::ptr_eq(x, &d));
+        self.show_dialog(d);
+    }
+
+    /// Show the new dialog `d`, one of ours until the user closes it. That asks first if
+    /// changes to the directory would go with the app's last window (the manager asks
+    /// itself).
+    fn show_dialog(&self, d: Rc<Dialog>) {
+        let (me, dw) = (self.me.clone(), Rc::downgrade(&d));
+        d.window().connect_close_request(move |_| {
+            let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) else { return glib::Propagation::Proceed };
+            if !d.closes_unasked.replace(false) && l.is_last(&d) && !l.all_saved() {
+                let dw = dw.clone();
+                prompts::unsaved(&d.window(), move || {
+                    if let Some(d) = dw.upgrade() {
+                        d.closes_unasked.set(true);
+                        d.window().close();
                     }
-                }
-                glib::Propagation::Proceed
-            });
-        }
+                });
+                return glib::Propagation::Stop;
+            }
+            if let Ok(mut v) = l.dialogs.try_borrow_mut() {
+                v.retain(|x| !Rc::ptr_eq(x, &d));
+            }
+            glib::Propagation::Proceed
+        });
         self.watch(&d.window());
         self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
+    }
+
+    /// No other window is left from which the directory could be saved: neither the manager
+    /// nor another dialog. (One hidden for its session doesn't count: it may go with it.)
+    fn is_last(&self, d: &Rc<Dialog>) -> bool {
+        self.manager.borrow().is_none() && !self.dialogs.borrow().iter().any(|x| !Rc::ptr_eq(x, d) && (x.window().is_visible() || self.in_tray(x)))
     }
 
     /// `d` is hidden in the notification area: shown again, it leaves it.
@@ -788,20 +806,7 @@ impl Launcher {
             return d.window().present();
         }
         let Some(d) = Dialog::for_entry(self, id) else { return };
-        let me = self.me.clone();
-        let dw = Rc::downgrade(&d);
-        d.window().connect_close_request(move |_| {
-            if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
-                if let Ok(mut v) = l.dialogs.try_borrow_mut() {
-                    v.retain(|x| !Rc::ptr_eq(x, &d));
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        self.watch(&d.window());
-        self.minimizes_to_tray(&d.app_window());
-        d.window().present();
-        self.dialogs.borrow_mut().push(d);
+        self.show_dialog(d);
     }
 
     /// Add what was kept of a file as a connection at the top of the directory (opened, or
@@ -1036,8 +1041,20 @@ impl Launcher {
             "reload" => l.reload_directory(),
             // Closed (as its window's close button does too): not an answer. Reload would
             // lose the change, so it stays here, and the next save asks again.
-            _ => l.settle(false),
+            _ => l.leave_unsaved(over.as_ref()),
         });
+    }
+
+    /// The question was closed without an answer: said over `over`, where it showed.
+    fn leave_unsaved(&self, over: Option<&gtk::Window>) {
+        let shown: Vec<Rc<Dialog>> = self.dialogs.borrow().iter().filter(|d| d.window().is_visible()).cloned().collect();
+        let manager = self.manager.borrow().clone();
+        match (shown.iter().find(|d| Some(&d.window()) == over), manager) {
+            (Some(d), _) => d.toast(NOT_SAVED),
+            (None, Some(m)) => m.toast(NOT_SAVED),
+            (None, None) => shown.iter().for_each(|d| d.toast(NOT_SAVED)),
+        }
+        self.settle(false);
     }
 
     /// Show `d` as the question's dialog, and `then` carry out its answer: from the main
@@ -1150,7 +1167,7 @@ impl Launcher {
             l.put_question(&d, parent.as_ref(), move |l, answer| match answer {
                 "copy" => l.save_copy_then_reload(CopyKeys::OldPassword, over.as_ref()),
                 "reload" => l.reload_directory(),
-                _ => l.settle(false),
+                _ => l.leave_unsaved(over.as_ref()),
             });
         });
     }
