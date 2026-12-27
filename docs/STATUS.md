@@ -116,7 +116,8 @@ The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90
   - Each has a check in the smoke tests that fails on the code before it.
 - **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
 - **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
-- **Not checked:** the new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
+- **The scale, live on Windows** ([D1](live-results/2026-12-27_133803.md), KDE, a monitor at 125 %): passed. The window went between monitors at 125 % and 100 % and to full screen, and the desktop followed.
+- **Not checked:** the other new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
 ## GTK's crates raised together (2026-12-27)
 Dependabot's two proposals still open, the ones not taken on 2026-12-24.
