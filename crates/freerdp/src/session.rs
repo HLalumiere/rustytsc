@@ -340,8 +340,9 @@ pub(crate) struct State {
     paint_began: Mutex<Option<std::time::Instant>>,
     /// Clipboard file copy (FreeRDP's file helper, while the channel is up).
     pub(crate) files: Arc<crate::clipfiles::Files>,
-    /// The previous attempt's sign-in was rejected; the next credentials prompt says so.
-    logon_retry: AtomicBool,
+    /// Who rejected the previous attempt's sign-in, until the credentials prompt for them
+    /// says so.
+    refused: Mutex<Option<Refused>>,
     /// The handler gave up asking for credentials after too many rejected sign-ins
     /// ([`Handler::gave_up`]): the session ends as an authentication failure.
     auth_gave_up: AtomicBool,
@@ -448,10 +449,9 @@ unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
 /// too; three keeps a typo from locking an account with a strict lockout policy).
 const MAX_LOGON_ATTEMPTS: u32 = 3;
 
-/// Session thread body: owns the state, runs the connection, then reports the reason to
-/// `Handler::disconnected` exactly once.
-fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
-    let state = Box::into_raw(Box::new(State {
+/// The state of a session starting with these settings.
+fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared) -> State {
+    State {
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
@@ -465,7 +465,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         paint_began: Mutex::new(None),
         stats: shared.stats.clone(),
         files: shared.files.clone(),
-        logon_retry: AtomicBool::new(false),
+        refused: Mutex::new(None),
         auth_gave_up: AtomicBool::new(false),
         connected_once: AtomicBool::new(false),
         chosen_host: settings.server_hostname(),
@@ -478,7 +478,13 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         no_graphics: AtomicBool::new(false),
         refused_picture: Mutex::new(None),
         wake: Handle(shared.wake.0),
-    }));
+    }
+}
+
+/// Session thread body: owns the state, runs the connection, then reports the reason to
+/// `Handler::disconnected` exactly once.
+fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
+    let state = Box::into_raw(Box::new(new_state(&settings, handler, &shared)));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
     // context, because pre-connect (channels, the audio device) runs once per context.
@@ -489,14 +495,13 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     let reason = loop {
         unsafe { &*state }.redirections.begin();
         let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
-        let reason = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
+        let (reason, refused) = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
-        let retry = matches!(&reason, DisconnectReason::Error(e) if e.is_auth_failure())
-            && !st.disconnect_requested()
-            && !st.connected_once.load(Ordering::SeqCst);
+        let refused = refused
+            .filter(|_| !st.disconnect_requested() && !st.connected_once.load(Ordering::SeqCst));
         match next {
-            Some(s) if retry => {
-                st.logon_retry.store(true, Ordering::SeqCst);
+            Some(s) if refused.is_some() => {
+                *st.refused.lock().unwrap_or_else(PoisonError::into_inner) = refused;
                 settings = s;
                 attempt += 1;
             }
@@ -511,6 +516,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
 
 /// Create the context (taking ownership of `settings`), run [`session_loop`], then
 /// disconnect and free everything. `shared.ctx` is set only while the context is alive.
+/// Returns why it ended, and who rejected the sign-in if that was it.
 /// `next`, the settings for a sign-in retry if there may be one, gets what this attempt
 /// learned before the context's settings are freed (see [`carry_to_retry`]).
 ///
@@ -522,7 +528,7 @@ unsafe fn run_inner(
     rx: &Receiver<Command>,
     shared: &Shared,
     next: Option<&mut SettingsRef>,
-) -> DisconnectReason {
+) -> (DisconnectReason, Option<Refused>) {
     let mut ep = sys::RDP_CLIENT_ENTRY_POINTS {
         Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
         Version: 1, // RDP_CLIENT_INTERFACE_VERSION
@@ -533,7 +539,7 @@ unsafe fn run_inner(
     ep.settings = settings.into_raw();
     let ctx = sys::freerdp_client_context_new(&ep);
     if ctx.is_null() {
-        return DisconnectReason::Error(Error::Context);
+        return (DisconnectReason::Error(Error::Context), None);
     }
     (*(ctx as *mut Ctx)).state = state;
     let instance = (*ctx).instance;
@@ -541,16 +547,56 @@ unsafe fn run_inner(
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
     let reason = caught(|| session_loop(ctx, instance, rx, shared));
+    let refused = refused(&SettingsRef::from_raw((*ctx).settings), &reason);
 
     *shared.ctx.lock().unwrap() = None;
     sys::freerdp_disconnect(instance);
-    if let Some(next) = next {
-        if let Err(e) = carry_to_retry(&SettingsRef::from_raw((*ctx).settings), next) {
+    if let (Some(next), Some(refused)) = (next, refused) {
+        if let Err(e) = carry_to_retry(&SettingsRef::from_raw((*ctx).settings), next, refused) {
             eprintln!("logon retry: the typed account or an accepted certificate may not carry over ({e})");
         }
     }
     sys::freerdp_client_context_free(ctx);
-    reason
+    (reason, refused)
+}
+
+/// Who rejected a sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Computer,
+    Gateway,
+}
+
+impl Refused {
+    /// Whether a credentials request (`gateway`: for the RD Gateway) asks for what was
+    /// rejected: any does when both take the `same` credentials.
+    fn asked_again(self, gateway: bool, same: bool) -> bool {
+        same || (self == Refused::Gateway) == gateway
+    }
+}
+
+/// Who rejected the sign-in, if that is why the attempt with these settings ended.
+///
+/// FreeRDP reports the RD Gateway's refusal of a password (HTTP 401, over any of its
+/// transports) as "access denied", which from the remote computer means that the account
+/// may not sign in there: right credentials, nothing to ask again. So it counts only
+/// while the computer hasn't chosen its security: FreeRDP writes the choice into the
+/// settings before it signs in there. (Its connection state can't tell: a failed connect
+/// has reset it.) A gateway that knows the user but doesn't let them through (its
+/// policies) reports codes of its own, which aren't a rejected sign-in.
+fn refused(s: &SettingsRef, reason: &DisconnectReason) -> Option<Refused> {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    let DisconnectReason::Error(e) = reason else { return None };
+    if e.is_auth_failure() {
+        return Some(Refused::Computer);
+    }
+    let by_gateway = e.is_access_denied()
+        && s.get_bool(B::FreeRDP_GatewayEnabled)
+        && s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_SelectedProtocol) == 0
+        // Azure's gateway takes a token, and a smart card's PIN is checked by the card.
+        && !s.get_bool(B::FreeRDP_GatewayArmTransport)
+        && !s.get_bool(B::FreeRDP_SmartcardLogon);
+    by_gateway.then_some(Refused::Gateway)
 }
 
 /// What `session` ended with. A panic in it (in the handler, or in our own code between
@@ -560,32 +606,36 @@ fn caught(session: impl FnOnce() -> DisconnectReason) -> DisconnectReason {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(session)).unwrap_or_else(|_| DisconnectReason::Error(Error::Thread("it panicked".into())))
 }
 
-/// Make `next` the settings for another sign-in attempt after `attempt`'s: the account
-/// typed into the credentials prompt (FreeRDP writes it into the context's settings) and
-/// a server, gateway or redirection certificate accepted for this session only (FreeRDP
-/// keeps it there too) carry over, so the retry neither asks about the certificate again
-/// nor prefills the file's account instead of the one typed. The password is cleared
-/// first, so FreeRDP asks for credentials again even if a later step fails.
+/// Make `next` the settings for another sign-in attempt after `attempt`'s, which `refused`
+/// rejected: the accounts typed into the credentials prompts (FreeRDP writes them into the
+/// context's settings) and a server, gateway or redirection certificate accepted for this
+/// session only (FreeRDP keeps it there too) carry over, so the retry neither asks about
+/// the certificate again nor prefills the file's account instead of the one typed. The
+/// rejected password is cleared first, so FreeRDP asks for credentials again even if a
+/// later step fails.
 ///
-/// The RD Gateway's own credentials carry over too, since a retry follows only the remote
-/// computer's rejection (the gateway let the connection through): FreeRDP would ask for
-/// them again otherwise. Not when the gateway uses the computer's credentials
-/// (`promptcredentialonce`): those are the ones just rejected, and carrying them would
-/// sign in with them again without asking.
-fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef) -> Result<(), Error> {
+/// The RD Gateway's own password carries over when the remote computer did the rejecting
+/// (the gateway let the connection through): FreeRDP would ask for it again otherwise.
+/// One the gateway rejected leaves the computer's as it was, not tried yet. When the
+/// gateway uses the computer's credentials (`promptcredentialonce`), both are the ones
+/// just rejected, and either would sign in with them again without asking.
+fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef, refused: Refused) -> Result<(), Error> {
     use sys::FreeRDP_Settings_Keys_Bool as B;
     use sys::FreeRDP_Settings_Keys_String as S;
     use sys::FreeRDP_Settings_Keys_UInt32 as U;
-    next.set_string(S::FreeRDP_Password, None)?;
-    for key in [S::FreeRDP_Username, S::FreeRDP_Domain] {
-        next.set_string(key, attempt.get_string(key).as_deref())?;
+    let same = attempt.get_bool(B::FreeRDP_GatewayUseSameCredentials);
+    if refused.asked_again(false, same) {
+        next.set_string(S::FreeRDP_Password, None)?;
     }
-    if !attempt.get_bool(B::FreeRDP_GatewayUseSameCredentials) {
-        for key in [S::FreeRDP_GatewayUsername, S::FreeRDP_GatewayDomain, S::FreeRDP_GatewayPassword] {
-            // (One is a password: our copy is wiped.)
-            let value = attempt.get_string(key).map(zeroize::Zeroizing::new);
-            next.set_string(key, value.as_ref().map(|v| v.as_str()))?;
-        }
+    if refused.asked_again(true, same) {
+        next.set_string(S::FreeRDP_GatewayPassword, None)?;
+    } else {
+        // (Our copy is wiped.)
+        let value = attempt.get_string(S::FreeRDP_GatewayPassword).map(zeroize::Zeroizing::new);
+        next.set_string(S::FreeRDP_GatewayPassword, value.as_ref().map(|v| v.as_str()))?;
+    }
+    for key in [S::FreeRDP_Username, S::FreeRDP_Domain, S::FreeRDP_GatewayUsername, S::FreeRDP_GatewayDomain] {
+        next.set_string(key, attempt.get_string(key).as_deref())?;
     }
     for (cert, len) in [
         (S::FreeRDP_AcceptedCert, U::FreeRDP_AcceptedCertLength),
@@ -705,11 +755,7 @@ unsafe fn session_loop(
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
             // Reconnect with the monitors there are now, not those at the start.
-            if let Some(l) = state(ctx).display.latest_layout() {
-                if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
-                    eprintln!("reconnect: keeping the old monitor layout ({e})");
-                }
-            }
+            use_latest_layout(ctx);
             // Whatever else asked for this has it now.
             state(ctx).reconnect.store(false, Ordering::SeqCst);
             state(ctx).graphics_failed.store(false, Ordering::SeqCst);
@@ -717,22 +763,17 @@ unsafe fn session_loop(
                 break;
             }
             eprintln!("reconnected");
-            forget_passwords(ctx);
-            match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
-                Some(reason) => return reason,
-                None => guard((), || state(ctx).handler().reconnected()),
-            }
-            // A new connection starts with display updates on.
-            if hidden {
-                suppress_output(ctx, true);
+            if let Some(reason) = connected_again(ctx, rx, &mut locks, &mut hidden, |h| h.reconnected()) {
+                return reason;
             }
             continue;
         }
         if state(ctx).redirections.any() {
             // The server sent the running session to another computer, and that connection
-            // is up: as after the first, FreeRDP keeps no password.
-            forget_passwords(ctx);
-            guard((), || state(ctx).handler().redirected());
+            // is up.
+            if let Some(reason) = connected_again(ctx, rx, &mut locks, &mut hidden, |h| h.redirected()) {
+                return reason;
+            }
         }
         state(ctx).stats.sample(ctx);
         state(ctx).display.flush();
@@ -838,8 +879,23 @@ unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
         st.rail.left();
+        // FreeRDP has just gone back to the settings of the start, the monitors too.
+        use_latest_layout((*instance).context);
         i32::from(!st.disconnect_requested() && st.redirections.follow())
     })
+}
+
+/// Connect again with the monitor layout last asked for, if one was: FreeRDP's settings
+/// keep the one the session started with.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread, with no connection up.
+unsafe fn use_latest_layout(ctx: *mut sys::rdpContext) {
+    if let Some(l) = state(ctx).display.latest_layout() {
+        if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
+            eprintln!("connecting again: keeping the old monitor layout ({e})");
+        }
+    }
 }
 
 /// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
@@ -888,7 +944,32 @@ unsafe fn forget_passwords(ctx: *mut sys::rdpContext) {
     let _ = ctx;
 }
 
-/// After a reconnect: drop what was queued for the old connection. Input typed while
+/// The session is on a new connection, reconnected or redirected: as after the first,
+/// FreeRDP keeps no password; what was queued for the old one is dropped, the handler
+/// `told`, and the server too that the picture is `hidden` (a new connection starts with
+/// display updates on). `Some` if the local side ended the session meanwhile.
+///
+/// # Safety
+/// `ctx` must be the live, connected context, on the session thread.
+unsafe fn connected_again(
+    ctx: *mut sys::rdpContext,
+    rx: &Receiver<Command>,
+    locks: &mut u16,
+    hidden: &mut bool,
+    told: impl FnOnce(&mut dyn Handler),
+) -> Option<DisconnectReason> {
+    forget_passwords(ctx);
+    if let Some(reason) = drop_stale_commands(ctx, rx, locks, hidden) {
+        return Some(reason);
+    }
+    guard((), || told(&mut **state(ctx).handler()));
+    if *hidden {
+        suppress_output(ctx, true);
+    }
+    None
+}
+
+/// On a new connection: drop what was queued for the old connection. Input typed while
 /// the session was away isn't replayed into the new one (mstsc drops it too), frame
 /// acknowledgements and clipboard replies answer the old channels. The latest desktop
 /// size and layout still apply, and so do the lock keys (kept in `locks` for the
@@ -1325,8 +1406,10 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         let ps = (*ctx).pubSub;
         let connected: sys::pChannelConnectedEventHandler = Some(on_channel_connected);
         let disconnected: sys::pChannelDisconnectedEventHandler = Some(on_channel_disconnected);
+        let activated: sys::pActivatedEventHandler = Some(on_activated);
         if sys::PubSub_Subscribe(ps, c"ChannelConnected".as_ptr(), connected) < 0
             || sys::PubSub_Subscribe(ps, c"ChannelDisconnected".as_ptr(), disconnected) < 0
+            || sys::PubSub_Subscribe(ps, c"Activated".as_ptr(), activated) < 0
         {
             return 0;
         }
@@ -1534,6 +1617,54 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
     })
 }
 
+/// PubSub `Activated` (session thread): the server has said its desktop's size, and draws
+/// only after this. FreeRDP calls [`desktop_resize`] for a change on a connection that is
+/// up, but not for a new one's (a reconnect or a redirection), which would draw on the old
+/// one's surface.
+unsafe extern "C" fn on_activated(context: *mut c_void, e: *const sys::ActivatedEventArgs) {
+    if (*e).firstActivation != 0 {
+        guard((), || fit_surface(context as *mut sys::rdpContext));
+    }
+}
+
+/// Make the GDI surface the size in the settings, if there is one of another size (none
+/// before the first connection is up). Ends the session if it can't be.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread.
+unsafe fn fit_surface(ctx: *mut sys::rdpContext) {
+    let gdi = (*ctx).gdi;
+    if gdi.is_null() {
+        return;
+    }
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let desktop = (
+        s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth),
+        s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight),
+    );
+    let Some((w, h)) = other_size(((*gdi).width, (*gdi).height), desktop) else { return };
+    sys::rdp_update_lock((*ctx).update);
+    let resized = desktop_resize(ctx) != 0 && {
+        // The classic codecs were made for the size asked for, which the server needn't
+        // have taken: sized anew, as FreeRDP does after a resize of its own.
+        use sys::FreeRDP_CodecFlags as C;
+        let classic = C::FREERDP_CODEC_INTERLEAVED | C::FREERDP_CODEC_PLANAR | C::FREERDP_CODEC_NSCODEC | C::FREERDP_CODEC_REMOTEFX;
+        let codecs = (*ctx).codecs;
+        codecs.is_null() || sys::freerdp_client_codecs_reset(codecs, classic, w, h) != 0
+    };
+    sys::rdp_update_unlock((*ctx).update);
+    if !resized {
+        eprintln!("no surface for the new connection's desktop, {w}x{h}");
+        state(ctx).refuse_picture(w, h);
+        sys::SetEvent(sys::freerdp_abort_event(ctx));
+    }
+}
+
+/// The size a surface has to get to hold the `desktop`, if it isn't that already.
+fn other_size(surface: (i32, i32), desktop: (u32, u32)) -> Option<(u32, u32)> {
+    (surface != (desktop.0 as i32, desktop.1 as i32)).then_some(desktop)
+}
+
 /// Keyboard LED state from the server (session thread, no update lock).
 unsafe extern "C" fn keyboard_indicators(ctx: *mut sys::rdpContext, flags: u16) -> sys::BOOL {
     guard(0, || {
@@ -1700,11 +1831,9 @@ unsafe extern "C" fn authenticate_ex(
         let host = settings
             .get_string(if reason == AuthReason::Gateway { S::FreeRDP_GatewayHostname } else { S::FreeRDP_ServerHostname })
             .filter(|h| !h.is_empty());
-        // A retry follows a rejection by the remote computer, so the request it labels is
-        // the computer's, not the gateway's that comes first in each attempt, unless the
-        // gateway uses the computer's credentials (then it is the only request).
-        let for_server = reason != AuthReason::Gateway
-            || settings.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GatewayUseSameCredentials);
+        let gateway = reason == AuthReason::Gateway;
+        let same = settings.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GatewayUseSameCredentials);
+        let for_server = !gateway || same;
         let redirected = redirection(state_of(instance).chosen_host.as_deref(), settings.server_hostname().as_deref()).filter(|_| for_server);
         let req = AuthRequest {
             reason,
@@ -1713,7 +1842,14 @@ unsafe extern "C" fn authenticate_ex(
             username: read(username),
             domain: read(domain),
             has_password: !password.is_null() && !(*password).is_null(),
-            retry: for_server && state_of(instance).logon_retry.swap(false, Ordering::SeqCst),
+            // A retry is told to the one who rejected the last attempt, not to the gateway
+            // asking first in an attempt after the computer's rejection.
+            retry: state_of(instance)
+                .refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_if(|r| r.asked_again(gateway, same))
+                .is_some(),
             also_for: settings.server_hostname().filter(|_| for_server && reason == AuthReason::Gateway),
         };
         let st = state_of(instance);
@@ -2000,7 +2136,7 @@ mod tests {
         attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
         attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, pem.len() as u32).unwrap();
 
-        carry_to_retry(&attempt, &mut next).unwrap();
+        carry_to_retry(&attempt, &mut next, Refused::Computer).unwrap();
         assert_eq!(next.get_string(S::FreeRDP_Username).as_deref(), Some("bob"));
         assert_eq!(next.get_string(S::FreeRDP_Domain).as_deref(), Some("CORP"));
         assert_eq!(next.get_string(S::FreeRDP_Password), None, "the password is asked again");
@@ -2019,34 +2155,75 @@ mod tests {
         let mut attempt = settings_for("192.0.2.1", 3389);
         attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
         attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, 3).unwrap();
-        carry_to_retry(&attempt, &mut next).unwrap();
+        carry_to_retry(&attempt, &mut next, Refused::Computer).unwrap();
         assert_eq!((next.get_string(S::FreeRDP_AcceptedCert), next.get_u32(U::FreeRDP_AcceptedCertLength)), (None, 0));
         assert_eq!((next.get_string(S::FreeRDP_GatewayAcceptedCert), next.get_u32(U::FreeRDP_GatewayAcceptedCertLength)), (None, 0));
     }
 
-    /// Review 2026-12-20 #8, #19: the gateway's own credentials, accepted in attempt 1,
-    /// carry over (FreeRDP would ask for them again); when the gateway uses the computer's
-    /// credentials, they are the rejected ones and don't.
+    /// Review 2026-12-20 #8, #19 and 2026-12-26 #9: a rejected password is never kept, not
+    /// even one the settings had from the start, and one nobody rejected is. The names typed
+    /// are kept either way (with the same credentials for both, they weren't before: the
+    /// retry then showed the file's).
     #[test]
-    fn retry_keeps_the_gateway_credentials_unless_they_are_the_servers() {
+    fn a_retry_drops_the_rejected_password_and_keeps_the_other() {
         use sys::FreeRDP_Settings_Keys_Bool as B;
         use sys::FreeRDP_Settings_Keys_String as S;
-        for same in [false, true] {
+        for (same, refused, server, gateway) in [
+            (false, Refused::Computer, None, Some("gateway secret")),
+            (false, Refused::Gateway, Some("from the start"), None),
+            (true, Refused::Computer, None, None),
+            (true, Refused::Gateway, None, None),
+        ] {
             let mut next = settings_for("192.0.2.1", 3389);
             next.set_bool(B::FreeRDP_GatewayUseSameCredentials, same).unwrap();
+            next.set_string(S::FreeRDP_Password, Some("from the start")).unwrap();
+            next.set_string(S::FreeRDP_GatewayPassword, Some("gateway, from the start")).unwrap();
             let mut attempt = next.try_clone().unwrap();
             attempt.set_string(S::FreeRDP_GatewayUsername, Some("gwuser")).unwrap();
             attempt.set_string(S::FreeRDP_GatewayDomain, Some("GW")).unwrap();
             attempt.set_string(S::FreeRDP_GatewayPassword, Some("gateway secret")).unwrap();
-            attempt.set_string(S::FreeRDP_Password, Some("mistyped")).unwrap();
-            carry_to_retry(&attempt, &mut next).unwrap();
-            let carried = (next.get_string(S::FreeRDP_GatewayUsername), next.get_string(S::FreeRDP_GatewayDomain), next.get_string(S::FreeRDP_GatewayPassword));
-            if same {
-                assert_eq!(carried, (None, None, None));
-            } else {
-                assert_eq!(carried, (Some("gwuser".into()), Some("GW".into()), Some("gateway secret".into())));
-            }
-            assert_eq!(next.get_string(S::FreeRDP_Password), None);
+            carry_to_retry(&attempt, &mut next, refused).unwrap();
+            let kept = |key| next.get_string(key);
+            assert_eq!(kept(S::FreeRDP_Password).as_deref(), server, "{same} {refused:?}");
+            assert_eq!(kept(S::FreeRDP_GatewayPassword).as_deref(), gateway, "{same} {refused:?}");
+            assert_eq!((kept(S::FreeRDP_GatewayUsername).as_deref(), kept(S::FreeRDP_GatewayDomain).as_deref()), (Some("gwuser"), Some("GW")));
+        }
+    }
+
+    #[test]
+    fn the_retry_is_told_to_the_one_who_rejected() {
+        use Refused::{Computer, Gateway};
+        // Credentials of their own: the gateway asks first in every attempt.
+        assert!(Gateway.asked_again(true, false) && !Gateway.asked_again(false, false));
+        assert!(Computer.asked_again(false, false) && !Computer.asked_again(true, false));
+        // The same for both: whichever asks.
+        assert!([Computer, Gateway].iter().all(|r| r.asked_again(true, true) && r.asked_again(false, true)));
+    }
+
+    #[test]
+    fn access_denied_is_a_rejected_password_only_from_the_gateway() {
+        use sys::FreeRDP_Settings_Keys_Bool as B;
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        let failed = |name: &str| {
+            DisconnectReason::Error(Error::FreeRdp { code: 0, name: name.into(), message: String::new(), error_info: 0 })
+        };
+        let denied = failed("ERRCONNECT_ACCESS_DENIED");
+        let mut s = settings_for("192.0.2.1", 3389);
+        assert_eq!(refused(&s, &denied), None, "no gateway");
+        s.set_bool(B::FreeRDP_GatewayEnabled, true).unwrap();
+        assert_eq!(refused(&s, &denied), Some(Refused::Gateway));
+        assert_eq!(refused(&s, &failed("ERRCONNECT_CONNECT_TRANSPORT_FAILED")), None);
+        assert_eq!(refused(&s, &DisconnectReason::Local), None);
+        for key in [B::FreeRDP_GatewayArmTransport, B::FreeRDP_SmartcardLogon] {
+            s.set_bool(key, true).unwrap();
+            assert_eq!(refused(&s, &denied), None, "no password");
+            s.set_bool(key, false).unwrap();
+        }
+        // NLA, then RDSTLS: the computer has answered through the gateway.
+        for chosen in [0x2, 0x4] {
+            s.set_u32(U::FreeRDP_SelectedProtocol, chosen).unwrap();
+            assert_eq!(refused(&s, &denied), None, "not allowed to sign in there");
+            assert_eq!(refused(&s, &failed("ERRCONNECT_LOGON_FAILURE")), Some(Refused::Computer));
         }
     }
 
@@ -2088,6 +2265,118 @@ mod tests {
         let step = -120i32;
         let f = sys::PTR_FLAGS_WHEEL | sys::PTR_FLAGS_WHEEL_NEGATIVE | ((step + 0x200) as u32 & sys::WheelRotationMask);
         assert_eq!(f & sys::WheelRotationMask, 0x188);
+    }
+
+    /// Runs `f` with a context that isn't connected, our state behind it.
+    fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
+        unsafe {
+            let wake = Handle(sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()));
+            let shared = Shared { wake, stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() };
+            let state = new_state(&settings, Box::new(handler), &shared);
+            let ep = sys::RDP_CLIENT_ENTRY_POINTS {
+                Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
+                Version: 1,
+                ContextSize: std::mem::size_of::<Ctx>() as u32,
+                settings: settings.into_raw(),
+                ..Default::default()
+            };
+            let ctx = sys::freerdp_client_context_new(&ep);
+            assert!(!ctx.is_null());
+            (*(ctx as *mut Ctx)).state = &state;
+            f(ctx);
+            sys::freerdp_client_context_free(ctx);
+        }
+    }
+
+    fn one_monitor(width: i32, height: i32) -> layout::Layout {
+        let output = layout::Output {
+            id: 1,
+            name: String::new(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: width,
+            logical_height: height,
+            pixel_width: width,
+            pixel_height: height,
+            scale: 1.0,
+            physical_width_mm: 600,
+            physical_height_mm: 340,
+            orientation: layout::Orientation::Landscape,
+        };
+        layout::build(&[output], 1, &layout::Mode::Multimon { selected: vec![] }).unwrap()
+    }
+
+    /// Review 2026-12-26 #27: FreeRDP goes back to the settings of the start before it
+    /// follows a redirection.
+    #[test]
+    fn a_redirection_keeps_the_monitors_there_are_now() {
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        let mut settings = settings_for("192.0.2.1", 3389);
+        settings.set_layout(&one_monitor(1920, 1080)).unwrap();
+        with_context(settings, Recorder(channel().0), |ctx| unsafe {
+            let size = || {
+                let s = SettingsRef::from_raw((*ctx).settings);
+                (s.get_u32(U::FreeRDP_DesktopWidth), s.get_u32(U::FreeRDP_DesktopHeight))
+            };
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(size(), (1920, 1080), "nothing else was asked for");
+            state(ctx).display.request_layout(&one_monitor(2560, 1440));
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(size(), (2560, 1440));
+        });
+    }
+
+    /// Review 2026-12-26 #28: a redirection is a new connection as much as a reconnect is.
+    #[test]
+    fn a_new_connection_gets_nothing_meant_for_the_old_one() {
+        use std::sync::atomic::AtomicU32;
+        static SUPPRESSED: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn suppress(_: *mut sys::rdpContext, allow: u8, _: *const sys::RECTANGLE_16) -> sys::BOOL {
+            assert_eq!(allow, 0);
+            SUPPRESSED.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        struct Told(Sender<&'static str>);
+        impl Handler for Told {
+            fn reconnected(&mut self) {
+                self.0.send("reconnected").unwrap();
+            }
+            fn redirected(&mut self) {
+                self.0.send("redirected").unwrap();
+            }
+        }
+        let (told, was_told) = channel();
+        with_context(settings_for("192.0.2.1", 3389), Told(told), |ctx| unsafe {
+            (*(*ctx).update).SuppressOutput = Some(suppress);
+            let (tx, rx) = channel();
+            let key = || Command::Input(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0 }, std::time::Instant::now());
+            let (mut locks, mut hidden) = (0, false);
+            tx.send(key()).unwrap();
+            assert!(connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected()).is_none());
+            assert!(rx.try_recv().is_err(), "the key isn't for the new computer");
+            assert_eq!((was_told.try_recv(), SUPPRESSED.load(Ordering::SeqCst)), (Ok("redirected"), 0));
+            // Hidden meanwhile: the new connection hears of it.
+            tx.send(Command::Display(false)).unwrap();
+            assert!(connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.reconnected()).is_none());
+            assert_eq!((was_told.try_recv(), SUPPRESSED.load(Ordering::SeqCst)), (Ok("reconnected"), 1));
+            // Ended meanwhile: nobody is told of a connection that goes at once.
+            tx.send(Command::Disconnect).unwrap();
+            let ended = connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected());
+            assert_eq!((ended, was_told.try_recv().ok()), (Some(DisconnectReason::Local), None));
+        });
+    }
+
+    /// Review 2026-12-26 #29. (The surface itself needs a real connection.)
+    #[test]
+    fn a_new_connection_draws_on_a_surface_of_its_size() {
+        assert_eq!(other_size((1920, 1080), (2560, 1440)), Some((2560, 1440)));
+        assert_eq!(other_size((1920, 1080), (1920, 1079)), Some((1920, 1079)));
+        assert_eq!(other_size((1920, 1080), (1920, 1080)), None, "drawn on as it is");
+        // Before the first connection is up there is no surface to fit.
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            on_activated(ctx as *mut c_void, &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
+            assert!(state(ctx).refused_picture().is_none());
+        });
     }
 
     #[test]

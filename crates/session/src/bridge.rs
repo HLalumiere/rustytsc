@@ -651,10 +651,12 @@ impl Handler for Bridge {
     }
 
     /// Signed in to another computer: what was typed for it goes to the keyring, as when
-    /// the session began.
+    /// the session began. The window drops what belongs to the old connection, as after a
+    /// reconnect.
     fn redirected(&mut self) {
         self.keyring.up();
         self.attempts = Attempts::default();
+        let _ = self.tx.send(Event::Reconnected);
     }
 
     /// Forward the reason, in the session's terms; the Wayland loop exits on it.

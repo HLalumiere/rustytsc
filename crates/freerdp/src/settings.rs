@@ -422,8 +422,8 @@ impl SettingsRef {
         // its default); FreeRDP's default is off.
         self.set_bool(B::FreeRDP_AudioPlayback, true)?;
         // As mstsc does, a file without `promptcredentialonce` signs in to the computer
-        // with the RD Gateway's credentials: one question, and a mistyped password gets
-        // the retry. FreeRDP's default is off.
+        // with the RD Gateway's credentials: one question, asked again if either rejects
+        // the password. FreeRDP's default is off.
         self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
         // UDP through the RD Gateway (new in FreeRDP 3.35, where it is on) only when asked,
         // until it is tested against a real gateway: `rustytsc gateway udp:i:1`.

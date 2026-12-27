@@ -276,7 +276,9 @@ pub trait Handler: Send + 'static {
     fn reconnected(&mut self) {}
 
     /// The server sent the running session on to another computer, and the connection to
-    /// it is up. (A redirection before [`connected`](Self::connected) isn't told.)
+    /// it is up: a new one, as after [`reconnected`](Self::reconnected), but no
+    /// [`reconnecting`](Self::reconnecting) came before. (A redirection before
+    /// [`connected`](Self::connected) isn't told.)
     fn redirected(&mut self) {}
 
     /// The session ended. Called once, last.
