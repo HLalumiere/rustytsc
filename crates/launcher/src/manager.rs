@@ -3,7 +3,7 @@
 //! sessions on the right. Connections open in their own windows (tabs come in P5).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -1617,25 +1617,26 @@ impl Manager {
                     files.push(p.clone());
                 }
             }
-            let mut answers: Vec<(std::path::PathBuf, Vec<rdpfile::trust::Redirection>)> = Vec::new();
+            let mut answers: HashMap<std::path::PathBuf, Vec<rdpfile::trust::Redirection>> = HashMap::new();
             // The trusted ones, as read here: a file still reading the same at import
             // comes in as its trust says, without a second look at the disk.
-            let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
+            let mut trusted: HashMap<std::path::PathBuf, (String, crate::store::Trust)> = HashMap::new();
+            let saved = crate::store::SavedFiles::load();
             let mut asking = Vec::new();
             for f in &files {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
-                let Ok((bytes, trust)) = crate::store::read_trusted(f, crate::store::RDP_MAX) else { continue };
+                let Ok((bytes, trust)) = crate::store::read_trusted_by(&saved, f, crate::store::RDP_MAX) else { continue };
                 // (Another program's file as the connection it gives: what is asked about
                 // and what comes in are that.)
                 let Ok(file) = rdpfile::foreign::read(f, &bytes).map(|r| r.file) else { continue };
                 if trust.trusted() {
-                    trusted.push((f.clone(), file.to_text(), trust));
+                    trusted.insert(f.clone(), (file.to_text(), trust));
                     continue;
                 }
                 let wanted = rdpfile::trust::requested(&file);
                 if wanted.is_empty() {
-                    answers.push((f.clone(), wanted));
+                    answers.insert(f.clone(), wanted);
                 } else {
                     asking.push((f.clone(), wanted));
                 }
@@ -1667,7 +1668,7 @@ impl Manager {
                 };
                 let rest = if all.is_active() { std::mem::take(&mut asking) } else { Default::default() };
                 for (f, wanted) in std::iter::once((f, wanted)).chain(rest) {
-                    answers.push((f, if allow { wanted } else { Vec::new() }));
+                    answers.insert(f, if allow { wanted } else { Vec::new() });
                 }
             }
             // Fails closed: a file nobody answered for (one that came in after the
@@ -1676,10 +1677,10 @@ impl Manager {
             // come in as someone else's (accounts of their own).
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| {
                 let restricted = |allowed: &[rdpfile::trust::Redirection]| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed));
-                if let Some((_, allowed)) = answers.iter().find(|(a, _)| a == p) {
+                if let Some(allowed) = answers.get(p) {
                     return restricted(allowed);
                 }
-                let trust = trusted.iter().find(|(t, text, _)| t == p && *text == file.to_text()).map_or(crate::store::Trust::None, |(_, _, trust)| *trust);
+                let trust = trusted.get(p).filter(|(text, _)| *text == file.to_text()).map_or(crate::store::Trust::None, |(_, trust)| *trust);
                 crate::store::kept(trust, file).unwrap_or_else(|| restricted(&[]))
             };
             let Some(l) = m.launcher() else { return };

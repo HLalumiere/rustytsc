@@ -393,8 +393,9 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
-fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
-    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
+/// `saved`: the files rustytsc saved.
+fn consent(saved: &crate::store::SavedFiles, path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
+    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(saved, path, file), file) {
         return kept;
     }
     let (mut allowed, asked): (Vec<_>, Vec<_>) = rdpfile::trust::requested(file).into_iter().partition(|r| allow.contains(r));
@@ -422,7 +423,8 @@ pub fn allowed(switches: &[String]) -> Result<Vec<Redirection>, String> {
 
 /// `--import`: each path into `into` (a group path, else the top).
 pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> ExitCode {
-    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
+    let saved = crate::store::SavedFiles::load();
+    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(&saved, p, f, allow);
     let path = directory::default_path();
     let mut s = match open_or_create(&path) {
         Ok(s) => s,

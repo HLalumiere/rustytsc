@@ -521,6 +521,12 @@ impl Directory {
 
     /// Add a group or connection at the end of `parent`'s children.
     pub fn add(&mut self, parent: NodeId, kind: Kind, name: &str) -> Result<NodeId, Error> {
+        self.add_at(parent, kind, name, None)
+    }
+
+    /// [`add`](Self::add) with the position known (for many entries in one group; `None`:
+    /// the end).
+    pub(crate) fn add_at(&mut self, parent: NodeId, kind: Kind, name: &str, order: Option<u32>) -> Result<NodeId, Error> {
         check_name(name)?;
         match self.get(parent) {
             Some(p) if p.kind == Kind::Group => {}
@@ -528,7 +534,7 @@ impl Directory {
             None => return Err(Error::Invalid("no such group".into())),
         }
         let mut n = Node::new(Some(parent), kind, name);
-        n.order = self.next_order(parent, None);
+        n.order = order.unwrap_or_else(|| self.next_order(parent, None));
         let id = n.id;
         self.push(n);
         Ok(id)

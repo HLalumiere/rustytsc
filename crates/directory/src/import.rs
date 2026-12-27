@@ -96,6 +96,10 @@ const MAX_GROUP_NAME: usize = 255;
 /// it was in there (made in `parent` where they aren't yet). What such a file had that
 /// rustytsc doesn't bring over is said in the connection's notes.
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
+    import_file(dir, &mut Levels::default(), parent, path, filter)
+}
+
+fn import_file(dir: &mut Directory, levels: &mut Levels, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
     let bytes = crate::read_capped(path, MAX_RDP_FILE, "a connection file")?;
     let read = rdpfile::foreign::read(path, &bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
     if read.groups.len() > MAX_GROUPS || read.groups.iter().any(|g| g.len() > MAX_GROUP_NAME) {
@@ -105,13 +109,13 @@ pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filt
     let mut group = parent;
     for name in &read.groups {
         let name = name.replace('/', "∕");
-        group = match dir.children(group).into_iter().find(|c| c.kind == Kind::Group && c.name.eq_ignore_ascii_case(&name)) {
-            Some(g) => g.id,
-            None => dir.add(group, Kind::Group, &name)?,
+        group = match levels.of(dir, group).group(&name) {
+            Some(g) => g,
+            None => levels.add(dir, group, Kind::Group, &name)?,
         };
     }
     let stem = read.name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    let id = add_connection(dir, group, &stem, &kept)?;
+    let id = add_named(dir, levels, group, &stem, &kept)?;
     if !read.left_out.is_empty() {
         let from = path.file_name().unwrap_or_default().to_string_lossy();
         dir.get_mut(id).expect("just added").notes = format!("Not brought over from {from}: {}.", read.left_out.join("; "));
@@ -124,8 +128,12 @@ pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filt
 /// Save to Directory) goes through here, so someone else's file always gets accounts of
 /// its own.
 pub fn add_connection(dir: &mut Directory, parent: NodeId, stem: &str, kept: &Kept) -> Result<NodeId, Error> {
-    let name = free_name(dir, parent, stem);
-    let id = dir.add(parent, Kind::Connection, &name)?;
+    add_named(dir, &mut Levels::default(), parent, stem, kept)
+}
+
+fn add_named(dir: &mut Directory, levels: &mut Levels, parent: NodeId, stem: &str, kept: &Kept) -> Result<NodeId, Error> {
+    let name = levels.of(dir, parent).free_name(stem);
+    let id = levels.add(dir, parent, Kind::Connection, &name)?;
     let (file, foreign) = match kept {
         Kept::Own(f) => (f, false),
         Kept::Foreign(f) => (f, true),
@@ -149,11 +157,12 @@ pub fn add_connection(dir: &mut Directory, parent: NodeId, stem: &str, kept: &Ke
 pub fn import_folder(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<(NodeId, usize, Vec<String>), Error> {
     // Read before anything is added: a folder that can't be read leaves no empty group.
     let entries = list(path)?;
-    let name = free_name(dir, parent, &path.file_name().unwrap_or_default().to_string_lossy());
-    let group = dir.add(parent, Kind::Group, &name)?;
+    let mut levels = Levels::default();
+    let name = levels.of(dir, parent).free_name(&path.file_name().unwrap_or_default().to_string_lossy());
+    let group = levels.add(dir, parent, Kind::Group, &name)?;
     let mut count = 0;
     let mut skipped = Vec::new();
-    walk(dir, group, entries, filter, &mut count, &mut skipped, 0)?;
+    walk(dir, &mut levels, group, entries, filter, &mut count, &mut skipped, 0)?;
     Ok((group, count, skipped))
 }
 
@@ -168,7 +177,8 @@ fn list(path: &Path) -> Result<Vec<std::path::PathBuf>, Error> {
 /// down. A subfolder that can't be read is skipped and listed, as a file that can't be
 /// read is: one of them doesn't fail the whole import, which would leave the part
 /// already added in the directory with nothing said about it.
-fn walk(dir: &mut Directory, group: NodeId, entries: Vec<std::path::PathBuf>, filter: Filter, count: &mut usize, skipped: &mut Vec<String>, depth: usize) -> Result<(), Error> {
+#[allow(clippy::too_many_arguments)]
+fn walk(dir: &mut Directory, levels: &mut Levels, group: NodeId, entries: Vec<std::path::PathBuf>, filter: Filter, count: &mut usize, skipped: &mut Vec<String>, depth: usize) -> Result<(), Error> {
     for p in entries {
         // Symbolic links are skipped: they could loop or leave the folder.
         let Ok(meta) = fs::symlink_metadata(&p) else { continue };
@@ -181,14 +191,14 @@ fn walk(dir: &mut Directory, group: NodeId, entries: Vec<std::path::PathBuf>, fi
                     continue;
                 }
             };
-            let name = free_name(dir, group, &p.file_name().unwrap_or_default().to_string_lossy());
-            let sub = dir.add(group, Kind::Group, &name)?;
+            let name = levels.of(dir, group).free_name(&p.file_name().unwrap_or_default().to_string_lossy());
+            let sub = levels.add(dir, group, Kind::Group, &name)?;
             match inner {
-                Some(inner) => walk(dir, sub, inner, filter, count, skipped, depth + 1)?,
+                Some(inner) => walk(dir, levels, sub, inner, filter, count, skipped, depth + 1)?,
                 None => skipped.push(format!("{}: folders nested too deep", p.display())),
             }
         } else if meta.is_file() && rdpfile::foreign::named_as_connection(&p) {
-            match import_rdp(dir, group, &p, filter) {
+            match import_file(dir, levels, group, &p, filter) {
                 Ok(_) => *count += 1,
                 Err(e) => skipped.push(e.to_string()),
             }
@@ -538,13 +548,7 @@ impl Merge<'_> {
     /// Copy `c` and what it holds to the end of the group `at`, whose children `level` knows,
     /// with what it had from its groups (`own`, see [`join`](Self::join)).
     fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>, own: &Settings) -> Result<(), Error> {
-        let order = match level.last {
-            None => 0,
-            Some(m) if m < u32::MAX => m + 1,
-            // (Only in a crafted file: the children are numbered anew.)
-            Some(_) => dir.next_order(at, None),
-        };
-        level.last = Some(order);
+        let order = level.next_order(dir, at);
         let had = dir.nodes().count();
         let id = place(dir, self.other, &self.kids, c, at, order)?;
         if let Some(name) = name {
@@ -563,7 +567,30 @@ impl Merge<'_> {
     }
 }
 
-/// What the children of a group merged into are called.
+/// The groups an import puts entries in: what their children are called is gathered once,
+/// not from the whole directory again for every file.
+#[derive(Default)]
+struct Levels(HashMap<NodeId, Level>);
+
+impl Levels {
+    fn of(&mut self, dir: &Directory, group: NodeId) -> &mut Level {
+        self.0.entry(group).or_insert_with(|| Level::new(dir, dir.children(group).iter().map(|n| &n.id)))
+    }
+
+    /// As [`Directory::add`].
+    fn add(&mut self, dir: &mut Directory, parent: NodeId, kind: Kind, name: &str) -> Result<NodeId, Error> {
+        let level = self.of(dir, parent);
+        let order = level.next_order(dir, parent);
+        let id = dir.add_at(parent, kind, name, Some(order))?;
+        level.names.entry(name.to_ascii_lowercase()).or_default().before.push_back((id, kind));
+        if kind == Kind::Group {
+            self.0.insert(id, Level::default());
+        }
+        Ok(id)
+    }
+}
+
+/// What the children of a group merged or imported into are called.
 #[derive(Default)]
 struct Level {
     /// By name (names differing only in case are one).
@@ -577,7 +604,8 @@ struct Level {
 /// The children with one name.
 #[derive(Default)]
 struct Named {
-    /// Those here before this merge, in order: only they are replaced or joined. A file can
+    /// Those here before a merge, in order: only they are replaced or joined. (For
+    /// [`Levels`], all of them.) A file can
     /// hold two entries whose names differ only in case ("db", "DB"): the second one gets a
     /// free name instead of replacing the first one's copy.
     before: VecDeque<(NodeId, Kind)>,
@@ -592,6 +620,23 @@ impl Level {
             level.names.entry(n.name.to_ascii_lowercase()).or_default().before.push_back((n.id, n.kind));
         }
         level
+    }
+
+    /// The first group called `name`.
+    fn group(&self, name: &str) -> Option<NodeId> {
+        self.names.get(&name.to_ascii_lowercase())?.before.iter().find(|(_, kind)| *kind == Kind::Group).map(|(id, _)| *id)
+    }
+
+    /// The position after the last child's, for the next one: `at` is their group.
+    fn next_order(&mut self, dir: &mut Directory, at: NodeId) -> u32 {
+        let order = match self.last {
+            None => 0,
+            Some(m) if m < u32::MAX => m + 1,
+            // (Only in a crafted file: the children are numbered anew.)
+            Some(_) => dir.next_order(at, None),
+        };
+        self.last = Some(order);
+        order
     }
 
     /// As [`free_name`]. (A name once taken stays so: a replaced entry's goes to its copy.)
@@ -975,6 +1020,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The import of a folder as it was: every name and position looked for in the whole
+    /// directory.
+    mod folder_by_scans {
+        use super::*;
+
+        fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
+            let bytes = crate::read_capped(path, MAX_RDP_FILE, "a connection file")?;
+            let read = rdpfile::foreign::read(path, &bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+            let kept = filter(path, &read.file);
+            let mut group = parent;
+            for name in &read.groups {
+                let name = name.replace('/', "∕");
+                group = match dir.children(group).into_iter().find(|c| c.kind == Kind::Group && c.name.eq_ignore_ascii_case(&name)) {
+                    Some(g) => g.id,
+                    None => dir.add(group, Kind::Group, &name)?,
+                };
+            }
+            let stem = read.name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+            let name = free_name(dir, group, &stem);
+            let id = dir.add(group, Kind::Connection, &name)?;
+            let (Kept::Own(f) | Kept::Foreign(f)) = &kept;
+            dir.get_mut(id).unwrap().settings = from_rdp(f).0;
+            Ok(id)
+        }
+
+        pub fn walk(dir: &mut Directory, group: NodeId, path: &Path, filter: Filter) {
+            for p in list(path).unwrap() {
+                if p.is_dir() {
+                    let name = free_name(dir, group, &p.file_name().unwrap().to_string_lossy());
+                    let sub = dir.add(group, Kind::Group, &name).unwrap();
+                    walk(dir, sub, &p, filter);
+                } else {
+                    let _ = import_rdp(dir, group, &p, filter);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_comes_in_as_when_each_name_was_looked_for() {
+        let t = temp_dir("import-by-scans");
+        let mut seed = 0x5eed_0057_0057_0057u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Names that are the same but for case or an ending, that a free name would be, that
+        // are blank; Remmina files that name themselves and their groups, which the folder's
+        // own subfolders may be.
+        let names = ["pc", "PC", "Pc (2)", "pc (3)", "Lab", "lab", " ", "x"];
+        let mut entries = 0;
+        for round in 0..120 {
+            let top = t.join(format!("{round}")).join("Top");
+            let mut folders = vec![top.clone()];
+            fs::create_dir_all(&top).unwrap();
+            for i in 0..below(30) {
+                let at = folders[below(folders.len())].clone();
+                let name = names[below(8)];
+                match below(5) {
+                    0 => {
+                        let _ = fs::create_dir(at.join(name)).map(|_| folders.push(at.join(name)));
+                    }
+                    1 | 2 => {
+                        let group = ["", "Lab", "LAB/pc", "x/Lab", "lab / PC"][below(5)];
+                        fs::write(at.join(format!("{i}.remmina")), format!("[remmina]\nprotocol=VNC\nserver=h{i}\nname={name}\ngroup={group}\n")).unwrap();
+                    }
+                    3 => fs::write(at.join(format!("{name}.vnc")), format!("Host=h{i}\n")).unwrap(),
+                    _ => fs::write(at.join(format!("{name}.rdp")), format!("full address:s:h{i}\r\n")).unwrap(),
+                }
+            }
+            let mut new = Directory::new();
+            // Something there already, its last place perhaps the last there is.
+            let root = new.root;
+            for name in ["top", "Top (2)", "z"].iter().take(below(4)) {
+                let id = new.add(root, Kind::Group, name).unwrap();
+                new.get_mut(id).unwrap().order = [u32::MAX, u32::MAX - 1, 0, 7][below(4)];
+            }
+            let mut old = new.clone();
+            let (_, count, _) = import_folder(&mut new, root, &top, &trusted).unwrap();
+            let name = free_name(&old, root, "Top");
+            let g = old.add(root, Kind::Group, &name).unwrap();
+            folder_by_scans::walk(&mut old, g, &top, &trusted);
+            let all = |d: &Directory| d.nodes().map(|n| (d.path(n.id), n.kind, n.order, n.settings.clone())).collect::<Vec<_>>();
+            assert_eq!(all(&new), all(&old), "round {round}");
+            assert_eq!(count, new.nodes().filter(|n| n.kind == Kind::Connection).count());
+            entries += new.nodes().count();
+        }
+        assert!(entries > 1000, "{entries}");
     }
 
     #[test]
