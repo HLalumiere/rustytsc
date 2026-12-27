@@ -39,7 +39,10 @@ trap stop EXIT
 dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork >"$W/bus.log" 2>&1 &
 started+=($!)
 printf '%s\n' 'output HEADLESS-1 mode 1280x800' 'xwayland disable' >"$W/sway.conf"
-env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway --unsupported-gpu -c "$W/sway.conf" >"$W/sway.log" 2>&1 &
+# (A copy: Fedora's and Arch's sway may raise its priority, a right that containers don't
+# have, and a program marked with it doesn't start there at all. A copy isn't marked.)
+cp "$(command -v sway)" "$W/sway"
+env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 "$W/sway" --unsupported-gpu -c "$W/sway.conf" >"$W/sway.log" 2>&1 &
 started+=($!)
 # until SECONDS COMMAND...
 until_() { local i n=$(($1 * 10)); shift; for ((i = 0; i < n; i++)); do "$@" && return; sleep 0.1; done; return 1; }
