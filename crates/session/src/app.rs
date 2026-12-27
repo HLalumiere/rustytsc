@@ -728,6 +728,7 @@ impl App {
                 self.pending_acks.clear();
                 self.hold.on = true;
                 self.reconnecting = Some((attempt, max));
+                self.rail_broke();
                 self.update_notice();
             }
             Event::Reconnected => {
