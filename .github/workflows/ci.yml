@@ -127,7 +127,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
-            sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr \
+            sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr at-spi2-core \
             pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi \
             gir1.2-gtk-4.0 gir1.2-secret-1 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
             x11-utils x11-xserver-utils ffmpeg
@@ -219,6 +219,12 @@ jobs:
             /tmp/rt-consent/*/*.log
             /tmp/rt-consent/*.png
             /tmp/rt-reconnect/*.log
+            /tmp/rt-directory/*/*.log
+            /tmp/rt-directory/*/*.png
+            /tmp/rt-gateway/*.log
+            /tmp/rt-rail/*.log
+            /tmp/rt-rail/*/*.log
+            /tmp/rt-vnc/*.log
           if-no-files-found: ignore
           retention-days: 7
 

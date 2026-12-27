@@ -714,7 +714,8 @@ static BOOL desktop(rtGfx* g)
 	rt_say("connection %u: graphics: desktop %" PRIu32 "x%" PRIu32 " on surface %u (frame %" PRIu32
 	       ")%s",
 	       g->c->id, w, h, SURFACE, frame, ok ? "" : ": sending failed");
-	return ok;
+	/* The reset took the RemoteApp windows' surfaces too (rt-rail.c). */
+	return ok && rt_rail_draw_anew(g->c);
 }
 
 BOOL rt_gfx_active(rtPeerContext* c)
@@ -727,6 +728,46 @@ BOOL rt_gfx_draw(rtPeerContext* c)
 {
 	rtGfx* g = of(c);
 	return g && desktop(g);
+}
+
+/* A SolidFill of `surface` (send_fill's is the desktop's, and kept in the reference). */
+static BOOL fill_surface(rtGfx* g, UINT16 surface, RECTANGLE_16 r, const BYTE bgr[3])
+{
+	RDPGFX_SOLID_FILL_PDU fill = { .surfaceId = surface,
+		                           .fillPixel = { bgr[0], bgr[1], bgr[2], 0xFF },
+		                           .fillRectCount = 1,
+		                           .fillRects = &r };
+	return g->gfx->SolidFill(g->gfx, &fill) == CHANNEL_RC_OK;
+}
+
+BOOL rt_gfx_window(rtPeerContext* c, UINT16 surface, UINT32 window, UINT32 w, UINT32 h,
+                   const BYTE rgb[3], UINT32 border)
+{
+	rtGfx* g = of(c);
+	if (!rt_gfx_active(c) || surface <= SURFACE)
+		return FALSE;
+	const BYTE inside[3] = { rgb[2], rgb[1], rgb[0] };
+	const BYTE edge[3] = { rgb[2] / 2, rgb[1] / 2, rgb[0] / 2 };
+	RDPGFX_CREATE_SURFACE_PDU create = { .surfaceId = surface, .width = (UINT16)w,
+		                                 .height = (UINT16)h,
+		                                 .pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888 };
+	RDPGFX_MAP_SURFACE_TO_WINDOW_PDU map = { .surfaceId = surface, .windowId = window,
+		                                     .mappedWidth = w, .mappedHeight = h };
+	const RECTANGLE_16 all = { 0, 0, (UINT16)w, (UINT16)h };
+	const RECTANGLE_16 in = { (UINT16)border, (UINT16)border, (UINT16)(w - border),
+		                      (UINT16)(h - border) };
+	return g->gfx->CreateSurface(g->gfx, &create) == CHANNEL_RC_OK &&
+	       g->gfx->MapSurfaceToWindow(g->gfx, &map) == CHANNEL_RC_OK && start_frame(g) &&
+	       fill_surface(g, surface, all, edge) &&
+	       (w <= 2 * border || h <= 2 * border || fill_surface(g, surface, in, inside)) &&
+	       end_frame(g);
+}
+
+BOOL rt_gfx_window_gone(rtPeerContext* c, UINT16 surface)
+{
+	rtGfx* g = of(c);
+	const RDPGFX_DELETE_SURFACE_PDU gone = { .surfaceId = surface };
+	return !rt_gfx_active(c) || g->gfx->DeleteSurface(g->gfx, &gone) == CHANNEL_RC_OK;
 }
 
 /* --- gfx play ---------------------------------------------------------------------------- */

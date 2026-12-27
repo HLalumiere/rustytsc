@@ -119,7 +119,8 @@ pub struct Case {
     #[serde(default)]
     pub requires: Vec<String>,
     /// `normal` (the runner's credentials), `wrong-first` (a wrong password first, then
-    /// the terminal prompt), `prompt` (none: you type them) or `none` (no connection).
+    /// the terminal prompt), `wrong-then-right` (a wrong password, then the runner's own
+    /// when it is refused), `prompt` (none: you type them) or `none` (no connection).
     #[serde(default = "normal")]
     pub credentials: String,
     /// `debug`, `release` or `system` (the system-FreeRDP build).
@@ -352,7 +353,7 @@ impl Catalogue {
                 }
             };
             check("encoding", &case.encoding, &["utf16", "utf8"])?;
-            check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
+            check("credentials", &case.credentials, &["normal", "wrong-first", "wrong-then-right", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
             check("protocol", &case.protocol, &["rdp", "vnc"])?;
@@ -619,6 +620,11 @@ impl Case {
         self.auto && !self.attended && !self.needs_host() && !self.needs_vnc_server()
     }
 
+    /// Whether someone must be there: to judge it, or to lend it their hands.
+    pub fn needs_someone(&self) -> bool {
+        !self.auto || self.attended
+    }
+
     /// Whether it uses the monitors picked for the multi-monitor cases.
     pub fn needs_monitors(&self) -> bool {
         self.requires.iter().any(|r| r.starts_with("monitors")) || self.rdp.values().chain(&self.raw).chain(&self.args).any(|v| v.contains("{monitors"))
@@ -747,6 +753,8 @@ mod tests {
                 }
             }
         }
+        let step = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexpect=[{see=\"p\",do=[\"$ cd '{repo}'\"]}]\n";
+        c.cases.extend(Catalogue::parse(step).unwrap().cases);
         c.fill_steps(Path::new("/x/y"));
         assert!(lines(&c).iter().any(|l| l == "$ cd '/x/y'"));
         assert!(!lines(&c).iter().any(|l| l.contains("{repo}")));
@@ -916,16 +924,27 @@ mod tests {
         assert_eq!(units[0].cases[1].allow_errors, vec!["e"]);
     }
 
+    /// The cases that need someone come before the automatic ones, so a run lets you go
+    /// once yours are done: after the last group with one of them, none asks for anything.
+    #[test]
+    fn the_cases_that_need_you_come_first() {
+        let c = catalogue();
+        let units = c.units();
+        let needs = |u: &Unit| u.cases.iter().any(|c| c.needs_someone());
+        let last = units.iter().rposition(needs).unwrap();
+        let early: Vec<&str> = units[..last].iter().filter(|u| !needs(u)).map(|u| u.id.as_str()).collect();
+        assert!(early.is_empty(), "automatic groups before the last one that needs you: {early:?}");
+    }
+
     /// A case that needs the launcher is started through it (U1 to U6 once weren't, and
     /// the session refused `/edit`).
     #[test]
     fn only_cases_that_connect_need_the_computer() {
         let cat = Catalogue::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/live/cases.toml"))).unwrap();
         let case = |id: &str| cat.cases.iter().find(|c| c.id == id).unwrap();
-        // The share buttons need nothing; the manager connects; U6 connects from the dialog.
-        assert!(!case("U11").needs_remote() && !case("U11").needs_monitors());
-        assert!(case("U10").needs_remote());
-        assert!(case("U6").needs_remote());
+        // The app's look needs nothing; the manager connects what it imported.
+        assert!(!case("U8").needs_remote() && !case("U8").needs_monitors());
+        assert!(case("U14").needs_remote());
         assert!(cat.cases.iter().any(Case::needs_monitors));
     }
 

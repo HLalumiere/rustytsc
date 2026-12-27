@@ -98,6 +98,7 @@ fn went_unasked() {
 pub fn status(s: Status) {
     if s == Status::Connected {
         UNASKED.store(false, Ordering::Release);
+        crate::prompt::connected();
     }
     notify(&ToLauncher::Status(s));
 }

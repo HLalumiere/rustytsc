@@ -92,6 +92,10 @@ impl crate::module::Module for Start {
         self.settings.set_layout(layout).map_err(|e| format!("monitor layout: {e}"))
     }
 
+    fn set_scale(&mut self, desktop: u32, device: u32) -> Result<(), String> {
+        self.settings.set_scale(desktop, device).map_err(|e| format!("scale: {e}"))
+    }
+
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
         let bridge = Bridge {
             audio: self.native_audio.map(|ms| (ms, shared.audio.clone())),

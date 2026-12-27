@@ -764,9 +764,9 @@ fn session_pid(text: &str) -> Option<i32> {
 /// Whether a process that isn't our child (a killed app's session) still runs. A zombie
 /// doesn't count: the session's parent died, so init reaps it, but not at once.
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks.
-    let exists = unsafe { libc::kill(pid, 0) } == 0;
-    exists && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
+    // Read once: gone between two looks, it would count as running.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    stat.is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
 }
 
 /// "exit 0", "exit 1" or "killed by signal 11".
@@ -977,12 +977,15 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         Ok((fds[0], fds[1]))
     };
     // Credentials through a pipe on descriptor 3 (read once by the session).
-    if case.credentials == "normal" || case.credentials == "wrong-first" {
+    if matches!(case.credentials.as_str(), "normal" | "wrong-first" | "wrong-then-right") {
         let (r, w) = pipe()?;
         // VNC's own sign-in reads a password's first eight characters: the wrong part first.
         let wrong = Zeroizing::new(if case.is_vnc() { format!("wrong-{password}") } else { format!("{password}-wrong") });
-        let pw = if case.credentials == "wrong-first" { wrong.as_str() } else { password };
-        let payload = Zeroizing::new(format!("{account}\n{pw}\n"));
+        let payload = Zeroizing::new(match case.credentials.as_str() {
+            "wrong-first" => format!("{account}\n{}\n", wrong.as_str()),
+            "wrong-then-right" => format!("{account}\n{}\n{account}\n{password}\n", wrong.as_str()),
+            _ => format!("{account}\n{password}\n"),
+        });
         let n = unsafe { libc::write(w, payload.as_ptr().cast(), payload.len()) };
         unsafe { libc::close(w) };
         if n != payload.len() as isize {
@@ -1407,7 +1410,12 @@ fn run(args: &[String]) -> Result<usize, String> {
         limits: Limits { lines: Duration::from_secs(120), close: Duration::from_secs(15) },
     };
     let mut n = 0;
+    // The last group with a case that asks something of you: the rest runs alone.
+    let yours = units.iter().rposition(|u| u.cases.iter().any(|c| chosen(c) && c.needs_someone() && !done.iter().any(|r| r.id == c.id)));
     for (g, unit) in units.iter().enumerate() {
+        if !opts.unattended && g > 0 && yours == Some(g - 1) {
+            say("Nothing more needs you: the rest is automatic. Leave this running, and don't lock the screen.\n");
+        }
         let mut todo = Vec::new();
         for case in unit.cases.iter().copied().filter(|c| chosen(c)) {
             n += 1;
@@ -2210,8 +2218,8 @@ mod tests {
             }
         }
         assert!(seen > 0);
-        let stats = c.cases.iter().find(|c| c.env.contains_key("RUSTYTSC_TAB_STATS")).unwrap();
-        assert!(super::environment(stats).contains(&("RUSTYTSC_TAB_STATS".to_string(), "1".into())));
+        let debug = c.cases.iter().find(|c| c.env.contains_key("RUSTYTSC_DEBUG")).unwrap();
+        assert!(super::environment(debug).contains(&("RUSTYTSC_DEBUG".to_string(), debug.env["RUSTYTSC_DEBUG"].clone().into())));
     }
 
     /// Verdicts of a run that was stopped stay, but for the cases run again.

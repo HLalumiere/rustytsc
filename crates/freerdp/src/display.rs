@@ -30,9 +30,18 @@ pub(crate) struct Display {
     pending: Mutex<Option<Pending>>,
     /// Wakes the session thread (its command event).
     wake: AtomicPtr<c_void>,
-    /// The last whole layout requested: a reconnect connects with it, not the layout
-    /// the session started with.
-    latest: Mutex<Option<layout::Layout>>,
+    /// The last size or layout requested: a reconnect or a redirection connects with it,
+    /// not with what the session started with.
+    latest: Mutex<Option<Latest>>,
+    /// The scale last set ([`rescale`](Self::rescale)); `None`: the connection's own.
+    scale: Mutex<Option<Scale>>,
+}
+
+/// What the desktop was last asked to be.
+#[derive(Clone)]
+pub(crate) enum Latest {
+    Size(u32, u32, Scale),
+    Layout(layout::Layout),
 }
 
 struct Pending {
@@ -53,27 +62,44 @@ impl Display {
             pending: Mutex::new(None),
             wake: AtomicPtr::new(wake),
             latest: Mutex::new(None),
+            scale: Mutex::new(None),
         }
     }
 
-    /// Queue a desktop size at the connection's `scale`; [`flush`](Self::flush) sends it
-    /// when the channel is ready.
-    pub(crate) fn request(&self, width: u32, height: u32, scale: Scale) {
+    /// Queue a desktop size, at the scale last set or else the connection's `own`;
+    /// [`flush`](Self::flush) sends it when the channel is ready.
+    pub(crate) fn request(&self, width: u32, height: u32, own: Scale) {
         let (w, h) = clamp(width, height);
+        let scale = self.scale.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or(own);
         self.set_pending(vec![monitor(w, h, scale)]);
-        // A plain size replaces any layout: a reconnect keeps the size it was given.
-        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.set_latest(Latest::Size(w, h, scale));
+    }
+
+    /// The desktop's scale from now on. It goes with the size last asked for, or with
+    /// `now`, the desktop's own, if none was. (A layout has its monitors' scales.)
+    pub(crate) fn rescale(&self, scale: Scale, now: (u32, u32)) {
+        *self.scale.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scale);
+        let (w, h) = match self.latest() {
+            Some(Latest::Layout(_)) => return,
+            Some(Latest::Size(w, h, _)) => (w, h),
+            None => now,
+        };
+        self.request(w, h, scale);
     }
 
     /// Queue a whole monitor layout (monitors changed while connected); sent like
     /// [`request`](Self::request).
     pub(crate) fn request_layout(&self, l: &layout::Layout) {
         self.set_pending(layout_monitors(l));
-        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(l.clone());
+        self.set_latest(Latest::Layout(l.clone()));
     }
 
-    /// The last whole layout requested, if any.
-    pub(crate) fn latest_layout(&self) -> Option<layout::Layout> {
+    fn set_latest(&self, latest: Latest) {
+        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latest);
+    }
+
+    /// The last size or layout requested, if any.
+    pub(crate) fn latest(&self) -> Option<Latest> {
         self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
@@ -154,23 +180,21 @@ fn layout_monitors(l: &layout::Layout) -> Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOU
 }
 
 
-/// The scale a resize asks for: the connection's own (a file's `desktopscalefactor` and
-/// `devicescalefactor`), so resizing the window keeps the remote desktop's scale.
+/// The scale a resize asks for, in percent: the desktop's and the device's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scale {
-    desktop: u32,
-    device: u32,
+    pub(crate) desktop: u32,
+    pub(crate) device: u32,
 }
 
 impl Scale {
-    /// From the connection's settings; 100% for values Display Control doesn't allow
-    /// (0, "follow this computer", leaves FreeRDP's setting at 0).
+    /// From the connection's settings; 100% for values Display Control doesn't allow.
     pub(crate) fn of(settings: &crate::SettingsRef) -> Self {
         use sys::FreeRDP_Settings_Keys_UInt32 as U;
         Self::from_factors(settings.get_u32(U::FreeRDP_DesktopScaleFactor), settings.get_u32(U::FreeRDP_DeviceScaleFactor))
     }
 
-    fn from_factors(desktop: u32, device: u32) -> Self {
+    pub(crate) fn from_factors(desktop: u32, device: u32) -> Self {
         Self {
             desktop: if (100..=500).contains(&desktop) { desktop } else { 100 },
             device: if matches!(device, 100 | 140 | 180) { device } else { 100 },

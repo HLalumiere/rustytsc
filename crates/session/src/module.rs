@@ -32,6 +32,11 @@ pub trait Module {
     /// gives one at the start; another module takes it once it runs
     /// ([`remote::Backend::send_layout`]).
     fn set_layout(&mut self, layout: &layout::Layout) -> Result<(), String>;
+    /// Start with this scale (in percent: the desktop's, and the device's) for a desktop on
+    /// one monitor, where the protocol has one.
+    fn set_scale(&mut self, _desktop: u32, _device: u32) -> Result<(), String> {
+        Ok(())
+    }
     /// Start the connection, on the module's own threads. What happens in it comes as
     /// [`Event`]s on `tx`, its failures among them: an error here is one of setup.
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String>;

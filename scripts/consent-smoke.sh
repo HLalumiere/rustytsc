@@ -31,14 +31,17 @@
 #        the keyring's prompt; a wrong password is refused
 #        there and nothing is read; the right one, and it signs in with them, asking
 #        nothing; then /public asks again and leaves the keyring alone (A27), and
-#        --forget removes them, a second saying none are left (A28). Its Cancel isn't
+#        --forget removes them, a second saying none are left (A28); then on rt-server
+#        with NLA and no logon notice: /prompt asks although the file names a user (A3),
+#        the credentials are saved once the server took them (A25), and the next session
+#        signs in with them, asking nothing (A26). The keyring prompt's Cancel isn't
 #        tried: neither Esc nor the virtual pointer's click reached it here. Needs gcr-prompter (the keyring's prompter): skipped without
 #        it, unless SMOKE_REQUIRE_PROMPTER is set (CI), where it fails. It touches only
 #        headless-env.sh's throwaway keyring, and fails rather than lock another.
 # Not covered here: the manager's import (☰ › Import Files…: its "Allow what these
 # connections ask for?" dialog and its Cancel Import), and an export made by the manager
 # itself (here the directory file with a password stands in for it: the same format, and
-# the import reads it the same way). U25's live case keeps those.
+# the import reads it the same way): scripts/directory-smoke.sh has those.
 #
 # Usage: scripts/consent-smoke.sh [--keep]
 #   CASES="U25" runs only those. It runs itself inside tests/smoke/headless-env.sh (a
@@ -511,6 +514,39 @@ case_A29() {
     want "A28: --forget removes the saved credentials" "Removed the saved credentials for" "$W/A28.log"
     "$BIN/rustytsc-session" --forget "/v:$RT_HOST" > "$W/A28-again.log" 2>&1 < /dev/null
     want "A28: a second --forget finds none" "No credentials were saved for" "$W/A28-again.log"
+    a25_nla
+}
+# a25_nla: with NLA the password is known to be right once the server took it, so the
+# credentials are saved with no logon notice (the server sends none here, and without NLA
+# the control above saved nothing). The file names another user: /prompt asks all the
+# same (A3). The next session signs in with what was saved, asking nothing (A26).
+a25_nla() {
+    local pid
+    rt_stop_server
+    for _ in $(seq 25); do (exec 3<>"/dev/tcp/127.0.0.1/$RT_PORT") 2> /dev/null || break; sleep 0.2; done
+    rt_start_server --nla --no-logon-info || { fail "A25: rt-server didn't start with NLA"; return; }
+    printf 'full address:s:%s\r\nusername:s:someone-else\r\n' "$RT_HOST" > "$W/A25.rdp"
+    python3 "$ROOT/tests/smoke/pty-run.py" "$W/A25.log" 60 --answer "Username for the remote computer [someone-else]" "$RT_USER" \
+        --answer "Password:" "$RT_PASSWORD" --answer "Remember these credentials" y \
+        -- "$BIN/rustytsc-session" "$W/A25.rdp" --trust-file /w:800 /h:600 /prompt --cert-fingerprint="$RT_FP" &
+    pid=$!
+    if wait_line "keyring: saved the credentials for the remote computer" 40 "$W/A25.log"; then
+        want "A3: /prompt asks although the file names a user" "Username for the remote computer [someone-else]" "$W/A25.log"
+        pass "A25: with NLA the credentials are saved without a logon notice"
+        never "A25: rt-server sent no logon notice" "logon notice sent" "$W/rt-server.log"
+    else
+        fail "A25: with NLA the credentials weren't saved (see $W/A25.log)"
+    fi
+    smoke_kill TERM "^$BIN/rustytsc-session "; wait "$pid" 2> /dev/null; settle
+    a29_session "$W/A26.log"
+    if wait_line "signed in to the remote computer" 30; then
+        want "A26: the next session signs in with the saved credentials" "with the saved credentials"
+        never "A26: asking nothing" "Password:"
+    else
+        fail "A26: not signed in with the saved credentials (see $W/A26.log)"
+    fi
+    end_session
+    "$BIN/rustytsc-session" --forget "/v:$RT_HOST" > /dev/null 2>&1 < /dev/null
 }
 
 for c in U25 A29; do

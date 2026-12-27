@@ -410,6 +410,9 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
     }
+    // (A layout of monitors, below, has its monitors' own.)
+    let (desktop_scale, device_scale) = app.start_scale(cfg.display.desktop_scale_factor, cfg.display.device_scale_factor);
+    module.set_scale(desktop_scale, device_scale)?;
     let multi = hosted.is_none() && (cfg.display.use_multimon || opts.multimon);
     let span = hosted.is_none() && (cfg.display.span || opts.span);
     let mut size = (width, height);
@@ -568,6 +571,10 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         EndReason::Local if launcher::unasked() => {
             eprintln!("{}", launcher::COULDNT_ASK);
             (ExitCode::from(promptproto::UNASKED), false, launcher::COULDNT_ASK.into())
+        }
+        EndReason::Local if prompt::nobody_to_ask() => {
+            eprintln!("{}", prompt::NOBODY_TO_ASK);
+            (ExitCode::from(1), false, prompt::NOBODY_TO_ASK.into())
         }
         EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
         EndReason::Server { note, unexpected } => {

@@ -470,10 +470,10 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
     }
     let other = folded(other);
     let here = dir.child_lists().into_iter().map(|(id, c)| (id, c.into_iter().map(|n| n.id).collect())).collect();
-    let mut m = Merge { kids: other.child_lists(), other: &other, on, groups, here, gone: HashSet::new(), done: Merged::default() };
+    let mut m = Merge { kids: other.child_lists(), other: &other, on, groups, here, gone: HashMap::new(), done: Merged::default() };
     let merged = m.join(dir, parent, other.root, &Settings::new());
     // Also when it failed midway: what was to go has its copy already.
-    dir.remove_all(&m.gone);
+    dir.replace_all(&m.gone);
     merged?;
     dir.validate()?;
     Ok(m.done)
@@ -490,8 +490,8 @@ struct Merge<'a> {
     groups: GroupSettings,
     /// The children of each group merged into, the copies made so far included.
     here: HashMap<NodeId, Vec<NodeId>>,
-    /// The connections replaced.
-    gone: HashSet<NodeId>,
+    /// The connections replaced, and by which.
+    gone: HashMap<NodeId, NodeId>,
     done: Merged,
 }
 
@@ -500,7 +500,7 @@ impl Merge<'_> {
     /// say of where their connections go, which someone else's directory doesn't say for the
     /// connections already here. Each entry that comes in gets it as its own instead.
     fn join(&mut self, dir: &mut Directory, at: NodeId, from: NodeId, own: &Settings) -> Result<(), Error> {
-        let mut level = Level::new(dir, self.here.get(&at).into_iter().flatten().filter(|id| !self.gone.contains(id)));
+        let mut level = Level::new(dir, self.here.get(&at).into_iter().flatten().filter(|id| !self.gone.contains_key(id)));
         // (What the group here says too stays the group's to change.)
         let here = resolve::settings(dir, at);
         let new: Settings = own.iter().filter(|(k, v)| here.get(*k).map(|(h, _)| h) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -535,9 +535,9 @@ impl Merge<'_> {
                     // everything in it.
                     match before.filter(|(_, kind)| *kind == c.kind && self.on == OnConflict::Replace) {
                         Some((e, _)) => {
-                            self.gone.insert(e);
                             level.names.get_mut(&c.name.to_ascii_lowercase()).expect("found").before.pop_front();
-                            self.copy(dir, &mut level, c, at, None, &new)?;
+                            let copy = self.copy(dir, &mut level, c, at, None, &new)?;
+                            self.gone.insert(e, copy);
                             self.done.replaced += 1;
                         }
                         None => {
@@ -558,7 +558,7 @@ impl Merge<'_> {
 
     /// Copy `c` and what it holds to the end of the group `at`, whose children `level` knows,
     /// with what it had from its groups (`own`, see [`join`](Self::join)).
-    fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>, own: &Settings) -> Result<(), Error> {
+    fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>, own: &Settings) -> Result<NodeId, Error> {
         let order = level.next_order(dir, at);
         let had = dir.nodes().count();
         let id = place(dir, self.other, &self.kids, c, at, order)?;
@@ -574,7 +574,7 @@ impl Merge<'_> {
             self.here.entry(n.parent.expect("copied into a group")).or_default().push(n.id);
         }
         level.names.entry(dir.get(id).expect("just added").name.to_ascii_lowercase()).or_default();
-        Ok(())
+        Ok(id)
     }
 }
 
@@ -926,8 +926,11 @@ mod tests {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].path, "Work");
         assert_eq!(diff[0].changes, vec![("use multimon".to_string(), None, Some("1".to_string()))]);
+        let replaced = mine.find("Work/web01").unwrap();
         let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Theirs).unwrap();
         assert_eq!((m.connections, m.replaced, m.renamed), (3, 2, 0));
+        // An editor open on it still finds it.
+        assert_eq!(mine.find("Work/web01").unwrap(), replaced);
         // One Work group, holding the imported web01 and the new app01.
         assert_eq!(mine.children(root).len(), 1);
         let web = mine.find("Work/web01").unwrap();

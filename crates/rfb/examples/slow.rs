@@ -7,7 +7,8 @@
 //! ```
 //! It listens on 127.0.0.1 alone, and says "listening" once it does. What the client
 //! sends goes on as it comes. With a KBIT-FILE, the speed is read from it again for each
-//! piece sent, so a script can change the link under a connection.
+//! piece sent, so a script can change the link under a connection; at 0 nothing comes back
+//! until it says another speed.
 //!
 //! Little is held here: the server is read no faster than the client is written to, and
 //! the sockets' own buffers are made small, so a server that sends too much finds its
@@ -41,6 +42,9 @@ fn relay(mut from: TcpStream, mut to: TcpStream, kbit: impl Fn() -> u64) {
             Ok(n) if n > 0 => n,
             _ => break,
         };
+        while kbit() == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // (The speed as it is now: the wait for these bytes may have been a long one.)
         let rate = kbit().max(1) * 1000 / 8;
         // (Bytes that were waiting are read at once.)

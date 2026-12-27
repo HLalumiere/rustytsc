@@ -25,25 +25,34 @@
  * SAM file it writes itself, restricted admin and Remote Credential Guard support, one
  * plain line per event on stdout ("rt-server: ..."), a FIFO of commands, and channel
  * modules of their own files (rt-server.h: the clipboard, sound, the display, the
- * devices and the graphics pipeline).
+ * devices, the graphics pipeline and RemoteApp).
  *
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
  *             [--restricted-admin] [--remote-guard] [--no-logon-info] [--control=FIFO]
- *             [module options]
+ *             [--listen=127.A.B.C] [--session=N] [--log-keys] [module options]
  *
  * Once a connection is activated it tells the client the user is signed in (Save
- * Session Info, a plain logon notice), as Windows does; not with --no-logon-info.
- * It listens on 127.0.0.1 only. With --nla, NLA is the only security offered (no TLS to
+ * Session Info, a plain logon notice), as Windows does; not with --no-logon-info. With
+ * --session=N the notice names the session, by that number and the user, as Windows' does.
+ * It listens on 127.0.0.1 only, or on the loopback address --listen gives (a farm's second
+ * computer: a redirection names an address, never a port). --log-keys logs the client's
+ * keyboard events, in the Sample server's words (tests/smoke/serverlog.py). With --nla, NLA is the only security offered (no TLS to
  * fall back to), and the account is the only one that signs in. The FIFO takes one
  * command a line:
  *   set nla|restricted-admin|remote-guard on|off   for connections accepted afterwards;
  *                                                  answered "control: NAME is on|off"
+ *   set session N                                  the session's number from now on (0:
+ *                                                  the plain notice); "control: session is N"
  *   logoff | disconnect | errinfo HEX | drop       for the next (or current) signed-in
  *                                                  connection; answered "control: queued
  *                                                  ...", then that connection's line, or
  *                                                  "control: busy: "COMMAND" isn't taken
  *                                                  yet" (one waits at a time: cancel it,
  *                                                  or send this again)
+ *   redirect ADDRESS                               as those: a farm's first computer sends
+ *                                                  the client on to ADDRESS (at the same
+ *                                                  port), with the user and the password it
+ *                                                  signed in with
  *   cancel                                         drops a queued command no connection
  *                                                  took; answered "control: cancelled
  *                                                  "COMMAND"" or "control: nothing queued"
@@ -85,6 +94,7 @@
 #include <freerdp/constants.h>
 #include <freerdp/error.h>
 #include <freerdp/session.h>
+#include <freerdp/redirection.h>
 #include <freerdp/codec/rfx.h>
 #include <freerdp/codec/nsc.h>
 #include <freerdp/codec/color.h>
@@ -111,7 +121,8 @@ struct rt_codec
 /* The channel modules, in the order their hooks are called (rt-server.h). */
 static const rtModule* const modules[] = { &rt_clip_module, &rt_sound_module,
 	                                       &rt_display_module, &rt_devices_module,
-	                                       &rt_gfx_module, &rt_classic_module };
+	                                       &rt_gfx_module, &rt_classic_module,
+	                                       &rt_rail_module };
 #define MODULE_COUNT (sizeof(modules) / sizeof(modules[0]))
 
 /* Connections that can take a command of their own (@N): signed in, by id. */
@@ -123,7 +134,10 @@ static struct
 	const char* key;
 	char sam[MAX_PATH];
 	BOOL nla, restricted_admin, remote_guard;
-	BOOL no_logon_info; /* set once, before the listener */
+	BOOL no_logon_info; /* these set once, before the listener */
+	BOOL log_keys;
+	char password[128]; /* the account's, for a redirection */
+	UINT32 session;     /* its number for the logon notice; under the lock */
 	CRITICAL_SECTION lock; /* guards the flags above (set), the pending commands and peers */
 	char pending[RT_COMMAND_MAX];
 	HANDLE command; /* manual reset: a command waits in `pending` */
@@ -167,11 +181,21 @@ static const rtModule* module_for(const char* line)
 	return NULL;
 }
 
-/* A connection command (not a module's): logoff, disconnect, drop, errinfo HEX. */
+void rt_session(UINT32 id)
+{
+	EnterCriticalSection(&rt.lock);
+	rt.session = id;
+	LeaveCriticalSection(&rt.lock);
+}
+
+/* A connection command (not a module's): logoff, disconnect, drop, errinfo HEX, redirect
+ * ADDRESS. */
 static BOOL connection_command(const char* line)
 {
 	unsigned long code = 0;
 	char extra[2] = { 0 };
+	if (strncmp(line, "redirect ", 9) == 0)
+		return line[9] != '\0' && !strchr(line + 9, ' ');
 	return strcmp(line, "logoff") == 0 || strcmp(line, "disconnect") == 0 ||
 	       strcmp(line, "drop") == 0 || sscanf(line, "errinfo %lx %1s", &code, extra) == 1;
 }
@@ -345,6 +369,15 @@ static BOOL rt_logon(freerdp_peer* client, const SEC_WINNT_AUTH_IDENTITY* identi
 	return TRUE;
 }
 
+void rt_scale(rtPeerContext* c, UINT32 desktop, UINT32 device)
+{
+	if (desktop == c->desktop_scale && device == c->device_scale)
+		return;
+	c->desktop_scale = desktop;
+	c->device_scale = device;
+	say("connection %u: scale %" PRIu32 " %%, device %" PRIu32 " %%", c->id, desktop, device);
+}
+
 /* After the Client Info PDU, which carries a password too unless the client leaves it
  * out (info.c: restricted admin and Remote Guard do). */
 static BOOL rt_post_connect(freerdp_peer* client)
@@ -358,6 +391,8 @@ static BOOL rt_post_connect(freerdp_peer* client)
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight),
 	    freerdp_settings_get_uint32(s, FreeRDP_MonitorCount), password_state(s));
+	rt_scale(c, freerdp_settings_get_uint32(s, FreeRDP_DesktopScaleFactor),
+	         freerdp_settings_get_uint32(s, FreeRDP_DeviceScaleFactor));
 	for (size_t i = 0; i < MODULE_COUNT; i++)
 		if (modules[i]->post_connect && !modules[i]->post_connect(c))
 			return FALSE;
@@ -377,9 +412,21 @@ static BOOL rt_activate(freerdp_peer* client)
 	if (!rt.no_logon_info)
 	{
 		rdpUpdate* update = client->context->update;
+		EnterCriticalSection(&rt.lock);
+		logon_info info = { rt.session, NULL, NULL };
+		LeaveCriticalSection(&rt.lock);
+		const char* user = freerdp_settings_get_string(client->context->settings, FreeRDP_Username);
+		char name[128] = { 0 }, domain[] = "RT-SERVER";
+		(void)snprintf(name, sizeof(name), "%s", user ? user : "");
+		info.username = name;
+		info.domain = domain;
 		if (!update->SaveSessionInfo ||
-		    !update->SaveSessionInfo(client->context, INFO_TYPE_LOGON_PLAIN_NOTIFY, NULL))
+		    !update->SaveSessionInfo(client->context,
+		                             info.sessionId ? INFO_TYPE_LOGON_LONG : INFO_TYPE_LOGON_PLAIN_NOTIFY,
+		                             info.sessionId ? &info : NULL))
 			say("connection %u: sending the logon notice failed", c->id);
+		else if (info.sessionId)
+			say("connection %u: logon notice sent, session %" PRIu32, c->id, info.sessionId);
 		else
 			say("connection %u: logon notice sent", c->id);
 	}
@@ -407,6 +454,50 @@ static BOOL rt_suppress_output(rdpContext* context, BYTE allow, const RECTANGLE_
 	return TRUE;
 }
 
+/* --log-keys, in the Sample's words (set before the channels' own hooks run). */
+static BOOL rt_keyboard(rdpInput* input, UINT16 flags, UINT8 code)
+{
+	say("connection %u: Client sent a keyboard event (flags:0x%04X code:0x%04X)",
+	    ((rtPeerContext*)input->context)->id, (unsigned)flags, (unsigned)code);
+	return TRUE;
+}
+
+static BOOL rt_unicode(rdpInput* input, UINT16 flags, UINT16 code)
+{
+	say("connection %u: Client sent a unicode keyboard event (flags:0x%04X code:0x%04X)",
+	    ((rtPeerContext*)input->context)->id, (unsigned)flags, (unsigned)code);
+	return TRUE;
+}
+
+static BOOL rt_synchronize(rdpInput* input, UINT32 flags)
+{
+	say("connection %u: Client sent a synchronize event (flags:0x%" PRIX32 ")",
+	    ((rtPeerContext*)input->context)->id, flags);
+	return TRUE;
+}
+
+/* As a farm's broker does: the client goes to `address` with the credentials it signed in
+ * with here (the password as Windows writes it: UTF-16 with its end). */
+static BOOL send_redirection(freerdp_peer* client, const char* address)
+{
+	const char* user = freerdp_settings_get_string(client->context->settings, FreeRDP_Username);
+	const UINT32 flags = LB_TARGET_NET_ADDRESS | LB_USERNAME | LB_PASSWORD | LB_DONTSTOREUSERNAME;
+	size_t chars = 0;
+	WCHAR* password = ConvertUtf8ToWCharAlloc(rt.password, &chars);
+	rdpRedirection* r = redirection_new();
+	UINT32 missing = 0;
+	const BOOL ok = user && password && r && redirection_set_flags(r, flags) &&
+	                redirection_set_string_option(r, LB_TARGET_NET_ADDRESS, address) &&
+	                redirection_set_string_option(r, LB_USERNAME, user) &&
+	                redirection_set_byte_option(r, LB_PASSWORD, (const BYTE*)password,
+	                                            (chars + 1) * sizeof(WCHAR)) &&
+	                redirection_settings_are_valid(r, &missing) &&
+	                client->SendServerRedirection(client, r);
+	redirection_free(r);
+	free(password);
+	return ok;
+}
+
 /* A command from the FIFO, in the peer's own thread. FALSE: the peer's loop ends. */
 static BOOL run_command(freerdp_peer* client, const char* cmd)
 {
@@ -419,6 +510,18 @@ static BOOL run_command(freerdp_peer* client, const char* cmd)
 	{
 		say("connection %u: drop", c->id);
 		return FALSE; /* the loop's end disconnects without a PDU */
+	}
+	if (strncmp(cmd, "redirect ", 9) == 0)
+	{
+		/* The client hangs up to connect there. */
+		const BOOL sent = send_redirection(client, cmd + 9);
+		say("connection %u: redirection to %s %s", c->id, cmd + 9, sent ? "sent" : "failed");
+		c->closing = sent;
+		c->close_deadline = GetTickCount64() + CLOSE_WAIT_MS;
+		EnterCriticalSection(&rt.lock);
+		c->activated = c->activated && !sent;
+		LeaveCriticalSection(&rt.lock);
+		return TRUE;
 	}
 	if (strcmp(cmd, "logoff") == 0)
 		code = ERRINFO_LOGOFF_BY_USER;
@@ -446,6 +549,11 @@ static BOOL run_command(freerdp_peer* client, const char* cmd)
 	c->activated = FALSE;
 	LeaveCriticalSection(&rt.lock);
 	return closed;
+}
+
+BOOL rt_run(rtPeerContext* c, const char* cmd)
+{
+	return run_command(c->_p.peer, cmd);
 }
 
 /* Whether the channel manager may open drdynvc (on its first call allowed to): only once
@@ -515,6 +623,12 @@ static DWORD WINAPI peer_main(LPVOID arg)
 	client->Activate = rt_activate;
 	client->context->update->RefreshRect = rt_refresh_rect;
 	client->context->update->SuppressOutput = rt_suppress_output;
+	if (rt.log_keys)
+	{
+		client->context->input->KeyboardEvent = rt_keyboard;
+		client->context->input->UnicodeKeyboardEvent = rt_unicode;
+		client->context->input->SynchronizeEvent = rt_synchronize;
+	}
 	if (!client->Initialize(client))
 		goto fail;
 
@@ -630,6 +744,12 @@ static DWORD WINAPI control_main(LPVOID arg)
 			say("control: quitting");
 			_exit(0);
 		}
+		if (sscanf(line, "set session %u %1s", &target, extra) == 1)
+		{
+			rt_session(target);
+			say("control: session is %u", target);
+			continue;
+		}
 		if (sscanf(line, "set %31s %7s %1s", what, value, extra) == 2)
 		{
 			const BOOL on = strcmp(value, "on") == 0;
@@ -736,6 +856,7 @@ int main(int argc, char* argv[])
 	long port = 0;
 	const char* account = NULL;
 	const char* control = NULL;
+	const char* address = "127.0.0.1";
 	for (int i = 1; i < argc; i++)
 	{
 		const char* a = argv[i];
@@ -757,6 +878,13 @@ int main(int argc, char* argv[])
 			rt.remote_guard = TRUE;
 		else if (strcmp(a, "--no-logon-info") == 0)
 			rt.no_logon_info = TRUE;
+		else if (strcmp(a, "--log-keys") == 0)
+			rt.log_keys = TRUE;
+		else if (strncmp(a, "--session=", 10) == 0)
+			rt.session = (UINT32)strtoul(a + 10, NULL, 10);
+		/* Loopback only, whichever. */
+		else if (strncmp(a, "--listen=127.", 13) == 0)
+			address = a + 9;
 		else
 		{
 			BOOL taken = FALSE;
@@ -772,7 +900,8 @@ int main(int argc, char* argv[])
 	{
 		(void)fprintf(stderr, "usage: rt-server --port=N --cert=FILE --key=FILE [--nla "
 		                      "--account=USER:PASSWORD] [--restricted-admin] [--remote-guard] "
-		                      "[--no-logon-info] [--control=FIFO]\n");
+		                      "[--no-logon-info] [--control=FIFO] [--listen=127.A.B.C] "
+		                      "[--session=N] [--log-keys]\n");
 		return 2;
 	}
 	/* First: the SAM file's MD4 needs OpenSSL's legacy provider, which this loads. */
@@ -783,6 +912,8 @@ int main(int argc, char* argv[])
 	}
 	/* The SAM file beside the certificate: the run's own folder. */
 	(void)snprintf(rt.sam, sizeof(rt.sam), "%s.sam", rt.cert);
+	if (account && strchr(account, ':'))
+		(void)snprintf(rt.password, sizeof(rt.password), "%s", strchr(account, ':') + 1);
 	if (account && !write_sam(account))
 	{
 		say("can't write the SAM file %s (MD4 unavailable?)", rt.sam);
@@ -801,13 +932,13 @@ int main(int argc, char* argv[])
 	l->PeerAccepted = peer_accepted;
 	if (control && !CreateThread(NULL, 0, control_main, (void*)control, 0, NULL))
 		return 2;
-	/* 127.0.0.1 only (the Sample listens on every address). */
-	if (!l->Open(l, "127.0.0.1", (UINT16)port))
+	/* This machine only (the Sample listens on every address). */
+	if (!l->Open(l, address, (UINT16)port))
 	{
-		say("can't listen on 127.0.0.1:%ld", port);
+		say("can't listen on %s:%ld", address, port);
 		return 2;
 	}
-	say("listening on 127.0.0.1:%ld (nla=%s restricted-admin=%s remote-guard=%s)", port,
+	say("listening on %s:%ld (nla=%s restricted-admin=%s remote-guard=%s)", address, port,
 	    on_off(rt.nla), on_off(rt.restricted_admin), on_off(rt.remote_guard));
 	for (;;)
 	{

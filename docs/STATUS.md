@@ -1,4 +1,4 @@
-# Status (2026-12-26)
+# Status (2026-12-27)
 - Plan: [PLAN.md](PLAN.md); after 1.0, VNC and SPICE: [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md). Live tests: [LIVE-TESTS.md](LIVE-TESTS.md), results in [live-results](live-results).
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
@@ -101,22 +101,37 @@ A review of all our code at 1.6.2 (test code left out): 58 findings, 1 high, 14 
 - **Graphics:** a graphics message we can't follow reconnects once, and the second within 10 minutes ends the session with "the picture stopped"; with the GPU and without. An error inside FreeRDP's channel layer itself (a bad fragment) isn't seen.
 - **Pictures during a resize or reconnect** are held until the new one is whole; a window made meanwhile (full screen left, a monitor back) shows the last one.
 - **Checked:** 1,217 unit tests, clippy, all 20 smoke scripts (gfx's H4 skipped: no system build here).
-- **To check live:** A36 (a real gateway), K16, K17 and U30 are new; B2 and B3 again for the held pictures, C2 and B4 for full screen, U24 and U29 for the directory's questions. Without a case: a farm that redirects after the monitors changed (#27, #28), VNC resizes on a slow link (#15), QEMU's screens with a key held (#38), GTK 4.14's pointer (Ubuntu 24.04).
+- **To check:** most of what was left here is in the smoke tests since 2026-12-27 (below); live, on Windows, the cases of the new catalogue.
+
+## Fewer live tests: the smoke tests take over (2026-12-27)
+The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90 now, 35 needing someone, about 27 in any one run (8 are for one kind of VNC server each). [LIVE-TESTS.md](LIVE-TESTS.md), "Retired cases", says what took over each of the others.
+- **New smoke tests:** `rail-smoke.sh` (RemoteApp on our own test server, a computer that restarted, a farm that sends the client on), `gateway-smoke.sh` (through a stand-in RD Gateway), `directory-smoke.sh` (export and merge, someone else's copy, Trust These Settings…, a password changed elsewhere). Added to the others: the notice over a tab whose connection was cut, the remote pointer in a scaled tab, a full-screen start on the right output, a quick resize over a slow VNC link, a key held across two VNC screens, credentials saved after NLA; and `qemu-heads.sh` has a real QEMU's keys, sizes, mouse and sound.
+- **What stays live** is combined: a video, the clipboard, the keyboard and the devices in one session on Windows, RemoteApp in one, the app in one. A2, A36 and V9 type both passwords by themselves. The cases that need someone come first, and the runner says when the rest needs nobody.
+- **Found on the way, and fixed the same day:**
+  - **Scale:** a session in one window or tab asked the remote computer for 100 % whatever the monitor's scale. It is told the monitor's now, as it connects and when that changes; the file's own scale (`desktopscalefactor`, and `devicescalefactor`, which nothing read) wins. On a scaled monitor, remote text gets as large as local text.
+  - **Import:** Replace made a new entry, so an editor open on the old one couldn't save. The entry stays the same one, and the editor's Save asks as it does for a group.
+  - **Farm:** a session sent on to another server, or reconnecting, starts there at the size and scale it has now, as it did with a layout of monitors only.
+  - **Tabs at 125 %** are sharp: GTK drew the picture at twice its size, shrank it, and began it at a part of a pixel. A pixel of the picture is one of the screen's now (`pixels.rs`).
+  - **Nobody to ask:** a question that needs an answer, with no terminal and no app to ask it (a refused gateway password in a script), ends the session with status 1 and says why, where it was 0, as if cancelled.
+  - Each has a check in the smoke tests that fails on the code before it.
+- **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
+- **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
+- **Not checked:** the new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
 ## Left to do
 On this machine:
 - **Speed on bare metal:** `scripts/compare-tab.sh` on GNOME with the tabs' shared pictures; video with the host at 60 (`DWMFRAMEINTERVAL` 15), against WSLg's figures of 2026-12-17: a tab at 2560x1360 33 to 50 frames a second (held back by the copies that are gone now), a tab at 1080p 60 to 62, the session's own full screen 37 to 57. And UDP over Wi-Fi.
 - **Zero-copy H.264 by VA-API against Windows:** a session drawn on the AMD GPU; NVDEC's half passed live (above).
-- **KDE Plasma (K11) and sway on a real screen:** a login session of each. On KDE (Plasma 6.6, 2026-12-26) a window, full screen on two monitors, the manager and an app window were drawn right in a KWin without a screen (`kwin_wayland --virtual`), against the test server; the first live round and its rerun passed (above). Left there: a monitor at 125 % (B9), the notification-area icon (U24) and location.
+- **KDE Plasma (K6's icon) and sway on a real screen:** a login session of each. On KDE (Plasma 6.6, 2026-12-26) a window, full screen on two monitors, the manager and an app window were drawn right in a KWin without a screen (`kwin_wayland --virtual`), against the test server; the first live round and its rerun passed (above). Left there: a monitor at 125 % (D1), the notification-area icon and location (G6).
 - **Live checks left from the three reviews** (the run of 2026-12-21, below, passed the others): RemoteApp with cloaked windows; a RemoteApp program that hides its last window (needs one on the test server); a tab whose GPU fails; the drives note in the consent prompt; the frame rate over several monitors; a share link with no browser to open it (#24); a WSLg session window at an odd width on the shm path (#28); printers from a file without the key. The gateway checks need a gateway.
-- **Fewer live tests:** turn live cases into unattended smoke tests on the test server, as planned in [SMOKE-PLAN.md](SMOKE-PLAN.md). Phases 1 to 4 are in (merged at 0.86.11): `livetest run --unattended`, the headless environment, `scripts/live-smoke.sh`, the CI `smoke` job (five jobs side by side since 1.0.7, six with VNC's: `scripts/smoke.sh`), and scripts that drive the session, the app, input, several outputs, and our own test server with its clipboard, sound, display, drives, location, graphics pipeline and classic drawing (below). Addition 15 (K10, L1, J1: a RemoteApp fake, a camera, a printer) stays live (the user, 2026-12-20). All of them pass on CI.
+- **A Windows round** with the new live catalogue.
 - **Packages:** 1.0.0 brings the Flatpak the option pages' fix and pasting files, checked in the installed Flatpak (below). Flathub is out for now: its requirements (read 2026-12-18) forbid AI-written manifests and submission pull requests, take new apps only with a stable release, and generally refuse short histories; the self-hosted Flatpak repository stands in for it. An AppImage is planned, not urgent (the user, 2026-12-26): on the branch `appimage`, in its `docs/APPIMAGE-PLAN.md`. Crates stay `publish = false` until a naming pass.
 
 Needing a setup we don't have here:
-- A Windows computer whose policy allows location (L4, L5: whether Windows uses the position sent).
+- A Windows computer whose policy allows location (G6: whether Windows uses the position sent).
 - Intel's driver for the tabs' shared pictures, and a USB device to give away (L3).
 - Smart cards (redirection and logon), serial ports.
-- RD Gateway (`/g:` exists, untested), KDC proxy, Kerberos against a real KDC, Entra ID (an Entra-joined host; its token callback needs a C shim, being variadic). A Windows Server VM would give all four: the plan is at the end of this section.
+- RD Gateway (`/g:` exists, tried against a stand-in only), KDC proxy, Kerberos against a real KDC, Entra ID (an Entra-joined host; its token callback needs a C shim, being variadic). A Windows Server VM would give all four: the plan is at the end of this section.
 
 Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tunnel up; the server closed the connection after rdpgfx got a PDU of length 0). It hasn't come back in later runs, so it's treated as resolved until it shows up again. If it does: rerun B4 with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`; if it's the tunnel, it's an upstream FreeRDP report.
 
@@ -145,7 +160,7 @@ One VM with Windows Server 2022 or 2025 gives the setup four of the lines above 
 Stages 1 to 3 are an afternoon and test code that is already there; 5 and 6 are grounds for work still to be written.
 
 ## Not verified yet
-- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V23 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
+- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V32 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
 - Kerberos against a real KDC: from WSL, DNS couldn't find the domain's KDC (not tried again since the move). It needs a host-name target plus krb5.conf or DNS SRV records.
 - Linking against a distro FreeRDP (`--features system` on rustytsc-session or freerdp, `freerdp-sys/system` workspace-wide) builds, passes all tests and connects live with Ubuntu 24.04's 3.32.2. Before 3.33 the geometry channel is single-instance, so video redirection (geometry + video) is turned off there; video stays in the desktop graphics stream. FreeRDP's certificate banners ("CERTIFICATE NAME MISMATCH", and a misleading "REMOTE HOST IDENTIFICATION HAS CHANGED" for any certificate not yet stored) are cut to fatal-only in both builds, since our prompt shows the real status; WLOG_LEVEL / WLOG_FILTER bring them back. Verified live on both builds. Before 3.33 the connect callbacks go on the instance (cfg `freerdp_3_33`, from `DEP_FREERDP3_VERSION_MINOR`). Ubuntu's build lacks rdpecam and rdpewa.
 

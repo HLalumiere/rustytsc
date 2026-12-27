@@ -1,8 +1,8 @@
 /**
  * rt-server's parts (docs/SMOKE-PLAN.md): the connection's context, the log, and the
- * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c, and
- * rt-classic.c for classic drawing), each its own file. Licensed as rt-server.c
- * (Apache-2.0).
+ * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c,
+ * rt-classic.c for classic drawing, and rt-rail.c for RemoteApp), each its own file.
+ * Licensed as rt-server.c (Apache-2.0).
  *
  * A module is a table of hooks rt-server.c calls in the connection's own thread, in the
  * order of modules[] (rt-server.c), each optional (NULL):
@@ -41,6 +41,7 @@ enum
 	RT_DEVICES,
 	RT_GFX,
 	RT_CLASSIC,
+	RT_RAIL,
 	RT_MODULES
 };
 
@@ -59,6 +60,7 @@ typedef struct
 	UINT64 close_deadline; /* GetTickCount64() past which it stops waiting */
 	unsigned id;
 	UINT32 frame_id;
+	UINT32 desktop_scale, device_scale; /* as the client last gave them, in percent */
 	volatile BOOL output_off; /* the client sent Suppress Output (display updates off) */
 	char pending[RT_COMMAND_MAX]; /* a command for this connection (under the lock) */
 	void* m[RT_MODULES];          /* each module's own state */
@@ -84,6 +86,7 @@ extern const rtModule rt_display_module;
 extern const rtModule rt_devices_module;
 extern const rtModule rt_gfx_module;
 extern const rtModule rt_classic_module;
+extern const rtModule rt_rail_module;
 
 /* rt-classic.c: whether the connection draws with classic bitmaps, and that drawing of
  * the whole desktop (rt_draw's, when it does). */
@@ -102,9 +105,30 @@ void rt_wake(rtPeerContext* c);
  * thread only. */
 BOOL rt_draw(rtPeerContext* c);
 
+/* The client gave this scale (rt-server.c): logged when it is another than before. */
+void rt_scale(rtPeerContext* c, UINT32 desktop, UINT32 device);
+
+/* A connection command ("logoff", ...), from the connection's own thread. FALSE: the
+ * connection ends. */
+BOOL rt_run(rtPeerContext* c, const char* cmd);
+
+/* The number of the session those who sign in from now on get (0: none is told). */
+void rt_session(UINT32 id);
+
+/* rt-rail.c: the graphics pipeline was made anew (every surface at the client is gone): the
+ * session's windows get theirs again. Nothing on a connection that shows a desktop. */
+BOOL rt_rail_draw_anew(rtPeerContext* c);
+
 /* rt-gfx.c: whether the graphics pipeline is up (capabilities confirmed), and the desktop
  * drawn there instead of as surface bits (the connection's thread only). */
 BOOL rt_gfx_active(rtPeerContext* c);
 BOOL rt_gfx_draw(rtPeerContext* c);
+
+/* rt-gfx.c: a RemoteApp window's own surface, in a frame of its own: made w x h, mapped to
+ * the window, and filled with a colour within a border of `border` pixels of half that
+ * colour; or deleted. Surface numbers from 2 up are the caller's. */
+BOOL rt_gfx_window(rtPeerContext* c, UINT16 surface, UINT32 window, UINT32 w, UINT32 h,
+                   const BYTE rgb[3], UINT32 border);
+BOOL rt_gfx_window_gone(rtPeerContext* c, UINT16 surface);
 
 #endif

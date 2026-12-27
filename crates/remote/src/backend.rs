@@ -38,6 +38,12 @@ pub trait Backend: Send {
     /// resize.
     fn resize_desktop(&self, width: u32, height: u32) -> bool;
 
+    /// The scale the remote desktop is to draw at from now on, in percent: `desktop`, and
+    /// `device` (100, 140 or 180), where the protocol has one.
+    fn set_desktop_scale(&self, _desktop: u32, _device: u32) -> bool {
+        false
+    }
+
     /// Send a new monitor layout (monitors were added, removed or changed); the server
     /// then resizes the desktop.
     fn send_layout(&self, layout: &layout::Layout) -> bool;

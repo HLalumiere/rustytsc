@@ -36,6 +36,7 @@ mod share;
 mod model;
 mod prefs;
 mod prompts;
+mod pixels;
 mod ptrlock;
 mod resize;
 mod screens;

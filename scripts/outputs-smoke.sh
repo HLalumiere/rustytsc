@@ -7,8 +7,8 @@
 # sends), the server's log, sway's window tree and pictures of each output
 # (tests/smoke/pix.py). These are the live cases (tests/live/cases.toml) it stands in for:
 #   B9   one output at 125 %: the desktop at the device size, drawn 1:1 in full screen
-#        and in a window (not the remote's scale factor, nor the toggles: the Sample
-#        can't resize). The window must size itself 800x480 (1000x600 over 1.25),
+#        and in a window (not the remote's scale factor, which neither test server logs,
+#        nor the toggles: the Sample can't resize). The window must size itself 800x480 (1000x600 over 1.25),
 #        though sway first maps it at 1000x600 before the scale comes;
 #   C2   multi-monitor full screen: a window per output, each showing its own monitor,
 #        seamless across the edge, the pointer mapped on both;
@@ -26,6 +26,9 @@
 #        the answer is used and kept, and isn't asked for again; with monitors reported
 #        over each other it asks where they are too, and one is dragged across; without
 #        the app, a session asks on its terminal, and so does --arrange;
+#   B11  a full-screen start on one monitor of two, dynamic resolution off, the smaller one
+#        said to be the primary: it opens there, with the pointer and the focus on the
+#        other, asks the server for that monitor's size and draws it 1:1, no black bars;
 #   U16  the app's window with several monitors at mixed scales: one monitor at a time,
 #        Next/Previous Monitor, edge clicks where they point (the 125 % bug), the
 #        statistics' state, full screen on both and back; closing ends it.
@@ -765,6 +768,32 @@ u29_direct && ! log_has "$u29_mark" "primary monitor's number" && pass "U29: and
 u29_direct_stop
 grep -aq panicked "$LOG" && fail "U29: a panic (see $LOG)"
 LOG=/dev/null
+fi
+
+# --- B11: a full-screen start on one monitor of two --------------------------------------
+if run B11; then
+section B11
+smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x720@1600,0 || fail "B11: the outputs"
+# (Which one is primary, said before, as U29 keeps it: sway doesn't tell.)
+mkdir -p "$W/B11/rustytsc"
+printf 'HEADLESS-1:1600x1000@0,0 %s:1280x720@1600,0\t1\t-\n' "$OUT2" > "$W/B11/rustytsc/monitors"
+smoke_rdp "$W/b11.rdp" "screen mode id:i:2" "dynamic resolution:i:0" "displayconnectionbar:i:0"
+# The pointer and the focus are on the other one, where sway would put a new window.
+swaymsg "focus output HEADLESS-1" > /dev/null
+hover 800 500
+if XDG_CONFIG_HOME=$W/B11 start_session b11 "$W/b11.rdp"; then
+    want B11 "connecting to 127.0.0.1 (1280x720, fullscreen)"
+    [ "$(server_since 'Client requested desktop' | sed 's/.*desktop: \([0-9]*x[0-9]*\)x.*/\1/')" = 1280x720 ] && pass "B11: the server is asked for that monitor's size, once" \
+        || fail "B11: the server was asked for: $(server_since 'Client requested desktop' | sed 's/.*desktop: //' | tr '\n' ' ')"
+    until_ok 10 full_on "$OUT2" "1600 0 1280 720" && pass "B11: full screen on the primary monitor ($OUT2), with the pointer and the focus on the other" \
+        || fail "B11: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
+    hover 2240 360
+    wait_server "mouse event (flags:0x0800 pos:640,360)" && pass "B11: its middle is the desktop's" || fail "B11: no 'pos:640,360' at the server ($(server_since 'mouse event' | tail -1))"
+    check_shot "B11: the icon at the pointer, 1:1" "b11 $OUT2 1" icon b11 650 360 1 1 exact
+    check "B11: the desktop fills it, no black bars" $PIX "$W/b11.ppm" near 0 0 1280 720 $GREY 10 0.98
+    check "B11: no black anywhere" $PIX "$W/b11.ppm" black 0 0 1280 720 0.005
+    end_session
+fi
 fi
 
 # --- U16: the app's window with two monitors at mixed scales ------------------------------

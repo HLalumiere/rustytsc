@@ -31,6 +31,14 @@
 #        stretches the picture (while the server keeps its size), then the desktop takes
 #        the size, sharp; shapes follow the pointer and change; a hidden pointer goes and
 #        comes back on motion;
+#   U14S the same tab on a scaled output, at 200 % and then at 125 %: the desktop at the
+#        tab's size in device pixels, 1:1, and the server's 32x32 shape as large on the
+#        output as in the desktop, 32 device pixels (docs/REVIEW-2026-12-26.md, 42: twice
+#        that at 200 %); the picture is sharp at both, and the server is told the scale.
+#        GTK before 4.16 can only make it soft, not the wrong size: the
+#        GTK in use is printed (CI's Ubuntu 24.04 has 4.14);
+#   B9   a session's own window on an output at 125 %: the server is told so as it connects,
+#        and the new scale when the output changes to 200 %; the file's own scale wins;
 #   U15  in its own window (--connect): the desktop fills it, sharp; resizing stretches,
 #        then the desktop takes the size, sharp.
 # What stays live: real Windows shapes (I-beam, resize arrows, hand, busy) and their
@@ -739,6 +747,142 @@ if want U14 && case_dirs U14; then
         shares U14 "host: the app draws from our own buffers" "the pictures are the session's own buffers, not copies"
     fi
     stop_app
+fi
+
+# --- U14S: the pointer in a tab on a scaled output -------------------------------------------
+# shape_size WHAT NAME SCALE R G B: the shape of that colour in a picture of the output in
+# device pixels (grim -c): its box is 32x32, a pixel more or less (its edges are soft where
+# the shape is drawn again), and its top left corner is at the pointer.
+shape_size() {
+    local x0 y0 x1 y1 w h ax ay
+    grim -c -t ppm -s "$3" -o HEADLESS-1 "$W/$CASE-$2.ppm"
+    read -r x0 y0 x1 y1 <<< "$($PIX "$W/$CASE-$2.ppm" find 0 0 "$PW" "$PH" "$4" "$5" "$6" 90)"
+    [ -n "${y1:-}" ] || { fail "$1: the shape isn't in the picture"; return 1; }
+    w=$(( x1 - x0 + 1 )) h=$(( y1 - y0 + 1 ))
+    ax=$(awk -v a="$PX" -v s="$3" -v x="$x0" 'BEGIN { d = a * s - x; print (d >= -2 && d <= 2) }')
+    ay=$(awk -v a="$PY" -v s="$3" -v y="$y0" 'BEGIN { d = a * s - y; print (d >= -2 && d <= 2) }')
+    if [ "$w" -ge 31 ] && [ "$w" -le 33 ] && [ "$h" -ge 31 ] && [ "$h" -le 33 ] && [ "$ax$ay" = 11 ]; then
+        pass "$1: the 32x32 shape is ${w}x$h device pixels, at the pointer"
+    else
+        fail "$1: the 32x32 shape is ${w}x$h device pixels at $x0,$y0 (the pointer at $PX,$PY logical, scale $3)"
+    fi
+}
+# tab_at SCALE NAME: the tab's desktop is as large as its picture is in device pixels: the
+# box of the desktop's green frame. And it is sharp: the frame's outer columns and rows, one
+# pixel wide, have its colour and no other, at 125 % too, where GTK's place for the tab
+# begins at a part of a device pixel.
+tab_at() {
+    local i x0 y0 x1 y1
+    for i in $(seq 20); do
+        grim -t ppm -s "$1" -o HEADLESS-1 "$W/$CASE-$2.ppm"
+        read -r x0 y0 x1 y1 <<< "$($PIX "$W/$CASE-$2.ppm" find 0 0 "$PW" "$PH" 0 255 0 90)"
+        [ -n "${y1:-}" ] && BW=$(( x1 - x0 + 1 )) BH=$(( y1 - y0 + 1 ))
+        D=$(desk)
+        [ "${BW:-}x${BH:-}" = "$D" ] && { pass "U14S: at scale $1 the tab's desktop is $D, a device pixel each"; sharp "$1" "$2" "$x0" "$y0" "$x1" "$y1"; return 0; }
+        sleep 0.5
+    done
+    fail "U14S: at scale $1 the tab's picture is ${BW:-?}x${BH:-?} device pixels, its desktop $D"
+    return 1
+}
+# sharp SCALE NAME X0 Y0 X1 Y1: that picture's frame, column by column across its left and
+# right edges and row by row across the others: only the desktop's own colours, unmixed.
+sharp() {
+    local out
+    out=$(python3 - "$W/$CASE-$2.ppm" "${@:3}" <<'P'
+import sys
+f = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, f[1].split()); px = f[3]
+x0, y0, x1, y1 = map(int, sys.argv[2:6])
+at = lambda x, y: tuple(px[3 * (y * w + x):3 * (y * w + x) + 3])
+mx, my = (x0 + x1) // 2 + 7, (y0 + y1) // 2 + 7
+edges = {"left": [at(x0 + i, my) for i in range(6)], "right": [at(x1 - i, my) for i in range(6)],
+         "top": [at(mx, y0 + i) for i in range(6)], "bottom": [at(mx, y1 - i) for i in range(6)]}
+# A colour between the frame's green and the ground: neither.
+mixed = {k: v for k, v in edges.items() if any(p[1] - p[0] > 8 and p != (0, 255, 0) for p in v) or v[0] != (0, 255, 0)}
+print("sharp" if not mixed else mixed)
+P
+)
+    [ "$out" = sharp ] && pass "U14S: at scale $1 the desktop's frame is sharp on every side" || fail "U14S: at scale $1 the desktop's frame is soft: $out"
+}
+# scale_told SCALE DEVICE WHAT: the server was last given this scale (within 5 s).
+scale_told() {
+    local i got
+    for i in $(seq 25); do
+        got=$(grep -aoE 'scale [0-9]+ %, device [0-9]+ %' "$W/rt-server.log" | tail -1)
+        [ "$got" = "scale $1 %, device $2 %" ] && { pass "$3"; return 0; }
+        sleep 0.2
+    done
+    fail "$3: the server has '${got:-no scale}'"
+}
+if want U14S; then
+    # The library the app loads: libgtk-4.so.1.MMmm.p.
+    GTK=$(readlink -f "$(ldd "$BIN/rustytsc" | awk '/libgtk-4/ { print $3 }')" | sed -nE 's/.*\.so\.[0-9]+\.([0-9]*)([0-9]{2})\.([0-9]+)$/4.\1.\3/p')
+    echo "GTK: ${GTK:-unknown}"
+    if ! smoke_outputs MAIN:3200x2000@0,0*2; then
+        fail "U14S: no output at 200 %"
+    elif case_dirs U14S; then
+        PW=3200 PH=2000
+        start_app --manager
+        WIN='^rustytsc - Connection Manager$'
+        for i in $(seq 75); do win_rect | grep -q . && break; sleep 0.2; done
+        sleep 1
+        read -r MX MY _ <<< "$(win_rect)"
+        click $(( ${MX:-0} + 100 )) $(( ${MY:-0} + 114 )) 2
+        if wait_line "session 1: asks for credentials (an account)" 20; then
+            sleep 0.5; type_text "$RT_PASSWORD"; key 28
+        else
+            fail "U14S: a double click started no connection"
+        fi
+        if app_connected && tab_at 2 tab200; then
+            scale_told 200 180 "U14S: the server is told 200 %"
+            keep_pointer
+            point 900 500
+            cursor_cmd "cursor new" "cursor new sent" "$SHAPE32" && shape_size "U14S: at 200 %" shape200 2 255 0 255
+            # The control: the check sees a shape twice as large (the same picture, taken at
+            # twice the scale).
+            [ -n "$(PW=6400 PH=4000; shape_size x control 4 255 0 255 | grep '^FAIL: x: the 32x32 shape is 6[2-6]x6[2-6] ')" ] \
+                && pass "U14S (control): one of 64 device pixels fails it" || fail "U14S (control): a shape of 64 pixels passes"
+            # Another scale under the open tab.
+            if smoke_outputs MAIN:2000x1250@0,0*1.25; then
+                PW=2000 PH=1250
+                tab_at 1.25 tab125
+                scale_told 125 140 "U14S: and 125 % once the output has that"
+                point 910 510
+                # (The server's resize gave the local arrow back.)
+                cursor_cmd "cursor channel new" "cursor channel new sent" "$SHAPE32" && shape_size "U14S: at 125 %" shape125 1.25 255 255 0
+            else
+                fail "U14S: no output at 125 %"
+            fi
+            drop_pointer
+        fi
+        stop_app
+    fi
+    smoke_one_output > /dev/null
+fi
+
+# --- B9: the scale of a session's own window -------------------------------------------------
+if want B9; then
+    # at_start: the first scale of this connection, the one it connected with.
+    at_start() { mine | grep -aoE '^scale [0-9]+ %, device [0-9]+ %' | head -1; }
+    if ! smoke_outputs MAIN:2000x1250@0,0*1.25; then
+        fail "B9: no output at 125 %"
+    else
+        session B9 "screen mode id:i:1"
+        if connected; then
+            [ "$(at_start)" = "scale 125 %, device 140 %" ] && pass "B9: at 125 % the server is told so as the session connects" || fail "B9: at 125 % the session connects with '$(at_start)'"
+            [ "$(mine | grep -ac '^scale ')" = 1 ] && pass "B9: and nothing else after" || fail "B9: scales told: $(mine | grep -a '^scale ' | tr '\n' ';')"
+            # As many pixels as before: only the scale is new.
+            if smoke_outputs MAIN:2000x1250@0,0*2; then scale_told 200 180 "B9: the output at 200 %, the desktop's size the same: the server is told"; else fail "B9: no output at 200 %"; fi
+            end_session
+        fi
+        session B9f "screen mode id:i:1" "desktopscalefactor:i:150"
+        if connected; then
+            [ "$(at_start)" = "scale 150 %, device 180 %" ] && [ "$(mine | grep -ac '^scale ')" = 1 ] && pass "B9: a file's own 150 % wins over the output's 200 %" \
+                || fail "B9: with a file's 150 %: $(mine | grep -a '^scale ' | tr '\n' ';')"
+            end_session
+        fi
+    fi
+    smoke_one_output > /dev/null
 fi
 
 # --- C6: monitor hotplug ------------------------------------------------------------------
