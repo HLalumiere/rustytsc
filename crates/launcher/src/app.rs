@@ -89,6 +89,9 @@ pub struct Launcher {
     /// The question about a directory that changed on disk meanwhile, until it is settled.
     question: RefCell<Option<Question>>,
     questions: Cell<u32>,
+    /// The open directory has changes that its file doesn't: a save failed, or waits for
+    /// the question. They hold the auto-lock, and Lock Directory asks before losing them.
+    unsaved: Cell<bool>,
     /// When one of our windows last had input, for the auto-lock ([`crate::prefs::since_boot`]).
     active: Cell<std::time::Duration>,
     /// The notification area's icon, while windows are hidden there.
@@ -150,6 +153,7 @@ impl Launcher {
             opening: Default::default(),
             question: Default::default(),
             questions: Cell::new(0),
+            unsaved: Cell::new(false),
             active: Cell::new(crate::prefs::since_boot()),
             tray: Default::default(),
             me: me.clone(),
@@ -199,22 +203,37 @@ impl Launcher {
         let has_password = self.directory.borrow().as_ref().is_some_and(|s| s.has_password());
         // An entry being edited keeps it open (also one hidden in the notification area).
         let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some());
-        if crate::prefs::should_lock(self.prefs.get().lock_minutes, crate::prefs::since_boot().saturating_sub(self.active.get()), has_password, busy) {
+        let idle = crate::prefs::since_boot().saturating_sub(self.active.get());
+        // So do changes that can't be saved: nobody is here to say what becomes of them.
+        if crate::prefs::should_lock(self.prefs.get().lock_minutes, idle, has_password, busy) && self.all_saved() {
             self.lock_directory();
         }
     }
 
-    /// ☰ › Lock Directory: lock it, closing the entry editors, after asking if one has
-    /// changes that aren't saved.
-    pub fn request_lock(self: &Rc<Self>, parent: &gtk::Window) {
-        let unsaved = self.dialogs.borrow().iter().any(|d| d.has_changes());
-        if !unsaved {
-            return self.lock_directory();
+    /// Whether the open directory's file has all its changes. What couldn't be saved before
+    /// is tried again, without a word: the disk may have room again, or the share be back.
+    pub fn all_saved(&self) -> bool {
+        // (While the question shows, its answer decides.)
+        if self.unsaved.get() && !self.asking() && matches!(self.save_as(directory::Store::save), Some(Ok(()) | Err(directory::Error::BackupsNotRekeyed(_)))) {
+            self.settle(true);
         }
-        let d = adw::AlertDialog::new(
-            Some("Lock the directory?"),
-            Some("An entry being edited has changes that aren't saved. Locking closes its editor, and those changes are lost."),
-        );
+        !self.unsaved.get()
+    }
+
+    /// Save the open directory by `how`, keeping count of whether changes are left unsaved.
+    fn save_as(&self, how: fn(&mut directory::Store) -> Result<(), directory::Error>) -> Option<Result<(), directory::Error>> {
+        let r = self.directory.borrow_mut().as_mut().map(how)?;
+        // (Backups left with the old password: the directory itself is saved.)
+        self.unsaved.set(!matches!(r, Ok(()) | Err(directory::Error::BackupsNotRekeyed(_))));
+        Some(r)
+    }
+
+    /// ☰ › Lock Directory: lock it, closing the entry editors, after asking if one has
+    /// changes that aren't saved, or the directory has some that couldn't be.
+    pub fn request_lock(self: &Rc<Self>, parent: &gtk::Window) {
+        let editing = self.dialogs.borrow().iter().any(|d| d.has_changes());
+        let Some(lost) = lost_by_locking(editing, !self.all_saved()) else { return self.lock_directory() };
+        let d = adw::AlertDialog::new(Some("Lock the directory?"), Some(lost));
         d.add_responses(&[("cancel", "_Cancel"), ("lock", "_Lock")]);
         d.set_response_appearance("lock", adw::ResponseAppearance::Destructive);
         d.set_default_response(Some("cancel"));
@@ -255,6 +274,7 @@ impl Launcher {
         // Its decrypted contents are wiped as it drops, and so are the accounts kept for
         // sessions that haven't asked for them: the user is asked instead.
         drop(self.directory.borrow_mut().take());
+        self.unsaved.set(false);
         for r in self.sessions.borrow_mut().values_mut() {
             r.provided.clear();
         }
@@ -893,8 +913,7 @@ impl Launcher {
     /// question.
     pub fn save_directory(self: &Rc<Self>, parent: Option<&gtk::Window>, done: impl FnOnce(bool) + 'static) {
         // Not borrowed while `done` runs: it may read the directory.
-        let r = self.directory.borrow_mut().as_mut().map(|s| s.save());
-        let Some(r) = r else { return done(false) };
+        let Some(r) = self.save_as(directory::Store::save) else { return done(false) };
         match r {
             Ok(()) => {
                 // (What was asked about, too, if the file is as it was read again.)
@@ -915,37 +934,30 @@ impl Launcher {
                 done(true)
             }
             Err(e) => {
-                self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                self.couldnt_save(&e);
                 done(false)
             }
         }
     }
 
+    fn couldnt_save(&self, e: &directory::Error) {
+        self.show_error(&format!("Couldn't save the connections directory: {e}\n\nThe changes stay open here until rustytsc closes, and are saved with the next ones."), None, None);
+    }
+
     /// Ask what to do about a directory that changed on disk, for `done`'s save. One
     /// question at a time, for every save it holds up: asked already, it comes forward.
     fn ask_changed(self: &Rc<Self>, keys: bool, parent: Option<&gtk::Window>, done: Saved) {
-        let (shows, waiting) = {
-            let mut question = self.question.borrow_mut();
-            match question.as_mut() {
-                // (Its dialog's window is gone when that was closed with the question in it.)
-                Some(q) if q.dialog.as_ref().is_none_or(|d| d.root().is_some()) => {
-                    q.waiting.push(done);
-                    (q.dialog.clone(), None)
-                }
-                q => {
-                    let mut waiting = q.map(|q| std::mem::take(&mut q.waiting)).unwrap_or_default();
-                    waiting.push(done);
-                    (None, Some(waiting))
-                }
-            }
-        };
-        match waiting {
-            Some(w) => self.question_changed(keys, None, parent, w),
-            None => {
-                if let Some(w) = shows.and_then(|d| d.root()).and_downcast::<gtk::Window>() {
-                    w.present();
-                }
-            }
+        if !self.asking() {
+            let mut waiting = self.take_waiting();
+            waiting.push(done);
+            return self.question_changed(keys, None, parent, waiting);
+        }
+        let shown = self.question.borrow_mut().as_mut().and_then(|q| {
+            q.waiting.push(done);
+            q.dialog.clone()
+        });
+        if let Some(w) = shown.and_then(|d| d.root()).and_downcast::<gtk::Window>() {
+            w.present();
         }
     }
 
@@ -1029,6 +1041,12 @@ impl Launcher {
         prompts::present(d, parent);
     }
 
+    /// Whether the question shows, or its answer is being carried out. (Its dialog has no
+    /// window any more when that went with the question in it.)
+    fn asking(&self) -> bool {
+        self.question.borrow().as_ref().is_some_and(|q| q.dialog.as_ref().is_none_or(|d| d.root().is_some()))
+    }
+
     /// Whether question `id` is still to be settled.
     fn asks(&self, id: u32) -> bool {
         self.question.borrow().as_ref().is_some_and(|q| q.id == id)
@@ -1054,8 +1072,7 @@ impl Launcher {
 
     /// "Keep Mine": this version over the one on disk.
     fn keep_mine(self: &Rc<Self>, parent: Option<&gtk::Window>) {
-        let r = self.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
-        match r {
+        match self.save_as(directory::Store::save_anyway) {
             Some(Ok(())) => self.settle(true),
             // Saved, as in `save_directory`: only its older backups wait.
             Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => {
@@ -1068,7 +1085,7 @@ impl Launcher {
                 self.question_changed(true, None, parent, waiting)
             }
             Some(Err(e)) => {
-                self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                self.couldnt_save(&e);
                 self.settle(false)
             }
             None => self.settle(false),
@@ -1152,6 +1169,7 @@ impl Launcher {
         // No longer asked: its dialog for the password may stay unanswered.
         let waiting = self.take_waiting();
         self.directory.borrow_mut().take();
+        self.unsaved.set(false);
         let me = self.me.clone();
         self.open_directory(
             None,
@@ -1740,6 +1758,17 @@ enum CopyKeys {
     KeyringOnly([u8; 16], crate::prefs::Fetched),
 }
 
+/// What Lock Directory loses, for its question (`None`: nothing, it isn't asked): changes in
+/// an editor (`editing`), or some in the directory that couldn't be saved (`unsaved`).
+fn lost_by_locking(editing: bool, unsaved: bool) -> Option<&'static str> {
+    match (editing, unsaved) {
+        (false, false) => None,
+        (true, false) => Some("An entry being edited has changes that aren't saved. Locking closes its editor, and those changes are lost."),
+        (false, true) => Some("The directory has changes that couldn't be saved. Locking it loses them."),
+        (true, true) => Some("The directory has changes that couldn't be saved, and so has an entry being edited. Locking closes its editor, and all those changes are lost."),
+    }
+}
+
 /// Whether the directory at `path` has no password: only the keyring opens it. One that
 /// can't be read counts as having one (opening it says what is wrong).
 fn opens_without_password(path: &std::path::Path) -> bool {
@@ -1896,7 +1925,7 @@ fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, log_end, opens_without_password, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
+    use super::{always_asks, directory_account, ending, first_open, log_end, lost_by_locking, opens_without_password, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
     use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
 
@@ -2051,6 +2080,15 @@ prompt for credentials:i:0
         assert!(!same_dialog(pc, &[], Some(Path::new("/home/me/other.rdp")), &[]));
         assert!(!same_dialog(None, &[], pc, &[]));
         assert!(same_dialog(None, &[], None, &[]));
+    }
+
+    #[test]
+    fn lock_directory_says_what_it_would_lose() {
+        // Review 2026-12-26 #5: only an editor's changes were asked about.
+        assert_eq!(lost_by_locking(false, false), None);
+        let (editor, directory, both) = (lost_by_locking(true, false).unwrap(), lost_by_locking(false, true).unwrap(), lost_by_locking(true, true).unwrap());
+        assert!(editor.contains("editor") && !directory.contains("editor") && both.contains("editor"));
+        assert!(!editor.contains("couldn't be saved") && directory.contains("couldn't be saved") && both.contains("couldn't be saved"));
     }
 
     #[test]
