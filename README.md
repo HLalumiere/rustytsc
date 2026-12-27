@@ -134,31 +134,30 @@ Sources:
 **RDP,** as a share of one processor core, the whole session (2560×1440 full screen unless it
 says otherwise):
 
-| | **1.6.1, without copies** | Before, or copied |
-|---|---|---|
-| Full screen video, 30 frames a second | **4.1 %** | 6.2 % |
-| Dragging a window without stopping | **7.5 %** (60 frames a second) | 13.9 % (66 to 75) |
-| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** | 13.2 % |
-| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** | 8.7 % |
-| A 2238×1313 tab repainted whole 60 times a second, app and session together | **6 to 7 %** | 42 % |
+| | **rustytsc** |
+|---|---|
+| Full screen video, 30 frames a second | **4.1 %** |
+| Dragging a window without stopping, 60 frames a second | **7.5 %** |
+| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** |
+| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** |
+| A 2238×1313 tab repainted whole 60 times a second, app and session together | **6 to 7 %** |
 
-Before 1.6.1, an idle session took 0.2 %, typing 3 % and scrolling 11 %; these weren't
-measured again since.
-
-**VNC,** beside other viewers on the same desktop, film and keys (1280×720):
+**VNC,** beside other viewers on the same desktop, film and keys (1280×720), the processor
+again as a share of one core:
 
 | | **rustytsc** | TigerVNC's viewer | remote-viewer | Remmina |
 |---|---|---|---|---|
-| Processor, a film over the whole desktop | **20 %** | 30 % | 61 % | 24 % |
-| Processor, text scrolling by | **10 %** | 27 % | 37 % | 21 % |
-| Film through 10 Mbit/s, frames a second | **20** | 7.5 | 1.6 | 0.9 |
-| From a key to its picture meanwhile, half within | **121 ms** | 277 ms | 912 ms | 1252 ms |
+| Processor, a film over the whole desktop | **3.1 %** | 12.8 % | 46 % | 8.6 % |
+| The same through a gigabit link | **9.4 %** | 13.6 % | 46 % | 11.6 % |
+| Processor, text scrolling by | **2.1 %** | 12.5 % | 22 % | 6.5 % |
+| Film through 10 Mbit/s, frames a second | **19** | 7.8 | 1.3 | 0.8 |
+| From a key to its picture meanwhile, half within | **122 ms** | 238 ms | 1342 ms | 1137 ms |
 
-RDP was measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti: the
-sessions against a Windows computer on the local network, on KDE Plasma for 1.6.1 and
-GNOME before it; the 4K rows, the AMD one on the processor's own graphics, and the tab row
-on a desktop without a screen. VNC was measured with
-rustytsc 1.2.11 in WSL2. [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance)
+Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti: RDP with 1.6.1,
+the sessions against a Windows computer on the local network, on KDE Plasma; the 4K rows, the
+AMD one on the processor's own graphics, and the tab row on a desktop without a screen. VNC
+with 1.6.2, against TigerVNC's server on the same computer.
+[Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance)
 has every VNC figure, and the scripts to run them yourself are `scripts/profile-session.sh`
 and `scripts/compare-vnc.sh`.
 
