@@ -122,7 +122,11 @@ The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90
 Dependabot's two proposals still open, the ones not taken on 2026-12-24.
 - **Taken, for gio 0.22:** gtk4 and gdk4-wayland 0.11, libadwaita 0.9, and glib, gio, cairo, pango and pangocairo 0.22, all at once, so there is one glib in the build. glib's watches on file descriptors are in a crate of their own now (`glib-unix`; three calls, the same behaviour). The system's libraries may be as old as before (GTK 4.14, libadwaita 1.5), and Rust 1.93 is enough.
 - **Not taken, still:** libloading 0.9. The latest khronos-egl, dlib and clang-sys keep 0.8, so it would only be in the build twice.
-- **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks; gfx's H4 skipped: no system build here), and the lock file against the RustSec advisories: nothing new. Not yet on CI, whose GTK is 4.14.
+- **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks; gfx's H4 skipped: no system build here), and the lock file against the RustSec advisories: nothing new. CI passed too, whose GTK is 4.14.
+
+## GDI's picture gives its memory back (2026-12-27, from faptaincrunch's #41)
+FreeRDP keeps a picture of the whole desktop for classic updates, which a server using the graphics pipeline never draws on: 14 MB at 2560x1440. At each reset of the pipeline its pages go back to Linux (`release_gdi_picture`, `freerdp/src/gfx.rs`); the buffer stays, and takes memory again where something draws on it. Done under the update lock, which the proposal lacked: the reset comes on the channels' thread, and a resize on the session's frees the buffer.
+- **Measured:** a session 9600x1000 holds 37 MB less (331 to 294), the picture's size. Not measured against Windows.
 
 ## Left to do
 On this machine:
