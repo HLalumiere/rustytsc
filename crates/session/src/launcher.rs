@@ -6,6 +6,7 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use promptproto::{LineReader, Status, ToLauncher, ToSession};
@@ -19,8 +20,8 @@ struct Link {
     next_id: std::sync::atomic::AtomicU32,
 }
 
-/// The launcher's answers, waited for until a signal asks the session to end: a dialog
-/// left open mustn't hold up its end.
+/// The launcher's answers, waited for until the session is asked to end: a dialog left open
+/// mustn't hold up its end (the launcher closes it once we have exited).
 struct Answers {
     stream: UnixStream,
     cancel: fn() -> Option<RawFd>,
@@ -73,8 +74,31 @@ fn send(l: &Link, m: &ToLauncher) -> bool {
     w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_ok()
 }
 
+/// A question couldn't be asked, or not answered: the launcher was gone, or of another
+/// version. Not one the user cancelled, nor one given up as the session ends.
+static UNASKED: AtomicBool = AtomicBool::new(false);
+
+/// What is said where that ended the connection. On stderr: the launcher that isn't
+/// listening may still show the log's end.
+pub const COULDNT_ASK: &str = "The connection needs an answer from you, and the rustytsc that would ask you is gone, or of another version: it was updated while it was open. Close all of its windows and start it again.";
+
+/// A question of this connection failed for want of a launcher, and it hasn't connected
+/// since.
+pub fn unasked() -> bool {
+    UNASKED.load(Ordering::Acquire)
+}
+
+fn went_unasked() {
+    if !crate::signals::cancelled() {
+        UNASKED.store(true, Ordering::Release);
+    }
+}
+
 /// Tell the launcher how the connection goes (nothing without one).
 pub fn status(s: Status) {
+    if s == Status::Connected {
+        UNASKED.store(false, Ordering::Release);
+    }
     notify(&ToLauncher::Status(s));
 }
 
@@ -87,12 +111,17 @@ pub fn notify(m: &ToLauncher) {
 
 /// Ask the launcher, `make` building the request from its id, and wait for the answer
 /// to it. `None` without a launcher, or if it went away or answered nonsense: the caller
-/// treats that as a cancel (fail closed).
+/// treats that as a cancel (fail closed). Nor is anything asked once the session is ending.
 pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
     let l = link()?;
     let mut reader = l.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // (Looked at now: another thread's question may have been waited for.)
+    if crate::signals::cancelled() {
+        return None;
+    }
     let id = l.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !send(&l, &make(id)) {
+        went_unasked();
         eprintln!("launcher: gone; the question counts as cancelled");
         return None;
     }
@@ -108,10 +137,12 @@ pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
                 }
             },
             Ok(None) => {
+                went_unasked();
                 eprintln!("launcher: gone; the question counts as cancelled");
                 return None;
             }
             Err(e) => {
+                went_unasked();
                 eprintln!("launcher: no answer ({e}); the question counts as cancelled");
                 return None;
             }
@@ -213,9 +244,23 @@ pub(crate) mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         attach(ours);
         drop(theirs);
-        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false });
+        let question = |id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false, also_for: None };
+        let a = ask(question);
         assert_eq!(a, None);
+        // Told from an answer of the user's: the session ends saying why, unless it got
+        // connected all the same (review 2026-12-26 #2).
+        assert!(unasked());
+        status(Status::Connected);
+        assert!(!unasked());
         detach();
+        let t = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, .. } => Some(ToSession::Credentials { id: *id, answer: None }),
+            _ => None,
+        });
+        assert!(matches!(ask(question), Some(ToSession::Credentials { answer: None, .. })));
+        assert!(!unasked());
+        detach();
+        t.join().unwrap();
         assert_eq!(ask(|_| ToLauncher::Status(Status::Connected)), None);
     }
 }

@@ -315,6 +315,10 @@ pub struct Directory {
     /// requires. Not part of the file, and not compared.
     #[serde(skip)]
     at: HashMap<NodeId, usize>,
+    /// Someone else's, as [`crate::import::restrict`] made it: merged, its groups don't say
+    /// where the user's connections go. Not part of the file, and not compared.
+    #[serde(skip)]
+    pub(crate) foreign: bool,
 }
 
 impl PartialEq for Directory {
@@ -370,7 +374,7 @@ pub(crate) fn sibling_order(a: &&Node, b: &&Node) -> std::cmp::Ordering {
 impl Directory {
     pub fn new() -> Directory {
         let root = Node::new(None, Kind::Group, "");
-        let mut d = Directory { version: VERSION, root: root.id, nodes: Vec::new(), at: HashMap::new() };
+        let mut d = Directory { version: VERSION, root: root.id, nodes: Vec::new(), at: HashMap::new(), foreign: false };
         d.push(root);
         d
     }
@@ -491,11 +495,21 @@ impl Directory {
         names.join("/")
     }
 
-    /// The node at `path` ("Group/Subgroup/Name", names compared without case).
+    /// The node at `path` ("Group/Subgroup/Name", names compared without case). Spaces
+    /// around a name count only where they tell two entries apart: what
+    /// [`path`](Self::path) gives finds the entry even when its name ends with one.
     pub fn find(&self, path: &str) -> Result<NodeId, Error> {
         let mut at = self.root;
-        for name in path.split('/').map(str::trim).filter(|s| !s.is_empty()) {
-            let found: Vec<&Node> = self.children(at).into_iter().filter(|n| n.name.eq_ignore_ascii_case(name)).collect();
+        for part in path.split('/').filter(|s| !s.trim().is_empty()) {
+            let (name, kids) = (part.trim(), self.children(at));
+            let named = |is: &dyn Fn(&str) -> bool| kids.iter().copied().filter(|n| is(&n.name)).collect::<Vec<&Node>>();
+            let mut found = named(&|n| n.eq_ignore_ascii_case(part));
+            if found.is_empty() {
+                found = named(&|n| n.eq_ignore_ascii_case(name));
+            }
+            if found.is_empty() {
+                found = named(&|n| n.trim().eq_ignore_ascii_case(name));
+            }
             at = match found.as_slice() {
                 [one] => one.id,
                 [] => return Err(Error::NotFound(path.into())),
@@ -507,6 +521,12 @@ impl Directory {
 
     /// Add a group or connection at the end of `parent`'s children.
     pub fn add(&mut self, parent: NodeId, kind: Kind, name: &str) -> Result<NodeId, Error> {
+        self.add_at(parent, kind, name, None)
+    }
+
+    /// [`add`](Self::add) with the position known (for many entries in one group; `None`:
+    /// the end).
+    pub(crate) fn add_at(&mut self, parent: NodeId, kind: Kind, name: &str, order: Option<u32>) -> Result<NodeId, Error> {
         check_name(name)?;
         match self.get(parent) {
             Some(p) if p.kind == Kind::Group => {}
@@ -514,7 +534,7 @@ impl Directory {
             None => return Err(Error::Invalid("no such group".into())),
         }
         let mut n = Node::new(Some(parent), kind, name);
-        n.order = self.next_order(parent, None);
+        n.order = order.unwrap_or_else(|| self.next_order(parent, None));
         let id = n.id;
         self.push(n);
         Ok(id)
@@ -801,6 +821,24 @@ mod tests {
         assert!(matches!(d.find("Production/US"), Err(Error::NotFound(_))));
     }
 
+    /// From a file named `pc .rdp`, say.
+    #[test]
+    fn a_name_with_spaces_around_it_is_found() {
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, " Lab").unwrap();
+        let pc = d.add(g, Kind::Connection, "pc ").unwrap();
+        for path in [d.path(pc).as_str(), "Lab/pc", "lab / PC"] {
+            assert_eq!(d.find(path).unwrap(), pc, "{path:?}");
+        }
+        // Beside the same name without the space, each is found by its own.
+        let bare = d.add(g, Kind::Connection, "pc").unwrap();
+        assert_eq!((d.find("Lab/pc ").unwrap(), d.find("Lab/pc").unwrap(), d.find("Lab/ pc").unwrap()), (pc, bare, bare));
+        d.remove(bare).unwrap();
+        d.add(g, Kind::Connection, " pc").unwrap();
+        assert!(matches!(d.find("Lab/pc"), Err(Error::Ambiguous(_))));
+        assert_eq!(d.find("Lab/pc ").unwrap(), pc);
+    }
+
     #[test]
     fn two_entries_with_one_name_are_ambiguous() {
         let (mut d, prod, ..) = sample();
@@ -1085,7 +1123,7 @@ mod tests {
             node.id = id;
             nodes.push(node);
         }
-        let mut d = Directory { version: VERSION, root: ids[0], nodes, at: HashMap::new() };
+        let mut d = Directory { version: VERSION, root: ids[0], nodes, at: HashMap::new(), foreign: false };
         d.reindex();
         d
     }

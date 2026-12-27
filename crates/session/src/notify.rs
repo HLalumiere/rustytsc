@@ -2,8 +2,10 @@
 //! the remote is going, where they are copied before the paste goes ahead (see
 //! `remote::FileCopy::uris_from_server`). The local app shows nothing while it waits,
 //! so a copy that takes more than a moment says so here, and the notice goes when the
-//! paste does. And why a RemoteApp session ended with no window left to say it in.
+//! paste does. And what a RemoteApp session has no window to say in: why it ended, or that
+//! the remote computer shows another screen.
 
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -212,6 +214,48 @@ pub fn program_hidden() {
     let (summary, body) = PROGRAM_HIDDEN;
     show(0, true, summary, body, None);
 }
+
+/// A notice shown until this is dropped, by a thread of its own: a notification server
+/// that doesn't answer holds up nothing else.
+pub struct Notice {
+    /// Dropped to take the notice away.
+    shown: Option<Sender<()>>,
+    /// Ends when it was.
+    gone: Receiver<()>,
+}
+
+impl Notice {
+    /// Show a notice (a banner). `None` if its thread didn't start.
+    pub fn show(summary: &'static str, body: &'static str) -> Option<Self> {
+        let (shown, taken) = channel::<()>();
+        let (going, gone) = channel::<()>();
+        let run = move || {
+            let id = show(0, true, summary, body, None);
+            let _ = taken.recv();
+            if let Some(id) = id {
+                close(id);
+            }
+            drop(going);
+        };
+        std::thread::Builder::new().name("notice".into()).spawn(run).ok()?;
+        Some(Self { shown: Some(shown), gone })
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        self.shown = None;
+        // A moment for it to go: the session may be ending, and its threads with it.
+        let _ = self.gone.recv_timeout(Duration::from_millis(500));
+    }
+}
+
+/// The notice while the remote session shows a screen that isn't the program's (locked,
+/// or asking for permission), which RemoteApp has no window for: its summary and body.
+pub const OTHER_SCREEN: (&str, &str) = (
+    "The remote computer shows a screen that can't be seen here",
+    "It may be locked, or asking for permission or a password. The program's windows don't react until that is over.",
+);
 
 /// Whether the notice may be shown or updated `now`, first shown at `first` and last at `last`.
 fn due(now: Instant, first: Option<Instant>, last: Option<Instant>) -> bool {

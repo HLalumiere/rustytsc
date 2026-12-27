@@ -182,6 +182,12 @@ impl Desktop {
         self.width > 0 && self.height > 0 && self.pixels.is_empty()
     }
 
+    /// True if graphics frames draw the desktop, here ([`Desktop::draw`]) or on the GPU,
+    /// rather than pictures that come as they are ([`Desktop::update`]).
+    pub fn by_steps(&self) -> bool {
+        self.surface.is_some() || self.gpu_only()
+    }
+
     /// Take the regions changed since the last call.
     pub fn take_damage(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.damage)
@@ -334,6 +340,21 @@ mod tests {
         assert!(d.gpu_only());
         d.draw(&steps(vec![GfxOp::Create { id: 1, width: 2, height: 2, alpha: false }])).unwrap();
         assert!(d.has_pixels() && d.pixels.len() == 16);
+    }
+
+    /// Review 2026-12-26 #12: which desktops a picture is held for.
+    #[test]
+    fn frames_draw_a_desktop_or_pictures_do() {
+        let mut d = Desktop::default();
+        d.reset(4, 3);
+        assert!(!d.by_steps(), "black, before the first picture");
+        assert!(d.update(&Frame { data: &source(16), stride: 16, width: 4, height: 3, damage: &[rect(0, 0, 4, 3)], decode: None }));
+        assert!(!d.by_steps());
+        let mut d = made();
+        assert!(d.by_steps());
+        // Between a new size and its surface, too.
+        d.draw(&steps(vec![GfxOp::Reset { width: 2, height: 2 }])).unwrap();
+        assert!(d.by_steps());
     }
 
     #[test]

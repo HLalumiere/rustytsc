@@ -46,13 +46,19 @@ affects rustytsc.
     are asked, and the question names both computers. A redirection while the connection
     is still being set up is followed with what the first computer was given, without
     asking (server farms work that way);
-  - the connections directory is encrypted (AES-256-GCM);
+  - a gateway's saved password, which the computer behind it gets too unless the file
+    says otherwise, isn't used unasked for a file from someone else: the question names
+    both;
+  - the connections directory is encrypted (AES-256-GCM). It can lock itself when left
+    alone, but not while it has changes that couldn't be saved. One from someone else
+    never sets a gateway, a port or a program for your own connections;
   - one saved in the directory is used for a connection that isn't encrypted, or with a
     server that doesn't show who it is, only after you are told so and agree (once for
     each server, if you then choose not to be asked again).
 - **Certificates:** they are checked against a trust store you answer once or always;
   `/public` saves nothing. A VNC server known by its certificate or key that later
   shows neither is asked about, with a warning.
-- **Signed `.rdp` files:** they are checked as mstsc checks them.
+- **Signed `.rdp` files:** they are checked as mstsc checks them. One set to another
+  protocol than RDP doesn't count as signed.
 - **The audit:** a security review of the code (2026-12-02) and its findings are in
   [docs/archive/STATUS-REVIEWS.md](docs/archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02).

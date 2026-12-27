@@ -346,21 +346,41 @@ impl Recent {
 
     /// `host` was connected to: first in the saved list, with the user name it had there.
     pub fn note(host: &str) {
-        let mut r = Self::load();
-        let user = r.user_for(host).unwrap_or_default().to_string();
-        r.push(host, &user);
-        if let Err(e) = r.save() {
+        Self::add(host, None);
+    }
+
+    /// `host` was connected to as `user` (`None`: the one the list has for it): first in
+    /// the list as it is saved now, which another dialog or a file opened since may have
+    /// added to. Returns that list.
+    pub fn add(host: &str, user: Option<&str>) -> Self {
+        let r = match config_dir() {
+            Some(d) => Self::add_in(&d.join("recent"), host, user),
+            None => Err((Self::default(), "no home folder".into())),
+        };
+        r.unwrap_or_else(|(r, e)| {
             eprintln!("rustytsc: couldn't save the recent computers: {e}");
+            r
+        })
+    }
+
+    /// [`add`](Self::add) to the list in `file`: the new list, with why it wasn't saved
+    /// if it wasn't.
+    fn add_in(file: &Path, host: &str, user: Option<&str>) -> Result<Self, (Self, String)> {
+        let mut r = Self::read(file);
+        let user = user.or_else(|| r.user_for(host)).unwrap_or_default().to_string();
+        r.push(host, &user);
+        match write_private(file, r.to_text().as_bytes()) {
+            Ok(()) => Ok(r),
+            Err(e) => Err((r, e)),
         }
     }
 
     pub fn load() -> Self {
-        config_dir().and_then(|d| std::fs::read_to_string(d.join("recent")).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
+        config_dir().map(|d| Self::read(&d.join("recent"))).unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let d = config_dir().ok_or("no home folder")?;
-        write_private(&d.join("recent"), self.to_text().as_bytes())
+    fn read(file: &Path) -> Self {
+        std::fs::read_to_string(file).map(|t| Self::parse(&t)).unwrap_or_default()
     }
 }
 
@@ -543,9 +563,9 @@ fn parse_path(text: &str) -> Option<PathBuf> {
 }
 
 /// How far `data`, read from `path`, is trusted (see [`SavedFiles::trust`]).
-pub fn trust_of_bytes(path: &Path, data: &[u8]) -> Trust {
+fn trust_of_bytes(saved: &SavedFiles, path: &Path, data: &[u8]) -> Trust {
     let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
-    SavedFiles::load().trust(&p, data)
+    saved.trust(&p, data)
 }
 
 /// The most [`read_trusted`] reads of an `.rdp` file: the most `rdpfile` reads.
@@ -569,8 +589,13 @@ pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// The bytes of the file at `path`, at most `max` ([`RDP_MAX`] or [`RTD_MAX`]), and
 /// how far they are trusted: one read, so the answer is about the bytes returned.
 pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> {
+    read_trusted_by(&SavedFiles::load(), path, max)
+}
+
+/// [`read_trusted`] with the list of saved files at hand, for many files.
+pub fn read_trusted_by(saved: &SavedFiles, path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> {
     let data = read_capped(path, max)?;
-    let trust = trust_of_bytes(path, &data);
+    let trust = trust_of_bytes(saved, path, &data);
     Ok((data, trust))
 }
 
@@ -582,16 +607,16 @@ pub fn read_rdp(path: &Path) -> Result<(rdpfile::RdpFile, Trust), String> {
     Ok((file, trust))
 }
 
-/// How far `file`, read from `path`, is trusted: as recorded when the bytes on disk are
-/// what rustytsc saved there and read as `file` does. A file swapped after it was read
-/// isn't trusted.
-pub fn trust_of_content(path: &Path, file: &rdpfile::RdpFile) -> Trust {
+/// How far `file`, read from `path`, is trusted by the list `saved`: as recorded when the
+/// bytes on disk are what rustytsc saved there and read as `file` does. A file swapped
+/// after it was read isn't trusted.
+pub fn trust_of_content(saved: &SavedFiles, path: &Path, file: &rdpfile::RdpFile) -> Trust {
     let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
     let Ok(data) = read_capped(&p, RDP_MAX) else { return Trust::None };
     if !same_content(&data, file) {
         return Trust::None;
     }
-    SavedFiles::load().trust(&p, &data)
+    saved.trust(&p, &data)
 }
 
 /// Whether `data` reads as `file`.
@@ -649,6 +674,29 @@ mod tests {
         r.push("bad\nhost", "");
         r.push("  ", "");
         assert_eq!(r.0[0].0, "PC5");
+    }
+
+    #[test]
+    fn a_computer_is_added_to_the_list_as_it_is_saved_now() {
+        // Review 2026-12-26 #48: a dialog wrote back the list it had read when it opened,
+        // without the computers connected to since.
+        let dir = std::env::temp_dir().join(format!("rustytsc-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("recent");
+        let add = |host: &str, user| Recent::add_in(&f, host, user).unwrap();
+        // One dialog, then a file opened, then the first dialog again.
+        assert_eq!(add("a", Some("alice")).0.len(), 1);
+        add("b", None);
+        let r = add("a", Some("bob"));
+        assert_eq!(r.0, [("a".to_string(), "bob".to_string()), ("b".to_string(), String::new())]);
+        assert_eq!(Recent::read(&f), r);
+        // Noted without a user name, it keeps the one it had; a dialog without one clears it.
+        assert_eq!(add("A", None).user_for("a"), Some("bob"));
+        assert_eq!(add("a", Some("")).user_for("a"), None);
+        // Not saved (its folder is a file): still what the dialog shows.
+        let (r, _) = Recent::add_in(&f.join("recent"), "c", None).unwrap_err();
+        assert_eq!(r.0, [("c".to_string(), String::new())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -965,7 +1013,7 @@ mod tests {
         // With a blocking open this would wait for a writer for good.
         assert!(read_capped(&fifo, RDP_MAX).is_err());
         assert!(read_trusted(&fifo, RDP_MAX).is_err());
-        assert_eq!(trust_of_content(&fifo, &rdpfile::RdpFile::new()), Trust::None);
+        assert_eq!(trust_of_content(&SavedFiles::default(), &fifo, &rdpfile::RdpFile::new()), Trust::None);
         assert!(read_capped(&dir, RDP_MAX).is_err(), "a folder isn't read either");
         std::fs::remove_dir_all(&dir).unwrap();
     }

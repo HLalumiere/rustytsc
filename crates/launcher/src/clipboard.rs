@@ -31,6 +31,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most clipboard data taken either way (as the session's own limit).
 pub const MAX_DATA: usize = 64 << 20;
+/// The most types a session is offered: their names, each as long as may be, still go in
+/// one message. (No program offers near as many.)
+const MAX_OFFERED: usize = 512;
 
 thread_local! {
     /// The viewports alive, each with the clipboard change its session was last told of.
@@ -79,12 +82,18 @@ fn remote_owner(c: &gdk::Clipboard) -> Option<Option<Viewport>> {
 /// own keeps its mark, which names that session alone. One from a session that has ended
 /// offers nothing.
 fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
-    let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
+    let mimes = offered(c.formats().mime_types().into_iter().map(|m| m.to_string()));
     match remote_owner(c) {
         Some(None) => Vec::new(),
         Some(Some(o)) if !o.same(v) => mimes.map(|m| if is_owner_mime(&m) { OWNER_MIME.to_string() } else { m }).collect(),
         _ => mimes.collect(),
     }
+}
+
+/// Those of a copy's types a session can be told of: another program's clipboard may name
+/// more, or longer ones, than the host protocol takes, which would end the session's tab.
+fn offered(mimes: impl Iterator<Item = String>) -> impl Iterator<Item = String> {
+    mimes.filter(|m| m.len() <= hostproto::MAX_STRING).take(MAX_OFFERED)
 }
 
 /// `v`'s session listens from now on (what it was told before may be lost): tell it what
@@ -296,6 +305,18 @@ mod tests {
         assert!(tells(true, Some(3), 4));
         assert!(!tells(true, Some(4), 4), "shown again, nothing copied since");
         assert!(!tells(false, Some(3), 4));
+    }
+
+    /// What another program copied can't end a session's tab: the offer fits a message and
+    /// the session takes each name (review 2026-12-26 #2).
+    #[test]
+    fn an_offer_is_one_the_session_takes() {
+        let long = |n: usize| "x".repeat(n);
+        let kept: Vec<String> = offered(["text/plain".to_string(), long(hostproto::MAX_STRING + 1), long(hostproto::MAX_STRING)].into_iter()).collect();
+        assert_eq!(kept, ["text/plain".to_string(), long(hostproto::MAX_STRING)]);
+        let most: Vec<String> = offered((0..5000).map(|_| long(hostproto::MAX_STRING))).collect();
+        let (bytes, _) = hostproto::frame(&ToSession::ClipOffer { mimes: most }).unwrap();
+        assert!(<ToSession as hostproto::Message>::decode(bytes[4], &bytes[6..], Vec::new()).is_ok());
     }
 
     #[test]

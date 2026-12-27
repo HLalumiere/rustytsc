@@ -136,6 +136,58 @@ fn waits_for_frame(resizing: bool, frame_pending: bool, drawn_at: Option<Instant
     resizing && frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZE_FRAME_WAIT)
 }
 
+/// What a window whose turn it is to draw shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The desktop.
+    Picture,
+    /// Black: the desktop is half made, and a window without a picture wouldn't show at all.
+    Blank,
+    /// Nothing new: its last picture stays, and what changed is drawn later.
+    Wait,
+}
+
+/// Whether the last picture is kept on screen ([`App::hold_picture`], or a connection being
+/// made again), and what the desktop has meanwhile. While nothing was drawn on it since, that
+/// is the last picture, whole: whatever has to draw then shows it (a window made while the
+/// connection is broken, for minutes maybe).
+struct Hold {
+    on: bool,
+    /// The desktop is being drawn anew, or never was drawn. Stays so if the connection
+    /// breaks before it is whole.
+    half_made: bool,
+}
+
+impl Hold {
+    /// Before the first picture: nothing to keep, and nothing to show.
+    const START: Self = Self { on: false, half_made: true };
+
+    /// A frame's steps are about to be drawn on the desktop.
+    fn draws(&mut self, frame: &remote::GfxFrame) {
+        self.half_made |= self.on && !frame.ops.is_empty();
+    }
+
+    /// The desktop is shown from now on.
+    fn over(&mut self) {
+        *self = Self { on: false, half_made: false };
+    }
+
+    /// Whether the desktop mustn't be drawn.
+    fn hides(&self) -> bool {
+        self.on && self.half_made
+    }
+}
+
+/// See [`Turn`]. `held`: the desktop is being drawn anew ([`App::picture_held`]);
+/// `drawn`: the window has a picture.
+fn turn(held: bool, drawn: bool) -> Turn {
+    match (held, drawn) {
+        (false, _) => Turn::Picture,
+        (true, false) => Turn::Blank,
+        (true, true) => Turn::Wait,
+    }
+}
+
 /// How many of `pending` frames to acknowledge on a turn while the picture isn't on
 /// screen: one, and any past [`ACK_HIDDEN_MAX`].
 fn hidden_acks(pending: usize) -> usize {
@@ -291,9 +343,9 @@ pub struct App {
     one_window_said: bool,
     /// A layout of our monitors asked of a connection that says only during the session
     /// whether it takes one: in force (`plan`) once the desktop has its size.
-    layout_asked: Option<multi::Plan>,
+    layout_asked: multi::Asked,
     /// Pending: what to do with several monitors when the server says nothing of a
-    /// layout (see `multi.rs`).
+    /// layout, or of the one asked for (see `multi.rs`).
     layout_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Pending re-layout after a monitor change.
     hotplug_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
@@ -391,7 +443,7 @@ pub struct App {
     /// From a broken connection until the new one draws: graphics frames run but the
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
-    hold_frames: bool,
+    hold: Hold,
     /// The time limit of the current hold ([`HOLD_MAX`]): a new hold replaces it.
     hold_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// A picture of the session has reached the screen (a graphics reset before that
@@ -511,7 +563,7 @@ impl App {
             hotplug_timer: None,
             remote_screens: Vec::new(),
             one_window_said: false,
-            layout_asked: None,
+            layout_asked: Default::default(),
             layout_timer: None,
             bar_enabled: true,
             bar_pinned: true,
@@ -560,7 +612,7 @@ impl App {
             always_lock: false,
             reconnecting: None,
             notice: None,
-            hold_frames: false,
+            hold: Hold::START,
             hold_timer: None,
             shown_once: false,
             frames_to_log: 0,
@@ -674,8 +726,9 @@ impl App {
             Event::Reconnecting(attempt, max) => {
                 // Frames of the old connection are void: nothing of it is acknowledged.
                 self.pending_acks.clear();
-                self.hold_frames = true;
+                self.hold.on = true;
                 self.reconnecting = Some((attempt, max));
+                self.rail_broke();
                 self.update_notice();
             }
             Event::Reconnected => {
@@ -998,7 +1051,7 @@ impl App {
     /// recreates every surface): until about the whole desktop is drawn again, or for
     /// [`HOLD_MAX`] at most.
     fn hold_picture(&mut self, why: &str) {
-        self.hold_frames = true;
+        self.hold.on = true;
         self.held_area = 0;
         if crate::flags::debug("frames") {
             self.frames_to_log = FRAMES_TO_LOG;
@@ -1010,8 +1063,8 @@ impl App {
         }
         self.hold_timer = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
             app.hold_timer = None;
-            if app.hold_frames && app.reconnecting.is_none() {
-                app.hold_frames = false;
+            if app.hold.on && app.reconnecting.is_none() {
+                app.hold.over();
                 if crate::flags::debug("frames") {
                     eprintln!("frames: hold released after {} ms (time limit)", HOLD_MAX.as_millis());
                 }
@@ -1020,6 +1073,20 @@ impl App {
             }
             TimeoutAction::Drop
         }).ok();
+    }
+
+    /// Whether the last picture stays on screen for now, the desktop being drawn anew under
+    /// it ([`Hold`]): whatever has a window or the tab draw meanwhile (a new size, a frame
+    /// callback, a buffer back) mustn't show the desktop half made. Everything that draws
+    /// the desktop asks this first.
+    /// Only what graphics frames draw is held: they end it ([`frame_drawn`](Self::frame_drawn)).
+    pub(super) fn picture_held(&self) -> bool {
+        self.hold.hides()
+            && self.rail.is_none()
+            && match &self.gpu {
+                Some(g) => g.pipeline_active(),
+                None => self.shared.desktop().by_steps(),
+            }
     }
 
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
@@ -1031,14 +1098,15 @@ impl App {
                 self.desktop_size_seen((*width, *height));
                 // A resize (fullscreen and back, a dynamic resolution change) resets
                 // the pipeline: the desktop would show black until it is redrawn.
-                if self.shown_once && !self.hold_frames {
+                if self.shown_once && !self.hold.on {
                     self.hold_picture(&format!("graphics reset to {width}x{height}"));
                 }
             }
         }
+        self.hold.draws(frame);
         if self.frames_to_log > 0 {
             self.frames_to_log -= 1;
-            let line = format!("{:9.3} frames: {}{}\n", crate::flags::elapsed(), describe_frame(frame), if self.hold_frames { " (held)" } else { "" });
+            let line = format!("{:9.3} frames: {}{}\n", crate::flags::elapsed(), describe_frame(frame), if self.hold.on { " (held)" } else { "" });
             eprint!("{line}");
         }
         self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
@@ -1093,7 +1161,7 @@ impl App {
     /// A frame's steps are drawn: show the picture, unless the last one is held until
     /// about the whole desktop is drawn again (see [`hold_picture`](Self::hold_picture)).
     fn frame_drawn(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
-        if self.hold_frames && self.reconnecting.is_none() {
+        if self.hold.on && self.reconnecting.is_none() {
             // Released once the new connection has drawn about the whole desktop,
             // not on its first small fill, which flashed.
             let desk = {
@@ -1104,18 +1172,19 @@ impl App {
             self.held_area += drawn_area(frame, desk, |id, r| gpu.as_mut().is_some_and(|g| g.plain(id, r)));
             // (A frame that says it is the whole desktop is, a plain colour or not.)
             if frame.whole {
-                self.hold_frames = false;
+                self.hold.over();
                 if self.frames_to_log > 0 {
                     eprintln!("frames: hold released, the whole desktop drawn anew");
                 }
             } else if self.held_area * 10 >= desk * 9 {
-                self.hold_frames = false;
+                self.hold.over();
                 if self.frames_to_log > 0 {
                     eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
                 }
             }
         }
-        if !self.hold_frames {
+        if !self.hold.on {
+            self.hold.over();
             self.shown_once = true;
             self.present(qh);
         }
@@ -1157,6 +1226,7 @@ impl App {
             win.damage = vec![full];
         }
         self.gpu = None;
+        self.one_window_without_gpu();
     }
 
     /// End the session (once) because the graphics pipeline needs the GPU: drop every
@@ -1165,9 +1235,7 @@ impl App {
         if !self.gpu_lost {
             self.gpu_lost = true;
             eprintln!("{why}; the session can't go on without the GPU");
-            if let Some(s) = &self.session {
-                s.disconnect();
-            }
+            self.disconnect();
         }
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             win.gl = None;
@@ -1182,9 +1250,14 @@ impl App {
 
     /// Draw the main window: its damage, scaled from its view to its size.
     fn present_main(&mut self, qh: &QueueHandle<Self>) {
+        let held = self.picture_held();
         let Self { win, pool, shared, gpu, loop_handle, compositor, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
+            return;
+        }
+        let turn = turn(held, win.drawn_at.is_some());
+        if turn == Turn::Wait {
             return;
         }
         // The size only: the GPU draws without the desktop's lock (`present` uploaded
@@ -1238,7 +1311,9 @@ impl App {
                 let src = win.view.unwrap_or(full);
                 // Only that part of the window goes to the compositor again.
                 t.set_damage(&damage);
-                let drawn = if parity_only((src.width as u32, src.height as u32), out) {
+                let drawn = if turn == Turn::Blank {
+                    g.draw_blank(t, out)
+                } else if parity_only((src.width as u32, src.height as u32), out) {
                     g.draw_unscaled(t, src, out)
                 } else {
                     g.draw(t, src, out)
@@ -1248,7 +1323,11 @@ impl App {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.drawn_at = Some(Instant::now());
-                        win.presented += 1;
+                        if turn == Turn::Blank {
+                            win.damage = vec![full];
+                        } else {
+                            win.presented += 1;
+                        }
                         return;
                     }
                     Err(e) => gpu_failed = Some(e),
@@ -1267,7 +1346,7 @@ impl App {
             return;
         }
         // Without the GPU, a desktop the graphics pipeline has can't be shown.
-        if !desk.has_pixels() {
+        if turn != Turn::Blank && !desk.has_pixels() {
             return;
         }
         for b in &mut win.bufs {
@@ -1313,8 +1392,14 @@ impl App {
         };
         let b = &mut win.bufs[idx];
         let Some(canvas) = b.buffer.canvas(pool) else { return };
-        for r in b.pending.drain(..) {
-            desk.copy_to(canvas, w as usize * 4, r);
+        if turn == Turn::Blank {
+            canvas.fill(0);
+            // All of it is still to draw, in this buffer too.
+            win.damage = vec![full];
+        } else {
+            for r in b.pending.drain(..) {
+                desk.copy_to(canvas, w as usize * 4, r);
+            }
         }
         drop(desk);
         let surface = win.window.wl_surface();
@@ -1329,7 +1414,9 @@ impl App {
         win.window.commit();
         win.frame_pending = true;
         win.drawn_at = Some(Instant::now());
-        win.presented += 1;
+        if turn == Turn::Picture {
+            win.presented += 1;
+        }
     }
 
     /// Show the server's current pointer shape, if the pointer is over our window. Images
@@ -1776,6 +1863,8 @@ impl CompositorHandler for App {
             if let Some(win) = &self.win {
                 win.window.commit();
             }
+            // On the GPU path the picture is drawn at the window's device pixels.
+            self.present(qh);
         }
     }
 
@@ -1820,10 +1909,24 @@ impl App {
     /// A signal asked the session to end (`signals`): disconnect, as closing the window
     /// does, or end at once before there is a session.
     pub fn end_by_signal(&mut self) {
-        match &self.session {
-            Some(s) => s.disconnect(),
-            None => self.ended = Some(EndReason::Local),
+        self.end_session();
+    }
+
+    /// End the session as the user asked: disconnect, or end at once before there is a
+    /// session.
+    fn end_session(&mut self) {
+        if !self.disconnect() {
+            self.ended = Some(EndReason::Local);
         }
+    }
+
+    /// Disconnect the session, if there is one, and cancel the question it may be waiting
+    /// on (a password, to sign in again): it couldn't end before that has its answer.
+    fn disconnect(&self) -> bool {
+        let Some(s) = &self.session else { return false };
+        s.disconnect();
+        crate::signals::end_questions();
+        true
     }
 }
 
@@ -1833,10 +1936,7 @@ impl WindowHandler for App {
         if self.rail_close(window) {
             return;
         }
-        match &self.session {
-            Some(s) => s.disconnect(),
-            None => self.ended = Some(EndReason::Local),
-        }
+        self.end_session();
     }
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).
@@ -1916,11 +2016,9 @@ impl App {
         } else {
             // Applies the new viewport size; the buffer stays attached.
             win.window.commit();
-            // On the GPU path the picture is drawn at the window's size: redraw it (or
-            // the pending frame callback will, as the size no longer matches).
-            if win.gl.is_some() {
-                self.present(qh);
-            }
+            // On the GPU path the picture is drawn at the window's size: redraw it. And
+            // what waited for the frame that brought us here is drawn on either path.
+            self.present(qh);
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
@@ -2334,10 +2432,11 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         ev: wp_fractional_scale_v1::Event,
         surface: &wl_surface::WlSurface,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
             let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
+            let ours = win.is_some();
             if let Some(win) = win {
                 set_scale(win, scale.max(1) as f64 / 120.0);
             }
@@ -2348,6 +2447,11 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
                 if win.configured {
                     win.window.commit();
                 }
+            }
+            // On the GPU path the picture is drawn at a window's device pixels: again, for
+            // each whose have changed.
+            if ours {
+                app.present(qh);
             }
         }
     }
@@ -2572,6 +2676,69 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64, mut plain: impl FnMut(u16, re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_desktop_half_made_is_never_drawn() {
+        // Review 2026-12-26 #12.
+        use super::{turn, Turn};
+        assert_eq!(turn(false, true), Turn::Picture);
+        assert_eq!(turn(false, false), Turn::Picture);
+        assert_eq!(turn(true, true), Turn::Wait, "the last picture stays");
+        // A window made meanwhile maps only with a picture.
+        assert_eq!(turn(true, false), Turn::Blank);
+    }
+
+    #[test]
+    fn a_window_made_while_the_connection_is_broken_shows_the_last_picture() {
+        // Review 2026-12-26 #12, second round.
+        use super::{turn, Hold, Turn};
+        let frame = |ops| remote::GfxFrame { ops, frame_id: None, started: None, whole: false };
+        let new_window = |h: &Hold| turn(h.hides(), false);
+        let mut h = Hold::START;
+        // The first picture, held: there is none before it.
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.over();
+        // The connection breaks. An empty frame draws nothing.
+        h.on = true;
+        h.draws(&frame(Vec::new()));
+        assert_eq!(new_window(&h), Turn::Picture);
+        // Made again, it draws the desktop anew; and breaks before that is done.
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        assert_eq!((new_window(&h), turn(h.hides(), true)), (Turn::Blank, Turn::Wait));
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Blank);
+        h.over();
+        // Frames that aren't held leave it whole.
+        h.draws(&frame(vec![remote::GfxOp::Reset { width: 8, height: 8 }]));
+        h.on = true;
+        assert_eq!(new_window(&h), Turn::Picture);
+    }
+
+    /// Read from the source, since no window can be made here: whatever draws the desktop
+    /// asks first whether it may (review 2026-12-26 #12, second round).
+    #[test]
+    fn what_draws_the_desktop_asks_whether_it_is_held() {
+        let sources = [include_str!("app.rs"), include_str!("app/multi.rs"), include_str!("app/host.rs")];
+        let draws = ["g.draw(", "g.draw_unscaled(", "g.start_read(", "desk.copy_to(", "copy_scaled(&desk"];
+        let mut found = Vec::new();
+        for source in sources {
+            let code = source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+            // The methods: indented once.
+            for f in code.split("\n    fn ").flat_map(|s| s.split("\n    pub(super) fn ")) {
+                let Some(at) = draws.iter().filter_map(|d| f.find(d)).min() else { continue };
+                let name = f.split('(').next().unwrap_or_default();
+                assert!(f[..at].contains("self.picture_held()"), "{name} draws the desktop without asking");
+                // And goes by the answer.
+                let goes = f[..at].contains("turn(held, ") && f[..at].contains("Turn::Wait") || f[..at].contains("if self.picture_held() {\n            return;");
+                assert!(goes, "{name} asks, and draws all the same");
+                found.push(name);
+            }
+        }
+        assert_eq!(found, ["present_main", "present_extra", "host_present"]);
+    }
+
     #[test]
     fn sizes_of_a_drag_wait_for_the_frame_on_its_way() {
         use super::{waits_for_frame, RESIZE_FRAME_WAIT};

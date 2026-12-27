@@ -40,7 +40,8 @@ pub enum Event {
     Clip(ClipEvent),
     /// The connection broke; auto-reconnect tries again (attempt, of at most).
     Reconnecting(u32, u32),
-    /// Auto-reconnect brought the session back.
+    /// The session is on a new connection: auto-reconnect brought it back, or the server
+    /// sent it to another computer (then no `Reconnecting` came before).
     Reconnected,
     /// What only RDP has, in its module's own terms (RemoteApp's windows).
     Rdp(crate::bridge::RdpEvent),

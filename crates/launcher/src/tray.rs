@@ -194,6 +194,17 @@ impl Tray {
         !win.is_visible() && self.hidden.borrow().iter().any(|h| h.win.upgrade().as_ref() == Some(win))
     }
 
+    /// `win` goes for good: no longer hidden there. Returns whether it was the last one.
+    pub fn forget(&self, win: &gtk::Window) -> bool {
+        let gone = {
+            let mut list = self.hidden.borrow_mut();
+            let at = list.iter().position(|h| h.win.upgrade().as_ref() == Some(win));
+            at.map(|i| list.remove(i))
+        };
+        // Released after the borrow, as in `hide`.
+        gone.and_then(Hidden::release).is_some() && self.hidden.borrow().is_empty()
+    }
+
     /// The windows hidden there, still open.
     pub fn take_hidden(&self) -> Vec<gtk::Window> {
         let taken: Vec<Hidden> = self.hidden.borrow_mut().drain(..).collect();

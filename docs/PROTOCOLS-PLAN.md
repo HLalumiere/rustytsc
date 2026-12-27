@@ -655,8 +655,9 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     threads' commands together (`poll` on the socket and on a wake-up pair; `libc` is
     the crate's one new dependency) and reads an update a rectangle at a time
     (`Connection::advance`), so input goes out between the rectangles of a long update.
-    Under the parser sits a read buffer of 64 KiB that counts what came in; what TLS
-    or AES-EAX has decrypted already is read before any wait. `disconnect` ends the
+    Under the parser sits a read buffer of 64 KiB that counts what came in, and above
+    TLS one of 16 KiB, a record; what TLS or AES-EAX has decrypted already is read
+    before any wait. `disconnect` ends the
     socket both ways, which ends a sign-in that waits and a read in the middle of a
     rectangle alike.
   - **What comes back** goes to a `Handler`, on that thread: the sign-in's questions,
@@ -684,10 +685,12 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     "provide" nobody asked for, up to the length the server says it takes; longer
     text, or a server without the extension, gets ClientCutText in Latin-1, up to a
     megabyte: libvncserver closes the connection of a client that sends more). A plain
-    ServerCutText is "the clipboard holds text", kept for whoever asks.
+    ServerCutText is "the clipboard holds text", kept for whoever asks; one too long
+    to keep empties what was kept.
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent
     before the server has reported its screens, nor again once it said "prohibited".
+    The size the desktop has is asked for only while another is on its way.
   - **Capabilities** begin at none and grow with what the server confirms: `resize`
     and `monitors` (ExtendedDesktopSize seen, and not prohibited), `rich_clipboard`
     (the Extended Clipboard with a format beyond text). `Handler::capabilities` says
@@ -1889,9 +1892,10 @@ what builds on what: the measured link first, the figures last):
     bytes for each of its pixels, or 1 MiB (more is a protocol error), and all the
     contexts' pictures together at most twice the largest desktop.
   - **A frame that can't be decoded** (or a frame after one, until a key frame) isn't
-    drawn; the log says so once, and all of the picture is asked for again, which has
-    a server start anew. The text recommends ignoring it and waiting, and leaves it to
-    the client.
+    drawn; the log says so, and all of the picture is asked for again, which has
+    a server start anew. While more comes that can't be decoded, that is done again
+    every three seconds, three times in all; then H.264 isn't asked for any more on this
+    connection. The text recommends ignoring it and waiting, and leaves it to the client.
   - **Checked, for H.264:** the contexts (found by place and size, the 65th, the two
     resets, the message without data, frames larger and smaller than the rectangle,
     the limits); the encoding asked for only with a decoder, and its place in the

@@ -279,16 +279,18 @@ fn drag(area: &gtk::DrawingArea, state: &Rc<RefCell<Picture>>, places: bool, che
     let s = state.clone();
     drag.connect_drag_begin(move |g, x, y| {
         let (w, h) = size(g);
-        let mut s = s.borrow_mut();
-        let Some(i) = s.at(x, y, w, h) else { return };
+        let Some(i) = s.borrow().at(x, y, w, h) else { return };
         // (Else the window takes it: a dialog in a window of its own moves by dragging it.)
         g.set_state(gtk::EventSequenceState::Claimed);
-        s.held = Some(s.view(w, h));
-        s.dragged = Some((i, s.places[i]));
-        s.current = i;
+        // Not borrowed meanwhile, and first: a field that loses the focus sets what is
+        // typed in it right, which may move a monitor.
         if let Some(w) = g.widget().filter(|_| places) {
             w.grab_focus();
         }
+        let mut s = s.borrow_mut();
+        s.held = Some(s.view(w, h));
+        s.dragged = Some((i, s.places[i]));
+        s.current = i;
         redraw(g);
     });
     if places {

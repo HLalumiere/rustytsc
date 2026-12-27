@@ -134,13 +134,14 @@ fn main() -> ExitCode {
     let ended = run(opts, file);
     // What the user asked to remember may still be on its way to the keyring. (Less time
     // for a session that a signal ends: see `signals::GRACE_S`.)
-    keyring::finish(std::time::Duration::from_secs(if signals::cancelled() { 1 } else { 5 }));
+    keyring::finish(std::time::Duration::from_secs(if signals::received() { 1 } else { 5 }));
     match ended {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rustytsc-session: {e}");
+            let code = if e == launcher::COULDNT_ASK { promptproto::UNASKED } else { 2 };
             launcher::status(promptproto::Status::Ended { ok: false, message: e });
-            ExitCode::from(2)
+            ExitCode::from(code)
         }
     }
 }
@@ -382,6 +383,10 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         let several = cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span;
         let own = cfg.remote_app.is_some() || (!opts.host_tab && (several || starts_fullscreen));
         app.attach_host(s, own, own && cfg.remote_app.is_none())?;
+        // Its tab was closed already.
+        if app.ended.is_some() {
+            return Ok(ExitCode::SUCCESS);
+        }
     }
     let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.
@@ -547,14 +552,23 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     // No more frames run from here on: the channel thread must not wait for room in the
     // queue (the session can't finish tearing down while it does).
     shared.closing.store(true, Ordering::Release);
+    // Nor for an answer: however the session ended, no question of it is left to answer.
+    signals::end_questions();
     if let Some(s) = app.session.take() {
         s.disconnect();
         s.join();
     }
     // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
     let ended = app.ended.take();
+    // A RemoteApp program that didn't start is why it ended, whoever ended it.
+    let lost = lost.or_else(|| app.rail_not_started());
     let (code, ok, message) = match ended.unwrap_or(EndReason::Local) {
-        EndReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        _ if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        // Nobody declined: the question never reached the user.
+        EndReason::Local if launcher::unasked() => {
+            eprintln!("{}", launcher::COULDNT_ASK);
+            (ExitCode::from(promptproto::UNASKED), false, launcher::COULDNT_ASK.into())
+        }
         EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
         EndReason::Server { note, unexpected } => {
             if let Some(note) = &note {
@@ -613,6 +627,7 @@ fn file_consent(opts: &cli::Options, f: &RdpFile, signature: Signature, drives: 
                 }
                 allowed
             }
+            consent::Consent::Refuse if launcher::unasked() => return Err(launcher::COULDNT_ASK.into()),
             consent::Consent::Refuse => {
                 launcher::status(promptproto::Status::Cancelled);
                 return Err("not connecting: the file wasn't accepted (it needs a yes on the terminal; --trust-file for a file you made yourself)".into());
@@ -664,7 +679,7 @@ fn plan(app: &App, shown: bool, span: bool, selected: &[u32]) -> Result<app::mul
     if !shown {
         return Err("multi-monitor needs fullscreen".into());
     }
-    if flags::shm() {
+    if app.gpu.is_none() {
         return Err("multi-monitor needs the GPU renderer".into());
     }
     app::multi::build_plan(app.outputs(), span, selected)

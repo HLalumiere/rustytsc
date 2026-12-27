@@ -3,7 +3,7 @@
 //! sessions on the right. Connections open in their own windows (tabs come in P5).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -42,6 +42,8 @@ pub struct Manager {
     tab_scaling_for: Cell<hostproto::Capabilities>,
     /// Closing with tabs open was answered: the window may close.
     close_answered: Cell<bool>,
+    /// The user closes it although the directory has changes that couldn't be saved.
+    unsaved_answered: Cell<bool>,
     me: Weak<Manager>,
 }
 
@@ -123,6 +125,7 @@ impl Manager {
             tab_scaling: crate::session_window::scaling_menu("win.tab-scaling", hostproto::Capabilities::ALL),
             tab_scaling_for: Cell::new(hostproto::Capabilities::ALL),
             close_answered: Cell::new(false),
+            unsaved_answered: Cell::new(false),
             me: me.clone(),
         });
         m.build();
@@ -936,29 +939,30 @@ impl Manager {
         pop.popup();
     }
 
-    /// Change the directory, save it, and show the result. Returns whether the change was
-    /// made; when it wasn't, the error has been shown.
-    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) -> bool {
-        let Some(l) = self.launcher() else { return false };
-        let r = match l.store_mut().as_mut() {
-            Some(s) => f(&mut s.dir),
-            None => return false,
-        };
+    /// Change the directory, save it, and show the result.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) {
+        self.change_then(f, |_, _| ());
+    }
+
+    /// [`change`](Self::change), then `then` with whether the change was saved. Not called
+    /// when it couldn't be made: the error has been shown.
+    fn change_then(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>, then: impl FnOnce(&Rc<Self>, bool) + 'static) {
+        let Some(l) = self.launcher() else { return };
+        let r = l.store_mut().as_mut().map(|s| f(&mut s.dir));
         match r {
-            Ok(select) => {
+            Some(Ok(select)) => {
                 let me = self.me.clone();
-                l.save_directory(Some(&self.window()), move |_| {
+                l.save_directory(Some(&self.window()), move |saved| {
                     if let Some(m) = me.upgrade() {
                         m.reload();
                         m.select(select);
+                        then(&m, saved);
                     }
                 });
-                true
             }
-            Err(e) => {
-                self.toast(&e.to_string());
-                false
-            }
+            Some(Err(e)) => self.toast(&e.to_string()),
+            // Locked while its dialog was up.
+            None => self.toast("The directory was locked meanwhile: nothing was changed."),
         }
     }
 
@@ -991,23 +995,29 @@ impl Manager {
         let me = self.me.clone();
         ask_name(&self.window(), &format!("New {what}"), "", move |name| {
             let Some(m) = me.upgrade() else { return };
-            let Some(parent) = m.target_group() else { return };
-            let made = std::cell::Cell::new(None);
+            // (Locked while the name was typed: `change_then` says so.)
+            let parent = m.target_group().unwrap_or_default();
+            let made = Rc::new(Cell::new(None));
+            let new = made.clone();
             // (A connection starts as the protocol its group gives its new ones.)
-            let changed = m.change(|d| {
+            let add = move |d: &mut directory::Directory| {
                 let id = d.add_new(parent, kind, &name)?;
                 made.set(Some(id));
                 Ok(Some(id))
+            };
+            m.change_then(add, move |m, _| {
+                // Straight to its settings, if it is still there (Reload takes it away). By
+                // its id, not as the entry selected: with a search it may not be among the
+                // rows shown, and another one stays selected.
+                if let (Kind::Connection, Some(id)) = (kind, new.get()) {
+                    let m = m.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(l) = m.launcher() {
+                            l.edit_node(id);
+                        }
+                    });
+                }
             });
-            if let (true, Kind::Connection, Some(id)) = (changed, kind, made.get()) {
-                // Straight to its settings. By its id, not as the entry selected: with a
-                // search it may not be among the rows shown, and another one stays selected.
-                glib::idle_add_local_once(move || {
-                    if let Some(l) = m.launcher() {
-                        l.edit_node(id);
-                    }
-                });
-            }
         });
     }
 
@@ -1078,12 +1088,15 @@ impl Manager {
         };
         let before = l.store().as_ref().and_then(|s| s.dir.get(dragged).and_then(|n| n.parent));
         // A refused move (a group onto its own subgroup, say) has shown its error: it
-        // mustn't also say where the entry now takes its settings from.
-        if self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged))) {
-            if let Some(t) = l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)) {
-                self.toast(&t);
+        // mustn't also say where the entry now takes its settings from. Nor does one that
+        // wasn't saved, which Reload may have undone.
+        let moved = move |d: &mut directory::Directory| d.move_to(dragged, parent, index).map(|_| Some(dragged));
+        self.change_then(moved, move |m, saved| {
+            let text = m.launcher().filter(|_| saved).and_then(|l| l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)));
+            if let Some(t) = text {
+                m.toast(&t);
             }
-        }
+        });
     }
 
     /// The tab showing entry `id`, if one does: the tab in front if that does (an entry
@@ -1193,7 +1206,7 @@ impl Manager {
         self.tabs.set_selected_page(&page);
         // Its connection selected, so the tab shows (also when it came from a window).
         self.right.set_visible_child_name("tabs");
-        v.widget().grab_focus();
+        v.grab_focus();
         self.refresh_tab_buttons();
     }
 
@@ -1203,7 +1216,10 @@ impl Manager {
             self.tabs.set_selected_page(&p);
             self.right.set_visible_child_name("tabs");
             self.win.present();
-            widget.grab_focus();
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { p.child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.grab_focus();
+            }
         }
     }
 
@@ -1248,8 +1264,21 @@ impl Manager {
     /// them, move them to windows of their own, or cancel), and closes again once
     /// answered.
     pub fn may_close(self: &Rc<Self>) -> bool {
+        if self.close_answered.get() {
+            return true;
+        }
+        if !self.unsaved_answered.replace(false) && self.launcher().is_some_and(|l| !l.all_saved()) {
+            let me = self.me.clone();
+            crate::prompts::unsaved(&self.win, move || {
+                if let Some(m) = me.upgrade() {
+                    m.unsaved_answered.set(true);
+                    m.win.close();
+                }
+            });
+            return false;
+        }
         let n = self.tabs.n_pages();
-        if n == 0 || self.close_answered.get() {
+        if n == 0 {
             return true;
         }
         // One write each: the sessions may share this log (--session-output=inherit).
@@ -1373,7 +1402,7 @@ impl Manager {
     fn save_rdp_selected(self: &Rc<Self>) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
-        let Some((name, file)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id)))) else { return };
+        let Some((name, file, trust)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id), crate::app::trust_of(&s.dir, id)))) else { return };
         // An .rdp file for an RDP connection, a .rustytsc file for another's.
         let extension = crate::model::entry_protocol_of(&file).extension();
         let (filters, filter) = crate::window::rdp_filters();
@@ -1385,7 +1414,7 @@ impl Manager {
             if let Some(why) = crate::model::save_refusal(&file, &path) {
                 return m.toast(&why);
             }
-            match crate::store::save_rdp(&path, &file.to_bytes(), crate::store::Trust::Own) {
+            match crate::store::save_rdp(&path, &file.to_bytes(), trust) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }
@@ -1506,6 +1535,9 @@ impl Manager {
                     }
                 }
             }
+            // The user's own first: a group of theirs is then here when someone else's of the
+            // same name comes, and doesn't join that one, its gateway included.
+            opened.sort_by_key(|(_, _, trusted)| !trusted);
             // Each file merges into the directory: entries already there are replaced or
             // kept beside, as the user says (asked once per file that has any).
             let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
@@ -1539,20 +1571,34 @@ impl Manager {
                             _ => continue 'files,
                         }
                     }
-                    directory::import::restrict(&other, &allowed)
+                    match directory::import::restrict(&other, &allowed) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            m.toast(&format!("Couldn't import {name}: {e}"));
+                            continue 'files;
+                        }
+                    }
                 };
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
                 let groups = if diffs.is_empty() {
                     directory::import::GroupSettings::Mine
                 } else {
+                    let only_mine = !trusted && crate::dircli::too_many_to_judge(&diffs);
+                    let note = match (trusted, only_mine) {
+                        (true, _) => String::new(),
+                        (_, true) => format!(" {}", crate::dircli::TOO_MANY),
+                        _ => format!(" {}", crate::dircli::FOREIGN_GROUPS),
+                    };
                     let body = format!(
-                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.",
-                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n")
+                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.{}",
+                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n"),
+                        note
                     );
                     let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
                     d.set_body_use_markup(false);
                     d.add_responses(&[("cancel", "_Don't Import"), ("theirs", "_Use Imported"), ("mine", "_Keep Mine")]);
+                    d.set_response_enabled("theirs", !only_mine);
                     d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
                     d.set_default_response(Some("mine"));
                     d.set_close_response("cancel");
@@ -1610,25 +1656,26 @@ impl Manager {
                     files.push(p.clone());
                 }
             }
-            let mut answers: Vec<(std::path::PathBuf, Vec<rdpfile::trust::Redirection>)> = Vec::new();
+            let mut answers: HashMap<std::path::PathBuf, Vec<rdpfile::trust::Redirection>> = HashMap::new();
             // The trusted ones, as read here: a file still reading the same at import
             // comes in as its trust says, without a second look at the disk.
-            let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
+            let mut trusted: HashMap<std::path::PathBuf, (String, crate::store::Trust)> = HashMap::new();
+            let saved = crate::store::SavedFiles::load();
             let mut asking = Vec::new();
             for f in &files {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
-                let Ok((bytes, trust)) = crate::store::read_trusted(f, crate::store::RDP_MAX) else { continue };
+                let Ok((bytes, trust)) = crate::store::read_trusted_by(&saved, f, crate::store::RDP_MAX) else { continue };
                 // (Another program's file as the connection it gives: what is asked about
                 // and what comes in are that.)
                 let Ok(file) = rdpfile::foreign::read(f, &bytes).map(|r| r.file) else { continue };
                 if trust.trusted() {
-                    trusted.push((f.clone(), file.to_text(), trust));
+                    trusted.insert(f.clone(), (file.to_text(), trust));
                     continue;
                 }
                 let wanted = rdpfile::trust::requested(&file);
                 if wanted.is_empty() {
-                    answers.push((f.clone(), wanted));
+                    answers.insert(f.clone(), wanted);
                 } else {
                     asking.push((f.clone(), wanted));
                 }
@@ -1660,7 +1707,7 @@ impl Manager {
                 };
                 let rest = if all.is_active() { std::mem::take(&mut asking) } else { Default::default() };
                 for (f, wanted) in std::iter::once((f, wanted)).chain(rest) {
-                    answers.push((f, if allow { wanted } else { Vec::new() }));
+                    answers.insert(f, if allow { wanted } else { Vec::new() });
                 }
             }
             // Fails closed: a file nobody answered for (one that came in after the
@@ -1669,10 +1716,10 @@ impl Manager {
             // come in as someone else's (accounts of their own).
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| {
                 let restricted = |allowed: &[rdpfile::trust::Redirection]| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed));
-                if let Some((_, allowed)) = answers.iter().find(|(a, _)| a == p) {
+                if let Some(allowed) = answers.get(p) {
                     return restricted(allowed);
                 }
-                let trust = trusted.iter().find(|(t, text, _)| t == p && *text == file.to_text()).map_or(crate::store::Trust::None, |(_, _, trust)| *trust);
+                let trust = trusted.get(p).filter(|(text, _)| *text == file.to_text()).map_or(crate::store::Trust::None, |(_, trust)| *trust);
                 crate::store::kept(trust, file).unwrap_or_else(|| restricted(&[]))
             };
             let Some(l) = m.launcher() else { return };
@@ -1690,7 +1737,9 @@ impl Manager {
             let mut errors = Vec::new();
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
+            let mut too_large = None;
             if let Some(s) = l.store_mut().as_mut() {
+                let was = s.dir.clone();
                 // (A merge may join groups without adding one.)
                 changed = !merging.is_empty();
                 let before = s.dir.nodes().count();
@@ -1716,6 +1765,14 @@ impl Manager {
                     }
                 }
                 changed |= s.dir.nodes().count() != before;
+                // Kept, it would fail this save and every later one.
+                too_large = s.check_size().err().filter(|_| changed);
+                if too_large.is_some() {
+                    s.dir = was;
+                }
+            }
+            if let Some(e) = too_large {
+                return m.toast(&format!("Nothing was imported: {e}"));
             }
             for e in &errors {
                 eprintln!("import: {e}");
@@ -1726,10 +1783,13 @@ impl Manager {
                 return m.toast(&if skipped > 0 { format!("Nothing was imported ({skipped} skipped)") } else { "Nothing was imported".to_string() });
             }
             let me2 = m.me.clone();
-            l.save_directory(Some(&m.window()), move |_| {
+            l.save_directory(Some(&m.window()), move |saved| {
                 if let Some(m) = me2.upgrade() {
                     m.reload();
                     m.select(last);
+                    if !saved {
+                        return;
+                    }
                     let mut how = Vec::new();
                     if replaced > 0 {
                         how.push(format!("{replaced} replaced"));

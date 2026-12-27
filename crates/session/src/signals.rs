@@ -5,30 +5,33 @@
 //! The handler only does what is safe in a signal handler: it writes the signal to a
 //! pipe that the event loop watches, and arms `alarm` so that a session whose loop is
 //! stuck (a prompt waiting, a disconnect that never finishes) still ends a few seconds
-//! later, by SIGALRM. A second signal ends it at once. On Linux WinPR's timers use
-//! timerfd, not SIGALRM, so the alarm is ours alone.
+//! later, by SIGALRM. A second signal ends it at once, but for a SIGHUP after a SIGHUP:
+//! closing a terminal can send two (bash passes on the one the terminal sends us too). On
+//! Linux WinPR's timers use timerfd, not SIGALRM, so the alarm is ours alone.
 //!
 //! A question waiting for an answer, on the terminal or in the launcher's dialog, is
-//! cancelled by the first signal (it watches [`cancel_fd`]), so the disconnect can finish within the grace period. Should the
+//! cancelled by the first signal (it watches [`cancel_fd`]), so the disconnect can finish within the grace period. So it is
+//! when the session ends in any other way ([`end_questions`]: its window closed). Should the
 //! process end anyway (the alarm, a second signal), the terminal settings a prompt
 //! changed (echo off for a password) are put back first: no destructor runs then.
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// How long a session asked to end by a signal gets to disconnect before SIGALRM ends it.
 pub const GRACE_S: u32 = 5;
 
 /// The pipe's write end, for the handler (-1 before `install`).
 static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-/// The prompts' cancel pipe: its write end, for the handler, and its read end, which a
-/// prompt watches. It is never emptied, so every prompt after a signal is cancelled too.
+/// The prompts' cancel pipe: its write end, for the handler and [`end_questions`], and its
+/// read end, which a prompt watches. It is never emptied: once the session is ending,
+/// every later prompt is cancelled too.
 static CANCEL_WRITE: AtomicI32 = AtomicI32::new(-1);
 static CANCEL_READ: AtomicI32 = AtomicI32::new(-1);
-/// Signals received so far.
-static RECEIVED: AtomicU32 = AtomicU32::new(0);
+/// The first signal received (0: none yet).
+static FIRST: AtomicI32 = AtomicI32::new(0);
 
 /// The terminal settings a prompt replaced, to put back if the process ends during it:
 /// written while [`TTY_FD`] is -1, then published by storing the descriptor (Release); the
@@ -64,8 +67,8 @@ fn restore_tty() {
     }
 }
 
-/// The descriptor a prompt watches beside the terminal: readable once a signal asked the
-/// session to end. `None` before [`install`].
+/// The descriptor a prompt watches beside the terminal: readable once the session is asked
+/// to end, by a signal or otherwise ([`end_questions`]). `None` before [`install`].
 pub fn cancel_fd() -> Option<RawFd> {
     Some(CANCEL_READ.load(Ordering::SeqCst)).filter(|fd| *fd >= 0)
 }
@@ -84,7 +87,23 @@ pub fn readable_unless(fd: RawFd, cancel: Option<RawFd>) -> std::io::Result<bool
     Ok(fds[1].revents == 0)
 }
 
+/// The session is ending: the question it waits on is cancelled, and no other is asked.
+/// Its threads can't end while one of them waits for an answer.
+pub fn end_questions() {
+    let fd = CANCEL_WRITE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // Safety: one byte of ours, to a pipe that is open for as long as the process.
+        // (A pipe already full is readable, which is all this is for.)
+        unsafe { libc::write(fd, [0u8].as_ptr().cast(), 1) };
+    }
+}
+
 /// Whether a signal asked the session to end.
+pub fn received() -> bool {
+    FIRST.load(Ordering::SeqCst) != 0
+}
+
+/// Whether the session is asked to end: its questions are cancelled.
 pub fn cancelled() -> bool {
     let Some(fd) = cancel_fd() else { return false };
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -92,8 +111,17 @@ pub fn cancelled() -> bool {
     unsafe { libc::poll(&mut p, 1, 0) == 1 }
 }
 
+/// Whether `sig`, after a `first` signal, is that one again rather than someone asking
+/// twice: the terminal was closed, which can send SIGHUP twice at once.
+fn same_hangup(first: i32, sig: i32) -> bool {
+    first == libc::SIGHUP && sig == libc::SIGHUP
+}
+
 extern "C" fn on_signal(sig: libc::c_int) {
-    if RECEIVED.fetch_add(1, Ordering::SeqCst) > 0 {
+    if let Err(first) = FIRST.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst) {
+        if same_hangup(first, sig) {
+            return;
+        }
         // Asked twice: don't wait for the disconnect.
         restore_tty();
         unsafe { libc::_exit(128 + sig) };
@@ -183,7 +211,7 @@ pub fn name(sig: i32) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -202,13 +230,34 @@ mod tests {
         let mut p = libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "a prompt would be cancelled");
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "and the next one too");
-        assert!(cancelled());
+        assert!(cancelled() && received());
         // The alarm it armed, cancelled before it ends the test run (alarm returns the
         // seconds that were left).
         let left = unsafe { libc::alarm(0) };
         assert!(left > 0 && left <= GRACE_S, "deadline armed: {left}");
-        assert_eq!(RECEIVED.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(FIRST.swap(0, Ordering::SeqCst), libc::SIGINT);
         assert_eq!(name(libc::SIGTERM), "SIGTERM");
+        no_questions_pipe();
+    }
+
+    /// As before [`install`], for the tests after this one.
+    pub(crate) fn no_questions_pipe() {
         CANCEL_READ.store(-1, Ordering::SeqCst);
+        CANCEL_WRITE.store(-1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn only_a_repeated_hangup_is_no_second_request() {
+        // Review 2026-12-26 #33: closing a terminal can send SIGHUP twice.
+        assert!(same_hangup(libc::SIGHUP, libc::SIGHUP));
+        for (first, sig) in [
+            (libc::SIGINT, libc::SIGINT),
+            (libc::SIGTERM, libc::SIGTERM),
+            (libc::SIGHUP, libc::SIGINT),
+            (libc::SIGHUP, libc::SIGTERM),
+            (libc::SIGINT, libc::SIGHUP),
+        ] {
+            assert!(!same_hangup(first, sig), "{} then {} ends it at once", name(first), name(sig));
+        }
     }
 }

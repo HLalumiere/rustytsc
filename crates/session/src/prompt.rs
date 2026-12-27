@@ -53,10 +53,14 @@ fn deceives(c: char) -> bool {
 }
 
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
-/// passwords). `None` without a terminal, on read errors, or for an empty answer.
+/// passwords). `None` without a terminal, on read errors, for an empty answer, or once the
+/// session is ending.
 /// A line that isn't valid UTF-8 (a character half erased) is asked again.
 pub fn line(label: &str, echo: bool) -> Option<String> {
     use std::os::fd::AsRawFd;
+    if crate::signals::cancelled() {
+        return None;
+    }
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let mut out = tty.try_clone().ok()?;
     loop {
@@ -64,7 +68,7 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
         out.flush().ok()?;
         let mode = TtyMode::set(tty.as_raw_fd(), echo);
         let mut buf = Vec::new();
-        // A signal asking the session to end cancels the question (see `signals`).
+        // The session's end cancels the question (see `signals`).
         let res = read_line(&tty, &mut buf, crate::signals::cancel_fd());
         drop(mode);
         if !echo {
@@ -180,6 +184,9 @@ pub struct Request {
     pub accepted: bool,
     /// They don't yet, and the app's question about it may offer not to ask again.
     pub allow_always: bool,
+    /// The remote computer that is given the gateway's credentials too, which the question
+    /// says. Untrusted text, as `host` is.
+    pub also_for: Option<String>,
 }
 
 /// What a question for credentials was answered with.
@@ -224,6 +231,10 @@ pub(crate) fn tell(text: &str) {
 /// `remember_for` (what a keyring entry would be for: "the remote computer host"), also
 /// asks whether to remember them.
 pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<Answer> {
+    // Nothing is shown for a question that isn't asked any more (so in those below).
+    if crate::signals::cancelled() {
+        return None;
+    }
     if crate::launcher::present() {
         return from_launcher(req, remember_for.is_some());
     }
@@ -239,8 +250,9 @@ fn from_launcher(req: &Request, remember: bool) -> Option<Answer> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
+    let also_for = req.also_for.as_deref().map(|h| clean(h, false));
     let (retry, privacy, redirected, accepted, allow_always) = (req.retry, req.privacy, req.redirected.clone(), req.accepted, req.allow_always);
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always });
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -271,7 +283,7 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     };
     // Say where the password goes: the host comes from the file or a server redirection.
     if let (false, Some(h)) = (pin, &req.host) {
-        tell(&format!("Signing in to the {what} {}", clean(h, false)));
+        tell(&signing_in_to(what, h, req.also_for.as_deref()));
     }
     if let Some(r) = &req.redirected {
         tell(&r.text());
@@ -296,6 +308,16 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
         None => (req.domain.clone().filter(|_| user == req.username), user),
     };
     Some(Credentials { username, domain, password: Some(password) })
+}
+
+/// What the terminal says before it asks: who the credentials are for (`also_for`: the
+/// remote computer that gets the gateway's too).
+fn signing_in_to(what: &str, host: &str, also_for: Option<&str>) -> String {
+    let host = clean(host, false);
+    match also_for {
+        Some(computer) => format!("Signing in to the {what} {host} and to the remote computer {}, with the same credentials", clean(computer, false)),
+        None => format!("Signing in to the {what} {host}"),
+    }
 }
 
 /// The account as one would type it: `DOMAIN\user`, or the user alone (which may be
@@ -363,6 +385,9 @@ fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
 /// Show a certificate (its fields sanitized, see [`clean`]) and ask whether to trust it. "Always" is offered only when
 /// `allow_store` (not in `/public` mode). Anything but a clear yes rejects.
 pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     if crate::launcher::present() {
         let c = |s: &str| clean(s, false);
         let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Certificate {
@@ -414,6 +439,9 @@ pub struct Unprotected {
 /// Ask whether to go on with a connection that isn't protected. "Always" is offered only
 /// when `allow_store`. Anything but a clear yes rejects.
 pub fn unprotected(q: &Unprotected, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     let host = clean(&q.host, false);
     let Unprotected { port, privacy, before, password, .. } = *q;
     if crate::launcher::present() {
@@ -480,6 +508,9 @@ pub struct KeyInfo {
 /// Show a key (its fields sanitized) and ask whether to trust it, as [`certificate`]
 /// does for a certificate. Anything but a clear yes rejects.
 pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     let c = |s: &str| clean(s, false);
     if crate::launcher::present() {
         let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Key {
@@ -508,6 +539,14 @@ pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
 #[cfg(test)]
 mod tests {
     use super::{clean, read_credentials};
+
+    /// Review 2026-12-26 #19: the terminal names the computer that gets the gateway's
+    /// credentials too.
+    #[test]
+    fn the_terminal_says_who_gets_the_credentials() {
+        assert_eq!(super::signing_in_to("gateway", "gw", None), "Signing in to the gateway gw");
+        assert_eq!(super::signing_in_to("gateway", "gw", Some("p\u{1b}c")), "Signing in to the gateway gw and to the remote computer p?c, with the same credentials");
+    }
 
     /// Review 2026-12-20 #6: a question waiting for a line gives up once the cancel pipe
     /// is readable (a signal asked the session to end), and reads the line otherwise.

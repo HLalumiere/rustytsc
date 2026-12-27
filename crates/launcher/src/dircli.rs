@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use directory::keyring::Keyring;
-use directory::{import, Directory, Error, Kind, NodeId, Store};
+use directory::{import, Directory, Error, Kind, NodeId, Secrets, Store};
 use rdpfile::trust::Redirection;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -164,35 +164,82 @@ fn confirm(question: &str) -> bool {
 }
 
 /// Group setting differences as lines for a question: `Work: Use all my monitors (use
-/// multimon): not set → 1`, at most `max` lines.
+/// multimon): not set → 1`. Those that matter come first, up to [`MOST_THAT_MATTER`]
+/// (accounts, the protocol, what is shared with the computer, security, where a connection
+/// goes and what it starts), then others up to `max` lines: a file can hold any number of
+/// settings nobody knows, which would otherwise fill the list.
 pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let total: usize = diffs.iter().map(|d| d.changes.len()).sum();
-    'all: for d in diffs {
-        for (key, mine, theirs) in &d.changes {
-            if lines.len() == max {
-                break 'all;
-            }
+    let all = || diffs.iter().flat_map(|d| d.changes.iter().map(move |c| (d, c)));
+    let (first, rest): (Vec<_>, Vec<_>) = all().partition(|(_, c)| matters(&c.0));
+    let (total, room) = (first.len() + rest.len(), max.saturating_sub(first.len()));
+    let unseen = first.len().saturating_sub(MOST_THAT_MATTER);
+    let mut lines: Vec<String> = first
+        .into_iter()
+        .take(MOST_THAT_MATTER)
+        .chain(rest.into_iter().take(room))
+        .map(|(d, (key, mine, theirs))| {
             let name = match rdpfile::catalog::find(key) {
                 Some(s) => format!("{} ({key})", s.label),
-                None => key.clone(),
+                None => brief(key),
             };
-            let v = |x: &Option<String>| x.clone().unwrap_or_else(|| "not set".into());
-            lines.push(format!("{}: {name}: {} → {}", d.path, v(mine), v(theirs)));
-        }
-    }
-    if total > lines.len() {
+            let v = |x: &Option<String>| x.as_deref().map_or("not set".into(), brief);
+            format!("{}: {name}: {} → {}", shown(&d.path), v(mine), v(theirs))
+        })
+        .collect();
+    if unseen > 0 {
+        lines.push(format!("… and {} more, {unseen} of them about accounts, sharing, security or routes", total - lines.len()));
+    } else if total > lines.len() {
         lines.push(format!("… and {} more", total - lines.len()));
     }
     lines
 }
 
+/// The most differences that matter shown in a question.
+const MOST_THAT_MATTER: usize = 40;
+
+/// Whether a difference between groups in `key` may hand over an account, share something
+/// of this computer, weaken a check, or lead a connection elsewhere.
+fn matters(key: &str) -> bool {
+    use rdpfile::catalog::{find, steers, Page, Trust, PROTOCOL_KEY};
+    matches!(key, "account" | "gateway account")
+        || key == PROTOCOL_KEY
+        || rdpfile::trust::Redirection::keys().any(|k| k == key)
+        || find(key).is_some_and(|s| s.trust != Trust::Applied || s.page == Page::Security || steers(key))
+}
+
+/// Whether more differences matter than a question shows: someone else's group settings
+/// then don't come in, as nobody could see what they are.
+pub fn too_many_to_judge(diffs: &[import::GroupDiff]) -> bool {
+    diffs.iter().flat_map(|d| &d.changes).filter(|c| matters(&c.0)).count() > MOST_THAT_MATTER
+}
+
+/// What is said then.
+pub const TOO_MANY: &str = "That is too much to look through, so your groups can only keep their own settings.";
+
+/// A file's text as part of a line of a question: on one line, and not so long that it
+/// pushes the other lines out of sight.
+fn brief(s: &str) -> String {
+    const MOST: usize = 200;
+    let mut out = shown(s.chars().take(MOST).collect::<String>());
+    if s.chars().nth(MOST).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// What isn't asked about groups in someone else's directory ([`import::merge`]).
+pub const FOREIGN_GROUPS: &str = "The protocol, gateways, ports and programs your groups set stay as they are either way.";
+
 /// Ask whose settings same-named groups keep when they differ: `None` skips the file.
-/// With no terminal, this directory's are kept.
-fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import::GroupSettings> {
+/// With no terminal, this directory's are kept. `foreign`: the file is someone else's.
+fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff], foreign: bool) -> Option<import::GroupSettings> {
     eprintln!("Groups in {} have other settings than the same groups here (here → in the file):", shown(file.display()));
     for l in describe_group_differences(diffs, 30) {
         eprintln!("  {}", shown(l));
+    }
+    let only_mine = foreign && too_many_to_judge(diffs);
+    if foreign {
+        eprintln!("{}", if only_mine { TOO_MANY } else { FOREIGN_GROUPS });
     }
     if !interactive() {
         eprintln!("Keeping this directory's group settings (nobody to ask: standard input isn't a terminal).");
@@ -201,11 +248,12 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import
     let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return Some(import::GroupSettings::Mine) };
     loop {
         let mut out = &tty;
-        let _ = write!(out, "[m]ine (keep these groups' settings), [t]heirs (use the file's), or [s]kip this file? ");
+        let theirs = if only_mine { "" } else { " [t]heirs (use the file's)," };
+        let _ = write!(out, "[m]ine (keep these groups' settings),{theirs} or [s]kip this file? ");
         let _ = out.flush();
         match answer(&tty)?.trim() {
             "m" | "M" => return Some(import::GroupSettings::Mine),
-            "t" | "T" => return Some(import::GroupSettings::Theirs),
+            "t" | "T" if !only_mine => return Some(import::GroupSettings::Theirs),
             "s" | "S" => return None,
             _ => {}
         }
@@ -272,25 +320,37 @@ fn new_password(prompt: &str) -> Option<Zeroizing<String>> {
     Some(a)
 }
 
-/// Open the directory, or create it: with the keyring, else with a password typed here.
-fn open_or_create(path: &Path) -> Result<Store, String> {
+/// Open the directory, or make a new one: with the keyring, else with a password typed
+/// here. A new one isn't there until it is saved: what opens it comes with it, for
+/// [`settle_new`] once that is tried.
+fn open_or_create(path: &Path) -> Result<(Store, Option<&'static str>), String> {
     if path.exists() {
-        return open(path);
+        return open(path).map(|s| (s, None));
     }
     match Store::create(path, Directory::new(), Some(&Keyring), None) {
-        Ok(s) => {
-            eprintln!("Created the connections directory {}, opened by your desktop keyring.", path.display());
-            Ok(s)
-        }
+        Ok(s) => Ok((s, Some("your desktop keyring"))),
         Err(Error::Keyring(why)) => {
             eprintln!("The desktop keyring can't hold the directory's key ({why}), so it needs a password.");
             let pw = new_password("New directory password: ").filter(|p| !p.is_empty()).ok_or("no password, no directory")?;
             let s = Store::create(path, Directory::new(), None, Some(&pw)).map_err(|e| e.to_string())?;
-            eprintln!("Created the connections directory {}, opened by its password.", path.display());
-            Ok(s)
+            Ok((s, Some("its password")))
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// A new directory that `opener` opens was `saved`, or not: say that it is there, or take
+/// the key made for it out of the keyring again, where nothing would ever use it.
+fn settle_new(s: &Store, opener: &str, saved: bool, keyring: &dyn Secrets) -> Option<String> {
+    if saved {
+        return Some(format!("Created the connections directory {}, opened by {opener}.", s.path().display()));
+    }
+    if s.has_keyring() {
+        if let Err(e) = keyring.clear(&s.id()) {
+            eprintln!("rustytsc: couldn't remove the key of a directory that wasn't created from the keyring: {}", shown(e));
+        }
+    }
+    None
 }
 
 fn save(s: &mut Store) -> Result<(), String> {
@@ -371,8 +431,9 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
-fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
-    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
+/// `saved`: the files rustytsc saved.
+fn consent(saved: &crate::store::SavedFiles, path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
+    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(saved, path, file), file) {
         return kept;
     }
     let (mut allowed, asked): (Vec<_>, Vec<_>) = rdpfile::trust::requested(file).into_iter().partition(|r| allow.contains(r));
@@ -400,17 +461,29 @@ pub fn allowed(switches: &[String]) -> Result<Vec<Redirection>, String> {
 
 /// `--import`: each path into `into` (a group path, else the top).
 pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> ExitCode {
-    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
-    let path = directory::default_path();
-    let mut s = match open_or_create(&path) {
+    let (mut s, new) = match open_or_create(&directory::default_path()) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
+    let r = import_into(&mut s, paths, into, allow);
+    if let Some(line) = new.and_then(|opener| settle_new(&s, opener, r.is_ok(), &Keyring)) {
+        eprintln!("{line}");
+    }
+    match r {
+        Ok(out) => print(&out),
+        Err(e) => fail(e),
+    }
+}
+
+/// [`import`] into the open directory, saved: what to print.
+fn import_into(s: &mut Store, paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> Result<String, String> {
+    let saved = crate::store::SavedFiles::load();
+    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(&saved, p, f, allow);
     let group = match into.map(|g| s.dir.find(g)) {
         None => s.dir.root,
         Some(Ok(g)) if s.dir.get(g).is_some_and(|n| n.kind == Kind::Group) => g,
-        Some(Ok(_)) => return fail(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
-        Some(Err(e)) => return fail(e.to_string()),
+        Some(Ok(_)) => return Err(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
+        Some(Err(e)) => return Err(e.to_string()),
     };
     let one = |dir: &mut Directory, p: &Path| {
         if p.is_dir() {
@@ -427,16 +500,11 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         }
     };
     // All or nothing: a path that fails saves none of them, so no line says otherwise.
-    let (lines, total) = match import_all(&mut s.dir, paths, one) {
-        Ok(done) => done,
-        Err(e) => return fail(e),
-    };
-    if let Err(e) = save(&mut s) {
-        return fail(format!("{e} (nothing was imported)"));
-    }
+    let (lines, total) = import_all(&mut s.dir, paths, one)?;
+    save(s).map_err(|e| format!("{e} (nothing was imported)"))?;
     let mut out: String = lines.iter().map(|l| format!("{l}\n")).collect();
     out.push_str(&format!("{total} connection{} added.\n", if total == 1 { "" } else { "s" }));
-    print(&out)
+    Ok(out)
 }
 
 /// Each of `paths` into `dir` by `one`: the line to print for each, and how many
@@ -522,10 +590,10 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
                 allowed.extend(asked);
             }
         }
-        other.dir = import::restrict(&other.dir, &allowed);
+        other.dir = import::restrict(&other.dir, &allowed)?;
     }
     let diffs = import::group_differences(dir, group, &other.dir);
-    let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs) };
+    let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs, trust != crate::store::Trust::Own) };
     let Some(groups) = groups else { return Ok(None) };
     let clash = import::conflicts(dir, group, &other.dir);
     let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
@@ -639,6 +707,29 @@ mod tests {
         assert_eq!(lines[1], "Lab: notes: a → b");
         let cut = describe_group_differences(&d, 1);
         assert_eq!(cut, vec![lines[0].clone(), "… and 1 more".to_string()]);
+        // Any number of keys nobody knows hide none that matters, nor does a long value or
+        // one with lines of its own.
+        let set = |k: &str, v: &str| (k.to_string(), None, Some(v.to_string()));
+        let mut changes: Vec<_> = (0..50).map(|i| set(&format!("a{i}"), "1")).collect();
+        changes.extend([set("notes", &"x\n".repeat(5000)), set("redirectclipboard", "1"), set("gatewayhostname", "rdgw.example"), set("authentication level", "2"), set("gateway account", "bob")]);
+        let d = vec![directory::import::GroupDiff { path: "Lab".into(), changes }];
+        for (max, others) in [(10, 6), (2, 0)] {
+            let lines = describe_group_differences(&d, max);
+            assert_eq!(lines.len(), 4 + others + 1);
+            for (l, has) in lines.iter().zip(["redirectclipboard", "rdgw.example", "authentication level", "gateway account: not set → bob"]) {
+                assert!(l.contains(has), "{l}");
+            }
+            assert_eq!(lines.last().unwrap(), &format!("… and {} more", 51 - others));
+        }
+        // What turns the clipboard or printers back on, and whose account it is, too.
+        assert!(["disableclipboardredirection", "disableprinterredirection", "rustytsc protocol", "account"].into_iter().all(super::matters));
+        // Of a great many that matter, not all are shown, and that is said.
+        let many = |n: usize| (0..n).map(|i| directory::import::GroupDiff { path: format!("G{i}"), changes: vec![set("account", "x")] }).collect::<Vec<_>>();
+        assert!(!too_many_to_judge(&many(40)) && too_many_to_judge(&many(41)) && !too_many_to_judge(&d));
+        let lines = describe_group_differences(&many(3000), 10);
+        assert_eq!((lines.len(), lines[40].as_str()), (41, "… and 2960 more, 2960 of them about accounts, sharing, security or routes"));
+        let all = describe_group_differences(&d, 100);
+        assert!(all.len() == 55 && all.iter().all(|l| l.len() < 300 && !l.contains('\n')));
     }
 
     use super::*;
@@ -710,6 +801,30 @@ mod tests {
         assert!(d.find("web01").is_ok());
         // Another keyring doesn't open it (and no password is asked for: it has none).
         assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_new_directory_is_said_once_it_is_there() {
+        // Review 2026-12-26 #50: `--import=missing.rdp` with no directory yet said that it
+        // created one, and left the key of none in the keyring.
+        let t = std::env::temp_dir().join(format!("rustytsc-dircli-new-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let path = t.join("connections.rtd");
+        let k = MemKeyring::default();
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        let e = import_into(&mut s, &[t.join("missing.rdp")], None, &[]).unwrap_err();
+        assert!(e.ends_with("(nothing was imported)"), "{e}");
+        assert_eq!(settle_new(&s, "your desktop keyring", false, &k), None);
+        assert!(k.0.borrow().is_empty() && !path.exists());
+        // A group that isn't there.
+        assert!(import_into(&mut s, &[], Some("Lab"), &[]).is_err());
+        // Saved: said, and its key stays.
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        import_into(&mut s, &[], None, &[]).unwrap();
+        let line = settle_new(&s, "your desktop keyring", true, &k).unwrap();
+        assert!(line.starts_with("Created the connections directory ") && path.exists(), "{line}");
+        assert!(Store::open(&path, Some(&k), None).is_ok());
         std::fs::remove_dir_all(&t).unwrap();
     }
 

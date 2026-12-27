@@ -68,6 +68,8 @@
  *                                 nothing (fill, move, cache) or the inverted colours
  *                                 (image, redraw, play): what the client shows is then
  *                                 wrong, and the checks must see it
+ *   gfx bad                       a SolidFill of a surface there isn't: a message the
+ *                                 client can't follow
  *   gfx acks count|ignore         acknowledgements counted, or not (a control: in flight
  *                                 grows as if the client never acknowledged)
  *   gfx suppress honour|ignore    the play stops while the client has display updates
@@ -1105,6 +1107,13 @@ static BOOL gfx_command(rtPeerContext* c, const char* line)
 		g->broken = strcmp(word, "on") == 0;
 		rt_say("connection %u: %s", c->id, line);
 		return TRUE;
+	}
+	else if (strcmp(what, "bad") == 0)
+	{
+		const RECTANGLE_16 r = { 0, 0, 8, 8 };
+		RDPGFX_SOLID_FILL_PDU fill = { .surfaceId = SURFACE + 1, .fillRectCount = 1,
+			                           .fillRects = (RECTANGLE_16*)&r };
+		ok = start_frame(g) && g->gfx->SolidFill(g->gfx, &fill) == CHANNEL_RC_OK && end_frame(g);
 	}
 	else if (sscanf(what, "acks %6s %1s", word, extra) == 1 &&
 	         (strcmp(word, "count") == 0 || strcmp(word, "ignore") == 0))

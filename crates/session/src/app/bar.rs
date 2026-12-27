@@ -388,10 +388,7 @@ impl App {
                 }
             }
             BarButton::Restore => self.leave_fullscreen(),
-            BarButton::Close => match &self.session {
-                Some(s) => s.disconnect(),
-                None => self.ended = Some(remote::EndReason::Local),
-            },
+            BarButton::Close => self.end_session(),
         }
     }
 

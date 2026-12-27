@@ -26,9 +26,14 @@ pub enum Error {
     /// One server sent the connection on to the next too many times.
     #[error("the remote computer kept redirecting the connection to another one")]
     TooManyRedirections,
-    /// The server draws on a surface of this size, past what the graphics pipeline takes.
+    /// The server's desktop, or a surface it draws on, is of this size, past what the
+    /// graphics pipeline takes.
     #[error("the remote computer's picture, {width}x{height}, is larger than rustytsc can show; use fewer monitors or a smaller size")]
-    PictureTooLarge { width: u16, height: u16 },
+    PictureTooLarge { width: u32, height: u32 },
+    /// The graphics channel failed on what the server sent, and connecting again didn't
+    /// help or isn't on: nothing more would show.
+    #[error("the picture stopped: rustytsc couldn't follow the graphics the remote computer sent")]
+    GraphicsFailed,
 }
 
 impl Error {
@@ -51,8 +56,36 @@ impl Error {
             || name.contains("LOGON_FAILURE") || name.contains("WRONG_PASSWORD"))
     }
 
+    /// "Access denied" on connecting: the RD Gateway rejected the credentials, or the remote
+    /// computer took them but doesn't let the account sign in. (The whole name: a gateway's
+    /// own codes have names like it.)
+    pub(crate) fn is_access_denied(&self) -> bool {
+        matches!(self, Error::FreeRdp { name, .. } if name == "ERRCONNECT_ACCESS_DENIED")
+    }
+
     /// The user (or handler) cancelled the connection.
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Error::FreeRdp { name, .. } if name.contains("CANCELLED"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gateway that knows the user but doesn't let them through has codes of its own,
+    /// which FreeRDP passes on as they come: no password would help.
+    #[test]
+    fn a_gateways_policy_is_no_rejected_sign_in() {
+        const CONNECT_ACCESS_DENIED: u32 = 0x0002_0016;
+        const E_PROXY_NAP_ACCESSDENIED: u32 = 0x8007_59DB;
+        const E_PROXY_RAP_ACCESSDENIED: u32 = 0x8007_59DA;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let denied = |code| Error::from_code(code, 0).is_access_denied();
+        assert!(denied(CONNECT_ACCESS_DENIED));
+        for code in [E_PROXY_NAP_ACCESSDENIED, E_PROXY_RAP_ACCESSDENIED, ERROR_ACCESS_DENIED] {
+            let e = Error::from_code(code, 0);
+            assert!(!e.is_access_denied() && !e.is_auth_failure(), "{e}");
+        }
     }
 }

@@ -596,7 +596,7 @@ impl SignIn {
         // it asks before it gives that is ours to say, as for one from the keyring.
         let accepted = self.open.is_some_and(|open| self.goes_on(open, false));
         let allow_always = self.open.is_some() && !accepted && self.pin(What::Unprotected).is_some();
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy(), redirected: None, accepted, allow_always };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy(), redirected: None, accepted, allow_always, also_for: None };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let prompt::Answer { credentials: typed, remember, always } = prompt::credentials(&request, offer.as_deref())?;
         if let (true, Some(open)) = (always, self.open) {
@@ -976,13 +976,19 @@ impl rfb::Handler for Glue {
 
     /// Said where anyone reads the session's lines: the picture may be wrong for a
     /// moment, and this is why.
-    fn undecoded(&mut self, why: &str) {
-        eprintln!("A picture sent as H.264 couldn't be decoded ({}): all of the picture is asked for again.", prompt::clean(why, false));
+    fn undecoded(&mut self, why: &str, given_up: bool) {
+        let next = if given_up { "it didn't come right, so H.264 isn't asked for any more" } else { "all of the picture is asked for again" };
+        eprintln!("A picture sent as H.264 couldn't be decoded ({}): {next}.", prompt::clean(why, false));
     }
 
     /// The same: a paste on the server gives an older text, and this is why.
     fn text_too_long(&mut self, bytes: usize) {
         eprintln!("The copied text ({} KB) wasn't given to the remote computer: this server takes up to {} KB.", bytes.div_ceil(1024), rfb::MAX_OUR_CUT_TEXT / 1024);
+    }
+
+    /// And the other way: a paste here gives nothing.
+    fn their_text_too_long(&mut self, bytes: usize) {
+        eprintln!("The text copied on the remote computer ({} KB) can't be pasted here: up to {} KB is taken.", bytes.div_ceil(1024), rfb::MAX_CUT_TEXT / 1024);
     }
 
     /// Said where anyone reads the session's lines, not only with `--debug`: with a
@@ -1226,7 +1232,7 @@ mod tests {
         assert!(s.to_save.is_none() && named.to_save.is_none());
         detach();
         let asked: Vec<_> = launcher.join().unwrap();
-        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None, accepted: false, allow_always: false };
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None, accepted: false, allow_always: false, also_for: None };
         let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
             (ToLauncher::Credentials { kind, host, user, retry, remember, privacy, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, privacy: p, .. }) => {
                 assert_eq!((*kind, host, user, *retry, *remember, *privacy), (k, &h, &u, r, m, p))
