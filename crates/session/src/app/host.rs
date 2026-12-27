@@ -12,6 +12,8 @@
 //! frames follow the tab's real presentation; the app is told of a picture once the GPU
 //! is done with it, and graphics frames are acknowledged once it has been sent.
 
+use std::cell::Cell;
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,10 @@ pub struct Hosted {
     /// In our own full screen for the app (on one monitor): leaving it goes back to the
     /// app ([`ToApp::WantAttach`]) rather than to a window of our own.
     returns: bool,
+    /// Asked to take us back ([`ToApp::WantAttach`]), and it hasn't yet.
+    asked_back: Cell<bool>,
+    /// Whether it reads what it is sent.
+    attention: Attention,
     /// The app asked to disconnect: its end closing is then expected.
     bye: bool,
     /// The app can draw dmabufs, and neither side has failed at it.
@@ -93,6 +99,101 @@ pub struct Hosted {
     /// The app has reported Scroll Lock on: its keymap has a Scroll Lock LED, so its
     /// Scroll Lock is right and our count follows it (see [`tab_locks`]).
     scroll_led: bool,
+}
+
+/// Whether the app reads what it is sent. One of 1.6.2 or before that refuses our version
+/// reads our Hello, keeps the socket open and never reads again: it won't show us. One that
+/// hasn't read even the Hello is only slow, and will.
+struct Attention {
+    stage: Cell<Stage>,
+    /// What it had left to read, as last seen ([`Channel::unread`]).
+    left: Cell<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    /// Our Hello is on its way.
+    Hello,
+    /// It has read the Hello: what it is sent from now on tells.
+    Told,
+    /// Sent something since, at this time.
+    Asked(Instant),
+    /// It read that too: it took our version.
+    Reads,
+}
+
+/// How long an app that has read our Hello has for what comes after it, and how often that
+/// is looked at.
+const ATTENTION: Duration = Duration::from_secs(3);
+const ATTENTION_POLL: Duration = Duration::from_millis(100);
+
+impl Attention {
+    fn new() -> Self {
+        Attention { stage: Cell::new(Stage::Hello), left: Cell::new(0) }
+    }
+
+    /// It has `left` to read, nothing having been sent since [`sent`](Self::sent): less
+    /// than before, and it has read the oldest of it.
+    fn look(&self, left: usize) {
+        if left == 0 || left < self.left.replace(left) {
+            self.has_read();
+        }
+    }
+
+    fn has_read(&self) {
+        self.stage.set(match self.stage.get() {
+            Stage::Hello => Stage::Told,
+            Stage::Asked(_) => Stage::Reads,
+            s => s,
+        });
+    }
+
+    /// Something was sent, and it has `left` to read now.
+    fn sent(&self, left: usize) {
+        self.left.set(left);
+    }
+
+    /// It read our Hello, and nothing after it in all the time it had.
+    fn refused(&self, now: Instant) -> bool {
+        matches!(self.stage.get(), Stage::Asked(at) if now.saturating_duration_since(at) >= ATTENTION)
+    }
+
+    fn reads(&self) -> bool {
+        self.stage.get() == Stage::Reads
+    }
+}
+
+/// Send `m` over `chan` as [`Channel::queue`] does, watching meanwhile whether the app
+/// reads, until that is known.
+fn queue_watched<M: hostproto::Encode + ?Sized>(chan: &Channel, attention: &Attention, m: &M) -> Result<bool, hostproto::Error> {
+    if attention.reads() {
+        return chan.queue(m);
+    }
+    let before = chan.unread();
+    attention.look(before);
+    let sent = chan.queue(m);
+    let left = chan.unread();
+    // It read while this was written.
+    if matches!(sent, Ok(true)) && left <= before {
+        attention.has_read();
+    }
+    attention.sent(left);
+    sent
+}
+
+/// Look whether the app reads, sending it something to read once it has read the Hello
+/// (its Title again, which changes nothing). False once it is known to have refused us.
+fn still_reads(chan: &Channel, attention: &Attention, now: Instant) -> bool {
+    if attention.reads() {
+        return true;
+    }
+    attention.look(chan.unread());
+    if attention.stage.get() == Stage::Told {
+        // (A socket that failed is seen as the app's end closed.)
+        let _ = queue_watched(chan, attention, &ToApp::Title(String::new()));
+        attention.stage.set(Stage::Asked(now));
+    }
+    !attention.refused(now)
 }
 
 /// A picture being made for the app: into buffer `buffer` of pool `pool`, the
@@ -357,15 +458,26 @@ impl App {
         let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
         let chan = Channel::new(sock);
         let dmabuf = self.gpu.as_ref().is_some_and(|g| g.can_share());
-        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf, own_window, fullscreen }).map_err(|e| e.to_string())?;
-        // (An app that refuses that has closed its end already: seen below, as its end.)
-        let _ = chan.send(&ToApp::Title(self.title.clone()));
+        // In one write: an app that reads the one alone, just as the other is written,
+        // would look as if it had read neither ([`Attention`]).
+        let (mut first, _) = hostproto::frame(&ToApp::Hello { version: hostproto::VERSION, dmabuf, own_window, fullscreen }).map_err(|e| e.to_string())?;
+        if let Ok((title, _)) = hostproto::frame(&ToApp::Title(self.title.clone())) {
+            first.extend(title);
+        }
+        chan.socket().write_all(&first).map_err(|e| format!("host socket: {e}"))?;
+        let attention = Attention::new();
+        attention.sent(chan.unread());
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, asked_back: Cell::new(false), attention, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        // One that keeps its socket open without reading it is found out meanwhile, so
+        // that nothing waits for it to show us.
+        self.loop_handle
+            .insert_source(Timer::from_duration(ATTENTION_POLL), |_, _, app: &mut App| if app.host_attentive() { TimeoutAction::Drop } else { TimeoutAction::ToDuration(ATTENTION_POLL) })
+            .map_err(|e| format!("event loop: {e}"))?;
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -377,16 +489,18 @@ impl App {
             let Some(h) = self.hosted.as_ref() else { return Err("the app closed the tab's connection".into()) };
             let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(h.chan.socket()), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
-            if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
-                // An app of 1.6.2 or before that refuses our version keeps the socket open.
-                if !app_reads(&h.chan) {
-                    eprintln!("host: the app doesn't read what it is sent");
-                    let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
-                    self.host_gone();
+            if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.min(ATTENTION_POLL).as_millis() as i32) } <= 0 {
+                self.host_attentive();
+                if self.hosted.is_none() {
                     return Ok(());
                 }
-                eprintln!("host: no tab size from the app; starting at the usual size");
-                break;
+                // Slow, or its tab isn't laid out yet: the tab is still ours, and its size
+                // comes when it comes.
+                if left.is_zero() {
+                    eprintln!("host: no tab size from the app; starting at the usual size");
+                    break;
+                }
+                continue;
             }
             // Refused (another version's app) or gone: we go on in a window of our own,
             // made once we are connected.
@@ -395,6 +509,19 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Look whether the app reads what it is sent, and go on without it if it has refused
+    /// us. True once there is nothing left to find out.
+    fn host_attentive(&mut self) -> bool {
+        let Some(h) = self.hosted.as_ref() else { return true };
+        if still_reads(&h.chan, &h.attention, Instant::now()) {
+            return h.attention.reads();
+        }
+        eprintln!("host: the app doesn't read what it is sent");
+        let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
+        self.host_gone();
+        true
     }
 
     /// In our own full screen for the app, leaving it: ask the app to take us back.
@@ -407,6 +534,9 @@ impl App {
         self.host_send_monitor();
         if !self.host_send(ToApp::WantAttach) {
             return false;
+        }
+        if let Some(h) = self.hosted.as_ref() {
+            h.asked_back.set(true);
         }
         eprintln!("host: leaving full screen, back to the app");
         true
@@ -507,6 +637,8 @@ impl App {
     /// and keeps running (PLAN.md "The app" §1).
     fn host_gone(&mut self) -> bool {
         let shown = self.hosted.as_ref().is_some_and(|h| !h.detached && !h.bye);
+        // Asked to take us back, it never will.
+        let asked_back = self.hosted.as_ref().is_some_and(|h| h.detached && h.asked_back.get() && !h.bye);
         if shown {
             // The app's keys and buttons end here, as when it is moved to a window.
             self.host_keys_left();
@@ -515,6 +647,15 @@ impl App {
         self.hosted = None;
         if let Some(g) = self.gpu.as_mut() {
             g.drop_host();
+        }
+        if asked_back {
+            eprintln!("host: the app went away; the session stays in a window of its own");
+            if self.win.is_some() {
+                self.leave_fullscreen();
+            } else if self.shared.desktop().width > 0 {
+                let qh = self.qh();
+                self.create_window(&qh);
+            }
         }
         if !shown {
             return false;
@@ -547,6 +688,7 @@ impl App {
         let Some(h) = self.hosted.as_mut().filter(|h| h.detached) else { return };
         h.detached = false;
         h.returns = false;
+        h.asked_back.set(false);
         self.start_fullscreen = false;
         h.size = None;
         h.bufs.clear();
@@ -780,7 +922,13 @@ impl App {
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
             ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
-            ToSession::Dmabuf(on) => self.host_shares(on),
+            ToSession::Dmabuf(on) => {
+                // Only an app that took our Hello says so.
+                if let Some(h) = self.hosted.as_ref() {
+                    h.attention.stage.set(Stage::Reads);
+                }
+                self.host_shares(on);
+            }
             ToSession::Attach => self.host_attach(),
             m @ (ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. }) => self.clip_from_app(m),
             ToSession::Stats(on) => {
@@ -1108,7 +1256,7 @@ impl App {
     /// gone.
     pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) -> bool {
         let Some(h) = self.hosted.as_ref() else { return false };
-        match h.chan.queue(m) {
+        match queue_watched(&h.chan, &h.attention, m) {
             Ok(true) => true,
             Ok(false) => {
                 self.host_flush_later();
@@ -1461,22 +1609,6 @@ pub(super) fn drawn_to_fit<T>(scale: f64, step: f64, draw: impl Fn(f64) -> Optio
     }
 }
 
-/// Whether the app at the other end reads: something sent to it is read within a second.
-/// (Its Title again, which changes nothing: the first ones it may have read together
-/// with a Hello it then refused.)
-fn app_reads(chan: &Channel) -> bool {
-    if chan.send(&ToApp::Title(String::new())).is_err() {
-        return false;
-    }
-    (0..100).any(|_| {
-        let read = chan.all_read().unwrap_or(true);
-        if !read {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        read
-    })
-}
-
 /// The scaling asked for, as far as the connection can do it: a desktop that can't be
 /// resized is stretched to its view (mstsc's smart sizing) instead.
 fn allowed_scaling(s: Scaling, caps: remote::Capabilities) -> Scaling {
@@ -1502,17 +1634,43 @@ mod tests {
         assert_eq!(allowed_scaling(Scaling::Fit, fixed), Scaling::Fit);
     }
 
-    /// An app that refused us and keeps the socket open is told from one with nothing to
-    /// say (review 2026-12-26 #2).
+    /// An app of 1.6.2 or before that refuses us reads our Hello and nothing more, its
+    /// socket open: told from one that reads, and from one that is only slow, which keeps
+    /// its tab however long it takes (review 2026-12-26 #2).
     #[test]
-    fn an_app_that_stopped_reading_is_noticed() {
+    fn an_app_that_refused_us_is_told_from_a_slow_one() {
         let (mut app, sock) = Channel::pair().unwrap();
         let session = Channel::new(sock);
-        assert!(!app_reads(&session));
-        let reader = std::thread::spawn(move || while app.recv::<ToApp>().is_ok() {});
-        assert!(app_reads(&session));
-        drop(session);
-        reader.join().unwrap();
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut read = |n: usize| (0..n).for_each(|_| drop(app.recv::<ToApp>().unwrap()));
+        let hello = || {
+            let a = Attention::new();
+            session.queue(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window: true, fullscreen: false }).unwrap();
+            a.sent(session.unread());
+            queue_watched(&session, &a, &ToApp::Title("t".into())).unwrap();
+            a
+        };
+        // Slow: nothing read at all, whatever else it is sent, and it isn't given up on.
+        let a = hello();
+        for s in [0, 1, 10, 100] {
+            queue_watched(&session, &a, &ToApp::Scaling(Scaling::Resize)).unwrap();
+            assert!(still_reads(&session, &a, at(s)) && !a.reads());
+        }
+        // Then it reads all of it, and what it is sent next.
+        read(6);
+        assert!(still_reads(&session, &a, at(101)) && !a.reads());
+        read(1);
+        assert!(still_reads(&session, &a, at(200)) && a.reads());
+        // Refused: the Hello read (with what came by then), more sent, and not a word of
+        // that read.
+        let b = hello();
+        read(2);
+        queue_watched(&session, &b, &ToApp::Scaling(Scaling::Resize)).unwrap();
+        assert!(still_reads(&session, &b, at(1)));
+        queue_watched(&session, &b, &ToApp::WantAttach).unwrap();
+        assert!(still_reads(&session, &b, at(3)));
+        assert!(!still_reads(&session, &b, at(4)) && !b.reads());
     }
 
     #[test]

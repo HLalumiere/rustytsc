@@ -139,8 +139,9 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rustytsc-session: {e}");
+            let code = if e == launcher::COULDNT_ASK { promptproto::UNASKED } else { 2 };
             launcher::status(promptproto::Status::Ended { ok: false, message: e });
-            ExitCode::from(2)
+            ExitCode::from(code)
         }
     }
 }
@@ -563,6 +564,11 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     let lost = lost.or_else(|| app.rail_not_started());
     let (code, ok, message) = match ended.unwrap_or(EndReason::Local) {
         _ if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        // Nobody declined: the question never reached the user.
+        EndReason::Local if launcher::unasked() => {
+            eprintln!("{}", launcher::COULDNT_ASK);
+            (ExitCode::from(promptproto::UNASKED), false, launcher::COULDNT_ASK.into())
+        }
         EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
         EndReason::Server { note, unexpected } => {
             if let Some(note) = &note {
@@ -621,6 +627,7 @@ fn file_consent(opts: &cli::Options, f: &RdpFile, signature: Signature, drives: 
                 }
                 allowed
             }
+            consent::Consent::Refuse if launcher::unasked() => return Err(launcher::COULDNT_ASK.into()),
             consent::Consent::Refuse => {
                 launcher::status(promptproto::Status::Cancelled);
                 return Err("not connecting: the file wasn't accepted (it needs a yes on the terminal; --trust-file for a file you made yourself)".into());

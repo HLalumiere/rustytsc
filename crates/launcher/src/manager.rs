@@ -1268,7 +1268,13 @@ impl Manager {
             return true;
         }
         if !self.unsaved_answered.replace(false) && self.launcher().is_some_and(|l| !l.all_saved()) {
-            self.ask_unsaved();
+            let me = self.me.clone();
+            crate::prompts::unsaved(&self.win, move || {
+                if let Some(m) = me.upgrade() {
+                    m.unsaved_answered.set(true);
+                    m.win.close();
+                }
+            });
             return false;
         }
         let n = self.tabs.n_pages();
@@ -1309,23 +1315,6 @@ impl Manager {
         });
         d.present(Some(&self.win));
         false
-    }
-
-    /// Closing it may end rustytsc, and with it the changes that couldn't be saved.
-    fn ask_unsaved(&self) {
-        let d = adw::AlertDialog::new(Some("Close without saving?"), Some("The directory has changes that couldn't be saved. They are lost when rustytsc closes."));
-        d.add_responses(&[("cancel", "_Cancel"), ("close", "C_lose")]);
-        d.set_response_appearance("close", adw::ResponseAppearance::Destructive);
-        d.set_default_response(Some("cancel"));
-        d.set_close_response("cancel");
-        let me = self.me.clone();
-        d.connect_response(None, move |_, r| {
-            if let (Some(m), "close") = (me.upgrade(), r) {
-                m.unsaved_answered.set(true);
-                m.win.close();
-            }
-        });
-        d.present(Some(&self.win));
     }
 
     /// Show the next (`true`) or previous remote monitor in the tab the menu is for.

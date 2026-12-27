@@ -17,8 +17,13 @@ use zeroize::Zeroizing;
 use crate::args::Action;
 use crate::spawn::{self, Launch};
 use crate::viewport::Viewport;
-use crate::window::Dialog;
+use crate::window::{Dialog, NOT_SAVED};
 use crate::{prompts, store};
+
+/// What the user is told when a session is of another version than the app (it speaks
+/// another prompt or host protocol): the package was updated while the app ran, and the
+/// app starts the new session program.
+const UPDATED: &str = "rustytsc was updated while it was open. Close all of its windows and start it again. Until then a connection may show in a window of its own, or end when it has something to ask you, such as a password.";
 
 /// One running session.
 struct Running {
@@ -34,6 +39,8 @@ struct Running {
     cancelled: bool,
     /// Ended by the launcher (Disconnect in the manager): nothing to report.
     stopped: bool,
+    /// It is of another version than the app, and the user knows ([`UPDATED`]).
+    other_version: bool,
     ended: Option<(bool, String)>,
     /// Its exit status, once it has gone: GLib has reaped it, and its process id may be
     /// another's. It is forgotten once its last messages are read too.
@@ -377,23 +384,41 @@ impl Launcher {
             return;
         }
         let d = Dialog::new(self, file, switches);
-        // Closed by the user (or by `tidy`): forgotten.
-        {
-            let me = self.me.clone();
-            let dw = Rc::downgrade(&d);
-            d.window().connect_close_request(move |_| {
-                if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
-                    if let Ok(mut v) = l.dialogs.try_borrow_mut() {
-                        v.retain(|x| !Rc::ptr_eq(x, &d));
+        self.show_dialog(d);
+    }
+
+    /// Show the new dialog `d`, one of ours until the user closes it. That asks first if
+    /// changes to the directory would go with the app's last window (the manager asks
+    /// itself).
+    fn show_dialog(&self, d: Rc<Dialog>) {
+        let (me, dw) = (self.me.clone(), Rc::downgrade(&d));
+        d.window().connect_close_request(move |_| {
+            let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) else { return glib::Propagation::Proceed };
+            if !d.closes_unasked.replace(false) && l.is_last(&d) && !l.all_saved() {
+                let dw = dw.clone();
+                prompts::unsaved(&d.window(), move || {
+                    if let Some(d) = dw.upgrade() {
+                        d.closes_unasked.set(true);
+                        d.window().close();
                     }
-                }
-                glib::Propagation::Proceed
-            });
-        }
+                });
+                return glib::Propagation::Stop;
+            }
+            if let Ok(mut v) = l.dialogs.try_borrow_mut() {
+                v.retain(|x| !Rc::ptr_eq(x, &d));
+            }
+            glib::Propagation::Proceed
+        });
         self.watch(&d.window());
         self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
+    }
+
+    /// No other window is left from which the directory could be saved: neither the manager
+    /// nor another dialog. (One hidden for its session doesn't count: it may go with it.)
+    fn is_last(&self, d: &Rc<Dialog>) -> bool {
+        self.manager.borrow().is_none() && !self.dialogs.borrow().iter().any(|x| !Rc::ptr_eq(x, d) && (x.window().is_visible() || self.in_tray(x)))
     }
 
     /// `d` is hidden in the notification area: shown again, it leaves it.
@@ -498,9 +523,9 @@ impl Launcher {
         }
         {
             let me = self.me.clone();
-            v.on_refused(move |why| {
+            v.on_refused(move || {
                 if let Some(l) = me.upgrade() {
-                    l.show_error(why, None, None);
+                    l.other_version(id);
                 }
             });
         }
@@ -649,6 +674,7 @@ impl Launcher {
                 connected: false,
                 cancelled: false,
                 stopped: false,
+                other_version: false,
                 ended: None,
                 exit: None,
                 read_out: false,
@@ -661,8 +687,9 @@ impl Launcher {
                 _hold: self.app.hold(),
             },
         );
-        // Lines from the session, read on a thread and handled here.
-        let (tx, rx) = async_channel::unbounded::<ToLauncher>();
+        // Lines from the session, read on a thread and handled here. (None: it is of
+        // another version, and nothing more is read.)
+        let (tx, rx) = async_channel::unbounded::<Option<ToLauncher>>();
         std::thread::spawn(move || {
             let mut r = LineReader::new(reader);
             loop {
@@ -676,13 +703,16 @@ impl Launcher {
                 };
                 match promptproto::from_session(&line) {
                     Ok(Some(m)) => {
-                        if tx.send_blocking(m).is_err() {
+                        if tx.send_blocking(Some(m)).is_err() {
                             break;
                         }
                     }
                     Ok(None) => {}
                     Err(e) => {
                         eprintln!("session {id}: {e}; its prompts are closed");
+                        if promptproto::hello_version(&line).is_some() {
+                            let _ = tx.send_blocking(None);
+                        }
                         break;
                     }
                 }
@@ -696,7 +726,10 @@ impl Launcher {
         glib::spawn_future_local(async move {
             while let Ok(m) = rx.recv().await {
                 let Some(l) = me.upgrade() else { return };
-                l.on_message(id, m);
+                match m {
+                    Some(m) => l.on_message(id, m),
+                    None => l.other_version(id),
+                }
             }
             if let Some(l) = me.upgrade() {
                 l.on_read_out(id);
@@ -773,20 +806,7 @@ impl Launcher {
             return d.window().present();
         }
         let Some(d) = Dialog::for_entry(self, id) else { return };
-        let me = self.me.clone();
-        let dw = Rc::downgrade(&d);
-        d.window().connect_close_request(move |_| {
-            if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
-                if let Ok(mut v) = l.dialogs.try_borrow_mut() {
-                    v.retain(|x| !Rc::ptr_eq(x, &d));
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        self.watch(&d.window());
-        self.minimizes_to_tray(&d.app_window());
-        d.window().present();
-        self.dialogs.borrow_mut().push(d);
+        self.show_dialog(d);
     }
 
     /// Add what was kept of a file as a connection at the top of the directory (opened, or
@@ -1021,8 +1041,20 @@ impl Launcher {
             "reload" => l.reload_directory(),
             // Closed (as its window's close button does too): not an answer. Reload would
             // lose the change, so it stays here, and the next save asks again.
-            _ => l.settle(false),
+            _ => l.leave_unsaved(over.as_ref()),
         });
+    }
+
+    /// The question was closed without an answer: said over `over`, where it showed.
+    fn leave_unsaved(&self, over: Option<&gtk::Window>) {
+        let shown: Vec<Rc<Dialog>> = self.dialogs.borrow().iter().filter(|d| d.window().is_visible()).cloned().collect();
+        let manager = self.manager.borrow().clone();
+        match (shown.iter().find(|d| Some(&d.window()) == over), manager) {
+            (Some(d), _) => d.toast(NOT_SAVED),
+            (None, Some(m)) => m.toast(NOT_SAVED),
+            (None, None) => shown.iter().for_each(|d| d.toast(NOT_SAVED)),
+        }
+        self.settle(false);
     }
 
     /// Show `d` as the question's dialog, and `then` carry out its answer: from the main
@@ -1135,7 +1167,7 @@ impl Launcher {
             l.put_question(&d, parent.as_ref(), move |l, answer| match answer {
                 "copy" => l.save_copy_then_reload(CopyKeys::OldPassword, over.as_ref()),
                 "reload" => l.reload_directory(),
-                _ => l.settle(false),
+                _ => l.leave_unsaved(over.as_ref()),
             });
         });
     }
@@ -1624,6 +1656,18 @@ impl Launcher {
         }
     }
 
+    /// Session `id` is of another version: the user is told, once for each session,
+    /// whichever of its two sockets says so first.
+    fn other_version(&self, id: u32) {
+        let told = match self.sessions.borrow_mut().get_mut(&id) {
+            Some(r) => std::mem::replace(&mut r.other_version, true) || r.stopped,
+            None => true,
+        };
+        if !told {
+            self.show_error(UPDATED, None, None);
+        }
+    }
+
     /// Session `id` has exited. What it said last (why it ended) may still be on its way
     /// here, from the thread that reads its socket: it is finished once that is read.
     fn on_exit(&self, id: u32, status: i32) {
@@ -1680,7 +1724,9 @@ impl Launcher {
         }
         let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         eprintln!("session {id}: exited ({})", code.map_or_else(|| format!("signal {}", libc::WTERMSIG(status)), |c| format!("status {c}")));
-        let message = match (&r.ended, r.cancelled || r.stopped) {
+        // The user knows why it couldn't ask its question.
+        let known = r.other_version && code == Some(promptproto::UNASKED.into());
+        let message = match (&r.ended, r.cancelled || r.stopped || known) {
             (_, true) => None,
             (Some((_, m)), _) if !m.is_empty() => Some(m.clone()),
             (Some(_), _) => None,

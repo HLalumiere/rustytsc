@@ -30,6 +30,11 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// session's questions fail closed rather than wait for answers that never come.
 pub const VERSION: u32 = 5;
 
+/// The exit status of a session that ended because it couldn't ask its question: the
+/// launcher was gone, or had closed the socket as it speaks another version. (Not part of
+/// the lines, so a launcher of any version sees that it isn't 0.)
+pub const UNASKED: u8 = 3;
+
 /// The session's first line: the protocol version it speaks.
 pub fn hello() -> Zeroizing<String> {
     line(&["hello", &VERSION.to_string()])
