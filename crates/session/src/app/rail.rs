@@ -780,6 +780,8 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// Why the program didn't start, while no window is shown: the session ends with it.
+    not_started: Option<String>,
     /// [`MAX_WINDOWS`] was reached, and said (once).
     full_said: bool,
 }
@@ -878,6 +880,17 @@ impl Rail {
     fn activates(&mut self, id: u32) {
         self.server_active = Some(id);
         self.let_go = false;
+    }
+
+    /// The server's answer to a program's start: whether it failed with nothing on screen,
+    /// which ends the session. (The logoff is started as a program too: its LOGOFF_WAIT
+    /// sees to that one.)
+    fn start_failed(&mut self, program: &str, code: u16, raw: u32) -> bool {
+        let failed = code != 0 && !self.logging_off && self.toplevels() == 0;
+        if failed {
+            self.not_started = Some(crate::bridge::not_started(program, code, raw));
+        }
+        failed
     }
 
     /// The server finished sending every window again: those it didn't send, which
@@ -1148,6 +1161,11 @@ impl App {
             RailEvent::MinMax { id, min, max } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
                     r.min_max = Some(size_limits(min, max));
+                }
+            }
+            RailEvent::ExecResult { code, raw, program } => {
+                if rail.start_failed(&program, code, raw) {
+                    self.rail_end_unstarted();
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
@@ -2038,6 +2056,7 @@ impl App {
                         }
                         committed.push(*id);
                         r.was_shown = true;
+                        rail.not_started = None;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -2409,6 +2428,27 @@ impl App {
         });
     }
 
+    /// The program didn't start and nothing is on screen: end the session, or it would
+    /// stay behind unseen. A window waiting for its first frame (another program's, in a
+    /// session that was there already) has as long as in `rail_last_closed` to show.
+    fn rail_end_unstarted(&mut self) {
+        let mut rounds = 0;
+        let _ = self.loop_handle.insert_source(Timer::immediate(), move |_, _, app: &mut App| {
+            let Some(rail) = app.rail.as_ref().filter(|r| r.not_started.is_some()) else { return TimeoutAction::Drop };
+            if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
+                rounds += 1;
+                return TimeoutAction::ToDuration(LOGOFF_AFTER);
+            }
+            app.ended.get_or_insert(remote::EndReason::Local);
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Why the session ends, if it is that the program didn't start.
+    pub fn rail_not_started(&mut self) -> Option<String> {
+        self.rail.as_mut()?.not_started.take()
+    }
+
     /// Log the remote session off ([`LOGOFF_COMMAND`]).
     fn rail_log_off(&self) {
         let (program, arguments) = LOGOFF_COMMAND;
@@ -2536,6 +2576,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_didnt_start_is_why_the_session_ends() {
+        let mut rail = Rail::default();
+        assert!(!rail.start_failed("||notepad", 0, 0) && rail.not_started.is_none());
+        assert!(rail.start_failed("||note\u{202e}pad", 3, 5));
+        assert_eq!(rail.not_started.as_deref(), Some("||note?pad didn't start: the program isn't on the server's RemoteApp allow list (code 3, 0x5)"));
+        // The logoff's own program.
+        let mut rail = Rail { logging_off: true, ..Rail::default() };
+        assert!(!rail.start_failed("conhost.exe", 3, 5) && rail.not_started.is_none());
+    }
 
     /// Back before the server answered that focus left (or with its word from before
     /// that still coming in): the window is activated again.
