@@ -183,6 +183,8 @@ struct Inner {
     /// (The area alone has the input: the overlay takes neither focus nor pointer.)
     frame: gtk::Overlay,
     area: gtk::GLArea,
+    /// What puts the area on the screen's pixels.
+    pixels: crate::pixels::Pixels,
     /// "Reconnecting…", while the session tries to bring its connection back.
     notice: gtk::Label,
     /// The remote pointer's image, while it has one of its own.
@@ -202,12 +204,14 @@ struct Inner {
     /// session draws for.
     size: Cell<(u32, u32, f64)>,
     /// GTK's framebuffer for the area, in its own pixels: the size times the window's
-    /// integer scale, larger than `size` at a fractional one (2 at 125 %).
+    /// integer scale, larger than `size` at a fractional one (2 at 125 %). What shows is
+    /// `size` of it, from the top left (`pixels`).
     fb: Cell<(i32, i32)>,
     /// The scale `size` was measured at; a change re-measures it (125 % to 150 % keeps
     /// the framebuffer, so no resize comes).
     scale_watch: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
-    sent_size: Cell<(u32, u32)>,
+    /// The size and the scale the session was last told.
+    sent_size: Cell<(u32, u32, f64)>,
     size_timer: RefCell<Option<glib::SourceId>>,
     /// The last frame drawn (for tests and statistics).
     frames: Cell<u64>,
@@ -323,12 +327,14 @@ impl Viewport {
         notice.add_css_class("reconnecting");
         crate::window::style_once(&notice.display(), "label.reconnecting { padding: 18px 24px; border-radius: 12px; }");
         let frame = gtk::Overlay::new();
-        frame.set_child(Some(&area));
+        let pixels = crate::pixels::Pixels::new(&area);
+        frame.set_child(Some(&pixels));
         frame.add_overlay(&notice);
         let fd = sock.as_raw_fd();
         let inner = Rc::new(Inner {
             frame,
             area: area.clone(),
+            pixels,
             notice,
             cursor: RefCell::new(None),
             reconnecting: Cell::new(None),
@@ -342,7 +348,7 @@ impl Viewport {
             size: Cell::new((0, 0, 1.0)),
             fb: Cell::new((0, 0)),
             scale_watch: RefCell::new(None),
-            sent_size: Cell::new((0, 0)),
+            sent_size: Cell::new((0, 0, 0.0)),
             size_timer: RefCell::new(None),
             frames: Cell::new(0),
             closed: Cell::new(false),
@@ -760,7 +766,7 @@ impl Viewport {
                     self.send(&ToSession::Dmabuf(false));
                 }
                 // It may have missed a size sent before it listened: send it again.
-                inner.sent_size.set((0, 0));
+                inner.sent_size.set((0, 0, 0.0));
                 self.send_size();
                 crate::clipboard::offer_to(self);
                 if let Some(f) = inner.on_hello.borrow().as_ref() {
@@ -843,7 +849,7 @@ impl Viewport {
                     self.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: self.locks() });
                 }
                 // A new pool comes once the session knows the tab's size.
-                inner.sent_size.set((0, 0));
+                inner.sent_size.set((0, 0, 0.0));
                 self.send_size();
             }
             ToApp::Detached => {
@@ -938,12 +944,12 @@ impl Viewport {
         let (w, h, scale) = self.inner.size.get();
         // An even width, as the desktop needs one: in an odd-width area the picture is
         // drawn 1:1 with a black column at the right (`picture_size`).
-        let want = ((w & !1).max(2), h.max(1));
+        let want = ((w & !1).max(2), h.max(1), scale.clamp(0.25, 8.0));
         if w == 0 || h == 0 || want == self.inner.sent_size.get() {
             return;
         }
         self.inner.sent_size.set(want);
-        self.send(&ToSession::Size { width: want.0, height: want.1, scale: scale.clamp(0.25, 8.0) });
+        self.send(&ToSession::Size { width: want.0, height: want.1, scale: want.2 });
     }
 
     fn connect_gl(&self) {
@@ -1185,14 +1191,16 @@ impl Viewport {
         };
         let (fw, fh) = inner.fb.get();
         let (vw, vh) = if fw > 0 && fh > 0 { (fw, fh) } else { (w, h) };
-        // Panels come in the session's pixels: framebuffer pixels per one of them.
+        // A framebuffer pixel is one of the screen's (`pixels`), and so one of the session's,
+        // in which the panels come too.
+        let k = 1.0;
+        // The picture's part of the framebuffer, at the top left: what shows of it, unless
+        // the desktop is a column narrower than the area (see `picture_size`).
         let (dw, dh, _) = inner.size.get();
-        let k = if dw > 0 { vw as f64 / dw as f64 } else { 1.0 };
-        // The picture's part of the framebuffer, at the top left: all of it, unless the
-        // desktop is a column narrower than the area (see `picture_size`).
-        let (pw, ph) = picture_size(g.size, (dw, dh));
-        let part = |v: i32, p: u32, d: u32| if p == d || d == 0 { v } else { (f64::from(v) * f64::from(p) / f64::from(d)).round() as i32 };
-        let (pw, ph) = (part(vw, pw, dw), part(vh, ph, dh));
+        let (pw, ph) = match picture_size(g.size, (dw, dh)) {
+            (0, _) | (_, 0) => (vw, vh),
+            (w, h) => (w as i32, h as i32),
+        };
         unsafe {
             let gl = &g.gl;
             gl.viewport(0, 0, vw, vh);
@@ -1542,7 +1550,8 @@ impl Viewport {
         }
         let (dw, dh, scale) = self.inner.size.get();
         let tex = self.inner.gl.borrow().as_ref().map_or((0, 0), |g| g.size);
-        let (x, y) = to_picture((x * scale, y * scale), tex, picture_size(tex, (dw, dh)));
+        let (sx, sy) = self.inner.pixels.shift();
+        let (x, y) = to_picture((x * scale - sx, y * scale - sy), tex, picture_size(tex, (dw, dh)));
         self.send(&ToSession::Pointer { x, y });
     }
 }
