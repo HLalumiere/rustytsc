@@ -43,9 +43,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SUITE='
 launcher      dialogs  XVNC            launcher-smoke.sh         330
 devices       dialogs  -               devices-smoke.sh          16
-reconnect     dialogs  PIPEWIRE,GI     reconnect-smoke.sh        30
+reconnect     dialogs  PIPEWIRE,GI     reconnect-smoke.sh        46
 sound         sound    PIPEWIRE        sound-smoke.sh            189
 classic       sound    -               classic-smoke.sh          105
+rail          sound    GPU,GI          rail-smoke.sh             40
 live          live     XVNC            live-smoke.sh             193
 clip          live     GI,NOFUSE,APP   clip-smoke.sh             92
 test-server   live     -               test-server.sh            17
@@ -55,9 +56,11 @@ prefs         app      -               prefs-smoke.sh            50
 session       app      GPU             session-smoke.sh          78
 shortcut      app      -               shortcut-smoke.sh         74
 consent       app      PROMPTER        consent-smoke.sh          29
+gateway       app      -               gateway-smoke.sh          10
+directory     app      -               directory-smoke.sh        95
 input         screen   PIPEWIRE        input-smoke.sh            85
 outputs       screen   GPU             outputs-smoke.sh          90
-display       screen   GPU             display-smoke.sh          84
+display       screen   GPU             display-smoke.sh          108
 gfx           screen   GPU,H264        gfx-smoke.sh              76
 vnc           vnc      XVNC,GI,FFMPEG  vnc-smoke.sh              177
 rfb-servers   vnc      XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     240
@@ -83,7 +86,7 @@ ports() {
         script=$(field "$name" 4)
         f=$ROOT/scripts/$script
         [ "$script" = live-smoke.sh ] && f=$ROOT/crates/livetest/src/testserver.rs
-        sed -n -E -e 's/^(RT_|SAMPLE_|TONE_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
+        sed -n -E -e 's/^(RT_|SAMPLE_|TONE_|GATEWAY_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
             -e 's/^pub const (VNC_)?PORT: u16 = ([0-9]+);$/\2/p' "$f" | sed "s/\$/ $name/"
         sed -n -E 's/^(L?VNC_DISPLAY|display)="?\$\{[A-Z_]*DISPLAY:-([0-9]+)\}"?$/\2/p' "$f" | awk -v n="$name" '{ print 5900 + $1, n }'
     done

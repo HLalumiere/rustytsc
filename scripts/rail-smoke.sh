@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+# Smoke test for RemoteApp and server redirection, without a remote computer:
+# rustytsc-session against rt-server, our own test server on this machine
+# (tests/smoke/rt-server.sh), with its RemoteApp module (tests/testserver/rt-rail.c), which
+# plays the program's windows, and its redirections. Checked from the session's log, the
+# server's, the headless sway's windows and their pixels (each remote window has a colour of
+# its own, within a border), and a stand-in notification daemon. These are the live cases
+# (tests/live/cases.toml) it stands in for, in whole or in part:
+#   K16  a program that isn't on the server: no window, the session ends by itself, with a
+#        message that names the program and the reason, and a status that isn't 0.
+#   K10  the server's window icons reach the session, big and small.
+#   K12  two windows of the program, each in its own window with its own picture; typing goes
+#        to the one with the focus; one closed, the other stays and takes typing.
+#   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
+#        window, and back in it the first key typed already goes there.
+#   K6   in part: a dialog has a window of its own, over its owner; it goes, and typing goes
+#        to the owner again.
+#   K2   in part: a menu shows its picture at its place over its window, as no window of its
+#        own, and goes.
+#   K4, K5  in part: a size given here reaches the server, and a size, a maximize and a
+#        restore by the server reach the window: its picture is whole at each.
+#   K13  a maximized window after a reconnect: still maximized, in the same window here, its
+#        picture whole; and restore works.
+#   K17  the session on another screen (locked, say): a desktop notification after about 5 s,
+#        gone once the program's windows are back; none for a short switch.
+#   K1   closing the last window logs the session off, and the session ends with status 0.
+# And, from the review of 2026-12-26, what no live case has:
+#   restart    the server's computer restarted (its windows gone): the program is started
+#              again, at once when the session has another number (#22), after 5 s when it has
+#              the same one; not when the session is still there, nor when the user had closed
+#              the program just before (then the session is logged off).
+#   farm       signed in, the server redirects to another: the session goes on there, in the
+#              same process and window, at the size of now; keys typed before are not sent
+#              there (#28), those typed after are, once. The same for a program's windows,
+#              the screen having changed since the start: the second server has the monitors
+#              of now (#27), and the program is started there.
+# What stays live: Windows' own windows, menus and dialogs as they are; dragging, resizing by
+# an edge and maximizing by the desktop (sway maximizes nothing); whether the desktop shows
+# the icons (sway can't); a real lock screen; a farm with a broker.
+#
+#   bash scripts/rail-smoke.sh [--keep]     # --keep leaves the servers, sway and the windows
+#   CASES="K16 main restart farm"           # some of them (main: every other K, one session)
+# Controls, each of which must FAIL (none is part of a normal run):
+#   RAIL_BREAK=deaf       the server follows no message (sizes, closes): K12, K4 and K1
+#   RAIL_BREAK=icons      it sends no icon: K10
+#   RAIL_BREAK=screen     it shows another screen for the short switch only: K17
+#   RAIL_BREAK=drop       the connection is cut where the computer restarts and where the
+#                         farm redirects: restart and farm
+#
+# RemoteApp needs EGL (llvmpipe does): without it, everything but the farm is skipped, or
+# fails where SMOKE_REQUIRE_GPU is set (CI). Its folder is /tmp/rt-rail (SMOKE_DIR), the
+# servers are on port 33930 (RT_PORT) of 127.0.0.1 and the loopback addresses after it: a
+# redirection names an address and never a port. Takes about 30 s. Headless; nothing touches
+# the desktop. Needs sway, grim, python3 with PyGObject, openssl, gcc.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# Inside the headless environment; --keep keeps it too (its bus, folders and sway).
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
+W=${SMOKE_DIR:-/tmp/rt-rail}
+FAILED=0
+APP_ID=io.github.hlalumiere.rustytsc
+BREAK=${RAIL_BREAK:-}
+source "$ROOT/tests/smoke/headless-sway.sh"
+RT_PORT=${RT_PORT:-33930}
+source "$ROOT/tests/smoke/rt-server.sh"
+source "$ROOT/tests/smoke/input.sh"
+PIX="python3 $ROOT/tests/smoke/pix.py"
+
+pass() { echo "PASS: $*"; }
+fail() { echo "FAIL: $*"; FAILED=1; }
+skip() { echo "SKIP: $*"; }
+CASES=${CASES:-K16 main restart farm}
+for c in $CASES; do
+    case $c in K16 | main | restart | farm) ;; *) echo "CASES: no case $c here (these are: K16 main restart farm)"; exit 2 ;; esac
+done
+want() { [[ " $CASES " == *" $1 "* ]]; }
+case "$BREAK" in "" | deaf | icons | screen | drop) ;; *) echo "RAIL_BREAK is deaf, icons, screen or drop"; exit 2 ;; esac
+[ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+for tool in swaymsg grim python3 openssl gcc stdbuf; do
+    command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
+done
+python3 -c 'import gi' 2> /dev/null || { echo "python3's gi (PyGObject) is missing"; exit 2; }
+
+SERVERS=()
+# Only this run's sessions (see smoke_kill), the keyboard, the servers, the notification
+# daemon and sway. Once, and whole: the signal traps run it, then the exit trap again.
+stop() {
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_term "^$BIN/rustytsc-session "
+    smoke_kill KILL "^$BIN/rustytsc-session "
+    kb_stop
+    smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
+    [ ${#SERVERS[@]} -gt 0 ] && kill "${SERVERS[@]}" 2> /dev/null
+    [ -n "${NOTIFY_PID:-}" ] && kill "$NOTIFY_PID" 2> /dev/null
+    smoke_stop_sway
+}
+trap 'echo "interrupted: stopping the sessions, the servers and sway"; stop; exit 130' INT TERM HUP
+trap stop EXIT
+
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
+smoke_build_helpers || exit 2
+rt_build_server || exit 2
+# Every window floats at its own size, as on a desktop; the parts that run side by side
+# open theirs without taking the focus (see below).
+smoke_start_sway <<< "for_window [app_id=\"$APP_ID\"] floating enable" || { stop; exit 2; }
+SECS=180
+RT_LIFETIME=$(( SECS + 60 ))
+[ "$KEEP" = --keep ] && RT_LIFETIME=3600
+# One certificate for all of them: the sessions trust its fingerprint.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/rt.key" -out "$W/rt.crt" -days 2 \
+    -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 2> /dev/null || { echo "openssl failed"; stop; exit 2; }
+RT_FP=sha256:$(openssl x509 -in "$W/rt.crt" -noout -fingerprint -sha256 | sed 's/.*=//' | tr 'A-F' 'a-f')
+smoke_watchdog "$SECS"
+kb_start || { echo "vk didn't start"; stop; exit 2; }
+python3 "$ROOT/tests/smoke/fake-notifications.py" > "$W/notifications.log" 2>&1 &
+NOTIFY_PID=$!
+rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in notification daemon didn't start:"; cat "$W/notifications.log"; stop; exit 2; }
+
+# --- Helpers -----------------------------------------------------------------------------
+
+# Each session has a server of its own, NAME, in the folder $W/NAME (its log and commands,
+# as rt-server.sh keeps them), on a loopback address: a server's windows outlive its
+# connections, so two sessions can't share one.
+declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
+    [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
+    [app]=127.0.0.8 [app2]=127.0.0.9)
+# serve NAME [OPTION...]
+serve() {
+    local name=$1
+    shift
+    mkdir -p "$W/$name" && cp "$W/rt.crt" "$W/$name/rt.crt" && mkfifo "$W/$name/rt-control" || return 2
+    WLOG_FILTER=com.freerdp.core.nego:INFO timeout "$RT_LIFETIME" stdbuf -oL -eL "$RT_BIN" --port="$RT_PORT" \
+        --listen="${ADDRESS[$name]}" --cert="$W/$name/rt.crt" --key="$W/rt.key" --nla --account="$RT_USER:$RT_PASSWORD" \
+        --control="$W/$name/rt-control" --session=2 --log-keys "$@" > "$W/$name/rt-server.log" 2>&1 < /dev/null &
+    SERVERS+=($!)
+    rt_wait "$W/$name/rt-server.log" "^rt-server: (listening on|can't)" 10 && grep -aq "^rt-server: listening on" "$W/$name/rt-server.log" \
+        || { echo "rt-server ($name) didn't start:"; cat "$W/$name/rt-server.log"; stop; exit 2; }
+}
+# at NAME COMMAND...: a function of rt-server.sh's, or one here, on that server.
+at() { local W=$W/$1; shift; "$@"; }
+# tell NAME COMMAND [ANSWER]: a command, and its answer by the connection.
+tell() { at "$1" rt_command "$2" "^rt-server: connection [0-9]+: ${3:-rail: }" 5; }
+slog() { grep -a '^rt-server: ' "$W/$1/rt-server.log"; }
+# smark NAME: the server's log now; heard NAME MARK RE [SECONDS]: a line of it after MARK.
+smark() { wc -l < "$W/$1/rt-server.log"; }
+heard() {
+    local i
+    for i in $(seq $(( ${4:-5} * 10 ))); do tail -n +"$(( $2 + 1 ))" "$W/$1/rt-server.log" | grep -aqE -- "$3" && return 0; sleep 0.1; done
+    return 1
+}
+times() { tail -n +"$(( $2 + 1 ))" "$W/$1/rt-server.log" | grep -acE -- "$3"; }
+lmark() { wc -l < "$W/$1.log"; }
+# said NAME RE [SECONDS] [MARK]: the session's log.
+said() {
+    local i
+    for i in $(seq $(( ${3:-5} * 10 ))); do tail -n +"$(( ${4:-0} + 1 ))" "$W/$1.log" | grep -aqE -- "$2" && return 0; sleep 0.1; done
+    return 1
+}
+expect() {
+    local what=$1
+    shift
+    if "$@"; then pass "$what"; else fail "$what"; fi
+}
+not() { ! "$@"; }
+# session NAME [ARG...]: a session signed in to that server; its pid in PID[NAME].
+# (As on GNOME, where the desktop may size RemoteApp's windows: sway may then too.)
+declare -A PID=()
+session() {
+    local name=$1
+    shift
+    printf 'full address:s:%s:%s\r\nusername:s:%s\r\n' "${ADDRESS[$name]}" "$RT_PORT" "$RT_USER" > "$W/$name.rdp"
+    XDG_CURRENT_DESKTOP=GNOME setsid "$BIN/rustytsc-session" "$W/$name.rdp" --connect-untrusted --cert-fingerprint="$RT_FP" \
+        --credentials-fd=9 "$@" 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$W/$name.log" 2>&1 &
+    PID[$name]=$!
+}
+# child PID: a process of ours still, not a pid used again (smoke_child knows only the main
+# shell's, and the parts that run side by side are shells of their own).
+child() { [ "$(ps -o ppid= -p "$1" 2> /dev/null | tr -d ' ')" = "$BASHPID" ]; }
+# ended NAME SECONDS: the session ends by itself; its status in STATUS.
+ended() {
+    local i
+    STATUS=
+    for i in $(seq $(( $2 * 10 ))); do
+        child "${PID[$1]}" || { wait "${PID[$1]}"; STATUS=$?; return 0; }
+        sleep 0.1
+    done
+    return 1
+}
+# windows NAME: the session's windows in sway, one a line: "ID X Y W H FOCUSED TITLE".
+windows() {
+    swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("pid") == int(sys.argv[1]):
+        r = n["rect"]
+        print(n["id"], r["x"], r["y"], r["width"], r["height"], "yes" if n["focused"] else "no", n["name"])
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))' "${PID[$1]}"
+}
+# window NAME TITLE: the line of the one whose title begins so.
+window() { windows "$1" | awk -v t="$2" '{ s = $0; for (i = 0; i < 6; i++) sub(/^[^ ]+ /, "", s) } index(s, t) == 1 { print; exit }'; }
+shows() { [ -n "$(window "$1" "$2")" ]; }
+gone() { ! shows "$1" "$2"; }
+count_is() { [ "$(windows "$1" | wc -l)" = "$2" ]; }
+sized() { [ "$(window "$1" "$2" | cut -d' ' -f4-5)" = "$3" ]; }
+# wm NAME TITLE COMMAND: sway's command on that window.
+wm() { local id; id=$(window "$1" "$2" | cut -d' ' -f1); [ -n "$id" ] && swaymsg "[con_id=$id] $3" > /dev/null; }
+# near COLOUR X Y: the pixel there in $W/shot.ppm, within 3 on each channel.
+near() {
+    local got r=$((16#${1:0:2})) g=$((16#${1:2:2})) b=$((16#${1:4:2}))
+    got=$($PIX "$W/shot.ppm" at "$2" "$3") || return 1
+    awk -v r=$r -v g=$g -v b=$b '{ d = ($1-r)^2 > 9 || ($2-g)^2 > 9 || ($3-b)^2 > 9; exit d }' <<< "$got"
+}
+# whole NAME TITLE COLOUR: the window's picture is the server's, all of it: its colour inside
+# to 10 pixels of each edge, and its border (half the colour) 4 pixels in, at every side.
+# (The outline drawn here is 2 pixels wide, and the user's name is in the middle at the top.)
+whole() {
+    local id x y w h c=$3 half
+    read -r id x y w h _ <<< "$(window "$1" "$2")"
+    [ -n "${id:-}" ] || return 1
+    half=$(printf '%02X%02X%02X' $((16#${c:0:2} / 2)) $((16#${c:2:2} / 2)) $((16#${c:4:2} / 2)))
+    grim -t ppm "$W/shot.ppm" || return 1
+    near "$c" $((x + 10)) $((y + 10)) && near "$c" $((x + w - 11)) $((y + h - 11)) && near "$c" $((x + w / 2)) $((y + h / 2)) \
+        && near "$half" $((x + 4)) $((y + h / 2)) && near "$half" $((x + w - 5)) $((y + h / 2)) \
+        && near "$half" $((x + 20)) $((y + 4)) && near "$half" $((x + w / 2)) $((y + h - 5))
+}
+# typed CODE: a key pressed and let go on the keyboard; pressed NAME MARK CODE: the server
+# got it down since, that many times.
+typed() { kb "+$1" "-$1" s100; }
+presses() { times "$1" "$2" "keyboard event \(flags:0x0000 code:0x$(printf '%04X' "$3")\)"; }
+# goes_to NAME CODE ID: the key reaches the server, with its window ID the active one then.
+goes_to() {
+    local m
+    m=$(smark "$1")
+    typed "$2"
+    heard "$1" "$m" "code:0x$(printf '%04X' "$2")\)" 3 || return 1
+    tell "$1" "rail windows" "rail: windows " || return 1
+    slog "$1" | grep -a "rail: windows " | tail -1 | grep -q " $3=[^;]* active;" && [ "$(presses "$1" "$m" "$2")" = 1 ]
+}
+state() { tell "$1" "rail windows" "rail: windows " > /dev/null; slog "$1" | grep -a "rail: windows " | tail -1 | sed 's/.*rail: windows *//'; }
+# state_is NAME RE [SECONDS]: what the server says of its windows.
+state_is() { settled "${3:-3}" state_now "$1" "$2"; }
+state_now() { state "$1" | grep -qE -- "$2"; }
+no_panic() { ! grep -aq "panicked at" "$W/$1.log"; }
+dump() { echo "--- $1: the session's log"; tail -15 "$W/$1.log"; echo "--- $1: the server's"; slog "$1" | tail -15; }
+
+# The part's output whole once it is over: parts run side by side.
+part() { "$1" > "$W/$1.out" 2>&1; }
+
+BLUE=3060C0 GREEN=20C020 PURPLE=A03090 RED=C02020
+
+# --- K16: a program that isn't there -------------------------------------------------------
+k16() {
+    session none "--app=||rustytsc-no-such-program" --debug=rail
+    expect "K16: the session ends by itself" ended none 15
+    expect "K16: the server was asked for it" heard none 0 'rail: exec "\|\|rustytsc-no-such-program"' 1
+    expect "K16: its status isn't 0 (${STATUS:-still running})" [ "${STATUS:-0}" != 0 ]
+    expect "K16: the message names the program and the reason" said none "rustytsc-no-such-program didn't start: the program wasn't found" 1
+    expect "K16: no window was ever drawn" not said none "rail: window [0-9]+ drawn" 0
+    expect "K16: no panic" no_panic none
+}
+
+# --- The program's windows, one session ------------------------------------------------------
+main_windows() {
+    local m l id
+    session main --app=notepad --debug=rail
+    said main "rail: window 100 drawn" 20 && settled 5 shows main "Untitled - Notepad" \
+        || { fail "main: the program's window doesn't show"; dump main; return 1; }
+    expect "RemoteApp: the program was started, once, and its window's picture is whole" settled 3 whole main "Untitled - Notepad" $BLUE
+    expect "RemoteApp: the window has the remote one's size (640x400)" sized main "Untitled - Notepad" "640 400"
+    [ "$BREAK" = deaf ] && tell main "rail deaf on"
+
+    # K10
+    [ "$BREAK" = icons ] || tell main "rail icon 100"
+    expect "K10: 'the remote computer sends window icons'" said main "remoteapp: the remote computer sends window icons" 3
+    expect "K10: the big icon (32x32) and the small one (16x16) came" eval 'said main "window 100: big icon RailIcon\(32x32\)" 2 && said main "window 100: small icon RailIcon\(16x16\)" 2'
+
+    # K12, K8
+    tell main "rail window 300 200,200 500x300 $PURPLE main Second - Notepad"
+    settled 5 shows main "Second - Notepad"
+    expect "K12: the second window has a window of its own" count_is main 2
+    wm main "Second - Notepad" "move position 1000 600"
+    wm main "Untitled - Notepad" "move position 100 100"
+    expect "K12: each shows its own picture, whole" eval 'settled 3 whole main "Second - Notepad" $PURPLE && whole main "Untitled - Notepad" $BLUE'
+    wm main "Second - Notepad" focus
+    expect "K12: a key typed in the second goes to it" settled 2 goes_to main 30 300
+    wm main "Untitled - Notepad" focus
+    expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
+    m=$(smark main)
+    swaymsg workspace 2 > /dev/null
+    expect "K8: the focus elsewhere here, the server is told" heard main "$m" "rail: activate 100 off" 3
+    typed 46
+    expect "K8: a key typed there goes to no remote window" [ "$(presses main "$m" 46)" = 0 ]
+    m=$(smark main)
+    swaymsg workspace 1 > /dev/null
+    typed 32
+    heard main "$m" "code:0x0020\)" 3
+    expect "K8: back in it, the first key typed goes there, its window active before it" \
+        eval 'tail -n +$(( m + 1 )) "$W/main/rt-server.log" | grep -aoE "activate [0-9]+ on|flags:0x0000 code:0x0020" | head -2 | tr "\n" ";" | grep -q "^activate [0-9]* on;flags:0x0000 code:0x0020;"'
+    m=$(smark main)
+    wm main "Second - Notepad" kill
+    expect "K12: closing the second asks the server to close it" heard main "$m" "rail: syscommand 300 close" 3
+    expect "K12: it goes, and the first stays" eval 'settled 3 gone main "Second - Notepad" && shows main "Untitled - Notepad"'
+    wm main "Untitled - Notepad" focus
+    expect "K12: which still takes typing" settled 2 goes_to main 18 100
+
+    # K6
+    tell main "rail window 400 60,60 300x200 $RED dialog owner=100 Save As"
+    settled 5 shows main "Save As"
+    expect "K6: the dialog has a window of its own, its picture whole" settled 3 whole main "Save As" $RED
+    wm main "Save As" focus
+    expect "K6: typing goes to the dialog" settled 2 goes_to main 33 400
+    tell main "rail delete 400"
+    expect "K6: it closes, its owner stays" eval 'settled 3 gone main "Save As" && shows main "Untitled - Notepad"'
+    wm main "Untitled - Notepad" focus
+    expect "K6: and typing goes to its owner again" settled 2 goes_to main 34 100
+
+    # K2
+    tell main "rail window 200 60,50 200x100 $GREEN popup owner=100"
+    expect "K2: the menu shows over its window, at its place, whole" settled 3 menu_shows
+    expect "K2: it is no window of its own" count_is main 1
+    tell main "rail delete 200"
+    expect "K2: it goes, and what was under it is back" settled 3 whole_there main
+
+    # K4, K5
+    m=$(smark main)
+    wm main "Untitled - Notepad" "resize set 700 500"
+    expect "K4: a size given here reaches the server (move to 700x500)" heard main "$m" "rail: move 100 0,0,700,500" 3
+    expect "K4: which has the window at it, and its picture is whole" eval 'state_is main "100=0,0 700x500 normal" && settled 3 whole main "Untitled - Notepad" $BLUE'
+    tell main "rail rect 100 0,0 520x360"
+    expect "K4: a size the program takes is the window's here, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
+
+    # K5, K13
+    id=$(window main "Untitled - Notepad" | cut -d' ' -f1)
+    tell main "rail show 100 maximized"
+    # What a desktop does with a window that asks to be maximized (sway does nothing).
+    wm main "Untitled - Notepad" "resize set $SWAY_W $SWAY_H, move position 0 0"
+    expect "K5: maximized, the picture fills the screen, whole" eval 'settled 3 sized main "Untitled - Notepad" "$SWAY_W $SWAY_H" && settled 3 whole main "Untitled - Notepad" $BLUE'
+    l=$(lmark main); m=$(smark main)
+    tell main drop drop
+    expect "K13: the connection cut, the session reconnects" said main "^reconnected" 15 "$l"
+    expect "K13: the server tells its window again, maximized" eval 'heard main "$m" "rail: desktop hooked, 1 window" 5 && state_is main "100=0,0 ${SWAY_W}x${SWAY_H} maximized"'
+    expect "K13: it comes back in the same window here, filling the screen, whole" \
+        eval 'sleep 1; settled 3 whole main "Untitled - Notepad" $BLUE && [ "$(window main "Untitled - Notepad" | cut -d" " -f1,4,5)" = "$id $SWAY_W $SWAY_H" ]'
+    expect "K13: the program wasn't started again" [ "$(times main "$m" 'rail: exec ')" = 0 ]
+    m=$(smark main)
+    tell main "rail show 100 normal"
+    expect "K13: restored, it has its size of before, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
+    wm main "Untitled - Notepad" focus
+    expect "K13: and it takes typing" settled 2 goes_to main 35 100
+}
+menu_shows() {
+    local x y
+    read -r _ x y _ <<< "$(window main "Untitled - Notepad")"
+    grim -t ppm "$W/shot.ppm"
+    near $GREEN $((x + 70)) $((y + 60)) && near $GREEN $((x + 249)) $((y + 139)) && near 106010 $((x + 64)) $((y + 100)) \
+        && near 106010 $((x + 255)) $((y + 100)) && near $BLUE $((x + 50)) $((y + 100)) && near $BLUE $((x + 270)) $((y + 100))
+}
+whole_there() {
+    local x y
+    read -r _ x y _ <<< "$(window main "Untitled - Notepad")"
+    whole main "Untitled - Notepad" $BLUE && near $BLUE $((x + 160)) $((y + 100))
+}
+
+# K17 and K1, in the same session, beside the others.
+main_end() {
+    local t n=$W/notifications.log
+    notices() { grep -c "^notify .*can't be seen here" "$n"; }
+    tell main "rail desktop other"
+    sleep 2
+    tell main "rail desktop program"
+    sleep 4.5
+    expect "K17: no notification for another screen of 2 s" [ "$(notices)" = 0 ]
+    t=$(date +%s%N)
+    [ "$BREAK" = screen ] || tell main "rail desktop other"
+    for _ in $(seq 80); do [ "$(notices)" -gt 0 ] && break; sleep 0.1; done
+    t=$(( ($(date +%s%N) - t) / 1000000 ))
+    expect "K17: another screen that stays: a notification says so after about 5 s ($t ms)" [ "$(notices)" = 1 -a "$t" -ge 4500 -a "$t" -lt 7000 ]
+    expect "K17: the log says why" said main "remoteapp: the remote computer shows a screen that isn't the program's" 1
+    expect "K17: the window stays" shows main "Untitled - Notepad"
+    tell main "rail desktop program"
+    expect "K17: the program's windows are back: the notification goes" rt_wait "$n" "^close $(sed -n "s/^notify \([0-9]*\) .*can't be seen here.*/\1/p" "$n" | head -1)\$" 3
+    expect "K17: the log says so" said main "remoteapp: the remote computer shows the program's windows again" 2
+
+    t=$(date +%s%N)
+    wm main "Untitled - Notepad" kill
+    expect "K1: the last window closed, the session ends" ended main 12
+    t=$(( ($(date +%s%N) - t) / 1000000 ))
+    expect "K1: within about 2 s ($t ms), with status 0 (${STATUS:-still running})" [ "$t" -lt 5000 -a "${STATUS:-}" = 0 ]
+    expect "K1: the server was asked to log off" heard main 0 'rail: exec "conhost.exe" "--headless logoff.exe"' 1
+    expect "K1: 'The remote session was logged off.'" said main "^The remote session was logged off\." 1
+    expect "K1: the server logged off when asked" not said main "the server didn't log off" 0
+    expect "main: no panic" no_panic main
+}
+
+# --- The server's computer restarts ----------------------------------------------------------
+# restarts NAME NUMBER: it restarts, and its next session has that number.
+restarts() { if [ "$BREAK" = drop ]; then tell "$1" drop drop; else tell "$1" "rail restart $2" "rail: restarting"; fi; }
+started() { times "$1" "$2" 'rail: exec "notepad"'; }
+opens() { said "$1" "rail: window 100 drawn" 20 && settled 5 shows "$1" "Untitled - Notepad" || { fail "$1: the program's window doesn't show"; dump "$1"; return 1; }; }
+restart() {
+    local m l t
+    session restart --app=notepad --debug=rail
+    opens restart || return
+    m=$(smark restart); l=$(lmark restart)
+    restarts restart 2
+    said restart "^reconnected" 15 "$l"
+    t=$(date +%s%N)
+    expect "restart, the same session number: 'the program's windows are gone after the reconnect'" said restart "remoteapp: the program's windows are gone after the reconnect; starting it again in 5 s" 3 "$l"
+    expect "restart, the same session number: the program is started again" heard restart "$m" 'rail: exec "notepad"' 8
+    t=$(( ($(date +%s%N) - t) / 1000000 ))
+    expect "restart, the same session number: after about 5 s ($t ms)" [ "$t" -ge 4000 -a "$t" -lt 7000 ]
+    expect "restart, the same session number: its window shows, one" eval 'settled 5 shows restart "Untitled - Notepad" && sleep 0.5 && count_is restart 1'
+    m=$(smark restart); l=$(lmark restart)
+    restarts restart 3
+    said restart "^reconnected" 15 "$l"
+    t=$(date +%s%N)
+    expect "restart, another session number: the program is started again" heard restart "$m" 'rail: exec "notepad"' 8
+    t=$(( ($(date +%s%N) - t) / 1000000 ))
+    expect "restart, another session number: at once ($t ms)" [ "$t" -lt 2000 ]
+    expect "restart, another session number: 'the connection came back to a new session'" said restart "remoteapp: the connection came back to a new session; starting the program again" 1 "$l"
+    expect "restart, another session number: its window shows, one" eval 'settled 5 shows restart "Untitled - Notepad" && sleep 0.5 && count_is restart 1'
+    m=$(smark restart); l=$(lmark restart)
+    tell restart drop drop
+    said restart "^reconnected" 15 "$l"
+    heard restart "$m" "rail: desktop hooked, 1 window" 5
+    sleep 6
+    expect "cut only, the session still there: the program isn't started again" [ "$(started restart "$m")" = 0 ]
+    expect "cut only, the session still there: its window stays" count_is restart 1
+    wm restart "Untitled - Notepad" kill
+    expect "restart: the session ends with its last window, status 0" eval 'ended restart 12 && [ "$STATUS" = 0 ]'
+    expect "restart: no panic" no_panic restart
+}
+# The user closes the program, and the computer restarts before the server did anything of
+# it: it isn't started again, and the session goes.
+closed() {
+    local name=$1 number=$2 m l
+    session "$name" --app=notepad --debug=rail
+    opens "$name" || return
+    tell "$name" "rail deaf on"
+    m=$(smark "$name"); l=$(lmark "$name")
+    wm "$name" "Untitled - Notepad" kill
+    heard "$name" "$m" "rail: syscommand 100 close" 3
+    restarts "$name" "$number"
+    said "$name" "^reconnected" 15 "$l"
+    expect "closed, then restarted (session $number, was 2): the session ends, status 0" eval 'ended "$name" 14 && [ "$STATUS" = 0 ]'
+    expect "closed, then restarted (session $number, was 2): the program isn't started again" [ "$(started "$name" "$m")" = 0 ]
+    expect "closed, then restarted (session $number, was 2): no panic" no_panic "$name"
+}
+closed_same() { closed closed 2; }
+closed_other() { closed closed2 3; }
+
+# --- A farm: the server redirects the running session -----------------------------------------
+farm() {
+    local m l id
+    session farm /w:1000 /h:700
+    heard farm 0 "connection 1: activated" 20 && settled 5 count_is farm 1 || { fail "farm: no session at the first server"; dump farm; return; }
+    heard farm 0 "display control: open, capabilities sent" 10
+    expect "farm: the first server has the session at its start size (1000x700)" heard farm 0 "post-connect .* desktop=1000x700 " 1
+    id=$(windows farm | cut -d' ' -f1)
+    # Later than the window's own first sizes.
+    sleep 1
+    m=$(smark farm)
+    swaymsg "[con_id=$id] resize set 900 600, focus" > /dev/null
+    expect "farm: resized here, the first server's desktop is 900x600" heard farm "$m" "resized to 900x600" 5
+    expect "farm: a key reaches the first server" settled 3 eval 'typed 36; [ "$(presses farm "$m" 36)" -ge 1 ]'
+    m=$(smark farm); l=$(lmark farm)
+    # One held as the server redirects, and one typed right after.
+    kb +37 s50
+    if [ "$BREAK" = drop ]; then tell farm drop drop; else tell farm "redirect ${ADDRESS[farm2]}" "redirection to ${ADDRESS[farm2]} sent"; fi
+    kb +38 -38 -37 s10
+    expect "farm: the session goes to the second server and signs in there" heard farm2 0 "connection 1: activated" 15
+    expect "farm: with the user's name and password (NLA)" heard farm2 0 "logon nla=yes user=\"$RT_USER\" .* password=delegated" 1
+    # A size alone isn't kept as a layout is (farm_app below): FreeRDP goes back to the start
+    # one for the new connection, and the session asks for its own once that is up.
+    expect "farm: at the size of now, 900x600" heard farm2 0 "(post-connect .* desktop=|resized to )900x600( |\$)" 5
+    heard farm2 0 "post-connect .* desktop=900x600 " 0 || echo "NOTE: farm: the second server had the start size first ($(slog farm2 | grep -aoE "post-connect .* desktop=[0-9x]+" | grep -oE "[0-9x]+\$" | head -1)), then 900x600"
+    expect "farm: the first server's connection is over, and no other came to it" \
+        eval 'heard farm "$m" "connection 1: ended" 5 && [ "$(times farm 0 "connection [0-9]+: from ")" = 1 ]'
+    expect "farm: the same window here" eval 'settled 3 count_is farm 1 && [ "$(windows farm | cut -d" " -f1,4,5)" = "$id 900 600" ]'
+    sleep 1
+    expect "farm: no key pressed before the redirection reaches the second server (#28)" \
+        [ "$(presses farm2 0 36) $(presses farm2 0 37)" = "0 0" ]
+    expect "farm: nor one typed while it was under way twice" [ $(( $(presses farm "$m" 38) + $(presses farm2 0 38) )) -le 1 ]
+    m=$(smark farm2)
+    swaymsg "[con_id=$id] focus" > /dev/null
+    typed 50; typed 49
+    heard farm2 "$m" "code:0x0031\)" 3
+    expect "farm: keys typed there reach it, once each" [ "$(presses farm2 "$m" 50) $(presses farm2 "$m" 49)" = "1 1" ]
+    expect "farm: the same process (pid ${PID[farm]})" child "${PID[farm]}"
+    at farm2 rt_command logoff "logoff .*close sent"
+    expect "farm: the second server logs off: the session ends, status 0" eval 'ended farm 10 && [ "$STATUS" = 0 ]'
+    expect "farm: 'The remote session was logged off.'" said farm "^The remote session was logged off\." 1
+    expect "farm: no panic" no_panic farm
+}
+
+# The same for a program's windows, the screen having changed since the start: the second
+# server has the monitors of now from the first word (#27). It is another session: the program
+# is started there, and the first one's window goes.
+farm_app() {
+    local m
+    session app --app=notepad --debug=rail
+    opens app || return
+    m=$(smark app)
+    swaymsg output HEADLESS-1 resolution 1400x900 > /dev/null
+    expect "farm, a program: the screen changed, the first server gets its monitors anew (1400x900)" heard app "$m" "resized to 1400x900" 10
+    heard app "$m" "rail: desktop hooked, 1 window" 5
+    m=$(smark app)
+    if [ "$BREAK" = drop ]; then tell app drop drop; else tell app "redirect ${ADDRESS[app2]}" "redirection to ${ADDRESS[app2]} sent"; fi
+    expect "farm, a program: the session goes to the second server" heard app2 0 "connection 1: activated" 15
+    expect "farm, a program: with the monitors of now, 1400x900, not those it started with (#27)" heard app2 0 "post-connect .* desktop=1400x900 " 1
+    expect "farm, a program: it is started there, once" eval 'heard app2 0 "rail: exec \"notepad\"" 8 && sleep 0.5 && [ "$(started app2 0)" = 1 ]'
+    expect "farm, a program: its window shows, the first server's gone" eval 'settled 5 count_is app 1 && settled 3 whole app "Untitled - Notepad" $BLUE'
+    wm app "Untitled - Notepad" kill
+    expect "farm, a program: closed, the second server logs off, status 0" eval 'heard app2 0 "exec \"conhost.exe\"" 5 && ended app 5 && [ "$STATUS" = 0 ]'
+    expect "farm, a program: no panic" no_panic app
+}
+
+# --- The run -----------------------------------------------------------------------------------
+GPU=1
+if want K16 || want main || want restart; then
+    "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
+    if ! grep -aq "^capability gpu: yes" "$W/capabilities.txt"; then
+        GPU=
+        why="RemoteApp: no EGL here ($(grep -a 'capability gpu' "$W/capabilities.txt" || echo "no 'capability gpu' line"))"
+        if [ -n "${SMOKE_REQUIRE_GPU:-}" ]; then fail "$why, where SMOKE_REQUIRE_GPU requires it"; else skip "$why"; fi
+    fi
+fi
+T0=$SECONDS
+PARTS=()
+if [ -n "$GPU" ]; then
+    want K16 && { serve none --gfx --rail; part k16 & PARTS+=("k16 $!"); }
+    if want main; then
+        serve main --gfx --rail
+        main_windows && MAIN=1
+    fi
+    if want restart; then serve restart --gfx --rail; serve closed --gfx --rail; serve closed2 --gfx --rail; fi
+fi
+if want farm; then serve farm; serve farm2; fi
+echo "--- side by side from here ($(( SECONDS - T0 )) s)"
+# They have no use for the focus but the farm, which asks for it: no window opened takes it.
+swaymsg 'no_focus [title="Notepad"]' > /dev/null
+if [ -n "$GPU" ] && want restart; then
+    for p in restart closed_same closed_other; do part $p & PARTS+=("$p $!"); done
+fi
+want farm && { part farm & PARTS+=("farm $!"); }
+[ -n "${MAIN:-}" ] && main_end
+for p in ${PARTS[@]+"${PARTS[@]}"}; do
+    wait "${p#* }"
+    echo "--- ${p% *}"
+    cat "$W/${p% *}.out"
+    # A part that checked nothing failed too.
+    grep -q "^PASS: " "$W/${p% *}.out" && ! grep -q "^FAIL: " "$W/${p% *}.out" || FAILED=1
+done
+# Alone, at the end: it changes the screen.
+if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
+echo "--- $(( SECONDS - T0 )) s"
+if [ $FAILED = 0 ]; then echo "PASS (the logs: $W)"; else echo "FAIL (the logs: $W)"; fi
+if [ "$KEEP" = --keep ]; then
+    trap - INT TERM HUP EXIT
+    kill "$WATCHDOG" 2> /dev/null
+    echo "kept: the servers ($W/*/rt-control), sway (WAYLAND_DISPLAY=$WAYLAND_DISPLAY)"
+fi
+exit $FAILED

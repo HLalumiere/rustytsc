@@ -42,7 +42,13 @@
 #     screen ("vnc heads tablets") a click and a key reach the server of the screen the
 #     pointer is over, in that screen's own place; with one tablet for all, the pointer
 #     goes to the first server as a place in the whole desktop. With several monitors,
-#     each screen fills one of ours;
+#     each screen fills one of ours, and a key held while the pointer crosses to the other
+#     is released on the server that got it, the other one hearing nothing. Both screens
+#     lost and nothing held to sign in again with (/public): the window closed while one
+#     asks for its password ends the session at once, and the other asks nothing;
+#   - a slow connection (a relay of 4 Mbit/s): the picture's quality goes down; the window
+#     made larger and put back before the server's word on that has come: the server's
+#     desktop ends at the window's size, not at the one in between;
 #   - settings: a session that only looks ("vnc view only") says so in its title and
 #     sends no click, key, size or clipboard of ours, while the server's picture and
 #     clipboard still come; a quality, the server's own pointer in the picture (there
@@ -268,7 +274,8 @@ signed_in() {
     wait_win . 10 || { fail "$1: no window"; return 1; }
 }
 # on_terminal NAME SECS [--answer PROMPT REPLY]... -- ARGS...: a session on a terminal of
-# its own, its questions answered in order (pty-run.py). In the background: sets SPID
+# its own (the file FILE, else win.rustytsc), its questions answered in order
+# (pty-run.py). In the background: sets SPID
 # and LOG. The runner's pipe is passed on when descriptor 9 is open.
 on_terminal() {
     local name=$1 secs=$2 answers=()
@@ -276,7 +283,7 @@ on_terminal() {
     while [ "$1" != -- ]; do answers+=("$1"); shift; done
     shift
     LOG=$W/$name.log
-    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "$secs" "${answers[@]}" -- "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc "$@" &
+    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "$secs" "${answers[@]}" -- "$BIN/rustytsc-session" "${FILE:-$W/win.rustytsc}" --trust-file --debug=vnc "$@" &
     SPID=$!
 }
 # accept_unprotected NAME: a session on a terminal is asked before it sends the saved
@@ -318,11 +325,11 @@ gone() {
     [ "$rc" = "$1" ] && pass "$(basename "$LOG" .log): ended after $2 (exit $rc)" || fail "$(basename "$LOG" .log): exit $rc after $2, not $1"
 }
 has() { grep -aqF -- "$1" "$LOG"; }
-# xkeys MARK: the keys xev saw since MARK, in a line: "+a -a +Shift_L +B -B -Shift_L ".
+# xkeys MARK [LOG]: the keys xev saw since MARK (in that log), in a line: "+a -a +Shift_L +B -B -Shift_L ".
 # Those the server sent: an event with key code 0 is xev's own input method saying what
 # a dead key and a letter made (see composed).
 xkeys() {
-    since "${XEV_LOG:-$W/xev.log}" "$1" | awk '/^Key(Press|Release) event/ { ev = ($1 == "KeyPress") ? "+" : "-" }
+    since "${2:-${XEV_LOG:-$W/xev.log}}" "$1" | awk '/^Key(Press|Release) event/ { ev = ($1 == "KeyPress") ? "+" : "-" }
         /keycode 0 \(keysym 0x/ { next }
         /\(keysym 0x/ { s = $0; sub(/^.*\(keysym 0x[0-9a-f]+, /, "", s); sub(/\).*$/, "", s); printf "%s%s ", ev, s }'
 }
@@ -1115,31 +1122,14 @@ if NO_PIPE=1 start_session saved-back "$W/win.rustytsc"; then
     end_session 0
 fi
 kill -CONT "$XVNC_PID" 2> /dev/null
-# With /public, which keeps off the keyring, nothing is held: the password is asked
-# for again when the session comes back.
-on_terminal asked-again 90 --answer "Password:" "$PASSWORD" --answer "Password:" "$PASSWORD" -- /public
-if signed_in asked-again; then
-    sleep 1
-    kill -STOP "$XVNC_PID"
-    smoke_wait "$LOG" "^reconnecting: attempt 1 of 20" 20 || { fail "asked-again: a server that stood still for 20 s wasn't given up"; tail -4 "$LOG"; }
-    kill -CONT "$XVNC_PID"
-    if smoke_wait "$LOG" "^reconnected" 20; then
-        has "vnc: asking for the password, to sign in again: the session keeps none" && [ "$(grep -ac 'tty: .*Password:.* \[typed' "$LOG")" = 2 ] \
-            && pass "with /public nothing is held: the password is asked for again when the session comes back" || { fail "back, but not by asking for the password again"; grep -a "asking\|Password" "$LOG" | grep -av "typed" | tail -4; }
-    else
-        fail "asked for its password again, the session didn't come back within 20 s"
-        grep -av "typed" "$LOG" | tail -4
-    fi
-    end_session 0
-fi
-kill -CONT "$XVNC_PID" 2> /dev/null
 # A slow connection: a relay that lets 4 Mbit/s through (the RFB crate's example
 # "slow"), and a moving picture for it to carry. The quality, left to the connection,
 # goes down, and the trace says why.
 if command -v ffplay > /dev/null; then
     on_x_bg SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
     FILM_PID=$!
-    "$BIN/examples/slow" "$SLOW_PORT" "127.0.0.1:$VNC_PORT" 4000 > "$W/slow.log" 2>&1 &
+    echo 4000 > "$W/kbit"
+    "$BIN/examples/slow" "$SLOW_PORT" "127.0.0.1:$VNC_PORT" 4000 "$W/kbit" > "$W/slow.log" 2>&1 &
     RELAY_PID=$!
     smoke_wait "$W/slow.log" "listening" 5 || fail "the relay didn't start: $(tail -1 "$W/slow.log")"
     printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$SLOW_PORT" > "$W/slow.rustytsc"
@@ -1147,6 +1137,24 @@ if command -v ffplay > /dev/null; then
         smoke_wait "$LOG" "vnc: picture quality JPEG [0-9](, compression [0-9])?: the slowest update took [0-9]+ ms to arrive" 15 \
             && pass "through 4 Mbit/s the picture's quality goes down, and the trace says why ($(grep -a "vnc: picture quality" "$LOG" | head -1 | sed 's/.*picture quality //'))" \
             || { fail "the quality didn't go down through 4 Mbit/s"; grep -a "vnc: " "$LOG" | tail -4; }
+        # The window made larger, and put back while the server's word on that is still on
+        # its way (the link slower yet): the desktop ends at the window's size, not at the
+        # size in between (docs/REVIEW-2026-12-26.md, 15).
+        window_box
+        SMALL="$WW $WH"
+        [ "$(desk)" = "${WW}x$WH" ] || fail "before the window grows, the server's desktop is $(desk), the window ${WW}x$WH"
+        echo 40 > "$W/kbit"
+        swaymsg "[app_id=\"$APP_ID\"] resize set 1200 900" > /dev/null
+        desk_is 1200x900 10 "a slow link, the window made larger: the server's desktop too"
+        has "the server took the size we asked for: 1200x900" && fail "its word on that is here already: the next check says nothing" || pass "its word on that still on its way, the window is put back"
+        swaymsg "[app_id=\"$APP_ID\"] resize set $SMALL" > /dev/null
+        sleep 1
+        echo 40000 > "$W/kbit"
+        smoke_wait "$LOG" "the server took the size we asked for: 1200x900" 10 || fail "no word of the server's on 1200x900"
+        desk_is "${SMALL/ /x}" 10 "the server's desktop ends at the window's size"
+        sleep 1
+        window_box
+        [ "$(desk)" = "${SMALL/ /x}" ] && [ "$WW $WH" = "$SMALL" ] && pass "and both stay there" || fail "the desktop is $(desk) then, the window ${WW}x$WH, not ${SMALL/ /x}"
         end_session 0
     fi
     kill "$FILM_PID" "$RELAY_PID" 2> /dev/null
@@ -1235,6 +1243,58 @@ if start_head; then
         end_session 0
     fi
     kill "$ROOT_XEV_PID" 2> /dev/null
+    # Nothing held to sign in again with (/public keeps off the keyring), and the
+    # connections lost: a relay that stands still, as a server that does (20 s). Two
+    # sessions through it, to wait once: one with the first screen alone, whose password is
+    # typed again; and one with both screens, where a screen's sign-in asks and the other
+    # one's waits its turn. That one's window is closed then: the session ends, its
+    # question with it, and the other screen asks nothing (docs/REVIEW-2026-12-26.md, 39).
+    RP=$(( SLOW_PORT + 1 ))
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" "$RP" "$VNC_PORT" $(( RP + 1 )) "$HEAD_PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    RELAY_PID=$!
+    exec {RELAY_IN}> "$W/relay-in"
+    smoke_wait "$W/relay.log" "^listening" 5 || fail "the screens' relay didn't start: $(tail -1 "$W/relay.log")"
+    printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$RP" > "$W/asked-again.rustytsc"
+    { cat "$W/asked-again.rustytsc"; printf 'vnc heads:s:%s\nvnc heads tablets:i:1\n' $(( RP + 1 )); } > "$W/heads-ask.rustytsc"
+    # asks LOG: the questions for a password on its terminal so far; again LOG: how often it
+    # said that the password is asked for again.
+    asks() { grep -ac "tty: .*Password:" "$1"; }
+    again() { grep -ac "vnc: asking for the password, to sign in again: the session keeps none" "$1"; }
+    FILE=$W/asked-again.rustytsc on_terminal asked-again 90 --answer "Password:" "$PASSWORD" --answer "Password:" "$PASSWORD" -- /public
+    ONE_PID=$SPID ONE_LOG=$LOG
+    if signed_in asked-again; then
+        FILE=$W/heads-ask.rustytsc on_terminal heads-ask 90 --answer "Password:" "$PASSWORD" --answer "Password:" "$PASSWORD" -- /public
+        smoke_wait "$LOG" "signed in to the remote computer|panicked" 20 || { fail "heads-ask: no sign-in"; tail -4 "$LOG"; }
+        for i in $(seq 25); do [ "$(wins | wc -l)" = 2 ] && break; sleep 0.2; done
+        sleep 1
+        kill -STOP "$RELAY_PID"
+        smoke_wait "$ONE_LOG" "^reconnecting: attempt 1 of 20" 25 && smoke_wait "$LOG" "^reconnecting: attempt 1 of 20" 5 || { fail "a relay that stood still for 20 s wasn't given up"; tail -3 "$ONE_LOG" "$LOG"; }
+        kill -CONT "$RELAY_PID"
+        if smoke_wait "$ONE_LOG" "^reconnected" 20; then
+            [ "$(again "$ONE_LOG")" -ge 1 ] && [ "$(grep -ac 'tty: .*Password:.* \[typed' "$ONE_LOG")" = 2 ] \
+                && pass "with /public nothing is held: the password is asked for again when the session comes back" || { fail "back, but not by asking for the password again"; grep -a "asking\|Password" "$ONE_LOG" | grep -av "typed" | tail -4; }
+        else
+            fail "asked for its password again, the session didn't come back within 20 s"
+            grep -av "typed" "$ONE_LOG" | tail -4
+        fi
+        smoke_wait "$LOG" "vnc: asking for the password, to sign in again" 10 && pass "two screens lost: a password is asked for" || { fail "heads-ask: no question"; grep -a "^vnc\|^reconn\| vnc: " "$LOG" | tail -5; }
+        sleep 1.5
+        kill -0 "$SPID" 2> /dev/null || fail "heads-ask: it ended before its window was closed"
+        T0=$(date +%s%N)
+        swaymsg "[pid=$(pgrep -P "$SPID" | head -1)] kill" > /dev/null
+        gone 0 "closing the window with the question open"
+        TOOK=$(( ($(date +%s%N) - T0) / 1000000 ))
+        [ "$TOOK" -le 3000 ] && pass "at once ($TOOK ms)" || fail "only after $TOOK ms"
+        # (pty-run writes a question that got no answer at the end.)
+        [ "$(asks "$LOG")" = 3 ] && pass "and the other screen asked nothing: two passwords typed at first, one question open" || { fail "$(asks "$LOG") questions on its terminal, not 3:"; grep -a "^tty" "$LOG"; }
+        LOG=$ONE_LOG SPID=$ONE_PID
+        end_session 0
+    fi
+    exec {RELAY_IN}>&-
+    kill -CONT "$RELAY_PID" 2> /dev/null
+    kill "$RELAY_PID" 2> /dev/null
+    RELAY_PID=
     DW=800 DH=600
 else
     fail "the second screen's server didn't start: the screens of one machine not checked"
@@ -1389,6 +1449,25 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
             click $(( 1600 + 300 )) 250
             since "$W/xevhead.log" "$XM" | grep -A3 "^ButtonPress" | grep -qE "root:\((11[89]|12[012]),(11[89]|12[012])\)" && pass "a click on the second monitor arrives at the second screen's server" \
                 || { fail "no ButtonPress at 120,120 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
+            # A key held while the pointer goes to the other monitor, and the keyboard with
+            # it: the server that has the press gets the release, the other one hears
+            # nothing of the key (docs/REVIEW-2026-12-26.md, 38). Then the other way.
+            crossed() {
+                local what=$1 from=$2 to=$3 key=$4 letter=$5 x=$6 y=$7 mf mt i got=
+                mf=$(mark "$from") mt=$(mark "$to")
+                kb "+$key"
+                hover "$x" "$y"
+                sleep 0.5
+                kb "-$key"
+                # (A server repeats a key that is held: only how it ends counts.)
+                for i in $(seq 25); do got=$(xkeys "$mf" "$from"); [[ $got == "+$letter "*"-$letter " ]] && break; sleep 0.2; done
+                [[ $got == "+$letter "*"-$letter " ]] && pass "$what: released on the server that got it (${got% })" || fail "$what: its server saw '$got'"
+                got=$(xkeys "$mt" "$to")
+                [[ $got == *"$letter "* ]] && fail "$what: the other server saw '$got'" || pass "$what: and the other server hears nothing of it"
+            }
+            crossed "a key held from the second screen to the first" "$W/xevhead.log" "$W/xev.log" 30 a 200 200
+            crossed "and one from the first to the second" "$W/xev.log" "$W/xevhead.log" 48 b $(( 1600 + 300 )) 250
+            XEV_LOG=$W/xevhead.log typed "the next key goes to the screen the pointer is over" "+c -c " +46 -46
             end_session 0
         fi
         stop_server

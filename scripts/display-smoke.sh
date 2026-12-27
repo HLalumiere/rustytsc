@@ -31,6 +31,11 @@
 #        stretches the picture (while the server keeps its size), then the desktop takes
 #        the size, sharp; shapes follow the pointer and change; a hidden pointer goes and
 #        comes back on motion;
+#   U14S the same tab on a scaled output, at 200 % and then at 125 %: the desktop at the
+#        tab's size in device pixels, 1:1, and the server's 32x32 shape as large on the
+#        output as in the desktop, 32 device pixels (docs/REVIEW-2026-12-26.md, 42: twice
+#        that at 200 %). GTK before 4.16 can only make it soft, not the wrong size: the
+#        GTK in use is printed (CI's Ubuntu 24.04 has 4.14);
 #   U15  in its own window (--connect): the desktop fills it, sharp; resizing stretches,
 #        then the desktop takes the size, sharp.
 # What stays live: real Windows shapes (I-beam, resize arrows, hand, busy) and their
@@ -739,6 +744,84 @@ if want U14 && case_dirs U14; then
         shares U14 "host: the app draws from our own buffers" "the pictures are the session's own buffers, not copies"
     fi
     stop_app
+fi
+
+# --- U14S: the pointer in a tab on a scaled output -------------------------------------------
+# shape_size WHAT NAME SCALE R G B: the shape of that colour in a picture of the output in
+# device pixels (grim -c): its box is 32x32, a pixel more or less (its edges are soft where
+# the shape is drawn again), and its top left corner is at the pointer.
+shape_size() {
+    local x0 y0 x1 y1 w h ax ay
+    grim -c -t ppm -s "$3" -o HEADLESS-1 "$W/$CASE-$2.ppm"
+    read -r x0 y0 x1 y1 <<< "$($PIX "$W/$CASE-$2.ppm" find 0 0 "$PW" "$PH" "$4" "$5" "$6" 90)"
+    [ -n "${y1:-}" ] || { fail "$1: the shape isn't in the picture"; return 1; }
+    w=$(( x1 - x0 + 1 )) h=$(( y1 - y0 + 1 ))
+    ax=$(awk -v a="$PX" -v s="$3" -v x="$x0" 'BEGIN { d = a * s - x; print (d >= -2 && d <= 2) }')
+    ay=$(awk -v a="$PY" -v s="$3" -v y="$y0" 'BEGIN { d = a * s - y; print (d >= -2 && d <= 2) }')
+    if [ "$w" -ge 31 ] && [ "$w" -le 33 ] && [ "$h" -ge 31 ] && [ "$h" -le 33 ] && [ "$ax$ay" = 11 ]; then
+        pass "$1: the 32x32 shape is ${w}x$h device pixels, at the pointer"
+    else
+        fail "$1: the 32x32 shape is ${w}x$h device pixels at $x0,$y0 (the pointer at $PX,$PY logical, scale $3)"
+    fi
+}
+# tab_at SCALE NAME: the tab's desktop is as large as its picture is in device pixels: the
+# box of the desktop's green frame. (A frame softened by the tab's place, which GTK gives
+# in logical pixels: at 125 % it can begin at a part of a device pixel.)
+tab_at() {
+    local i x0 y0 x1 y1
+    for i in $(seq 20); do
+        grim -t ppm -s "$1" -o HEADLESS-1 "$W/$CASE-$2.ppm"
+        read -r x0 y0 x1 y1 <<< "$($PIX "$W/$CASE-$2.ppm" find 0 0 "$PW" "$PH" 0 255 0 90)"
+        [ -n "${y1:-}" ] && BW=$(( x1 - x0 + 1 )) BH=$(( y1 - y0 + 1 ))
+        D=$(desk)
+        [ "${BW:-}x${BH:-}" = "$D" ] && { pass "U14S: at scale $1 the tab's desktop is $D, a device pixel each"; return 0; }
+        sleep 0.5
+    done
+    fail "U14S: at scale $1 the tab's picture is ${BW:-?}x${BH:-?} device pixels, its desktop $D"
+    return 1
+}
+if want U14S; then
+    # The library the app loads: libgtk-4.so.1.MMmm.p.
+    GTK=$(readlink -f "$(ldd "$BIN/rustytsc" | awk '/libgtk-4/ { print $3 }')" | sed -nE 's/.*\.so\.[0-9]+\.([0-9]*)([0-9]{2})\.([0-9]+)$/4.\1.\3/p')
+    echo "GTK: ${GTK:-unknown}"
+    if ! smoke_outputs MAIN:3200x2000@0,0*2; then
+        fail "U14S: no output at 200 %"
+    elif case_dirs U14S; then
+        PW=3200 PH=2000
+        start_app --manager
+        WIN='^rustytsc - Connection Manager$'
+        for i in $(seq 75); do win_rect | grep -q . && break; sleep 0.2; done
+        sleep 1
+        read -r MX MY _ <<< "$(win_rect)"
+        click $(( ${MX:-0} + 100 )) $(( ${MY:-0} + 114 )) 2
+        if wait_line "session 1: asks for credentials (an account)" 20; then
+            sleep 0.5; type_text "$RT_PASSWORD"; key 28
+        else
+            fail "U14S: a double click started no connection"
+        fi
+        if app_connected && tab_at 2 tab200; then
+            keep_pointer
+            point 900 500
+            cursor_cmd "cursor new" "cursor new sent" "$SHAPE32" && shape_size "U14S: at 200 %" shape200 2 255 0 255
+            # The control: the check sees a shape twice as large (the same picture, taken at
+            # twice the scale).
+            [ -n "$(PW=6400 PH=4000; shape_size x control 4 255 0 255 | grep '^FAIL: x: the 32x32 shape is 6[2-6]x6[2-6] ')" ] \
+                && pass "U14S (control): one of 64 device pixels fails it" || fail "U14S (control): a shape of 64 pixels passes"
+            # Another scale under the open tab.
+            if smoke_outputs MAIN:2000x1250@0,0*1.25; then
+                PW=2000 PH=1250
+                tab_at 1.25 tab125
+                point 910 510
+                # (The server's resize gave the local arrow back.)
+                cursor_cmd "cursor channel new" "cursor channel new sent" "$SHAPE32" && shape_size "U14S: at 125 %" shape125 1.25 255 255 0
+            else
+                fail "U14S: no output at 125 %"
+            fi
+            drop_pointer
+        fi
+        stop_app
+    fi
+    smoke_one_output > /dev/null
 fi
 
 # --- C6: monitor hotplug ------------------------------------------------------------------

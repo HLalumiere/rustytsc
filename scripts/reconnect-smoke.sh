@@ -5,7 +5,7 @@
 # rt-devices.c). The connection breaks under the session, as on a network failure, and
 # every channel is checked again on the connection that comes back. Checked from the
 # session's log, the server's, the headless sway's clipboard (wl-copy, wl-paste) and the
-# session's processes. This is the live case (tests/live/cases.toml) it stands in for:
+# session's processes. These are the live cases (tests/live/cases.toml) it stands in for:
 #   A24  sound, clipboard and drives after a reconnect, with the auto-reconnect session's
 #        file (the clipboard and all drives, --allow=clipboard,drives) on a throwaway
 #        home folder (HOME). Before the break: the server's sound blocks (silence) are
@@ -20,6 +20,13 @@
 #        there with no new copy, new text crosses both ways, the home drive is announced
 #        again and a file made after the break is in its listing. The old connection's
 #        number takes no command any more. It ends cleanly (exit 0), with no panic.
+#   U30  a session in a tab of the manager (the real app, its connection imported) through
+#        a relay (tests/smoke/ses-relay.py) that cuts the connection and refuses the next
+#        ones for some seconds: over the tab's last picture, which stays as it was around
+#        it, "Reconnecting to" with the attempt, counting up (the app's lines, and the
+#        pictures of two attempts differ there and nowhere else); once the relay lets
+#        connections through again the notice goes, the picture is the one from before,
+#        pixel for pixel, and nobody was asked for a password a second time.
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
@@ -27,10 +34,10 @@
 # session's length: one set while it runs, none after it.
 #
 # Usage: scripts/reconnect-smoke.sh [--keep]
-#   CASES=A24 (its only case). It runs itself inside tests/smoke/headless-env.sh. Build
-#   first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
+#   CASES="A24" or "U30" runs only that. It runs itself inside tests/smoke/headless-env.sh.
+#   Build first: scripts/cargo.sh build -p rustytsc-session -p rustytsc; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Needs wl-clipboard. Logs in
-#   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT); the session's
+#   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT), U30's relay 200 above; the session's
 #   TMPDIR and XDG_CACHE_HOME are under it. The break comes RECONNECT_DROP_AFTER seconds
 #   (20, 15 at least) after sign-in, on a timer (the panel has no "cut now"): the checks
 #   before it, about 7 s here, must be done by then, else FAILs. RECONNECT_BY=server:
@@ -41,7 +48,7 @@
 #   where SMOKE_REQUIRE_PIPEWIRE is set (CI: there must be one).
 #   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
 #   the reconnect at the old connection's number; =stale copies no new text after it (the
-#   old text is all there is); =nodrop breaks nothing.
+#   old text is all there is); =nodrop breaks nothing (in U30 too).
 #   Interrupted (INT, TERM, a hangup), past 4 minutes, or ended early by an error, it
 #   stops the session, wl-copy, the keyboard and pointer, the server and sway, and
 #   unmounts what FUSE mounts a session killed outright leaves in its folder.
@@ -65,19 +72,24 @@ RT_PORT=${RT_PORT:-33897}
 source "$ROOT/tests/smoke/rt-server.sh"
 source "$ROOT/tests/smoke/input.sh"
 DATA="python3 $ROOT/tests/smoke/clipdata.py"
+PIX="python3 $ROOT/tests/smoke/pix.py"
+GRID="python3 $ROOT/tests/smoke/grid.py"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
-for c in ${CASES:-}; do [ "$c" = A24 ] || { echo "CASES: no case $c here (this one is: A24)"; exit 2; }; done
+for c in ${CASES:-}; do [[ $c = A24 || $c = U30 ]] || { echo "CASES: no case $c here (these are: A24 U30)"; exit 2; }; done
+want() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
 case "$BY/$BREAK" in
     client/ | server/ | client/oldconn | client/stale | client/nodrop) ;;
     *) echo "RECONNECT_BY is client or server; RECONNECT_BREAK oldconn, stale or nodrop (with client)"; exit 2 ;;
 esac
 [[ "$DROP_AFTER" =~ ^[0-9]+$ ]] && [ "$DROP_AFTER" -ge 15 ] && [ "$DROP_AFTER" -le 120 ] \
     || { echo "RECONNECT_DROP_AFTER is seconds, 15 to 120 (the checks before take about 7)"; exit 2; }
-[ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
-for tool in swaymsg python3 openssl gcc stdbuf wl-copy wl-paste; do
+for b in rustytsc-session rustytsc; do
+    [ -x "$BIN/$b" ] || { echo "$BIN/$b is missing: scripts/cargo.sh build -p rustytsc-session -p rustytsc"; exit 2; }
+done
+for tool in grim swaymsg python3 openssl gcc stdbuf wl-copy wl-paste; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
@@ -88,17 +100,27 @@ unmount_ours() {
         fusermount3 -u -z "$m" 2> /dev/null || fusermount -u -z "$m" 2> /dev/null
     done
 }
+# U30's relay: its commands go down RELAY_IN; closing that ends it.
+relay_stop() {
+    [ -n "${RELAY_PID:-}" ] || return 0
+    exec {RELAY_IN}>&-
+    kill "$RELAY_PID" 2> /dev/null
+    RELAY_PID=
+}
 # Only this run's session (see smoke_kill), wl-copy's, the keyboard and pointer, the
 # server and sway. Once, and whole: the signal traps run it, then the exit trap again.
 stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_term "^$BIN/rustytsc "
     smoke_term "^$BIN/rustytsc-session "
+    smoke_kill KILL "^$BIN/rustytsc "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^wl-(copy|paste)( |$)"
     kb_stop; drop_pointer
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
+    relay_stop
     rt_stop_server
     unmount_ours
     smoke_stop_sway
@@ -118,7 +140,7 @@ smoke_start_sway < /dev/null || { stop; exit 2; }
 SECS=240
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
-rt_start_server --nla || { stop; exit 2; }
+rt_start_server --nla --display-grid || { stop; exit 2; }
 smoke_watchdog "$SECS"
 # A keyboard and a pointer that stay: the focused session hears of the local selection,
 # and a click gives it the input serial its own selection needs.
@@ -293,6 +315,7 @@ drive_listed() {
 }
 
 # --- A24: sound, clipboard and drives after a reconnect ----------------------------------
+if want A24; then
 LOG=$W/A24.log
 TAG=${SMOKE_RUN//./-}
 echo "seeded before the session" > "$W/home/before-$TAG.txt"
@@ -420,6 +443,116 @@ else
 fi
 has "panicked" && fail "A24: a panic ($(grep -a -m1 panicked "$LOG"))" || pass "A24: no panic"
 expect "A24: no 'Connection failed'" not has "Connection failed"
+fi
+
+# --- U30: a tab reconnects ------------------------------------------------------------------
+# relay COMMAND ANSWER: a command for the relay, and its answer (grep -E) within 5 s.
+relay() {
+    local m
+    m=$(mark "$W/relay.log")
+    echo "$1" >&"$RELAY_IN"
+    for _ in $(seq 25); do since "$W/relay.log" "$m" | grep -qxE -- "$2" && return 0; sleep 0.2; done
+    return 1
+}
+# tab_shot NAME: a picture of the output, without the pointer.
+tab_shot() { grim -t ppm "$W/U30-$1.ppm"; }
+# same_as NAME OTHER X0 Y0 X1 Y1: not one pixel differs there.
+same_as() { ! $PIX "$W/U30-$1.ppm" differs "$3" "$4" "$5" "$6" "$W/U30-$2.ppm" 0 1 > /dev/null; }
+tab_ends() {
+    smoke_term "^$BIN/rustytsc "
+    smoke_term "^$BIN/rustytsc-session "
+    relay_stop
+}
+u30() {
+    local relay_port=$(( RT_PORT + 200 )) x y w h bx by bw bh nx0 ny0 nx1 ny1 t0 asked ok
+    mkdir -p "$W/U30/config/freerdp/server" "$W/U30/data"
+    cp "$W/rt.crt" "$W/U30/config/freerdp/server/127.0.0.1_$relay_port.pem"
+    printf 'full address:s:127.0.0.1:%s\r\nusername:s:%s\r\nscreen mode id:i:1\r\n' "$relay_port" "$RT_USER" > "$W/U30/U30.rdp"
+    LOG=$W/U30/app.log
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" "$relay_port" "$RT_PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    RELAY_PID=$!
+    exec {RELAY_IN}> "$W/relay-in"
+    rt_wait "$W/relay.log" "^listening$" 5 || { fail "U30: the relay didn't start: $(tail -1 "$W/relay.log")"; return 1; }
+    local -x XDG_CONFIG_HOME="$W/U30/config" XDG_DATA_HOME="$W/U30/data" XDG_CACHE_HOME="$W/cache"
+    timeout 20 "$BIN/rustytsc" --import="$W/U30/U30.rdp" < /dev/null > "$W/U30/import.log" 2>&1
+    grep -aq "1 connection added." "$W/U30/import.log" || { fail "U30: the import: $(tail -1 "$W/U30/import.log")"; return 1; }
+    FROM=$(mark "$W/rt-server.log")
+    GDK_BACKEND=wayland setsid "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit --manager \
+        < /dev/null > "$LOG" 2>&1 {RELAY_IN}>&- &
+    for _ in $(seq 75); do read -r x y w h <<< "$(manager_rect)"; [ -n "${h:-}" ] && break; sleep 0.2; done
+    [ -n "${h:-}" ] || { fail "U30: the manager shows no window"; return 1; }
+    sleep 1
+    # The connection, as a double click in the list does: its first entry (as U14 in
+    # display-smoke.sh). The session asks for the password in the tab.
+    timeout 20 "$W/vp" 1600 1000 $(( x + 100 )) $(( y + 114 )) 272 2
+    log_wait "session 1: asks for credentials \(an account\)" 20 || { fail "U30: no connection started from the list"; return 1; }
+    sleep 0.5; type_text "$RT_PASSWORD"; key 28
+    log_wait "session 1: connected" 30 || { fail "U30: no connection: $(tail -2 "$LOG" | tr '\n' ';')"; return 1; }
+    asked=$(grep -ac "asks for credentials" "$LOG")
+    # The pointer out of the picture: nothing of the tab's changes under it.
+    timeout 20 "$W/vp" 1600 1000 $(( x + 100 )) $(( y + 400 )) 272 0
+    # The desktop has the tab's size, and stands still.
+    for _ in $(seq 20); do
+        sleep 0.5
+        tab_shot before
+        read -r bx by bw bh <<< "$($GRID "$W/U30-before.ppm" find 0 0 1600 1000)"
+        [ -n "${bh:-}" ] && srv_grep "(resized to|already|desktop=)[ ]?${bw}x$bh( |\$)" && break
+        bh=
+    done
+    [ -n "${bh:-}" ] || { fail "U30: the tab doesn't show the server's desktop"; return 1; }
+    pass "U30: the tab shows the server's ${bw}x$bh desktop"
+    # Where the notice goes: the middle of the picture, half as wide and a third as high.
+    nx0=$(( bx + bw / 4 )) nx1=$(( bx + bw * 3 / 4 )) ny0=$(( by + bh / 3 )) ny1=$(( by + bh * 2 / 3 ))
+    # around NAME: the picture around that is the one from before.
+    around() {
+        same_as "$1" before "$bx" "$by" $(( bx + bw )) "$ny0" && same_as "$1" before "$bx" "$ny1" $(( bx + bw )) $(( by + bh )) \
+            && same_as "$1" before "$bx" "$ny0" "$nx0" "$ny1" && same_as "$1" before "$nx1" "$ny0" $(( bx + bw )) "$ny1"
+    }
+    if [ "$BREAK" != nodrop ]; then
+        relay cut "cut [1-9][0-9]*" && pass "U30: the connection cut, and the next ones refused" || fail "U30: the relay cut nothing: $(tail -1 "$W/relay.log")"
+    fi
+    t0=$SECONDS
+    for n in 2 3; do
+        if log_wait "^session 1: reconnecting \($n of 20\)$" 12; then
+            sleep 0.5
+            tab_shot "attempt$n"
+            grep -aq "^session 1: reconnecting ($(( n + 1 )) of 20)$" "$LOG" && echo "  (a slow machine: attempt $(( n + 1 )) began before the picture)"
+            ok=$($PIX "$W/U30-attempt$n.ppm" differs "$nx0" "$ny0" "$nx1" "$ny1" "$W/U30-before.ppm" 30 3000) \
+                && pass "U30: attempt $n: the notice is over the picture ($ok)" || fail "U30: attempt $n: no notice over the picture ($ok)"
+            around "attempt$n" && pass "U30: attempt $n: the last picture stays around it, pixel for pixel" || fail "U30: attempt $n: the picture changed around the notice"
+        else
+            fail "U30: no attempt $n ($(grep -a reconnect "$LOG" | tail -2 | tr '\n' ';'))"
+        fi
+    done
+    if [ -e "$W/U30-attempt2.ppm" ] && [ -e "$W/U30-attempt3.ppm" ]; then
+        ok=$($PIX "$W/U30-attempt3.ppm" differs "$nx0" "$ny0" "$nx1" "$ny1" "$W/U30-attempt2.ppm" 60 5) \
+            && pass "U30: the attempt it shows counts up ($ok)" || fail "U30: the notice is the same at attempts 2 and 3 ($ok)"
+    fi
+    relay back back || fail "U30: the relay didn't listen again"
+    log_wait "^reconnected$" 20 && pass "U30: connected again, $(( SECONDS - t0 )) s after the cut" || fail "U30: no reconnection"
+    ok=
+    for _ in $(seq 20); do sleep 0.5; tab_shot after; same_as after before "$bx" "$by" $(( bx + bw )) $(( by + bh )) && { ok=1; break; }; done
+    [ -n "$ok" ] && pass "U30: the notice goes, and the picture is the one from before, pixel for pixel" || fail "U30: the picture isn't the one from before ($W/U30-after.ppm)"
+    counted "U30: nobody was asked for a password again" "$asked" "$(grep -ac "asks for credentials" "$LOG")"
+    has "with the credentials held for this session" && pass "U30: signed in again with the credentials held for the session" || fail "U30: no word on the credentials held"
+    has panicked && fail "U30: a panic ($(grep -a -m1 panicked "$LOG"))"
+    return 0
+}
+manager_rect() {
+    swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("name") == "rustytsc - Connection Manager":
+        r = n["rect"]; print(r["x"], r["y"], r["width"], r["height"]); sys.exit(0)
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))'
+}
+if want U30; then
+    u30
+    tab_ends
+fi
 
 if [ "$KEEP" = --keep ]; then
     trap - EXIT
