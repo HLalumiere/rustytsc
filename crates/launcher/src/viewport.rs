@@ -750,6 +750,11 @@ impl Viewport {
             }
             ToApp::Attached => {
                 inner.detached.set(false);
+                // Back from its own full screen to a view that can't draw (made for it only
+                // now): to a window of its own.
+                if inner.gl_failed.get() {
+                    return self.send(&ToSession::Detach(hostproto::Detach::Window));
+                }
                 self.update_shortcuts();
                 // It ignored our focus while in its own windows: it has the keyboard here
                 // again, with the lock keys as they are now.
