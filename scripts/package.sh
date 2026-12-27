@@ -3,7 +3,7 @@
 # then packs that into a .deb and/or an .rpm.
 #
 #   scripts/package.sh                  # stage only: dist/stage
-#   scripts/package.sh --deb            # and dist/rustytsc_VERSION_ARCH.deb (needs dpkg-deb)
+#   scripts/package.sh --deb            # and dist/rustytsc_VERSION+DISTRO_ARCH.deb (needs dpkg-deb)
 #   scripts/package.sh --rpm            # and dist/rustytsc-VERSION-1.ARCH.rpm (needs rpmbuild)
 #   scripts/package.sh --out=DIR        # somewhere other than dist/
 #
@@ -11,7 +11,9 @@
 # FreeRDP, never instead of it); rustytsc-session finds it through its RUNPATH
 # ($ORIGIN/../lib/rustytsc). Build the .deb on the Debian or Ubuntu release it is for,
 # and the .rpm on the Fedora release: dependencies are read from the libraries the
-# build linked against.
+# build linked against. DISTRO in the .deb's version is that release (ubuntu24.04,
+# debian13): each has a package of its own, and an upgrade of the distribution finds the
+# next one's newer.
 set -euo pipefail
 
 NAME=io.github.hlalumiere.rustytsc
@@ -24,7 +26,7 @@ for arg in "$@"; do
         --deb) deb=1 ;;
         --rpm) rpm=1 ;;
         --out=*) out="${arg#--out=}" ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -110,7 +112,10 @@ VNC servers too, in the same dialog, manager and windows."
 
 if [ "$deb" = 1 ]; then
     arch="$(dpkg --print-architecture)"
-    echo "==> Building the .deb ($arch)"
+    distro="$(. /etc/os-release && echo "${ID:-}${VERSION_ID:-${VERSION_CODENAME:-}}")"
+    [[ "$distro" =~ ^[a-z0-9.]+$ ]] || { echo "no release to name the .deb for in /etc/os-release: '$distro'" >&2; exit 1; }
+    debversion="$version+$distro"
+    echo "==> Building the .deb ($debversion, $arch)"
     work="$(mktemp -d)"
     mkdir -p "$work/debian"
     echo "Source: rustytsc" >"$work/debian/control"
@@ -135,7 +140,7 @@ if [ "$deb" = 1 ]; then
     mkdir -p "$pkg/DEBIAN"
     {
         echo "Package: rustytsc"
-        echo "Version: $version"
+        echo "Version: $debversion"
         echo "Architecture: $arch"
         echo "Maintainer: HLalumiere <https://github.com/HLalumiere>"
         echo "Installed-Size: $(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
@@ -147,9 +152,9 @@ if [ "$deb" = 1 ]; then
         echo "Description: $summary"
         sed 's/^/ /' <<<"$description"
     } >"$pkg/DEBIAN/control"
-    dpkg-deb --root-owner-group -Zxz --build "$pkg" "$out/rustytsc_${version}_${arch}.deb" >/dev/null
+    dpkg-deb --root-owner-group -Zxz --build "$pkg" "$out/rustytsc_${debversion}_${arch}.deb" >/dev/null
     rm -rf "$pkg"
-    echo "    $out/rustytsc_${version}_${arch}.deb"
+    echo "    $out/rustytsc_${debversion}_${arch}.deb"
 fi
 
 if [ "$rpm" = 1 ]; then

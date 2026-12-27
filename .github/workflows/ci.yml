@@ -287,68 +287,125 @@ jobs:
       - name: Check
         run: cargo check --workspace --locked
 
-  # The .deb, built on the release it is for, then installed in a clean container.
-  deb:
-    name: Package (.deb, Ubuntu 24.04)
+  # The licenses of what the packages bundle, the same for all of them.
+  notices:
+    name: Third-party notices
     if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
-      - name: Build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-about
       - name: Third-party notices
         run: scripts/notices.sh
-      - name: Package
-        run: scripts/package.sh --deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: deb
-          path: |
-            dist/*.deb
-            dist/THIRD-PARTY-NOTICES.md
+          name: notices
+          path: dist/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+
+  # The .debs, each built on the release it is for (FFmpeg's library has another version in
+  # each), then installed in a clean container of it. A release needs them all:
+  # scripts/release-run.sh and the release job name them too.
+  deb:
+    name: Package (.deb, ${{ matrix.name }})
+    needs: notices
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      # One that failed doesn't stop the others.
+      fail-fast: false
+      matrix: &debs
+        include:
+          - id: ubuntu24.04
+            name: Ubuntu 24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          - id: ubuntu26.04
+            name: Ubuntu 26.04
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+          - id: debian13
+            name: Debian 13
+            image: debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+    steps:
+      # Before the checkout, which needs git for the submodule; the images have no curl
+      # (the toolchain's step) and no certificates either.
+      - name: Build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates curl zstd $APT_PACKAGES
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - name: Package
+        run: |
+          git config --global --add safe.directory "$PWD"
+          scripts/package.sh --deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-${{ matrix.id }}
+          path: dist/*.deb
           if-no-files-found: error
 
   deb-install:
-    name: Install the .deb (clean Ubuntu 24.04)
+    name: Install the .deb (clean ${{ matrix.name }})
     needs: deb
     runs-on: ubuntu-24.04
-    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    container: ${{ matrix.image }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: *debs
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: deb
+          name: deb-${{ matrix.id }}
       - name: Install
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update -q
           apt-get install -y -q ./*.deb
       - name: Run
+        env:
+          ID: ${{ matrix.id }}
         run: |
           rustytsc-session --version
           rustytsc --version
           test -f /usr/share/applications/io.github.hlalumiere.rustytsc.desktop
+          # The version names the release the package is for.
+          installed="$(dpkg-query -W -f '${Version}' rustytsc)"
+          echo "$installed"
+          test "${installed#*+}" = "$ID"
           # (Ubuntu's container image leaves /usr/share/doc out when installing.)
           dpkg-deb -c ./*.deb | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
 
   # The .rpm, built and installed on Fedora (45: fedora:latest when the digest was taken).
   rpm:
     name: Package (.rpm, Fedora)
-    needs: deb
+    needs: notices
     if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
@@ -382,10 +439,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: fedora-release
-      # The notices come from the .deb job: the same crates and FreeRDP.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: deb
+          name: notices
           path: dist
       - name: Package
         run: |
@@ -415,7 +471,7 @@ jobs:
   # The Flatpak, built with flatpak-builder in the GNOME runtime; the bundle is kept.
   flatpak:
     name: Package (Flatpak)
-    needs: deb
+    needs: notices
     if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     container:
@@ -427,17 +483,14 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      # The notices come from the .deb job: the same crates and FreeRDP.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: deb
+          name: notices
           path: dist
       # From Cargo.lock alone, by our own script: every crate's URL and hash it gives
       # ends up in the signed bundle, so nothing fetched at build time decides them.
       - name: The Rust crates' sources (no network while building)
-        run: |
-          rm -f dist/*.deb
-          python3 -I scripts/cargo-sources.py Cargo.lock packaging/cargo-sources.json
+        run: python3 -I scripts/cargo-sources.py Cargo.lock packaging/cargo-sources.json
       - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6
         with:
           bundle: rustytsc.flatpak
@@ -535,11 +588,12 @@ jobs:
           run-id: ${{ needs.tested.outputs.run }}
           github-token: ${{ github.token }}
       # The packages carry Cargo.toml's version (scripts/package.sh), the release the
-      # tag's: a tag on a commit whose version wasn't bumped stops here.
+      # tag's: a tag on a commit whose version wasn't bumped stops here, as does a release
+      # without one of the .debs.
       - name: The tag names the packages' version
         run: |
           version="${TAG#v}"
-          if ! ls dist/rustytsc_"$version"_*.deb dist/rustytsc-"$version"-*.rpm >/dev/null 2>&1; then
+          if ! ls dist/rustytsc_"$version"+{ubuntu24.04,ubuntu26.04,debian13}_*.deb dist/rustytsc-"$version"-*.rpm >/dev/null 2>&1; then
             echo "::error::The tag $TAG doesn't match the packages' version (Cargo.toml):"
             ls dist
             exit 1
