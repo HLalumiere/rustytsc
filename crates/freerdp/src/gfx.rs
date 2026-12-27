@@ -97,9 +97,37 @@ pub(crate) struct Pipeline {
     caps: Vec<u8>,
     /// The capability version the server confirmed.
     version: u32,
-    /// The pipeline was asked to restart: the next graphics reset starts from nothing.
-    restarting: bool,
+    restarting: Restarting,
     recovery: Recovery,
+}
+
+/// How far a [`restart`] has come. Only the graphics reset that follows the server's
+/// answer starts from nothing: one before it (a resize), or after a request that never got
+/// one, leaves the server the surfaces and cache slots it goes on using.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Restarting {
+    #[default]
+    No,
+    Asked,
+    Confirmed,
+}
+
+impl Restarting {
+    /// The server confirmed our capabilities.
+    fn confirmed(&mut self) {
+        if *self == Self::Asked {
+            *self = Self::Confirmed;
+        }
+    }
+
+    /// A graphics reset: whether it starts from nothing.
+    fn reset(&mut self) -> bool {
+        let anew = *self == Self::Confirmed;
+        if anew {
+            *self = Self::No;
+        }
+        anew
+    }
 }
 
 /// What to do about an H.264 decoder that lost its reference pictures
@@ -558,7 +586,7 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         // The server restarted the pipeline because we asked: it knows none of the old
         // surfaces and cache slots any more, and won't delete them.
-        if std::mem::take(&mut p.restarting) {
+        if p.restarting.reset() {
             p.forget_all(gfx);
         }
         p.recovery = Recovery::default();
@@ -665,6 +693,7 @@ unsafe extern "C" fn caps_confirm(gfx: *mut sys::RdpgfxClientContext, pdu: *cons
     with_pipeline(gfx, |p| {
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
         p.version = pdu.as_ref().and_then(|c| c.capsSet.as_ref()).map_or(0, |s| s.version);
+        p.restarting.confirmed();
         state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acked = 0;
         OK
     })
@@ -694,12 +723,12 @@ unsafe fn recover(gfx: *mut sys::RdpgfxClientContext, step: Step) {
     match step {
         Step::Restart => {
             eprintln!("graphics: asking the server to start the graphics anew");
-            let caps = {
-                let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                p.restarting = true;
-                p.caps.clone()
-            };
-            if !restart(gfx, &caps) {
+            let pipeline = || state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let caps = pipeline().caps.clone();
+            // (The answer comes on this thread, so not before this has noted the request.)
+            if restart(gfx, &caps) {
+                pipeline().restarting = Restarting::Asked;
+            } else {
                 eprintln!("graphics: asking failed");
             }
         }
@@ -789,7 +818,7 @@ pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     p.ops.clear();
     (p.bytes, p.cover) = (0, 0);
     p.ended = None;
-    p.restarting = false;
+    p.restarting = Restarting::No;
     p.recovery = Recovery::default();
 }
 
@@ -1696,6 +1725,20 @@ mod tests {
         assert!(p.show(&mut s[0], (8192, 8192)) && p.show(&mut s[0], (16, 16)) && p.show(&mut s[3], (16, 16)));
         s.iter().for_each(|s| p.release(s));
         assert_eq!((p.shown, p.pixels), (0, 0));
+    }
+
+    /// Only a reset after the server's answer to a restart starts from nothing, and once.
+    #[test]
+    fn a_restart_counts_from_the_servers_answer() {
+        let mut r = Restarting::default();
+        r.confirmed();
+        assert!(!r.reset(), "the first capabilities, and the first reset");
+        r = Restarting::Asked;
+        assert!(!r.reset() && !r.reset(), "a resize, not the answer");
+        r.confirmed();
+        assert!(r.reset());
+        r.confirmed();
+        assert!(!r.reset(), "the next one is a resize again");
     }
 
     /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
