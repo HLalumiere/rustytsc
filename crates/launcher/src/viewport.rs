@@ -69,11 +69,7 @@ type StatsFn = Box<dyn Fn(bool)>;
 /// Called with how the desktop fits the view.
 type ScalingFn = Box<dyn Fn(Scaling)>;
 type CapabilitiesFn = Box<dyn Fn(Capabilities)>;
-type RefusedFn = Box<dyn Fn(&str)>;
-
-/// What the user is told when a session speaks another host protocol: the package was
-/// updated while the app ran, and the app starts the new session program.
-const UPDATED: &str = "rustytsc was updated while it was open, so this connection shows in a window of its own. To use tabs again, close all of rustytsc's windows and start it again.";
+type RefusedFn = Box<dyn Fn()>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -467,7 +463,7 @@ impl Viewport {
 
     /// Called with what to tell the user when the session can't be shown here at all: it
     /// is of another version, and goes on in a window of its own.
-    pub fn on_refused(&self, f: impl Fn(&str) + 'static) {
+    pub fn on_refused(&self, f: impl Fn() + 'static) {
         *self.inner.on_refused.borrow_mut() = Some(Box::new(f));
     }
 
@@ -750,7 +746,7 @@ impl Viewport {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
                 if let Some(f) = inner.on_refused.borrow().as_ref() {
-                    f(UPDATED);
+                    f();
                 }
             }
             ToApp::Hello { own_window, fullscreen, dmabuf, .. } => {
