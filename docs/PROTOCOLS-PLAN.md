@@ -690,6 +690,7 @@ same day as 1.0.8 (a patch: nothing changes for the user).
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent
     before the server has reported its screens, nor again once it said "prohibited".
+    The size the desktop has is asked for only while another is on its way.
   - **Capabilities** begin at none and grow with what the server confirms: `resize`
     and `monitors` (ExtendedDesktopSize seen, and not prohibited), `rich_clipboard`
     (the Extended Clipboard with a format beyond text). `Handler::capabilities` says

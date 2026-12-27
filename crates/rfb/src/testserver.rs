@@ -401,6 +401,9 @@ pub struct Server {
     pub screens: Option<Vec<Screen>>,
     /// How a SetDesktopSize goes: the status it is answered with (0: it is done).
     pub resize_status: u16,
+    /// The answers to SetDesktopSize wait until the client has sent this many, and then
+    /// go out in order; each after that at once.
+    pub resize_after: usize,
     /// What the server's Extended Clipboard takes, for a server that has one: it says
     /// so after each SetEncodings that names the extension.
     pub clipboard: Option<Caps>,
@@ -453,6 +456,7 @@ impl Default for Server {
             fault: None,
             screens: None,
             resize_status: 0,
+            resize_after: 0,
             clipboard: None,
             fence: false,
             continuous: false,
@@ -1096,6 +1100,8 @@ struct Session {
     tight_sent: usize,
     /// The desktop's screens, for a server that has them.
     screens: Option<Vec<Screen>>,
+    /// The sizes the client asked for that aren't answered yet ([`Server::resize_after`]).
+    sizes: Vec<(u16, u16, Vec<Screen>)>,
     /// What this client was told: the screens, that keys go by scancode, and what the
     /// clipboard takes.
     told_screens: bool,
@@ -1166,6 +1172,7 @@ impl Server {
             tight: [(); 4].map(|()| flate2::Compress::new(flate2::Compression::default(), true)),
             tight_sent: 0,
             screens: self.screens.clone(),
+            sizes: Vec::new(),
             told_screens: false,
             told_key_codes: false,
             told_more_buttons: false,
@@ -2015,18 +2022,23 @@ impl Server {
                     return violation(format!("asked for a desktop of {w}×{h} pixels"));
                 }
                 report.messages.push(Message::SetDesktopSize { width: w, height: h, screens: screens.clone() });
-                // The answer, at once: who asked (this client), how it went, and what
-                // was asked for.
-                let mut m = vec![0, 0, 0, 1];
-                m.extend(rect(1, self.resize_status.into(), w.into(), h.into(), -308));
-                m.extend(screens_body(&screens));
-                if self.resize_status == 0 {
-                    if (usize::from(w), usize::from(h)) != (s.fb.width, s.fb.height) {
-                        s.fb = Framebuffer::new(w, h, self.seed.wrapping_add(u32::from(w)));
-                    }
-                    s.screens = Some(screens);
+                s.sizes.push((w, h, screens));
+                if report.messages.iter().filter(|m| matches!(m, Message::SetDesktopSize { .. })).count() < self.resize_after {
+                    return Ok(());
                 }
-                io.send(&m)?;
+                // The answer: who asked (this client), how it went, and what was asked for.
+                for (w, h, screens) in std::mem::take(&mut s.sizes) {
+                    let mut m = vec![0, 0, 0, 1];
+                    m.extend(rect(1, self.resize_status.into(), w.into(), h.into(), -308));
+                    m.extend(screens_body(&screens));
+                    if self.resize_status == 0 {
+                        if (usize::from(w), usize::from(h)) != (s.fb.width, s.fb.height) {
+                            s.fb = Framebuffer::new(w, h, self.seed.wrapping_add(u32::from(w)));
+                        }
+                        s.screens = Some(screens);
+                    }
+                    io.send(&m)?;
+                }
             }
             // A QEMU message: its kind, then the rest.
             255 => {

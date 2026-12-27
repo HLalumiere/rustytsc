@@ -762,6 +762,8 @@ struct Driver<'a, S> {
     caps: Capabilities,
     /// Our SetDesktopSize came back "prohibited": no more are sent.
     prohibited: bool,
+    /// How many of our SetDesktopSizes the server hasn't answered yet.
+    sizes_out: usize,
     /// [`Options::view_only`]: nothing of ours changes anything on the server.
     view_only: bool,
     /// [`Options::clipboard`].
@@ -956,6 +958,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             shared,
             caps: carried.caps,
             prohibited: false,
+            sizes_out: 0,
             view_only: opts.view_only,
             clipboard: opts.clipboard,
             shown: carried.shown,
@@ -1507,6 +1510,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 if layout.cause == Cause::Us && layout.outcome == Outcome::Prohibited {
                     self.prohibited = true;
                 }
+                // (Passed on to someone: what comes of it is still to come.)
+                if layout.cause == Cause::Us && layout.outcome != Outcome::Forwarded {
+                    self.sizes_out = self.sizes_out.saturating_sub(1);
+                }
                 handler.screens(&layout);
             }
             Event::Leds(leds) => {
@@ -1638,12 +1645,14 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             Command::Resize(width, height) => {
                 let side = |v: u32| v.clamp(1, MAX_SIDE) as u16;
                 let (width, height) = (side(width), side(height));
-                if self.prohibited || (width, height) == self.c.size() {
+                // The size it has already isn't asked for, unless another is on its way:
+                // the desktop would stay at that one.
+                if self.prohibited || self.sizes_out == 0 && (width, height) == self.c.size() {
                     return Ok(());
                 }
                 // One screen, the server's first where it has one: its number is kept.
                 let first = self.c.screens().first().copied().unwrap_or(Screen { id: 0, x: 0, y: 0, width, height, flags: 0 });
-                dropped(self.c.set_desktop_size(width, height, &[Screen { x: 0, y: 0, width, height, ..first }]))
+                self.ask_size(width, height, &[Screen { x: 0, y: 0, width, height, ..first }])
             }
             Command::Layout(layout) => {
                 if self.prohibited {
@@ -1665,7 +1674,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     );
                     screens.push(Screen { id, x: side(m.left - layout.desktop_left), y: side(m.top - layout.desktop_top), width: side(m.width()), height: side(m.height()), flags });
                 }
-                dropped(self.c.set_desktop_size(side(layout.desktop_width), side(layout.desktop_height), &screens))
+                self.ask_size(side(layout.desktop_width), side(layout.desktop_height), &screens)
             }
             Command::Offer(formats) => {
                 self.ours = formats;
@@ -1738,6 +1747,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 Ok(())
             }
         }
+    }
+
+    /// Ask for a size of the desktop, with these screens, where the server takes one.
+    fn ask_size(&mut self, width: u16, height: u16, screens: &[Screen]) -> Result<()> {
+        let asked = self.c.set_desktop_size(width, height, screens);
+        self.sizes_out += usize::from(asked.is_ok());
+        dropped(asked)
     }
 
     /// A key, down or up, by scancode where the server takes them and else by keysym.

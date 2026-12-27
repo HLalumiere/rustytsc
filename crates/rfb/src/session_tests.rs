@@ -1054,6 +1054,79 @@ fn the_desktop_takes_our_size_and_our_monitors_where_the_server_has_screens() {
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
+/// A server of one screen that answers a new size once it was asked for `after` of them,
+/// with `status`; and a session that has its first picture.
+fn slow_to_resize(after: usize, status: u16) -> (Running, Screen) {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let s = start(Server { screens: Some(vec![one]), resize_after: after, resize_status: status, ..Server::default() });
+    s.begun();
+    assert!(matches!([s.next(), s.next()], [Seen::Screens(_), Seen::Caps(_)]));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    (s, one)
+}
+
+fn asked_sizes(report: &Report) -> Vec<(u16, u16)> {
+    let size = |m: &Message| if let Message::SetDesktopSize { width, height, .. } = m { Some((*width, *height)) } else { None };
+    report.messages.iter().filter_map(size).collect()
+}
+
+#[test]
+fn the_size_it_has_is_asked_for_while_another_is_on_its_way() {
+    let (s, one) = slow_to_resize(2, 0);
+    // A window made larger, and put back before the server has answered.
+    assert!(s.handle.resize_desktop(100, 40));
+    s.quiet();
+    assert!(s.handle.resize_desktop(64, 48));
+    let mut seen = Vec::new();
+    while seen.iter().filter(|e| matches!(e, Seen::Resized(..))).count() < 2 {
+        seen.push(s.next());
+    }
+    let at = |width, height| Seen::Screens(Layout { cause: Cause::Us, outcome: Outcome::Done, width, height, screens: vec![Screen { width, height, ..one }] });
+    let sizes: Vec<_> = seen.into_iter().filter(|e| !matches!(e, Seen::Frame(_))).collect();
+    assert_eq!(sizes, [at(100, 40), Seen::Resized(100, 40), at(64, 48), Seen::Resized(64, 48)]);
+    // Both are answered: the size it has isn't asked for again.
+    assert!(s.handle.resize_desktop(64, 48));
+    assert!(matches!(s.next(), Seen::Frame(_)));
+    s.quiet();
+    assert_eq!(asked_sizes(&s.end().0), [(100, 40), (64, 48)]);
+}
+
+#[test]
+fn a_layout_on_its_way_counts_as_a_size() {
+    let (s, _) = slow_to_resize(3, 0);
+    let monitors = layout::Layout { monitors: vec![monitor(1, 0, 80, 50)], outputs: vec![], desktop_left: 0, desktop_top: 0, desktop_width: 80, desktop_height: 50 };
+    assert!(s.handle.send_layout(&monitors));
+    assert!(s.handle.resize_desktop(64, 48));
+    // A server that never answers gets what is asked of it, once each time.
+    s.quiet();
+    assert_eq!(asked_sizes(&s.end().0), [(80, 50), (64, 48)]);
+}
+
+#[test]
+fn a_size_the_server_refused_isnt_on_its_way() {
+    // Out of resources, and an invalid layout: the desktop has the size it had.
+    for status in [2, 3] {
+        let (s, _) = slow_to_resize(1, status);
+        assert!(s.handle.resize_desktop(100, 40));
+        assert!(matches!(s.next(), Seen::Screens(l) if l.cause == Cause::Us && l.outcome != Outcome::Done));
+        assert_eq!(s.next(), Seen::Frame(Some(2)));
+        assert!(s.handle.resize_desktop(64, 48));
+        s.quiet();
+        assert_eq!(asked_sizes(&s.end().0), [(100, 40)]);
+    }
+}
+
+#[test]
+fn a_size_passed_on_is_still_on_its_way() {
+    let (s, _) = slow_to_resize(1, 4);
+    assert!(s.handle.resize_desktop(100, 40));
+    assert!(matches!(s.next(), Seen::Screens(l) if l.outcome == Outcome::Forwarded));
+    assert_eq!(s.next(), Seen::Frame(Some(2)));
+    assert!(s.handle.resize_desktop(64, 48));
+    assert!(matches!(s.next(), Seen::Screens(l) if l.outcome == Outcome::Forwarded));
+    assert_eq!(asked_sizes(&s.end().0), [(100, 40), (64, 48)]);
+}
+
 #[test]
 fn a_desktop_larger_than_we_draw_isnt_asked_for() {
     let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
