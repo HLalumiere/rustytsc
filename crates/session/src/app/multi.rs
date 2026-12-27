@@ -32,7 +32,7 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::QueueHandle;
+use wayland_client::{Proxy, QueueHandle};
 
 use super::{size_win, App};
 use crate::outputs::LocalOutput;
@@ -45,15 +45,25 @@ pub struct Plan {
     pub primary: u32,
     /// Every placed output's id and Wayland object.
     pub outputs: Vec<(u32, WlOutput)>,
+    /// The monitors of those, to find them again ([`find_outputs`](Self::find_outputs)).
+    known: Vec<Known>,
     /// The desktop isn't ours to lay out: the layout says which part of it, as its server
     /// has it, each output shows ([`fixed_plan`]), and is never sent.
     pub fixed: bool,
 }
 
 impl Plan {
-    /// The Wayland output for monitor `id`.
+    /// The Wayland output for monitor `id`, if it is still there: a request that names one
+    /// that went away never leaves (full screen would do nothing).
     pub fn output(&self, id: u32) -> Option<&WlOutput> {
-        self.outputs.iter().find(|(i, _)| *i == id).map(|(_, o)| o)
+        self.outputs.iter().find(|(i, _)| *i == id).map(|(_, o)| o).filter(|o| o.is_alive())
+    }
+
+    /// The layout stays, but a monitor that went and came back has another Wayland object:
+    /// take those there are now.
+    fn find_outputs(&mut self, outs: &[LocalOutput]) {
+        let wl = |id: u32| outs.iter().find(|o| o.info.id == id).map(|o| o.wl.clone());
+        self.outputs = found_again(&self.known, &Known::all(outs)).into_iter().filter_map(|(id, now)| Some((id, wl(now)?))).collect();
     }
 
     /// `span monitors`: the server sees one monitor covering all the outputs.
@@ -110,6 +120,24 @@ impl Known {
     fn all(outs: &[LocalOutput]) -> Vec<Self> {
         outs.iter().map(|o| Self { id: o.info.id, name: o.info.name.clone(), model: o.model.clone() }).collect()
     }
+}
+
+/// Where the monitors `known` are among `outs` now, those that are there: the ID each had
+/// and the one it has. By name first, so that none is taken for another of its kind.
+fn found_again(known: &[Known], outs: &[Known]) -> Vec<(u32, u32)> {
+    // Without names (an old compositor), the IDs are all there is.
+    let named = known.iter().all(|k| !k.name.is_empty());
+    let same = |k: &Known, o: &Known| if named { o.name == k.name } else { o.id == k.id };
+    let mut found: Vec<(u32, u32)> = known.iter().filter_map(|k| Some((k.id, outs.iter().find(|o| same(k, o))?.id))).collect();
+    if named {
+        for k in known {
+            let mut alike = outs.iter().filter(|o| !k.model.is_empty() && o.model == k.model && !found.iter().any(|(_, now)| *now == o.id));
+            if let (false, Some(o), None) = (found.iter().any(|(id, _)| *id == k.id), alike.next(), alike.next()) {
+                found.push((k.id, o.id));
+            }
+        }
+    }
+    found
 }
 
 impl Selected {
@@ -178,12 +206,10 @@ fn plan_of(layout: layout::Layout, outs: Vec<LocalOutput>, primary: u32, fixed: 
     // The layout may have another primary if ours isn't among its outputs.
     let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
     let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
-    let outputs = outs
-        .into_iter()
-        .filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id))
-        .map(|o| (o.info.id, o.wl))
-        .collect();
-    Plan { layout, primary, outputs, fixed }
+    let placed: Vec<LocalOutput> = outs.into_iter().filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id)).collect();
+    let known = Known::all(&placed);
+    let outputs = placed.into_iter().map(|o| (o.info.id, o.wl)).collect();
+    Plan { layout, primary, outputs, known, fixed }
 }
 
 /// The plan for a desktop that isn't ours to lay out (its server takes no layout), over
@@ -265,12 +291,13 @@ const LAYOUT_WAIT: Duration = Duration::from_secs(1);
 
 impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
-    /// session out again once things settle.
+    /// session out again once things settle. (Without dynamic resolution the layout
+    /// stays, for the monitors as they come back.)
     pub(super) fn outputs_changed(&mut self) {
         // (Several monitors asked for, whether or not a layout is in force just now: a
         // desktop that isn't ours to lay out may show in one window for want of a second.)
-        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow);
-        if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
+        let follow = self.rail_follows_outputs() || self.hotplug.as_ref().is_some_and(|h| h.follow);
+        if !(follow || self.hotplug.is_some()) || self.session.is_none() {
             return;
         }
         if let Some(t) = self.hotplug_timer.take() {
@@ -278,9 +305,16 @@ impl App {
         }
         self.hotplug_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(SETTLE), |_, _, app: &mut App| {
+            .insert_source(Timer::from_duration(SETTLE), move |_, _, app: &mut App| {
                 app.hotplug_timer = None;
-                app.relayout();
+                if follow {
+                    app.relayout();
+                } else {
+                    let outs = app.outputs();
+                    for plan in app.plan.iter_mut().chain(app.layout_asked.iter_mut()) {
+                        plan.find_outputs(&outs);
+                    }
+                }
                 TimeoutAction::Drop
             })
             .ok();
@@ -870,6 +904,24 @@ mod tests {
         assert_eq!(now(&s, &["B=x"]), [0]);
         // Without names, by ID.
         assert_eq!(now(&Selected::of(&[0, 2], &outs(&["", "", ""])), &["", ""]), [0]);
+    }
+
+    /// Review 2026-12-26 #35: a layout that stays finds its monitors again.
+    #[test]
+    fn a_layouts_monitors_are_found_again() {
+        let known = |id: u32, name: &str, model: &str| Known { id, name: name.into(), model: model.into() };
+        let plan = [known(0, "DP-1", "x"), known(1, "DP-2", "x")];
+        assert_eq!(found_again(&plan, &plan), [(0, 0), (1, 1)]);
+        // One went, and the other has its ID now: it isn't taken for the one that went,
+        // though it is of the same kind.
+        assert_eq!(found_again(&plan, &[known(0, "DP-2", "x")]), [(1, 0)]);
+        // Back in another place, or under another name.
+        assert_eq!(found_again(&plan, &[known(0, "DP-2", "x"), known(1, "DP-1", "x")]), [(0, 1), (1, 0)]);
+        assert_eq!(found_again(&plan, &[known(0, "DP-7", "x"), known(1, "DP-2", "x")]), [(1, 1), (0, 0)]);
+        // Two of a kind under new names: which is which isn't known.
+        assert!(found_again(&plan, &[known(0, "DP-7", "x"), known(1, "DP-8", "x")]).is_empty());
+        // Without names, by ID.
+        assert_eq!(found_again(&[known(0, "", ""), known(1, "", "")], &[known(0, "", "")]), [(0, 0)]);
     }
 
     fn output(id: u32, x: i32, width: i32, height: i32) -> layout::Output {
