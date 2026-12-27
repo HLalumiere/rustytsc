@@ -438,10 +438,9 @@ unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
 /// too; three keeps a typo from locking an account with a strict lockout policy).
 const MAX_LOGON_ATTEMPTS: u32 = 3;
 
-/// Session thread body: owns the state, runs the connection, then reports the reason to
-/// `Handler::disconnected` exactly once.
-fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
-    let state = Box::into_raw(Box::new(State {
+/// The state of a session starting with these settings.
+fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared) -> State {
+    State {
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
@@ -466,7 +465,13 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         reconnect: AtomicBool::new(false),
         refused_surface: Mutex::new(None),
         wake: Handle(shared.wake.0),
-    }));
+    }
+}
+
+/// Session thread body: owns the state, runs the connection, then reports the reason to
+/// `Handler::disconnected` exactly once.
+fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
+    let state = Box::into_raw(Box::new(new_state(&settings, handler, &shared)));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
     // context, because pre-connect (channels, the audio device) runs once per context.
@@ -721,11 +726,7 @@ unsafe fn session_loop(
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
             // Reconnect with the monitors there are now, not those at the start.
-            if let Some(l) = state(ctx).display.latest_layout() {
-                if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
-                    eprintln!("reconnect: keeping the old monitor layout ({e})");
-                }
-            }
+            use_latest_layout(ctx);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
@@ -821,8 +822,23 @@ impl Redirections {
 unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
+        // FreeRDP has just gone back to the settings of the start, the monitors too.
+        use_latest_layout((*instance).context);
         i32::from(!st.disconnect_requested() && st.redirections.follow())
     })
+}
+
+/// Connect again with the monitor layout last asked for, if one was: FreeRDP's settings
+/// keep the one the session started with.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread, with no connection up.
+unsafe fn use_latest_layout(ctx: *mut sys::rdpContext) {
+    if let Some(l) = state(ctx).display.latest_layout() {
+        if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
+            eprintln!("connecting again: keeping the old monitor layout ({e})");
+        }
+    }
 }
 
 /// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
@@ -2091,6 +2107,65 @@ mod tests {
         let step = -120i32;
         let f = sys::PTR_FLAGS_WHEEL | sys::PTR_FLAGS_WHEEL_NEGATIVE | ((step + 0x200) as u32 & sys::WheelRotationMask);
         assert_eq!(f & sys::WheelRotationMask, 0x188);
+    }
+
+    /// Runs `f` with a context that isn't connected, our state behind it.
+    fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
+        unsafe {
+            let wake = Handle(sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()));
+            let shared = Shared { wake, stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() };
+            let state = new_state(&settings, Box::new(handler), &shared);
+            let ep = sys::RDP_CLIENT_ENTRY_POINTS {
+                Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
+                Version: 1,
+                ContextSize: std::mem::size_of::<Ctx>() as u32,
+                settings: settings.into_raw(),
+                ..Default::default()
+            };
+            let ctx = sys::freerdp_client_context_new(&ep);
+            assert!(!ctx.is_null());
+            (*(ctx as *mut Ctx)).state = &state;
+            f(ctx);
+            sys::freerdp_client_context_free(ctx);
+        }
+    }
+
+    fn one_monitor(width: i32, height: i32) -> layout::Layout {
+        let output = layout::Output {
+            id: 1,
+            name: String::new(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: width,
+            logical_height: height,
+            pixel_width: width,
+            pixel_height: height,
+            scale: 1.0,
+            physical_width_mm: 600,
+            physical_height_mm: 340,
+            orientation: layout::Orientation::Landscape,
+        };
+        layout::build(&[output], 1, &layout::Mode::Multimon { selected: vec![] }).unwrap()
+    }
+
+    /// Review 2026-12-26 #27: FreeRDP goes back to the settings of the start before it
+    /// follows a redirection.
+    #[test]
+    fn a_redirection_keeps_the_monitors_there_are_now() {
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        let mut settings = settings_for("192.0.2.1", 3389);
+        settings.set_layout(&one_monitor(1920, 1080)).unwrap();
+        with_context(settings, Recorder(channel().0), |ctx| unsafe {
+            let size = || {
+                let s = SettingsRef::from_raw((*ctx).settings);
+                (s.get_u32(U::FreeRDP_DesktopWidth), s.get_u32(U::FreeRDP_DesktopHeight))
+            };
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(size(), (1920, 1080), "nothing else was asked for");
+            state(ctx).display.request_layout(&one_monitor(2560, 1440));
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(size(), (2560, 1440));
+        });
     }
 
     #[test]
