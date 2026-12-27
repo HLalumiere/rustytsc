@@ -219,6 +219,12 @@ jobs:
             /tmp/rt-consent/*/*.log
             /tmp/rt-consent/*.png
             /tmp/rt-reconnect/*.log
+            /tmp/rt-directory/*/*.log
+            /tmp/rt-directory/*/*.png
+            /tmp/rt-gateway/*.log
+            /tmp/rt-rail/*.log
+            /tmp/rt-rail/*/*.log
+            /tmp/rt-vnc/*.log
           if-no-files-found: ignore
           retention-days: 7
 

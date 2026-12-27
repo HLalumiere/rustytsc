@@ -603,7 +603,7 @@ rest_W1() {
 }
 
 case_W2() {
-    local i x y w h held SWAY_H=$SWAY_H same="Two monitors can't be in the same place."
+    local i x y w h held fields SWAY_H=$SWAY_H same="Two monitors can't be in the same place."
     case_dirs W2
     rdp "$W/W2/W2.rdp" "full address:s:127.0.0.1:1" "use multimon:i:1"
     in_case "$BIN/rustytsc" --import="$W/W2/W2.rdp" < /dev/null > "$W/W2/import.log" 2>&1
@@ -626,7 +626,12 @@ case_W2() {
         timeout 10 "$W/vk" m0 s200 +29 m4 s50 +30 -30 m0 -29 s50 +12 -12 s3000 > /dev/null &
         held=$!
         sleep 0.8; picture half
-        ui text | grep -q "^spin button|[^|]*|0: HEADLESS-1.*|-$" && pass "W2: a place half typed" || fail "W2: the fields have $(ui text | grep "^spin" | tr '\n' ';')"
+        fields=$(ui text | grep "^spin button")
+        if grep -q "^[^|]*|[^|]*|0: HEADLESS-1.*|-$" <<< "$fields"; then pass "W2: a place half typed"
+        # GTK 4.14's number fields don't say what is in them. That the 7 went shows below:
+        # left in the field, the two monitors would stay over each other.
+        elif [ -n "$fields" ] && ! grep -q "|[^|]\+$" <<< "$fields"; then echo "NOTE: W2: this GTK doesn't say what is typed in a field"
+        else fail "W2: the fields have $(tr '\n' ';' <<< "$fields")"; fi
         # The second monitor, right of the first in the picture.
         read -r x y w h <<< "$(rect_of .)"
         click $(( x + w * 3 / 4 )) $(( y + 240 ))

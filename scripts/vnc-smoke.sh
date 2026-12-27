@@ -181,6 +181,7 @@ stop() {
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     kill ${FILM_PID:-} ${RELAY_PID:-} 2> /dev/null
+    kill -CONT ${FILM_PID:-} 2> /dev/null # (if it was held)
     stop_server
     stop_fixed
     stop_head
@@ -1138,12 +1139,15 @@ if command -v ffplay > /dev/null; then
             && pass "through 4 Mbit/s the picture's quality goes down, and the trace says why ($(grep -a "vnc: picture quality" "$LOG" | head -1 | sed 's/.*picture quality //'))" \
             || { fail "the quality didn't go down through 4 Mbit/s"; grep -a "vnc: " "$LOG" | tail -4; }
         # The window made larger, and put back while the server's word on that is still on
-        # its way (the link slower yet): the desktop ends at the window's size, not at the
-        # size in between (docs/REVIEW-2026-12-26.md, 15).
+        # its way (the link holds what the server sends): the desktop ends at the window's
+        # size, not at the size in between (docs/REVIEW-2026-12-26.md, 15). The picture
+        # stands still first, and what was on the link arrives: the session is then free to
+        # ask at once, on a slow machine too.
         window_box
         SMALL="$WW $WH"
         [ "$(desk)" = "${WW}x$WH" ] || fail "before the window grows, the server's desktop is $(desk), the window ${WW}x$WH"
-        echo 40 > "$W/kbit"
+        kill -STOP "$FILM_PID"
+        echo 40000 > "$W/kbit"; sleep 2; echo 0 > "$W/kbit"
         swaymsg "[app_id=\"$APP_ID\"] resize set 1200 900" > /dev/null
         desk_is 1200x900 10 "a slow link, the window made larger: the server's desktop too"
         has "the server took the size we asked for: 1200x900" && fail "its word on that is here already: the next check says nothing" || pass "its word on that still on its way, the window is put back"
@@ -1158,6 +1162,7 @@ if command -v ffplay > /dev/null; then
         end_session 0
     fi
     kill "$FILM_PID" "$RELAY_PID" 2> /dev/null
+    kill -CONT "$FILM_PID" 2> /dev/null
     FILM_PID= RELAY_PID=
 elif [ -n "${SMOKE_REQUIRE_FFMPEG:-}" ]; then
     fail "the slow connection: no ffplay for a moving picture, where SMOKE_REQUIRE_FFMPEG requires it"
