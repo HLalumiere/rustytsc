@@ -10,7 +10,8 @@
 //! Linux WinPR's timers use timerfd, not SIGALRM, so the alarm is ours alone.
 //!
 //! A question waiting for an answer, on the terminal or in the launcher's dialog, is
-//! cancelled by the first signal (it watches [`cancel_fd`]), so the disconnect can finish within the grace period. Should the
+//! cancelled by the first signal (it watches [`cancel_fd`]), so the disconnect can finish within the grace period. So it is
+//! when the session ends in any other way ([`end_questions`]: its window closed). Should the
 //! process end anyway (the alarm, a second signal), the terminal settings a prompt
 //! changed (echo off for a password) are put back first: no destructor runs then.
 
@@ -24,8 +25,9 @@ pub const GRACE_S: u32 = 5;
 
 /// The pipe's write end, for the handler (-1 before `install`).
 static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-/// The prompts' cancel pipe: its write end, for the handler, and its read end, which a
-/// prompt watches. It is never emptied, so every prompt after a signal is cancelled too.
+/// The prompts' cancel pipe: its write end, for the handler and [`end_questions`], and its
+/// read end, which a prompt watches. It is never emptied: once the session is ending,
+/// every later prompt is cancelled too.
 static CANCEL_WRITE: AtomicI32 = AtomicI32::new(-1);
 static CANCEL_READ: AtomicI32 = AtomicI32::new(-1);
 /// The first signal received (0: none yet).
@@ -65,8 +67,8 @@ fn restore_tty() {
     }
 }
 
-/// The descriptor a prompt watches beside the terminal: readable once a signal asked the
-/// session to end. `None` before [`install`].
+/// The descriptor a prompt watches beside the terminal: readable once the session is asked
+/// to end, by a signal or otherwise ([`end_questions`]). `None` before [`install`].
 pub fn cancel_fd() -> Option<RawFd> {
     Some(CANCEL_READ.load(Ordering::SeqCst)).filter(|fd| *fd >= 0)
 }
@@ -85,7 +87,23 @@ pub fn readable_unless(fd: RawFd, cancel: Option<RawFd>) -> std::io::Result<bool
     Ok(fds[1].revents == 0)
 }
 
+/// The session is ending: the question it waits on is cancelled, and no other is asked.
+/// Its threads can't end while one of them waits for an answer.
+pub fn end_questions() {
+    let fd = CANCEL_WRITE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // Safety: one byte of ours, to a pipe that is open for as long as the process.
+        // (A pipe already full is readable, which is all this is for.)
+        unsafe { libc::write(fd, [0u8].as_ptr().cast(), 1) };
+    }
+}
+
 /// Whether a signal asked the session to end.
+pub fn received() -> bool {
+    FIRST.load(Ordering::SeqCst) != 0
+}
+
+/// Whether the session is asked to end: its questions are cancelled.
 pub fn cancelled() -> bool {
     let Some(fd) = cancel_fd() else { return false };
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -193,7 +211,7 @@ pub fn name(sig: i32) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
@@ -212,14 +230,20 @@ mod tests {
         let mut p = libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "a prompt would be cancelled");
         assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1, "and the next one too");
-        assert!(cancelled());
+        assert!(cancelled() && received());
         // The alarm it armed, cancelled before it ends the test run (alarm returns the
         // seconds that were left).
         let left = unsafe { libc::alarm(0) };
         assert!(left > 0 && left <= GRACE_S, "deadline armed: {left}");
         assert_eq!(FIRST.swap(0, Ordering::SeqCst), libc::SIGINT);
         assert_eq!(name(libc::SIGTERM), "SIGTERM");
+        no_questions_pipe();
+    }
+
+    /// As before [`install`], for the tests after this one.
+    pub(crate) fn no_questions_pipe() {
         CANCEL_READ.store(-1, Ordering::SeqCst);
+        CANCEL_WRITE.store(-1, Ordering::SeqCst);
     }
 
     #[test]

@@ -53,10 +53,14 @@ fn deceives(c: char) -> bool {
 }
 
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
-/// passwords). `None` without a terminal, on read errors, or for an empty answer.
+/// passwords). `None` without a terminal, on read errors, for an empty answer, or once the
+/// session is ending.
 /// A line that isn't valid UTF-8 (a character half erased) is asked again.
 pub fn line(label: &str, echo: bool) -> Option<String> {
     use std::os::fd::AsRawFd;
+    if crate::signals::cancelled() {
+        return None;
+    }
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let mut out = tty.try_clone().ok()?;
     loop {
@@ -64,7 +68,7 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
         out.flush().ok()?;
         let mode = TtyMode::set(tty.as_raw_fd(), echo);
         let mut buf = Vec::new();
-        // A signal asking the session to end cancels the question (see `signals`).
+        // The session's end cancels the question (see `signals`).
         let res = read_line(&tty, &mut buf, crate::signals::cancel_fd());
         drop(mode);
         if !echo {
@@ -227,6 +231,10 @@ pub(crate) fn tell(text: &str) {
 /// `remember_for` (what a keyring entry would be for: "the remote computer host"), also
 /// asks whether to remember them.
 pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<Answer> {
+    // Nothing is shown for a question that isn't asked any more (so in those below).
+    if crate::signals::cancelled() {
+        return None;
+    }
     if crate::launcher::present() {
         return from_launcher(req, remember_for.is_some());
     }
@@ -377,6 +385,9 @@ fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
 /// Show a certificate (its fields sanitized, see [`clean`]) and ask whether to trust it. "Always" is offered only when
 /// `allow_store` (not in `/public` mode). Anything but a clear yes rejects.
 pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     if crate::launcher::present() {
         let c = |s: &str| clean(s, false);
         let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Certificate {
@@ -428,6 +439,9 @@ pub struct Unprotected {
 /// Ask whether to go on with a connection that isn't protected. "Always" is offered only
 /// when `allow_store`. Anything but a clear yes rejects.
 pub fn unprotected(q: &Unprotected, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     let host = clean(&q.host, false);
     let Unprotected { port, privacy, before, password, .. } = *q;
     if crate::launcher::present() {
@@ -494,6 +508,9 @@ pub struct KeyInfo {
 /// Show a key (its fields sanitized) and ask whether to trust it, as [`certificate`]
 /// does for a certificate. Anything but a clear yes rejects.
 pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
+    if crate::signals::cancelled() {
+        return CertificateDecision::Reject;
+    }
     let c = |s: &str| clean(s, false);
     if crate::launcher::present() {
         let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Key {

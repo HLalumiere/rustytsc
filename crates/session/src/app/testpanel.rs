@@ -178,10 +178,7 @@ impl App {
             ToSession::Hide => self.test.content = None,
             ToSession::Close => {
                 self.test.content = None;
-                match &self.session {
-                    Some(s) => s.disconnect(),
-                    None => self.ended = Some(remote::EndReason::Local),
-                }
+                self.end_session();
             }
         }
         self.test.hover = None;

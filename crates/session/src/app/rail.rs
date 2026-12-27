@@ -1034,9 +1034,7 @@ fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
         rail.backgrounded = true;
         eprintln!("remoteapp: the last window was hidden, not closed; disconnecting");
         crate::notify::program_hidden();
-        if let Some(s) = &app.session {
-            s.disconnect();
-        }
+        app.disconnect();
         TimeoutAction::Drop
     });
 }
@@ -2518,9 +2516,9 @@ impl App {
             let _ = app.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
                 // Still this logoff: not one a window held up, then started again.
                 let waiting = app.rail.as_ref().is_some_and(|r| r.logging_off && r.logoff_round == round);
-                if let (Some(s), true) = (&app.session, waiting) {
+                if waiting && app.session.is_some() {
                     eprintln!("remoteapp: the server didn't log off; disconnecting");
-                    s.disconnect();
+                    app.disconnect();
                 }
                 TimeoutAction::Drop
             });

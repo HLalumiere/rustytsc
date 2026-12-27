@@ -758,9 +758,7 @@ impl App {
                 if let Some(h) = self.hosted.as_mut() {
                     h.bye = true;
                 }
-                if let Some(s) = &self.session {
-                    s.disconnect();
-                }
+                self.disconnect();
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
             ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),

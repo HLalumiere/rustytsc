@@ -283,13 +283,11 @@ impl Desk {
                 to.push((held.filter(|_| !down).unwrap_or(here), ev));
             }
             InputEvent::Key { scancode, down: true, .. } => to.push((*self.keys.entry(scancode).or_insert(here), ev)),
-            InputEvent::Key { scancode, down: false, .. } => to.push((self.keys.remove(&scancode).unwrap_or(here), ev)),
-            // The window has the keyboard again: what was held before isn't any more.
-            InputEvent::FocusIn { .. } => {
-                self.keys.clear();
-                to.push((here, ev));
-            }
-            InputEvent::Pause | InputEvent::Unicode { .. } | InputEvent::RelMove { .. } | InputEvent::Wheel { .. } | InputEvent::SyncLocks { .. } => to.push((here, ev)),
+            // (One that no screen has the press of is nobody's to hear of.)
+            InputEvent::Key { scancode, down: false, .. } => to.extend(self.keys.remove(&scancode).map(|head| (head, ev))),
+            // (The keyboard may come from another window of ours, with keys still held: what
+            // was let go meanwhile had its release, and what wasn't stays its screen's.)
+            InputEvent::FocusIn { .. } | InputEvent::Pause | InputEvent::Unicode { .. } | InputEvent::RelMove { .. } | InputEvent::Wheel { .. } | InputEvent::SyncLocks { .. } => to.push((here, ev)),
         }
         Routed { to, over: Some(self.pointer).filter(|now| *now != was) }
     }
@@ -862,12 +860,27 @@ mod tests {
         // Pressed and let go on the same screen: as it is.
         assert_eq!(to(&mut d, Button { button: Left, down: true, x: 100, y: 20 }).to, [(0, Button { button: Left, down: true, x: 100, y: 20 })]);
         assert_eq!(to(&mut d, Button { button: Left, down: false, x: 101, y: 20 }).to, [(0, Button { button: Left, down: false, x: 101, y: 20 })]);
-        // The window has the keyboard again: a key held before isn't remembered.
+        // The keyboard goes from one of our windows to another with keys held: the screen
+        // that has their press hears of their release, and of a modifier pressed again.
+        // (It was forgotten here: the key stayed down there. Review 2026-12-26 #38.)
+        let shift = |down, keysym| Key { scancode: 0x2a, down, repeat: false, keysym };
         assert_eq!(to(&mut d, key(true)).to, [(0, key(true))]);
+        assert_eq!(to(&mut d, shift(true, 0xffe1)).to, [(0, shift(true, 0xffe1))]);
         assert_eq!(to(&mut d, MouseMove { x: 800, y: 10 }).over, Some(1));
         let focus = InputEvent::FocusIn { toggle_states: 2 };
         assert_eq!(to(&mut d, focus).to, [(1, focus)]);
+        assert_eq!(to(&mut d, shift(true, 0)).to, [(0, shift(true, 0))]);
+        assert_eq!(to(&mut d, key(false)).to, [(0, key(false))]);
+        assert_eq!(to(&mut d, shift(false, 0)).to, [(0, shift(false, 0))]);
+        // The next press is the screen's under the pointer, whose window has the keyboard.
+        assert_eq!(to(&mut d, key(true)).to, [(1, key(true))]);
+        // Let go of while no window of ours had the keyboard: released where it was
+        // pressed, before the focus comes back.
+        assert_eq!(to(&mut d, MouseMove { x: 100, y: 10 }).over, Some(0));
         assert_eq!(to(&mut d, key(false)).to, [(1, key(false))]);
+        assert_eq!(to(&mut d, focus).to, [(0, focus)]);
+        // A release no screen has the press of goes to none.
+        assert_eq!(to(&mut d, key(false)).to, []);
     }
 
     /// Two test servers, each one screen's, as one session: the desktop is theirs side
@@ -975,6 +988,48 @@ mod tests {
                 assert_eq!(input(&right.messages), Vec::<String>::new());
             }
         }
+    }
+
+    /// Review 2026-12-26 #39: two screens' connections are made again and both want a
+    /// password, one question at a time, when the window is closed. Neither may wait for
+    /// an answer (the session waits for both), and the second doesn't ask any more.
+    #[test]
+    fn the_sessions_end_cancels_the_question_and_asks_no_other() {
+        use crate::launcher::tests::{alone, detach, fake_launcher};
+        use rfb::Ask;
+        use smithay_client_toolkit::reexports::calloop::channel;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _g = alone();
+        let _signals = crate::signals::install().expect("install");
+        let (tx, _rx) = channel::channel();
+        let shared = Shared::for_tests();
+        let joint = Joint::new(shared.clone(), tx.clone(), 2, true);
+        let (seen, asked) = mpsc::channel();
+        // A dialog that nobody answers.
+        let launcher = fake_launcher(move |m| {
+            let _ = seen.send(matches!(m, promptproto::ToLauncher::Credentials { .. }));
+            None
+        });
+        let (done, answers) = mpsc::channel();
+        for i in 0..2 {
+            let sign_in = super::super::SignIn { host: "heads-a.example".into(), port: 5901 + i as u16, public: true, ..Default::default() };
+            let mut glue = super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i)) };
+            let done = done.clone();
+            std::thread::spawn(move || done.send(glue.credentials(rfb::security::VNC_AUTHENTICATION, false).is_none()));
+        }
+        let wait = Duration::from_secs(20);
+        assert!(asked.recv_timeout(wait).expect("a question"));
+        assert!(answers.recv_timeout(Duration::from_millis(50)).is_err(), "an end without an answer");
+        crate::signals::end_questions();
+        for _ in 0..2 {
+            assert!(answers.recv_timeout(wait).expect("a screen that still waits"), "a password from nobody");
+        }
+        assert!(crate::signals::cancelled() && !crate::signals::received(), "ended, and by no signal");
+        crate::signals::tests::no_questions_pipe();
+        detach();
+        assert_eq!(launcher.join().unwrap().len(), 1, "the second screen asked too");
     }
 
     #[test]

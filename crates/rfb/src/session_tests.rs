@@ -37,6 +37,8 @@ enum Seen {
     Paced(bool),
     TextTooLong(usize),
     TheirTextTooLong(usize),
+    /// H.264 couldn't be decoded, and is given up (`true`) or not yet.
+    Undecoded(bool),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
     /// A step of a still picture's repair.
@@ -135,6 +137,9 @@ impl Handler for Recorder {
     }
     fn their_text_too_long(&mut self, bytes: usize) {
         self.tx.send(Seen::TheirTextTooLong(bytes)).unwrap();
+    }
+    fn undecoded(&mut self, _: &str, given_up: bool) {
+        self.tx.send(Seen::Undecoded(given_up)).unwrap();
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
@@ -308,6 +313,33 @@ fn all_of_the_picture_is_asked_for_again_when_told_to_redraw() {
     let (report, canvas) = s.end();
     assert!(report.played);
     assert_eq!(requests(&report), [(false, 64, 48), (false, 64, 48), (true, 64, 48)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+/// Review 2026-12-26 #40: what can't be decoded has all of the picture asked for at once;
+/// what can't soon after that, once a pause is over, though the server sends nothing more
+/// meanwhile and has a request for changes to answer.
+#[test]
+fn all_of_the_picture_is_asked_for_again_with_pauses_while_h264_cant_be_decoded() {
+    let bad = || Draw::Sent { x: 0, y: 0, width: 8, height: 8, encoding: 50, body: crate::decode::h264::tests::body(0, b"X\0\0\0"), shows: vec![[9; 3]; 64] };
+    let script = vec![Step::Update(vec![bad()]), Step::Update(vec![bad()])];
+    let s = start_with(Server { script, ..Server::default() }, Options { video: Some(crate::video::fake::FAKE), ..options() }, None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), [Seen::Undecoded(false)]);
+    let asked = Instant::now();
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.after(3), []);
+    assert!(s.handle.ack_frame(4));
+    s.quiet();
+    assert_eq!(s.next(), Seen::Undecoded(false));
+    assert!(asked.elapsed() >= Duration::from_millis(2500), "asked again after {:?}", asked.elapsed());
+    assert_eq!(s.next(), Seen::Frame(Some(5)));
+    s.quiet();
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    let whole: Vec<bool> = requests(&report).iter().map(|(incremental, ..)| !incremental).collect();
+    assert_eq!(whole, [true, false, true, false, false, true]);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 

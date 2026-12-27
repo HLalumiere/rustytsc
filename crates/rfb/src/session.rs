@@ -225,9 +225,10 @@ pub trait Handler: Ask + Send + 'static {
         let _ = audio;
     }
     /// A rectangle of H.264 couldn't be decoded, and why: all of the picture is asked
-    /// for again ([`crate::Event::Undecoded`]).
-    fn undecoded(&mut self, why: &str) {
-        let _ = why;
+    /// for again, or, that having brought nothing, H.264 is `given_up`
+    /// ([`crate::Event::Undecoded`]).
+    fn undecoded(&mut self, why: &str, given_up: bool) {
+        let _ = (why, given_up);
     }
     /// Our clipboard's text, of this many bytes, wasn't sent: longer than a server that
     /// takes text as it is copied is given ([`crate::MAX_OUR_CUT_TEXT`]).
@@ -1091,6 +1092,8 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 self.command(handler, command)?;
             }
             self.follow(handler)?;
+            // (Asked for now: the server may be waiting with an answer for a change.)
+            self.again |= self.c.recover_video()?;
             self.pace(handler)?;
             // With updates coming unasked, the server is held to what we show.
             if self.continuous.is_some() && self.unshown.len() >= AHEAD {
@@ -1126,7 +1129,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     }
                     continue;
                 }
-                let patience = [self.patience(), self.mend_due(), answer].into_iter().flatten().min();
+                let patience = [self.patience(), self.mend_due(), self.c.video_due(), answer].into_iter().flatten().min();
                 let begun = Instant::now();
                 let readable = self.shared.wake.wait_for(socket.as_fd(), patience).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
@@ -1433,7 +1436,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             }
             Event::Bell => handler.bell(),
             Event::Audio(audio) => handler.audio(audio),
-            Event::Undecoded(why) => handler.undecoded(&why),
+            Event::Undecoded { why, given_up } => handler.undecoded(&why, given_up),
             Event::CutText(text) => {
                 self.unanswered(handler);
                 self.theirs = Theirs::Text(text);

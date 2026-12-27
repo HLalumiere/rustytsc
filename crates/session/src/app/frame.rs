@@ -163,10 +163,7 @@ impl App {
         let seat = self.pointer.as_ref().and_then(|p| p.pointer().data::<PointerData>()).map(|d| d.seat().clone());
         let Some(win) = &self.win else { return };
         match action {
-            FrameAction::Close => match &self.session {
-                Some(s) => s.disconnect(),
-                None => self.ended = Some(remote::EndReason::Local),
-            },
+            FrameAction::Close => self.end_session(),
             FrameAction::Minimize => win.window.set_minimized(),
             FrameAction::Maximize => win.window.set_maximized(),
             FrameAction::UnMaximize => win.window.unset_maximized(),

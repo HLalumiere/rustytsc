@@ -976,8 +976,9 @@ impl rfb::Handler for Glue {
 
     /// Said where anyone reads the session's lines: the picture may be wrong for a
     /// moment, and this is why.
-    fn undecoded(&mut self, why: &str) {
-        eprintln!("A picture sent as H.264 couldn't be decoded ({}): all of the picture is asked for again.", prompt::clean(why, false));
+    fn undecoded(&mut self, why: &str, given_up: bool) {
+        let next = if given_up { "it didn't come right, so H.264 isn't asked for any more" } else { "all of the picture is asked for again" };
+        eprintln!("A picture sent as H.264 couldn't be decoded ({}): {next}.", prompt::clean(why, false));
     }
 
     /// The same: a paste on the server gives an older text, and this is why.

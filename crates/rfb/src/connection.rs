@@ -15,7 +15,7 @@ use crate::wire::Wire;
 use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES, MAX_BATCH_COVER};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The surface the desktop is drawn on: RFB has one framebuffer.
 pub const SURFACE: u16 = 0;
@@ -112,10 +112,11 @@ pub enum Event {
     /// The server's sound (QEMU's audio), where it was asked for: that it was, a
     /// stream's start and end, and its samples.
     Audio(Audio),
-    /// A rectangle of H.264 couldn't be decoded, in a context that could until now,
-    /// and why: it wasn't drawn, and what its context shows may be wrong until the
-    /// server sends it a whole picture. The next request is for all of the picture.
-    Undecoded(String),
+    /// A rectangle of H.264 couldn't be decoded, and why: it wasn't drawn, and what its context shows may be wrong until the
+    /// server sends it a whole picture. The next request is for all of the picture. Said
+    /// again where that didn't help, seconds later; and at the last with `given_up`:
+    /// H.264 isn't asked for any more, and the picture comes in another encoding.
+    Undecoded { why: String, given_up: bool },
     /// The server closed the connection, between two messages.
     Closed,
 }
@@ -312,6 +313,13 @@ impl<S: Read + Write> Connection<S> {
         self.cover_limit = pixels;
     }
 
+    /// As if all of the picture had been asked for again as often as it is, for H.264
+    /// that still can't be decoded, and the last time were long ago.
+    #[cfg(test)]
+    pub(crate) fn video_tried(&mut self) {
+        self.video.as_mut().expect("a decoder").tried();
+    }
+
     pub fn version(&self) -> Version {
         self.version
     }
@@ -401,6 +409,28 @@ impl<S: Read + Write> Connection<S> {
     /// the answer to a request, and no ordinary update.
     pub fn last_answered_all(&self) -> bool {
         self.last_answered_all
+    }
+
+    /// How long until [`recover_video`](Self::recover_video) has something to do: `None`
+    /// while H.264 decodes, or none comes.
+    pub fn video_due(&self) -> Option<Duration> {
+        self.video.as_ref()?.due(Instant::now())
+    }
+
+    /// Where H.264 came that can't be decoded, and it is time to do something about it:
+    /// the next request is for all of the picture, or, once that was tried a few times,
+    /// H.264 isn't asked for any more either. Whether something was done.
+    pub fn recover_video(&mut self) -> Result<bool> {
+        let Some((step, why)) = self.video.as_mut().and_then(|v| v.recover(Instant::now())) else { return Ok(false) };
+        let given_up = step == decode::h264::Step::GiveUp;
+        if given_up {
+            // (What is on its way still comes as H.264, and is read.)
+            self.asked.retain(|e| *e != encoding::OPEN_H264);
+            self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, self.levels)))?;
+        }
+        self.stale = true;
+        self.pending.push_back(Event::Undecoded { why, given_up });
+        Ok(true)
     }
 
     /// Which parts of the desktop hold what came as JPEG.
@@ -976,7 +1006,7 @@ impl<S: Read + Write> Connection<S> {
                 // and all of the picture is asked for again.
                 encoding::OPEN_H264 if self.video.is_some() => {
                     let contexts = self.video.as_mut().expect("just seen");
-                    if let Some(frame) = contexts.rectangle(&mut self.wire, (x16, y16, w16, h16))? {
+                    if let Some(frame) = contexts.rectangle(&mut self.wire, (x16, y16, w16, h16), Instant::now())? {
                         let planes = decode::h264::planes(frame.colours);
                         let (fw, fh) = (frame.width as usize, frame.height as usize);
                         // (Without a GPU the colours are made here, by the same sums.)
@@ -991,10 +1021,7 @@ impl<S: Read + Write> Connection<S> {
                             u.draw(x, y, fw as i32, fh as i32, decoded);
                         }
                     }
-                    if let Some(why) = contexts.take_broke() {
-                        self.stale = true;
-                        self.pending.push_back(Event::Undecoded(why));
-                    }
+                    self.recover_video()?;
                     // A film's picture is no JPEG left behind: asking for it again
                     // would bring the film's again (`repair`).
                     self.lossy.exact(place);
