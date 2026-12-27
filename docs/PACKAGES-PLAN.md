@@ -1,8 +1,9 @@
 # More packages: the plan
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
-apt and dnf repositories, the AppImage, then Arch's AUR. **Nothing is built yet.** What is
-marked *assumed* was not tried. It takes in the AppImage's own plan of 2026-12-26 (until
+apt and dnf repositories, the AppImage, then Arch's AUR. **Step 1 is built, on the branch
+`packages`, and not released; the others aren't begun.** What is marked *assumed* was not
+tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
 Each step stands on its own and can be released without the next. A new package raises the
@@ -23,16 +24,20 @@ libraries it linked, and FFmpeg's differ (the distributions' package lists, 2026
 All have the GTK 4.14 and libadwaita 1.5 the launcher asks for. Rust comes from CI's
 pinned toolchain, not from the distribution.
 
-1. **CI.** The `deb` and `deb-install` jobs once per distribution, each in a container
-   pinned by digest, each with an artifact of its own. The `rpm` job takes the notices from
-   the `deb` artifact: keep that working.
-2. **Versions.** All three files would have the same name now. Give the package's version a
-   suffix, such as `1.7.0+ubuntu26.04`, that sorts so that an upgrade of the distribution
-   upgrades rustytsc too (check with `dpkg --compare-versions`, also against the releases
-   without one), and that GitHub keeps in an asset's name.
-3. **Release.** `scripts/release-run.sh` has the list of artifacts a release needs, and the
-   release job looks for `rustytsc_VERSION_*.deb`: both have to know all three, so that none
-   can be left out.
+1. **CI.** The `deb` and `deb-install` jobs run once per distribution, each in a container
+   pinned by digest (one list for both jobs), each with an artifact of its own
+   (`deb-ubuntu24.04`, `deb-ubuntu26.04`, `deb-debian13`). The notices have a job of their
+   own, `notices`, which every package takes them from.
+2. **Versions.** The package's version names the release it is for, from `/etc/os-release`:
+   `1.7.0+ubuntu24.04`, `1.7.0+ubuntu26.04`, `1.7.0+debian13`. By `dpkg --compare-versions`
+   each is newer than 1.6.4 and than the same version without a suffix, 26.04's is newer
+   than 24.04's, and 1.7.1's for 24.04 is newer than 1.7.0's for 26.04. GitHub keeps a `+`
+   in an asset's name (other projects' releases have it).
+3. **Release.** `scripts/release-run.sh` and the release job both ask for all three, so that
+   none can be left out. A release from before this has the old artifacts: to publish one
+   again, start the run on its own tag.
+4. **Left for the release:** the version (a new package: 1.7.0), and README's and the wiki's
+   install lines, whose file names change.
 
 **Done when** each installs in a clean container and both programs give their version there,
 and one session has run from the 26.04 package on a real desktop.
