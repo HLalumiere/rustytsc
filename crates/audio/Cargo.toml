@@ -10,4 +10,4 @@ publish = false
 
 [dependencies]
 # libpipewire is loaded at run time, so the session runs where there is none (WSLg).
-libloading = "0.8"
+libloading = "0.9"
