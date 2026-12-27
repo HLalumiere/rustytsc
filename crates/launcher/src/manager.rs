@@ -1763,10 +1763,13 @@ impl Manager {
                 return m.toast(&if skipped > 0 { format!("Nothing was imported ({skipped} skipped)") } else { "Nothing was imported".to_string() });
             }
             let me2 = m.me.clone();
-            l.save_directory(Some(&m.window()), move |_| {
+            l.save_directory(Some(&m.window()), move |saved| {
                 if let Some(m) = me2.upgrade() {
                     m.reload();
                     m.select(last);
+                    if !saved {
+                        return;
+                    }
                     let mut how = Vec::new();
                     if replaced > 0 {
                         how.push(format!("{replaced} replaced"));

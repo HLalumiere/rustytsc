@@ -805,14 +805,19 @@ impl Launcher {
         match added {
             Ok(id) => {
                 let me = self.me.clone();
-                self.save_directory(None, move |_| {
-                    if let Some(l) = me.upgrade() {
-                        l.show_manager();
-                        if let Some(m) = l.manager.borrow().clone() {
-                            m.reload();
-                            m.show_node(id);
-                            m.toast("Saved to the directory");
-                        }
+                self.save_directory(None, move |saved| {
+                    let Some(l) = me.upgrade() else { return };
+                    // Not saved: the error shows, over the dialog perhaps, or the user took
+                    // the directory's other version.
+                    if !saved {
+                        return l.refresh_manager();
+                    }
+                    l.show_manager();
+                    let m = l.manager.borrow().clone();
+                    if let Some(m) = m {
+                        m.reload();
+                        m.show_node(id);
+                        m.toast("Saved to the directory");
                     }
                 });
             }
