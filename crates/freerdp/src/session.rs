@@ -731,22 +731,17 @@ unsafe fn session_loop(
                 break;
             }
             eprintln!("reconnected");
-            forget_passwords(ctx);
-            match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
-                Some(reason) => return reason,
-                None => guard((), || state(ctx).handler().reconnected()),
-            }
-            // A new connection starts with display updates on.
-            if hidden {
-                suppress_output(ctx, true);
+            if let Some(reason) = connected_again(ctx, rx, &mut locks, &mut hidden, |h| h.reconnected()) {
+                return reason;
             }
             continue;
         }
         if state(ctx).redirections.any() {
             // The server sent the running session to another computer, and that connection
-            // is up: as after the first, FreeRDP keeps no password.
-            forget_passwords(ctx);
-            guard((), || state(ctx).handler().redirected());
+            // is up.
+            if let Some(reason) = connected_again(ctx, rx, &mut locks, &mut hidden, |h| h.redirected()) {
+                return reason;
+            }
         }
         state(ctx).stats.sample(ctx);
         state(ctx).display.flush();
@@ -887,7 +882,32 @@ unsafe fn forget_passwords(ctx: *mut sys::rdpContext) {
     let _ = ctx;
 }
 
-/// After a reconnect: drop what was queued for the old connection. Input typed while
+/// The session is on a new connection, reconnected or redirected: as after the first,
+/// FreeRDP keeps no password; what was queued for the old one is dropped, the handler
+/// `told`, and the server too that the picture is `hidden` (a new connection starts with
+/// display updates on). `Some` if the local side ended the session meanwhile.
+///
+/// # Safety
+/// `ctx` must be the live, connected context, on the session thread.
+unsafe fn connected_again(
+    ctx: *mut sys::rdpContext,
+    rx: &Receiver<Command>,
+    locks: &mut u16,
+    hidden: &mut bool,
+    told: impl FnOnce(&mut dyn Handler),
+) -> Option<DisconnectReason> {
+    forget_passwords(ctx);
+    if let Some(reason) = drop_stale_commands(ctx, rx, locks, hidden) {
+        return Some(reason);
+    }
+    guard((), || told(&mut **state(ctx).handler()));
+    if *hidden {
+        suppress_output(ctx, true);
+    }
+    None
+}
+
+/// On a new connection: drop what was queued for the old connection. Input typed while
 /// the session was away isn't replayed into the new one (mstsc drops it too), frame
 /// acknowledgements and clipboard replies answer the old channels. The latest desktop
 /// size and layout still apply, and so do the lock keys (kept in `locks` for the
@@ -2165,6 +2185,46 @@ mod tests {
             state(ctx).display.request_layout(&one_monitor(2560, 1440));
             assert_eq!(redirect((*ctx).instance), 1);
             assert_eq!(size(), (2560, 1440));
+        });
+    }
+
+    /// Review 2026-12-26 #28: a redirection is a new connection as much as a reconnect is.
+    #[test]
+    fn a_new_connection_gets_nothing_meant_for_the_old_one() {
+        use std::sync::atomic::AtomicU32;
+        static SUPPRESSED: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn suppress(_: *mut sys::rdpContext, allow: u8, _: *const sys::RECTANGLE_16) -> sys::BOOL {
+            assert_eq!(allow, 0);
+            SUPPRESSED.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        struct Told(Sender<&'static str>);
+        impl Handler for Told {
+            fn reconnected(&mut self) {
+                self.0.send("reconnected").unwrap();
+            }
+            fn redirected(&mut self) {
+                self.0.send("redirected").unwrap();
+            }
+        }
+        let (told, was_told) = channel();
+        with_context(settings_for("192.0.2.1", 3389), Told(told), |ctx| unsafe {
+            (*(*ctx).update).SuppressOutput = Some(suppress);
+            let (tx, rx) = channel();
+            let key = || Command::Input(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0 }, std::time::Instant::now());
+            let (mut locks, mut hidden) = (0, false);
+            tx.send(key()).unwrap();
+            assert!(connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected()).is_none());
+            assert!(rx.try_recv().is_err(), "the key isn't for the new computer");
+            assert_eq!((was_told.try_recv(), SUPPRESSED.load(Ordering::SeqCst)), (Ok("redirected"), 0));
+            // Hidden meanwhile: the new connection hears of it.
+            tx.send(Command::Display(false)).unwrap();
+            assert!(connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.reconnected()).is_none());
+            assert_eq!((was_told.try_recv(), SUPPRESSED.load(Ordering::SeqCst)), (Ok("reconnected"), 1));
+            // Ended meanwhile: nobody is told of a connection that goes at once.
+            tx.send(Command::Disconnect).unwrap();
+            let ended = connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected());
+            assert_eq!((ended, was_told.try_recv().ok()), (Some(DisconnectReason::Local), None));
         });
     }
 
