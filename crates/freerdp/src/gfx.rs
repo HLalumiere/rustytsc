@@ -1835,6 +1835,47 @@ mod tests {
     /// A frame's ops are held until it ends; a channel closing mid-frame hands them on
     /// with the deletes of its close, together (they went out one by one before), instead
     /// of waiting for an EndFrame that never comes.
+    /// Review 2026-12-26 #32: a resize's reset leaves the server its cache slots; the one
+    /// that answers a restart doesn't.
+    #[test]
+    fn only_the_reset_after_a_restart_forgets_the_cache() {
+        use crate::session::tests::{settings_for, with_context};
+        use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
+        // Slot 5.
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+        unsafe extern "C" fn get(_: *mut sys::RdpgfxClientContext, slot: u16) -> *mut c_void {
+            if slot == 5 { SLOT.load(SeqCst) } else { std::ptr::null_mut() }
+        }
+        unsafe extern "C" fn set(_: *mut sys::RdpgfxClientContext, _: u16, data: *mut c_void) -> u32 {
+            SLOT.store(data, SeqCst);
+            OK
+        }
+        struct Frames(std::sync::mpsc::Sender<Vec<GfxOp>>);
+        impl crate::Handler for Frames {
+            fn gfx_frame(&mut self, frame: GfxFrame) {
+                self.0.send(frame.ops).unwrap();
+            }
+        }
+        let (tx, frames) = std::sync::mpsc::channel();
+        with_context(settings_for("192.0.2.1", 3389), Frames(tx), |ctx| unsafe {
+            let mut gdi = sys::rdpGdi { context: ctx, ..Default::default() };
+            let mut gfx = sys::RdpgfxClientContext { custom: (&mut gdi as *mut sys::rdpGdi).cast(), GetCacheSlotData: Some(get), SetCacheSlotData: Some(set), ..Default::default() };
+            set(&mut gfx, 5, Box::into_raw(Box::new(CacheEntry { width: 8, height: 8 })).cast());
+            let mut reset = |width, height| {
+                assert_eq!(reset_graphics(&mut gfx, &sys::RDPGFX_RESET_GRAPHICS_PDU { width, height, ..Default::default() }), OK);
+                frames.try_recv().unwrap()
+            };
+            let now = |r| state(ctx).gfx.lock().unwrap().restarting = r;
+            assert_eq!(reset(800, 600), [GfxOp::Reset { width: 800, height: 600 }]);
+            // Asked for, and not confirmed yet: a resize that was on its way.
+            now(Restarting::Asked);
+            assert_eq!(reset(640, 480), [GfxOp::Reset { width: 640, height: 480 }]);
+            now(Restarting::Confirmed);
+            assert_eq!(reset(640, 480), [GfxOp::Evict { slot: 5 }, GfxOp::Reset { width: 640, height: 480 }]);
+            assert!(SLOT.load(SeqCst).is_null());
+        });
+    }
+
     #[test]
     fn closing_mid_frame_hands_the_held_ops_on() {
         let mut p = Pipeline { in_frame: true, frame_id: 9, started: Some(std::time::Instant::now()), ..Default::default() };

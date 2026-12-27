@@ -1986,7 +1986,7 @@ unsafe extern "C" fn verify_changed_certificate_ex(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -1998,7 +1998,7 @@ mod tests {
         }
     }
 
-    fn settings_for(host: &str, port: u16) -> Settings {
+    pub(crate) fn settings_for(host: &str, port: u16) -> Settings {
         let mut s = Settings::new().unwrap();
         s.apply_client_defaults().unwrap();
         s.set_server(host, port).unwrap();
@@ -2276,7 +2276,7 @@ mod tests {
     }
 
     /// Runs `f` with a context that isn't connected, our state behind it.
-    fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
+    pub(crate) fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
         unsafe {
             let wake = Handle(sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()));
             let shared = Shared { wake, stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() };
@@ -2392,7 +2392,7 @@ mod tests {
         });
     }
 
-    /// Review 2026-12-26 #29. (The surface itself needs a real connection.)
+    /// Review 2026-12-26 #29.
     #[test]
     fn a_new_connection_draws_on_a_surface_of_its_size() {
         assert_eq!(other_size((1920, 1080), (2560, 1440)), Some((2560, 1440)));
@@ -2402,6 +2402,52 @@ mod tests {
         with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
             on_activated(ctx as *mut c_void, &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
             assert!(state(ctx).refused_picture().is_none());
+        });
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            use sys::FreeRDP_Settings_Keys_UInt32 as U;
+            // GDI hooks into the caches a connection makes. Nothing is drawn here, so
+            // empty ones do: room for each, and for the list of them.
+            let mut caches = [[0usize; 1024]; 8];
+            let mut list = [std::ptr::null_mut::<usize>(); 64];
+            for (at, cache) in list.iter_mut().zip(&mut caches) {
+                *at = cache.as_mut_ptr();
+            }
+            (*ctx).cache = list.as_mut_ptr().cast();
+            let mut s = SettingsRef::from_raw((*ctx).settings);
+            let mut desktop = |w, h| {
+                s.set_u32(U::FreeRDP_DesktopWidth, w).unwrap();
+                s.set_u32(U::FreeRDP_DesktopHeight, h).unwrap();
+            };
+            desktop(800, 600);
+            assert_eq!(sys::gdi_init((*ctx).instance, PIXEL_FORMAT_BGRA32), 1);
+            let update = &mut *(*ctx).update;
+            update.BeginPaint = Some(begin_paint);
+            update.EndPaint = Some(end_paint);
+            let activated = |first| {
+                on_activated(ctx.cast(), &sys::ActivatedEventArgs { firstActivation: first, ..Default::default() });
+                ((*(*ctx).gdi).width, (*(*ctx).gdi).height)
+            };
+            // The same connection activated anew is FreeRDP's to resize.
+            desktop(1600, 900);
+            assert_eq!(activated(0), (800, 600));
+            assert_eq!(activated(1), (1600, 900));
+            let gdi = &*(*ctx).gdi;
+            std::slice::from_raw_parts_mut(gdi.primary_buffer, gdi.stride as usize * 900).fill(1);
+            assert!(state(ctx).refused_picture().is_none());
+            // The channels' thread can paint: the lock was given back.
+            let (update, (done, is_done)) = ((*ctx).update as usize, channel());
+            std::thread::spawn(move || {
+                sys::rdp_update_lock(update as *mut _);
+                sys::rdp_update_unlock(update as *mut _);
+                done.send(()).unwrap();
+            });
+            is_done.recv_timeout(Duration::from_secs(20)).expect("the update lock is free");
+            // No surface can be made: the session ends, saying so.
+            desktop(0, 0);
+            activated(1);
+            assert_eq!(state(ctx).refused_picture(), Some((0, 0)));
+            sys::gdi_free((*ctx).instance);
+            (*ctx).cache = std::ptr::null_mut();
         });
     }
 

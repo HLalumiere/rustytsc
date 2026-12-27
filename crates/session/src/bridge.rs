@@ -51,9 +51,7 @@ pub struct Start {
     /// Nothing is kept on this machine (`/public`): no certificate stored, no keyring.
     public: bool,
     pinned: bool,
-    always_prompt: bool,
-    /// The file isn't the user's own ([`cli::Options::file_from_elsewhere`]).
-    from_elsewhere: bool,
+    keyring: KeyringState,
     /// Our own player's jitter buffer target, in ms; `None`: FreeRDP's PulseAudio
     /// backend (`--audio-backend=freerdp`, to compare).
     native_audio: Option<u32>,
@@ -68,8 +66,12 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, wid
         settings: build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?,
         public: opts.public,
         pinned: !opts.cert_fingerprints.is_empty(),
-        always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
-        from_elsewhere: opts.file_from_elsewhere(),
+        keyring: KeyringState {
+            allowed: !opts.public,
+            always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
+            from_elsewhere: opts.file_from_elsewhere(),
+            ..Default::default()
+        },
         native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
         // mstsc's default is to let the server adjust to the connection.
         audio_quality: file.and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16,
@@ -99,7 +101,7 @@ impl crate::module::Module for Start {
             pinned: self.pinned,
             authentication_level: self.settings.get_u32(U::FreeRDP_AuthenticationLevel),
             attempts: Default::default(),
-            keyring: KeyringState { allowed: !self.public, always_prompt: self.always_prompt, from_elsewhere: self.from_elsewhere, ..Default::default() },
+            keyring: self.keyring,
             cursors: Default::default(),
             audio_quality: self.audio_quality,
             location: self.location,
@@ -872,6 +874,17 @@ mod tests {
         detach();
         let asked: Vec<_> = launcher.join().unwrap().into_iter().filter_map(|m| if let ToLauncher::Credentials { host, remember, redirected, .. } = m { Some((host, remember, redirected)) } else { None }).collect();
         assert_eq!(asked, [(farm.to_string(), false, None), (pc.to_string(), false, Some(Redirected { from: farm.into(), to: format!("{pc}?") }))]);
+    }
+
+    /// Review 2026-12-26 #6: what the switches say of the file reaches the sign-in.
+    #[test]
+    fn the_sign_in_knows_whose_file_it_is() {
+        let file = RdpFile::parse_str("full address:s:pc.example\ngatewayhostname:s:gw.example\n");
+        for (args, elsewhere) in [("a.rdp", true), ("a.rdp --trust-file", false), ("a.rdp --trust-file --from-elsewhere", true)] {
+            let opts = cli::parse(args.split(' ').map(str::to_string)).unwrap();
+            let k = prepare(&opts, Some(&file), &RdpConfig::from_file(&file), 800, 600).unwrap().keyring;
+            assert_eq!((k.from_elsewhere, k.allowed, k.always_prompt), (elsewhere, true, false), "{args}");
+        }
     }
 
     /// Review 2026-12-26 #6, #19: a file from elsewhere doesn't choose who gets the
