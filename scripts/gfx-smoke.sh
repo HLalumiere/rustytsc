@@ -33,6 +33,9 @@
 #        that ("gfx caps ignore") nor sending a key frame when asked to draw afresh, as
 #        Windows doesn't: the client connects again within 12 seconds, and shows the new
 #        connection's desktop. Needs a GPU that decodes H.264 (a SKIP without);
+#   D12  a graphics message that can't be followed ("gfx bad"), with the GPU and with
+#        FreeRDP's own drawing: connected again once, the desktop shown; the second time
+#        the session ends, saying that the picture stopped;
 #   D6   frame pacing: 30 frames a second for 34 s; the client acknowledges them, 3 at
 #        most in flight, none held, its own queues ("waiting", "unacknowledged" in --debug=stats) near 0; the
 #        window hidden 5 s (sway's scratchpad): the client sends Suppress Output within
@@ -528,6 +531,36 @@ if want D10; then
         fi
         [ -n "$CONN" ] && end_session
     fi
+fi
+
+# --- D12: a graphics message that can't be followed ----------------------------------------
+# FreeRDP closes the graphics channel then and goes on without: the picture would stand
+# still for good. Connected again once; the second time soon after, the session ends and
+# says so. With the GPU, and with FreeRDP's own drawing (review 2026-12-26 #30).
+d12() {
+    local old
+    SESSION_ARGS="--test-fd=4,5 $2" session "$1" "screen mode id:i:1" "autoreconnection enabled:i:1"
+    connected && gfx_up resize || return 1
+    M=$(mark "$LOG"); old=$CONN; T0=$(now_ms)
+    cmd "gfx bad" "gfx bad (sent|failed)" || return 1
+    if ! log_wait "$M" "^reconnected" 15; then
+        fail "$CASE: not connected again: $(since "$LOG" "$M" | grep -aE 'graphics:|econnect' | tail -4 | tr '\n' ';')"
+        return 1
+    fi
+    pass "$CASE: connected again after $(( $(now_ms) - T0 )) ms"
+    CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
+    [ "$CONN" != "$old" ] && gfx_up && same "$CASE: the new connection's desktop shows" again || { fail "$CASE: no new picture"; return 1; }
+    cmd "gfx bad" "gfx bad (sent|failed)" || return 1
+    if rt_wait "$LOG" "the picture stopped" 10; then pass "$CASE: the second time it ends, and says why"; else fail "$CASE: $(tail -3 "$LOG" | tr '\n' ';')"; return 1; fi
+    for _ in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.1; done
+    if kill -0 "$SPID" 2> /dev/null; then fail "$CASE: still running 5 s later"; return 1; fi
+    wait "$SPID" && fail "$CASE: it ended with 0" || pass "$CASE: with a status that says it failed"
+    has panicked && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))"
+    CONN=
+}
+if want D12; then
+    if [ -n "$GPU" ]; then d12 D12 "" || stop_session; else required SMOKE_REQUIRE_GPU D12 "$NO_GPU"; fi
+    d12 D12-shm --renderer=shm || stop_session
 fi
 
 # --- D6: frame pacing ---------------------------------------------------------------------
