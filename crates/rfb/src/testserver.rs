@@ -1255,10 +1255,10 @@ impl Server {
                             Draw::Cursor { hot, width, height, bgra } => {
                                 let (w, h) = (usize::from(width), usize::from(height));
                                 m.extend(rect(hot.0.into(), hot.1.into(), w, h, -239));
-                                bgra.chunks_exact(4).for_each(|p| wire_pixel([p[0], p[1], p[2]], &s.format, &mut m));
+                                bgra.as_chunks::<4>().0.iter().for_each(|p| wire_pixel([p[0], p[1], p[2]], &s.format, &mut m));
                                 for row in bgra.chunks_exact((w * 4).max(1)).take(h) {
                                     let mut bits = vec![0u8; w.div_ceil(8)];
-                                    row.chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0).for_each(|(x, _)| bits[x / 8] |= 0x80 >> (x % 8));
+                                    row.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] != 0).for_each(|(x, _)| bits[x / 8] |= 0x80 >> (x % 8));
                                     m.extend(bits);
                                 }
                             }
@@ -2297,7 +2297,7 @@ impl Canvas {
                         let (x, y, w, h) = self.inside(rect)?;
                         for row in y..y + h {
                             let at = (row * self.width + x) * 4;
-                            self.bgra[at..at + w * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(bgra));
+                            self.bgra[at..at + w * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.copy_from_slice(bgra));
                         }
                     }
                 }

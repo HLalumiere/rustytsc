@@ -896,7 +896,7 @@ fn keysym_of(c: u32) -> u32 {
 
 /// Windows' Unicode text (UTF-16, lines ending in CR LF, a NUL at its end) as ours.
 fn text_from_windows(data: &[u8]) -> String {
-    let units: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|u| *u != 0).collect();
+    let units: Vec<u16> = data.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|u| *u != 0).collect();
     String::from_utf16_lossy(&units).replace("\r\n", "\n")
 }
 
@@ -983,7 +983,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             asked: None,
             late: Vec::new(),
             gfx_bytes: 0,
-            link: Follow::new(opts.follow.unwrap_or(follow::WINDOW), opts.compress, Instant::now()),
+            link: Follow::new(opts.follow.unwrap_or(follow::WINDOW), opts.compress, Instant::now()).fixed_encoding(opts.encoding.is_some()),
             // A quality that was fixed stays.
             following: opts.follow.is_some() && opts.jpeg.is_none(),
             arriving: (0, Duration::ZERO),
@@ -1393,7 +1393,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     answer = Some(bytes);
                     match self.settling {
                         // (The picture we asked for whole says nothing of the others.)
-                        Settling::Done if !asked_whole && !mending => self.link.update(bytes, self.c.last_area(), self.c.last_had_jpeg(), took, waited),
+                        Settling::Done if !asked_whole && !mending => {
+                            // (An update's rectangles are of one encoding, as a rule.)
+                            if matches!(self.c.rectangles().1, Some(encoding::TIGHT | encoding::ZRLE)) && !self.c.last_had_jpeg() {
+                                self.link.inflated(bytes);
+                            }
+                            self.link.update(bytes, self.c.last_area(), self.c.last_had_jpeg(), took, waited);
+                        }
                         Settling::Updates(left) => self.settling = if left > 1 { Settling::Updates(left - 1) } else { Settling::Done },
                         _ => {}
                     }
@@ -1931,7 +1937,7 @@ mod tests {
     #[test]
     fn text_goes_to_windows_form_and_back() {
         let windows = text_to_windows("a\nb\r\n€\u{1f600}");
-        let units: Vec<u16> = windows.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let units: Vec<u16> = windows.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
         assert_eq!(units, [0x61, 0x0d, 0x0a, 0x62, 0x0d, 0x0a, 0x20ac, 0xd83d, 0xde00, 0]);
         assert_eq!(text_from_windows(&windows), "a\nb\n€\u{1f600}");
         // Up to the NUL, and an odd byte at the end is left out.

@@ -53,8 +53,8 @@ fn tile<S: Read>(data: &mut Wire<S>, w: usize, pixels: &mut [Colour]) -> Result<
             let mut raw = [0u8; 64 * 64 * 3];
             let raw = &mut raw[..pixels.len() * 3];
             data.fill(raw, "a ZRLE tile")?;
-            for (p, bgr) in pixels.iter_mut().zip(raw.chunks_exact(3)) {
-                *p = [bgr[0], bgr[1], bgr[2], 0xff];
+            for (p, &[b, g, r]) in pixels.iter_mut().zip(raw.as_chunks().0) {
+                *p = [b, g, r, 0xff];
             }
         }
         // One colour.
@@ -151,7 +151,7 @@ mod tests {
     fn run(bytes: &[u8], width: usize, height: usize) -> Result<Vec<[u8; 4]>> {
         let mut data = Wire::new(bytes);
         let out = match decode(&mut data, width, height)? {
-            Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
+            Decoded::Pixels(p) => p.as_chunks().0.to_vec(),
             Decoded::Solid(c) => vec![c; width * height],
             other => panic!("{other:?}"),
         };

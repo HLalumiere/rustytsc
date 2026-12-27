@@ -3,8 +3,8 @@
 //! accepted ([`crate::pins`]). A change writes the other lines back as they were, also
 //! those this build can't read, and takes turns with the other sessions' changes.
 
+use std::fs::TryLockError;
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -88,13 +88,12 @@ pub fn change(p: &Path, goes: impl Fn(&str) -> bool, new: &str) -> Result<(), St
 fn lock(dir: &Path) -> Result<std::fs::File, String> {
     let f = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let until = Instant::now() + TURN;
-    // Safety: a descriptor we hold open.
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        match std::io::Error::last_os_error().kind() {
-            ErrorKind::Interrupted => {}
-            ErrorKind::WouldBlock if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-            ErrorKind::WouldBlock => return Err(format!("{}: another program is changing it", dir.display())),
-            _ => break,
+    loop {
+        match f.try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => return Err(format!("{}: another program is changing it", dir.display())),
+            Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(()) | Err(TryLockError::Error(_)) => break,
         }
     }
     Ok(f)

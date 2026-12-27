@@ -141,7 +141,7 @@ impl Desktop {
                     let (x, y, rw, rh) = inside(rect)?;
                     for row in y..y + rh {
                         let at = (row * w + x) * 4;
-                        self.pixels[at..at + rw * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(bgra));
+                        self.pixels[at..at + rw * 4].as_chunks_mut().0.fill(*bgra);
                     }
                     add_damage(&mut self.damage, *rect);
                 }
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(d.take_damage(), vec![rect(0, 0, 3, 1)]);
         d.draw(&steps(vec![GfxOp::Fill { id: 7, rects: vec![rect(1, 2, 2, 1)], bgra: [9, 9, 9, 0xff] }, GfxOp::Copy { src: 7, dst: 7, rect: rect(0, 0, 3, 1), to: vec![(1, 0)] }])).unwrap();
         assert_eq!(d.take_damage(), vec![rect(1, 2, 2, 1), rect(1, 0, 3, 1)]);
-        let firsts: Vec<u8> = d.pixels.chunks_exact(4).map(|p| p[0]).collect();
+        let firsts: Vec<u8> = d.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert_eq!(firsts, [1, 1, 2, 3, 0xff, 0xff, 0xff, 0xff, 0xff, 9, 9, 0xff]);
         // A new size: no pixels until its surface is made.
         d.draw(&steps(vec![GfxOp::Reset { width: 2, height: 2 }])).unwrap();

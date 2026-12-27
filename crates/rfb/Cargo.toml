@@ -44,7 +44,9 @@ libc = "0.2"
 thiserror.workspace = true
 zeroize.workspace = true
 # zlib, for ZRLE and Tight: streams that last as long as the connection.
-flate2 = "1"
+# (zlib-rs, not miniz_oxide: a film exact in Tight takes a third less of a
+# processor with it.)
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 # Tight's JPEG rectangles, and TightPNG's PNG ones.
 zune-jpeg = "0.5"
 png = "0.18"

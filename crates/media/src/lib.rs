@@ -870,7 +870,7 @@ fn split_nv12(uv: &[u8], stride: usize, cw: usize, rows: Range<usize>, u: &mut [
         let done = split_row_sse2(row, us, vs);
         #[cfg(not(target_arch = "x86_64"))]
         let done = 0;
-        for ((pair, a), b) in row[2 * done..].chunks_exact(2).zip(us[done..].iter_mut()).zip(vs[done..].iter_mut()) {
+        for ((pair, a), b) in row[2 * done..].as_chunks::<2>().0.iter().zip(us[done..].iter_mut()).zip(vs[done..].iter_mut()) {
             *a = pair[0];
             *b = pair[1];
         }
@@ -925,7 +925,7 @@ mod tests {
     fn split_reference(uv: &[u8], stride: usize, cw: usize, ch: usize, u: &mut [u8], v: &mut [u8], cs: usize) {
         for y in 0..ch {
             let row = &uv[y * stride..y * stride + 2 * cw];
-            for (x, pair) in row.chunks_exact(2).enumerate() {
+            for (x, pair) in row.as_chunks::<2>().0.iter().enumerate() {
                 u[y * cs + x] = pair[0];
                 v[y * cs + x] = pair[1];
             }

@@ -1049,7 +1049,7 @@ impl Viewport {
             }
             let taken = matches!(taken, Some(Ok(())));
             if taken {
-                inner.frames.set(inner.frames.get() + 1);
+                inner.frames.update(|n| n + 1);
                 if inner.frames.get() == 1 {
                     if let Some(f) = inner.on_picture.borrow().as_ref() {
                         f();

@@ -47,6 +47,19 @@
 //!   within [`REFRESH`], as far as the link's speed is known.
 //! - No update in a window: nothing is known, and nothing changes.
 //!
+//! **Without zlib.** On the best rung, a picture that moves is mostly zlib to unpack,
+//! for the server to pack as well. Where the link has the room, the same exact pictures
+//! are asked for in a lighter way ([`Light`]): at compression level 0 (two to six times
+//! the bytes, for a quarter to two thirds of our processor time), or where that is too
+//! much, as Hextile (a film's bytes nearly double, for half the time). It is tried where
+//! [`HEAVY`] bytes a second or more came through zlib, some windows on end, and no
+//! update was waited for longer than [`EASY`] ([`Why::Room`]). What comes of it is
+//! measured: once updates take more of a window to arrive than its [`Light::most`], or
+//! one is waited for longer than [`AIM`], the next lighter for the link is asked for, at
+//! the last the compressed one ([`Why::Full`]). The next try then waits twice as many
+//! windows, unless this one had held. A compression level or an encoding that the
+//! connection's file fixed stays, and H.264 isn't touched.
+//!
 //! **The link's speed** is that of the updates we mostly waited for. One that came
 //! sooner than that speed allows, counted from a moment the socket was empty, raises it:
 //! such an update says that the link is no slower, and nothing else of it.
@@ -86,6 +99,8 @@ pub struct Levels {
     pub jpeg: Option<u8>,
     /// The compression level, 0 to 9. `None`: the server's own.
     pub compress: Option<u8>,
+    /// Hextile is asked for before the other encodings.
+    pub hextile: bool,
 }
 
 impl fmt::Display for Levels {
@@ -94,10 +109,10 @@ impl fmt::Display for Levels {
             None => f.write_str("exact")?,
             Some(q) => write!(f, "JPEG {q}")?,
         }
-        match self.compress {
-            None => Ok(()),
-            Some(l) => write!(f, ", compression {l}"),
+        if let Some(l) = self.compress {
+            write!(f, ", compression {l}")?;
         }
+        f.write_str(if self.hextile { ", as Hextile" } else { "" })
     }
 }
 
@@ -105,17 +120,47 @@ impl fmt::Display for Levels {
 /// enough for the server's time not to matter (against TigerVNC, level 6 takes a fifth
 /// off what isn't JPEG, and the levels above it little more).
 pub const RUNGS: [Levels; 6] = [
-    Levels { jpeg: None, compress: None },
-    Levels { jpeg: Some(8), compress: None },
-    Levels { jpeg: Some(6), compress: None },
-    Levels { jpeg: Some(4), compress: Some(6) },
-    Levels { jpeg: Some(2), compress: Some(6) },
-    Levels { jpeg: Some(0), compress: Some(6) },
+    Levels { jpeg: None, compress: None, hextile: false },
+    Levels { jpeg: Some(8), compress: None, hextile: false },
+    Levels { jpeg: Some(6), compress: None, hextile: false },
+    Levels { jpeg: Some(4), compress: Some(6), hextile: false },
+    Levels { jpeg: Some(2), compress: Some(6), hextile: false },
+    Levels { jpeg: Some(0), compress: Some(6), hextile: false },
 ];
 /// About what a picture of many colours weighs on each rung, the exact one being 1
 /// (measured against TigerVNC). It only says how far a step goes: what comes of the
 /// step is measured.
 const WEIGHT: [f64; 6] = [1.0, 0.33, 0.22, 0.13, 0.10, 0.07];
+
+/// The best rung without zlib: the same pictures, and little or nothing to unpack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Light {
+    /// Compression level 0.
+    Plain,
+    /// Hextile: more to do than for the plain ones, and fewer bytes.
+    Hextile,
+}
+
+impl Light {
+    pub const fn levels(self) -> Levels {
+        match self {
+            Light::Plain => Levels { jpeg: None, compress: Some(0), hextile: false },
+            Light::Hextile => Levels { jpeg: None, compress: None, hextile: true },
+        }
+    }
+    /// The most of a window that its updates may take to arrive.
+    pub const fn most(self) -> f64 {
+        match self {
+            Light::Plain => 0.5,
+            Light::Hextile => 0.9,
+        }
+    }
+}
+
+/// The least that comes in a second for its unpacking to be worth saving, in bytes.
+pub const HEAVY: u64 = 1 << 20;
+/// The most windows between two tries of something lighter.
+const MOST_LIGHT_PATIENCE: u32 = 600;
 
 /// Why the levels changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +173,10 @@ pub enum Why {
     Try,
     /// The step down brought nothing, and is taken back.
     NoGain,
+    /// Much comes through zlib, and in good time: the same without.
+    Room,
+    /// Without zlib it takes too much of the link.
+    Full,
 }
 
 /// A change of levels, to send.
@@ -150,6 +199,8 @@ impl fmt::Display for Step {
             Why::Quick => write!(f, "{}: the longest update took {ms} ms, and has time for more", self.levels),
             Why::Try => write!(f, "{}, to see: no update's bytes were waited for longer than {ms} ms", self.levels),
             Why::NoGain => write!(f, "{} again: lower didn't bring the updates sooner ({ms} ms)", self.levels),
+            Why::Room => write!(f, "{}: the link has room for what is lighter to unpack", self.levels),
+            Why::Full => write!(f, "{}: what was lighter to unpack kept the link busy (the slowest update took {ms} ms)", self.levels),
         }
     }
 }
@@ -168,6 +219,19 @@ pub struct Follow {
     /// A compression level the connection's file fixed: ours aren't used.
     compress: Option<u8>,
     rung: usize,
+    /// On the best rung, without zlib: how, and since when.
+    light: Option<(Light, Instant)>,
+    /// Whether it may be: the connection's file fixed neither level nor encoding.
+    may_light: bool,
+    /// The windows on end that allowed the next lighter one, and how many it takes.
+    roomy: u32,
+    light_patience: u32,
+    /// Of this window's bytes, the ones that came through zlib.
+    zlib: u64,
+    /// Of all the updates of this window: their bytes, and the time they took from
+    /// their first byte to their last.
+    bytes: u64,
+    busy: Duration,
     began: Instant,
     /// Of the updates of some size: the longest wait for one's bytes.
     slowest: Option<Duration>,
@@ -209,6 +273,13 @@ impl Follow {
             window,
             compress,
             rung: 0,
+            light: None,
+            may_light: compress.is_none(),
+            roomy: 0,
+            light_patience: PATIENCE,
+            zlib: 0,
+            bytes: 0,
+            busy: Duration::ZERO,
             began: now,
             slowest: None,
             dense_ones: (Duration::ZERO, 0),
@@ -229,9 +300,22 @@ impl Follow {
         }
     }
 
+    /// The connection's file fixed the encoding: it stays.
+    pub fn fixed_encoding(self, fixed: bool) -> Self {
+        Self { may_light: self.may_light && !fixed, ..self }
+    }
+
+    /// These bytes of an update came through zlib.
+    pub fn inflated(&mut self, bytes: u64) {
+        self.zlib += bytes;
+    }
+
     /// What is asked for now.
     pub fn levels(&self) -> Levels {
-        Levels { jpeg: RUNGS[self.rung].jpeg, compress: self.compress.or(RUNGS[self.rung].compress) }
+        if let Some((light, _)) = self.light {
+            return light.levels();
+        }
+        Levels { compress: self.compress.or(RUNGS[self.rung].compress), ..RUNGS[self.rung] }
     }
 
     /// The link's speed in kbit/s, as far as updates have told; `None` until one has.
@@ -275,6 +359,8 @@ impl Follow {
         self.longest = Some(self.longest.map_or((took, waited), |l| (l.0.max(took), l.1.max(waited))));
         self.waited += waited;
         self.pixels += pixels;
+        self.bytes += bytes;
+        self.busy += took;
         if bytes < EVIDENCE {
             return;
         }
@@ -313,8 +399,35 @@ impl Follow {
         self.began = now;
         let (waited, pixels, mut slowest) = (std::mem::take(&mut self.waited), std::mem::take(&mut self.pixels), self.slowest.take());
         let (heavy, dense_ones) = (std::mem::take(&mut self.heavy), std::mem::take(&mut self.dense_ones));
+        let (bytes, zlib, busy) = (std::mem::take(&mut self.bytes), std::mem::take(&mut self.zlib), std::mem::take(&mut self.busy));
         // No update at all: nothing is known.
         let (took, wait) = self.longest.take()?;
+        if let Some((light, since)) = self.light {
+            if busy > self.window.mul_f64(light.most()) || slowest.is_some_and(|slowest| slowest > AIM) {
+                // (From Hextile, the try that failed was counted with the plain one's.)
+                if light == Light::Plain {
+                    let held = now.saturating_duration_since(since) > self.window * self.light_patience * UNSURE;
+                    self.light_patience = if held { PATIENCE } else { (self.light_patience * 2).min(MOST_LIGHT_PATIENCE) };
+                }
+                self.light = (light == Light::Plain).then_some((Light::Hextile, now));
+                self.roomy = 0;
+                return Some(self.step(Why::Full, took));
+            }
+        }
+        // (What is lighter already goes on only while it comes in time.)
+        if self.rung == 0 && self.may_light && self.light.is_none_or(|(light, _)| light == Light::Hextile) {
+            let much = (if self.light.is_some() { bytes } else { zlib }) as f64 >= HEAVY as f64 * self.window.as_secs_f64();
+            self.roomy = if much && wait <= EASY { self.roomy + 1 } else { 0 };
+            if self.roomy >= self.light_patience {
+                (self.light, self.roomy) = (Some((Light::Plain, now)), 0);
+                // (Trials and steps before this one are over.)
+                (self.sure, self.hope, self.trial, self.dense_windows) = ((0, 0), 0, None, 0);
+                return Some(self.step(Why::Room, wait));
+            }
+        }
+        if self.light.is_some() {
+            return None;
+        }
 
         self.dense_windows = if dense_ones.1 * 2 > pixels { self.dense_windows + 1 } else { 0 };
         if self.dense_windows > 1 {
@@ -378,7 +491,7 @@ impl Follow {
     }
 
     fn step(&self, why: Why, slowest: Duration) -> Step {
-        Step { levels: self.levels(), why, slowest, refresh: why != Why::Slow }
+        Step { levels: self.levels(), why, slowest, refresh: !matches!(why, Why::Slow | Why::Room | Why::Full) }
     }
 }
 
@@ -438,7 +551,7 @@ mod tests {
         for ms in [0, 5, 40, 80] {
             assert_eq!(b.window(ms), None, "{ms} ms");
         }
-        assert_eq!(b.follow.levels(), Levels { jpeg: None, compress: None });
+        assert_eq!(b.follow.levels(), Levels { jpeg: None, compress: None, hextile: false });
     }
 
     #[test]
@@ -462,7 +575,7 @@ mod tests {
         assert_eq!(step.to_string(), "JPEG 8: the slowest update took 100 ms to arrive");
         // 300 ms: 0.13 of it is; the compression goes up there too.
         let mut b = Bench::new(None);
-        assert_eq!(b.window(300).unwrap().levels, Levels { jpeg: Some(4), compress: Some(6) });
+        assert_eq!(b.window(300).unwrap().levels, Levels { jpeg: Some(4), compress: Some(6), hextile: false });
         assert_eq!(b.follow.levels().to_string(), "JPEG 4, compression 6");
         // Two seconds: the lowest rung, though it isn't enough.
         let mut b = Bench::new(None);
@@ -472,11 +585,102 @@ mod tests {
         assert_eq!(b.window(500), None);
     }
 
+    /// A window of 30 updates of `bytes` in all, through zlib, each `took` ms, `waited`
+    /// of them for its bytes.
+    fn film(b: &mut Bench, bytes: u64, took: u32, waited: u32) -> Option<Step> {
+        for _ in 0..30 {
+            b.follow.inflated(bytes / 30);
+            b.follow.update(bytes / 30, PIXELS, false, MS * took, MS * waited);
+        }
+        b.quiet()
+    }
+    const MANY: u64 = 40 << 20;
+
+    #[test]
+    fn much_that_comes_in_good_time_comes_without_zlib() {
+        let mut b = Bench::new(None);
+        assert_eq!(film(&mut b, MANY, 9, 4), None);
+        assert_eq!(film(&mut b, MANY, 9, 4), None);
+        // The same pictures: none is asked for again.
+        let step = film(&mut b, MANY, 9, 4).unwrap();
+        assert_eq!((step.levels, step.why, step.refresh), (Light::Plain.levels(), Why::Room, false));
+        assert_eq!(step.to_string(), "exact, compression 0: the link has room for what is lighter to unpack");
+        // It stays, through windows with little or nothing in them too.
+        for _ in 0..60 {
+            assert_eq!(film(&mut b, 100 << 20, 5, 4), None);
+            assert_eq!(b.quiet(), None);
+            assert_eq!(b.small(2), None);
+        }
+        // One late update is enough: Hextile, then compressed, and slow still, JPEG.
+        let step = b.window(100).unwrap();
+        assert_eq!((step.levels, step.why, step.refresh), (Light::Hextile.levels(), Why::Full, false));
+        assert_eq!(step.to_string(), "exact, as Hextile: what was lighter to unpack kept the link busy (the slowest update took 100 ms)");
+        let step = b.window(100).unwrap();
+        assert_eq!((step.levels, step.why, step.refresh), (RUNGS[0], Why::Full, false));
+        assert_eq!(b.window(100).unwrap().levels.jpeg, Some(8));
+    }
+
+    #[test]
+    fn hextile_where_the_plain_ones_dont_fit_and_those_tried_less_and_less() {
+        let mut b = Bench::new(None);
+        let ups = |b: &mut Bench| (1..).find(|_| film(b, MANY, 20, 15).is_some()).unwrap();
+        for windows in [3, 6, 12, 24, 48, 96, 192, 384, 600, 600] {
+            assert_eq!(ups(&mut b), windows);
+            assert_eq!(b.follow.levels(), Light::Plain.levels());
+            // 30 of 17 ms: over half of the time, though none is late. As Hextile, 30 of
+            // 20 ms may be.
+            assert_eq!(film(&mut b, 100 << 20, 17, 17).unwrap().why, Why::Full);
+            assert_eq!(b.follow.levels(), Light::Hextile.levels());
+        }
+        // One that held: the next comes as soon as the first.
+        assert_eq!(ups(&mut b), 600);
+        for _ in 0..=600 * UNSURE {
+            assert_eq!(film(&mut b, 100 << 20, 5, 4), None);
+        }
+        assert_eq!(film(&mut b, 100 << 20, 17, 17).unwrap().why, Why::Full);
+        assert_eq!(ups(&mut b), 3);
+    }
+
+    #[test]
+    fn a_link_without_the_room_has_it_compressed() {
+        let mut b = Bench::new(None);
+        for windows in [3, 6, 12, 24] {
+            assert_eq!((1..).find(|_| film(&mut b, MANY, 20, 15).is_some()), Some(windows));
+            assert_eq!(film(&mut b, 100 << 20, 17, 17).unwrap().levels, Light::Hextile.levels());
+            // 30 of 31 ms are more than nine tenths.
+            assert_eq!(film(&mut b, 80 << 20, 31, 31).unwrap().levels, RUNGS[0]);
+        }
+    }
+
+    #[test]
+    fn little_or_late_or_fixed_or_not_through_zlib_or_as_jpeg_stays_as_it_is() {
+        let mut b = Bench::new(None);
+        for _ in 0..60 {
+            assert_eq!(film(&mut b, HEAVY - 30, 2, 1), None);
+            assert_eq!(film(&mut b, MANY, 33, 31), None);
+            // H.264, say.
+            assert_eq!(b.window_of(MANY, 2), None);
+        }
+        assert_eq!(b.follow.levels(), RUNGS[0]);
+        let mut named = Bench::new(None);
+        named.follow = named.follow.fixed_encoding(true);
+        for mut b in [Bench::new(Some(2)), named] {
+            for _ in 0..60 {
+                assert_eq!(film(&mut b, MANY, 9, 4), None);
+            }
+        }
+        // From a JPEG rung, up to exact first.
+        let mut b = Bench::new(None);
+        b.window(100);
+        let step = (0..9).find_map(|_| film(&mut b, 4 << 20, 3, 1)).unwrap();
+        assert_eq!((step.levels, step.why), (RUNGS[0], Why::Quick));
+    }
+
     #[test]
     fn the_files_compression_level_stays() {
         let mut b = Bench::new(Some(2));
-        assert_eq!(b.follow.levels(), Levels { jpeg: None, compress: Some(2) });
-        assert_eq!(b.window(2000).unwrap().levels, Levels { jpeg: Some(0), compress: Some(2) });
+        assert_eq!(b.follow.levels(), Levels { jpeg: None, compress: Some(2), hextile: false });
+        assert_eq!(b.window(2000).unwrap().levels, Levels { jpeg: Some(0), compress: Some(2), hextile: false });
     }
 
     #[test]

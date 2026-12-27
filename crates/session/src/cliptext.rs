@@ -52,7 +52,7 @@ pub fn to_ansi_text(s: &str) -> Vec<u8> {
 /// CF_UNICODETEXT bytes to UTF-8 with LF line ends. Stops at the first NUL; an odd
 /// trailing byte and invalid surrogates are replaced, never rejected.
 pub fn from_unicode_text(b: &[u8]) -> String {
-    let units = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0);
+    let units = b.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&u| u != 0);
     lf_lines(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
 }
 

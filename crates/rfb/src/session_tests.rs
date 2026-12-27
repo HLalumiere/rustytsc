@@ -1497,7 +1497,7 @@ fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time
             id += 1;
             match seen[..] {
                 [] => {}
-                [Seen::Quality(Levels { jpeg: None, compress: None }, Why::Quick | Why::Try, true)] => break,
+                [Seen::Quality(Levels { jpeg: None, compress: None, hextile: false }, Why::Quick | Why::Try, true)] => break,
                 [Seen::Quality(Levels { jpeg: Some(_), .. }, Why::Quick | Why::Try, true)] => ups += 1,
                 _ => panic!("only steps up were due, and this came: {seen:?}"),
             }

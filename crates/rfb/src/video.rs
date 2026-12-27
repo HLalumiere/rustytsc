@@ -75,8 +75,7 @@ pub mod fake {
                 return Err("half a frame".into());
             }
             let mut size = None;
-            for frame in data.chunks_exact(4) {
-                let (kind, y, u, v) = (frame[0], frame[1], frame[2], frame[3]);
+            for &[kind, y, u, v] in data.as_chunks().0 {
                 size = match kind {
                     b'K' => {
                         self.colour = Some([y, u, v]);

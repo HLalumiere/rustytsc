@@ -60,7 +60,13 @@ fn ours(video: bool) -> Vec<i32> {
 fn list(asked: &[i32], extras: &[i32], levels: Levels) -> Vec<i32> {
     let jpeg = levels.jpeg.map(|q| encoding::JPEG_QUALITY_0 + i32::from(q.min(9)));
     let compress = levels.compress.map(|l| encoding::COMPRESS_LEVEL_0 + i32::from(l.min(9)));
-    asked.iter().chain(extras).copied().chain(jpeg).chain(compress).collect()
+    // Hextile first, where the levels say so: a server takes the first it has. (CopyRect
+    // stays the first of all.)
+    let tiles = levels.hextile && asked.contains(&encoding::HEXTILE);
+    let is_copy = |e: &&i32| **e == encoding::COPY_RECT;
+    let rest = asked.iter().filter(|e| !is_copy(e) && !(tiles && **e == encoding::HEXTILE));
+    let ways = asked.iter().filter(is_copy).chain(tiles.then_some(&encoding::HEXTILE)).chain(rest);
+    ways.chain(extras).copied().chain(jpeg).chain(compress).collect()
 }
 
 /// What the server sent.
@@ -249,7 +255,7 @@ impl<S: Read + Write> Connection<S> {
             extras.push(encoding::QEMU_AUDIO);
         }
         let asked = ordered(opts.encoding, opts.video.is_some());
-        let levels = Levels { jpeg: opts.jpeg, compress: opts.compress };
+        let levels = Levels { jpeg: opts.jpeg, compress: opts.compress, hextile: false };
         wire.send(&client::set_encodings(&list(&asked, &extras, levels)))?;
         Ok(Self {
             wire,
@@ -262,7 +268,7 @@ impl<S: Read + Write> Connection<S> {
             height: h.init.height,
             update: None,
             zrle: Default::default(),
-            tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes),
+            tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes).with_plain(opts.compress == Some(0)),
             video: opts.video.map(decode::h264::Contexts::new),
             planes: opts.planes,
             guided: opts.guided,
@@ -366,6 +372,9 @@ impl<S: Read + Write> Connection<S> {
     pub fn levels(&mut self, levels: Levels) -> Result<()> {
         if levels.jpeg.is_some() {
             self.tight.allow_jpeg();
+        }
+        if levels.compress == Some(0) {
+            self.tight.allow_plain();
         }
         self.levels = levels;
         self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, levels)))
@@ -786,7 +795,7 @@ impl<S: Read + Write> Connection<S> {
             let mut bgra = vec![0; rows * row];
             self.wire.fill(&mut bgra, "a rectangle's pixels")?;
             // The fourth byte is unused on the wire and alpha to the compositor.
-            bgra.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
+            bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 0xff);
             let op = GfxOp::Upload { id: SURFACE, rect: Rect { x: raw.x, y: raw.y, width: raw.width, height: rows as i32 }, bgra };
             raw.y += rows as i32;
             raw.rows_left -= rows as i32;
@@ -1031,4 +1040,20 @@ fn check_size(width: u16, height: u16) -> Result<()> {
         return Err(Error::TooLarge { width: w, height: h, max_side: MAX_SIDE, max_pixels: MAX_PIXELS });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod order {
+    use super::*;
+
+    #[test]
+    fn hextile_goes_first_where_the_levels_say_so() {
+        use encoding::{COPY_RECT, HEXTILE, OPEN_H264, RAW, RRE, TIGHT, TIGHT_PNG, ZRLE};
+        let asked = ordered(None, true);
+        let tiles = Levels { hextile: true, ..Levels::default() };
+        assert_eq!(list(&asked, &[-1], Levels::default()), [COPY_RECT, TIGHT, OPEN_H264, TIGHT_PNG, ZRLE, HEXTILE, RRE, RAW, -1]);
+        assert_eq!(list(&asked, &[-1], tiles), [COPY_RECT, HEXTILE, TIGHT, OPEN_H264, TIGHT_PNG, ZRLE, RRE, RAW, -1]);
+        // Not one that wasn't asked for (`prefer`).
+        assert_eq!(list(&[TIGHT, RAW], &[], tiles), [TIGHT, RAW]);
+    }
 }

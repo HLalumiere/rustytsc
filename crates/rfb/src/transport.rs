@@ -17,7 +17,9 @@ pub struct Transport<S> {
     buf: Box<[u8]>,
     at: usize,
     end: usize,
-    /// Bytes handed to the reader so far.
+    /// Bytes handed to the reader so far; and the same for others to see. (Written by
+    /// this alone, so a store will do: an addition there costs more than a small read.)
+    handed: u64,
     count: Arc<AtomicU64>,
     /// How long the reads of the stream took so far: nearly all of it waiting for bytes
     /// that weren't there yet.
@@ -30,7 +32,8 @@ impl<S> Transport<S> {
     }
     /// With a count that someone holds already.
     pub fn counted(inner: S, count: Arc<AtomicU64>) -> Self {
-        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count, waited: Duration::ZERO }
+        let handed = count.load(Ordering::Relaxed);
+        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, handed, count, waited: Duration::ZERO }
     }
     /// The time spent in the stream's reads so far: waiting, where the bytes weren't
     /// there already.
@@ -48,9 +51,16 @@ impl<S> Transport<S> {
     pub fn count(&self) -> Arc<AtomicU64> {
         self.count.clone()
     }
+    #[inline]
+    fn hand(&mut self, n: usize) -> usize {
+        self.handed += n as u64;
+        self.count.store(self.handed, Ordering::Relaxed);
+        n
+    }
 }
 
 impl<S: Read> Read for Transport<S> {
+    #[inline]
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.at == self.end {
             // What is larger than the buffer goes past it.
@@ -59,8 +69,7 @@ impl<S: Read> Read for Transport<S> {
                 let n = self.inner.read(out);
                 self.waited += begun.elapsed();
                 let n = n?;
-                self.count.fetch_add(n as u64, Ordering::Relaxed);
-                return Ok(n);
+                return Ok(self.hand(n));
             }
             (self.at, self.end) = (0, 0);
             let n = self.inner.read(&mut self.buf);
@@ -70,8 +79,7 @@ impl<S: Read> Read for Transport<S> {
         let n = out.len().min(self.end - self.at);
         out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
         self.at += n;
-        self.count.fetch_add(n as u64, Ordering::Relaxed);
-        Ok(n)
+        Ok(self.hand(n))
     }
 }
 

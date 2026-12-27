@@ -326,11 +326,11 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u
                 continue;
             }
             let sy = vy + ((y - py) * vh / ph).min(vh - 1);
-            let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
+            let line = src[sy * dw * 4..(sy + 1) * dw * 4].as_chunks::<4>().0;
             row[..(from - left) * 4].fill(0);
             row[(to - left) * 4..].fill(0);
-            for (px, &sx) in row[(from - left) * 4..(to - left) * 4].chunks_exact_mut(4).zip(columns) {
-                px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
+            for (px, &sx) in row[(from - left) * 4..(to - left) * 4].as_chunks_mut().0.iter_mut().zip(columns) {
+                *px = line[sx];
             }
         }
     }
@@ -1562,7 +1562,7 @@ mod tests {
         let (src, place) = (vec![9u8; 2 * 2 * 4], r(2, 0, 2, 2));
         let mut dst = vec![1u8; 6 * 2 * 4];
         copy_scaled(&src, (2, 2), r(0, 0, 2, 2), &mut dst, (6, 2), 24, place, &[r(1, 0, 2, 1), r(5, 1, 1, 1), r(0, 1, 1, 1)]);
-        let px: Vec<u8> = dst.chunks_exact(4).map(|p| p[0]).collect();
+        let px: Vec<u8> = dst.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert_eq!(px, [1, 0, 9, 1, 1, 1, 0, 1, 1, 1, 1, 0]);
     }
 

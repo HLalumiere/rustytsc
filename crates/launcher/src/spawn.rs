@@ -96,8 +96,8 @@ pub fn prune_logs(dir: &Path, keep: usize) {
 /// its log, a launcher the connection file it wrote for one.
 pub fn in_use(p: &Path) -> bool {
     let Ok(f) = std::fs::File::open(p) else { return false };
-    // SAFETY: flock on a descriptor we own; the lock goes with `f`.
-    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) }
+    // (A lock it gets goes with `f`.)
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// The last `n` lines of a log, for an error dialog when the session stopped without
@@ -141,8 +141,7 @@ pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -
         let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
         // The lock belongs to the open file, which the session's stdout and stderr share:
         // it stays while the session (or anything it started with them) runs.
-        // SAFETY: flock on a descriptor we own.
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        let _ = f.try_lock_shared();
         cmd.stdout(f.try_clone()?).stderr(f);
     }
     let fd = theirs.as_raw_fd();
@@ -231,7 +230,7 @@ mod tests {
         let log = dir.join("20261201-x.log");
         let mut child = {
             let f = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            f.try_lock_shared().unwrap();
             // The command goes with this block, and its copy of the log with it.
             Command::new("/bin/bash").args(["-c", "read _"]).stdin(Stdio::piped()).stdout(f).spawn().unwrap()
         };

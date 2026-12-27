@@ -2485,7 +2485,7 @@ const FRAMES_TO_LOG: u32 = 40;
 /// Is `bgra` one colour? Sampled: every 61st pixel, each channel within ±3 of the first's.
 fn uniform(bgra: &[u8]) -> bool {
     let Some(first) = bgra.get(..4) else { return false };
-    bgra.chunks_exact(4).step_by(61).all(|px| px.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 3))
+    bgra.as_chunks::<4>().0.iter().step_by(61).all(|px| px.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 3))
 }
 
 /// `--debug=frames`: one line per graphics frame, each op with its surface, size and

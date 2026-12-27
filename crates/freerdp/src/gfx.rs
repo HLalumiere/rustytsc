@@ -510,7 +510,7 @@ impl Surface {
         for r in rects {
             for y in r.y as usize..(r.y + r.height.max(0)) as usize {
                 let at = y * stride + r.x as usize * 4;
-                for px in s[at..at + r.width.max(0) as usize * 4].chunks_exact_mut(4) {
+                for px in s[at..at + r.width.max(0) as usize * 4].as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&bgra);
                 }
             }

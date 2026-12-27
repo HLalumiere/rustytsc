@@ -22,6 +22,10 @@ pub(crate) struct Tight {
     streams: [Inflater; 4],
     /// Room for a rectangle's filtered data, kept from one to the next.
     data: Vec<u8>,
+    /// The same for its compressed bytes.
+    compressed: Vec<u8>,
+    /// Compression level 0 was asked for: then a server may leave zlib out.
+    plain: bool,
     /// We named a JPEG quality: only then may a server send JPEG.
     jpeg: bool,
     /// A JPEG picture is handed on as its planes, not as pixels.
@@ -30,8 +34,9 @@ pub(crate) struct Tight {
     was_jpeg: bool,
 }
 
-fn tpixel(rgb: &[u8]) -> Colour {
-    [rgb[2], rgb[1], rgb[0], 0xff]
+#[inline]
+fn tpixel(&[r, g, b]: &[u8; 3]) -> Colour {
+    [b, g, r, 0xff]
 }
 
 /// A length in one to three bytes: seven bits, seven bits and eight, the lowest first,
@@ -60,17 +65,27 @@ const PLANES_MOST: usize = 32 << 20;
 
 impl Tight {
     pub fn new(jpeg: bool) -> Self {
-        Self { streams: Default::default(), data: Vec::new(), jpeg, planes: false, was_jpeg: false }
+        Self { streams: Default::default(), data: Vec::new(), compressed: Vec::new(), plain: false, jpeg, planes: false, was_jpeg: false }
     }
     /// A JPEG picture is handed on as its planes ([`Decoded::Planes`]) where it has
     /// the kind a GPU converts.
     pub fn with_planes(self, planes: bool) -> Self {
         Self { planes, ..self }
     }
+    /// Whether compression level 0 is asked for from the start ([`Self::allow_plain`]).
+    pub fn with_plain(self, plain: bool) -> Self {
+        Self { plain, ..self }
+    }
     /// JPEG is asked for from here on. (For good: a server that is told to stop may
     /// have more of it on the way.)
     pub fn allow_jpeg(&mut self) {
         self.jpeg = true;
+    }
+
+    /// Compression level 0 is asked for from here on: libvncserver's servers then send
+    /// the filtered data without zlib. (For good, as [`Self::allow_jpeg`].)
+    pub fn allow_plain(&mut self) {
+        self.plain = true;
     }
 
     /// Whether the last rectangle decoded was a JPEG picture: not the server's pixels
@@ -117,7 +132,8 @@ impl Tight {
             }
             9 => return protocol(format!("a {name} rectangle as JPEG, which we never asked for")),
             10 if png => return Ok(Decoded::Pixels(picture::png(&whole(wire)?, width, height)?)),
-            // Tight's pixels with no zlib at all are for a client that asked for them.
+            // Tight's pixels with no zlib at all are for a client that asked for level 0.
+            10 | 14 if !png && self.plain => {}
             10 | 14 if !png => return protocol("a Tight rectangle without zlib, which we never asked for"),
             _ => return protocol(format!("a {name} rectangle of kind {kind}, which there isn't")),
         }
@@ -134,7 +150,7 @@ impl Tight {
                 }
                 let mut rgb = vec![0; colours * 3];
                 wire.fill(&mut rgb, "a Tight palette")?;
-                palette = rgb.chunks_exact(3).map(tpixel).collect();
+                palette = rgb.as_chunks().0.iter().map(tpixel).collect();
                 // One bit a pixel for two colours, else a byte.
                 if colours == 2 {
                     width.div_ceil(8)
@@ -145,49 +161,69 @@ impl Tight {
             other => return protocol(format!("a Tight rectangle with filter {other}, which there isn't")),
         };
 
-        // The filtered data: as it is when short, else a length and that much of a stream.
+        // The filtered data: as it is when short, else a length and that much of a
+        // stream, or of the data itself where the server left zlib out.
         // (What an earlier one left in the room is written over, all of it.)
-        let mut data = std::mem::take(&mut self.data);
-        data.resize(row * height, 0);
-        if data.len() < MIN_TO_COMPRESS {
-            wire.fill(&mut data, "a Tight rectangle")?;
+        let (mut room, mut packed) = (std::mem::take(&mut self.data), std::mem::take(&mut self.compressed));
+        let size = row * height;
+        if room.len() < size {
+            room.resize(size, 0);
+        }
+        let data = &mut room[..size];
+        if size < MIN_TO_COMPRESS {
+            wire.fill(data, "a Tight rectangle")?;
         } else {
             let length = compact(wire)?;
-            // zlib adds a few bytes to what it can't compress, never much.
-            if length > data.len() + data.len() / 512 + 1024 {
-                return protocol(format!("{length} compressed bytes for {} of a Tight rectangle", data.len()));
+            if kind & 8 != 0 {
+                if length != size {
+                    return protocol(format!("{length} bytes without zlib for {size} of a Tight rectangle"));
+                }
+                wire.fill(data, "a Tight rectangle")?;
+            } else {
+                // zlib adds a few bytes to what it can't compress, never much.
+                if length > size + size / 512 + 1024 {
+                    return protocol(format!("{length} compressed bytes for {size} of a Tight rectangle"));
+                }
+                if packed.len() < length {
+                    packed.resize(length, 0);
+                }
+                let compressed = &mut packed[..length];
+                wire.fill(compressed, "a Tight rectangle")?;
+                let mut inflating = self.streams[usize::from(kind & 3)].reading(compressed);
+                if let Err(e) = inflating.read_exact(data) {
+                    return protocol(e.to_string());
+                }
+                inflating.finish()?;
             }
-            let compressed = wire.text(length, length, "a Tight rectangle")?;
-            let mut inflating = self.streams[usize::from(kind & 3)].reading(&compressed);
-            if let Err(e) = inflating.read_exact(&mut data) {
-                return protocol(e.to_string());
-            }
-            inflating.finish()?;
         }
+        let data = &room[..size];
 
-        let mut bgra = vec![0; width * height * 4];
+        // (Copy, the pixels as they are, writes each once: no zeros before.)
+        let mut bgra = match filter {
+            0 => data.as_chunks().0.iter().map(tpixel).collect::<Vec<Colour>>().into_flattened(),
+            _ => vec![0; width * height * 4],
+        };
         // (A rectangle without pixels has no rows, whatever their length.)
         let (row, across) = (row.max(1), (width * 4).max(1));
         match filter {
-            // Copy: the pixels.
-            0 => data.chunks_exact(3).zip(bgra.chunks_exact_mut(4)).for_each(|(rgb, p)| p.copy_from_slice(&tpixel(rgb))),
+            0 => {}
             // Palette: each pixel's place in it; for two colours a bit each, the row's
             // first pixel in the byte's highest bit, every row from a new byte.
             1 => {
                 if let [zero, one] = palette[..] {
                     for (line, out) in data.chunks_exact(row).zip(bgra.chunks_exact_mut(across)) {
                         for (byte, eight) in line.iter().zip(out.chunks_mut(8 * 4)) {
-                            for (i, p) in eight.chunks_exact_mut(4).enumerate() {
-                                p.copy_from_slice(if byte >> (7 - i) & 1 == 0 { &zero } else { &one });
+                            for (i, p) in eight.as_chunks_mut().0.iter_mut().enumerate() {
+                                *p = if byte >> (7 - i) & 1 == 0 { zero } else { one };
                             }
                         }
                     }
                 } else {
-                    for (&index, p) in data.iter().zip(bgra.chunks_exact_mut(4)) {
-                        let Some(colour) = palette.get(usize::from(index)) else {
+                    for (&index, p) in data.iter().zip(bgra.as_chunks_mut().0) {
+                        let Some(&colour) = palette.get(usize::from(index)) else {
                             return protocol(format!("a Tight rectangle with colour {index} of a palette of {}", palette.len()));
                         };
-                        p.copy_from_slice(colour);
+                        *p = colour;
                     }
                 }
             }
@@ -198,19 +234,22 @@ impl Tight {
                 let mut above = vec![0u8; row];
                 for (line, out) in data.chunks_exact(row).zip(bgra.chunks_exact_mut(across)) {
                     let (mut left, mut above_left) = ([0u8; 3], [0u8; 3]);
-                    for ((data, above), p) in line.chunks_exact(3).zip(above.chunks_exact_mut(3)).zip(out.chunks_exact_mut(4)) {
-                        let up = [above[0], above[1], above[2]];
+                    for ((data, above), p) in line.as_chunks::<3>().0.iter().zip(above.as_chunks_mut::<3>().0).zip(out.as_chunks_mut().0) {
+                        let up = *above;
                         let sum = |c: usize| data[c].wrapping_add((i16::from(left[c]) + i16::from(up[c]) - i16::from(above_left[c])).clamp(0, 255) as u8);
                         (left, above_left) = ([sum(0), sum(1), sum(2)], up);
                         // (This row's pixel takes its place in the row above the next.)
-                        above.copy_from_slice(&left);
-                        p.copy_from_slice(&tpixel(&left));
+                        *above = left;
+                        *p = tpixel(&left);
                     }
                 }
             }
         }
-        if data.capacity() <= KEPT {
-            self.data = data;
+        if room.capacity() <= KEPT {
+            self.data = room;
+        }
+        if packed.capacity() <= KEPT {
+            self.compressed = packed;
         }
         Ok(Decoded::Pixels(bgra))
     }
@@ -233,8 +272,8 @@ mod tests {
     fn run(tight: &mut Tight, bytes: &[u8], width: usize, height: usize) -> Result<Vec<[u8; 4]>> {
         let mut wire = Wire::new(bytes);
         let out = match tight.decode(&mut wire, width, height, false)? {
-            Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
-            Decoded::Planes { yuv, planes } => planes.to_bgra(width, height, &yuv).unwrap().chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
+            Decoded::Pixels(p) => p.as_chunks().0.to_vec(),
+            Decoded::Planes { yuv, planes } => planes.to_bgra(width, height, &yuv).unwrap().as_chunks().0.to_vec(),
             Decoded::Solid(c) => vec![c; width * height],
             Decoded::Strips(..) => panic!("strips, of a small rectangle"),
         };
@@ -315,7 +354,7 @@ mod tests {
         let mut compressed = Vec::with_capacity(data.len() + 64);
         Compress::new(Compression::default(), true).compress_vec(&data, &mut compressed, FlushCompress::Sync).unwrap();
         let bytes = [&[0x40, 2][..], &crate::testserver::compact(compressed.len()), &compressed].concat();
-        let expected: Vec<[u8; 4]> = rgb.chunks_exact(3).map(tpixel).collect();
+        let expected: Vec<[u8; 4]> = rgb.as_chunks().0.iter().map(tpixel).collect();
         assert_eq!(once(&bytes, width, height).unwrap(), expected);
     }
 
@@ -337,6 +376,31 @@ mod tests {
         servers[1] = Compress::new(Compression::default(), true);
         let bytes = [&[0x10][..], &deflated(&mut servers[1], &pixels)].concat();
         assert!(matches!(run(&mut tight, &bytes, 2, 2), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn at_level_0_the_pixels_may_come_without_zlib() {
+        let mut tight = Tight::new(false);
+        let copy = [&[0xa0, 12][..], &RED, &GREEN, &BLUE, &RED].concat();
+        assert!(run(&mut tight, &copy, 2, 2).is_err());
+        tight.allow_plain();
+        assert_eq!(run(&mut tight, &copy, 2, 2).unwrap(), [R, G, B, R]);
+        // With a filter named: a palette of two, a bit for each pixel. And short data,
+        // which has no length.
+        let palette = [&[0xe0, 1, 1][..], &RED, &GREEN, &[0b0100_0000, 0b1000_0000]].concat();
+        assert_eq!(run(&mut tight, &palette, 2, 2).unwrap(), [R, G, G, R]);
+        // zlib's streams go on beside it.
+        let mut z = Compress::new(Compression::none(), true);
+        for _ in 0..2 {
+            let pixels = [RED, GREEN, BLUE, RED].concat();
+            assert_eq!(run(&mut tight, &[&[0x00][..], &deflated(&mut z, &pixels)].concat(), 2, 2).unwrap(), [R, G, B, R]);
+            assert_eq!(run(&mut tight, &copy, 2, 2).unwrap(), [R, G, B, R]);
+        }
+        // Its length is the pixels', no other.
+        for length in [11, 13] {
+            let error = run(&mut tight, &[&[0xa0, length][..], &[0; 13]].concat(), 2, 2).unwrap_err().to_string();
+            assert_eq!(error, format!("the server didn't follow the RFB protocol: {length} bytes without zlib for 12 of a Tight rectangle"));
+        }
     }
 
     #[test]
@@ -399,7 +463,7 @@ mod tests {
             let mut wire = Wire::new(&bytes[..]);
             let Decoded::Pixels(bgra) = Tight::new(true).decode(&mut wire, SIZE.0, SIZE.1, png).unwrap() else { panic!("one colour") };
             assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
-            for (i, p) in bgra.chunks_exact(4).enumerate() {
+            for (i, p) in bgra.as_chunks::<4>().0.iter().enumerate() {
                 let was = gradient(i % SIZE.0, i / SIZE.0);
                 assert!((0..3).all(|c| p[c].abs_diff(was[c]) <= 8) && p[3] == 0xff, "pixel {i}: {p:?}, was {was:?}");
             }
@@ -422,7 +486,7 @@ mod tests {
         let mut wire = Wire::new(&bytes[..]);
         let Decoded::Pixels(bgra) = Tight::new(false).decode(&mut wire, 40, 3, true).unwrap() else { panic!("one colour") };
         assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
-        assert!(bgra.chunks_exact(4).zip(rgb.chunks_exact(3)).all(|(p, was)| p == [was[2], was[1], was[0], 0xff]));
+        assert!(bgra.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0).all(|(p, was)| *p == [was[2], was[1], was[0], 0xff]));
         // A fill is Tight's.
         let mut wire = Wire::new(&[0x80, 0, 255, 0][..]);
         assert_eq!(Tight::new(false).decode(&mut wire, 9, 9, true).unwrap(), Decoded::Solid(G));

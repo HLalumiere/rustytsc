@@ -65,6 +65,8 @@
 #
 # COMPARE_SESSION_ARGS adds arguments to rustytsc-session's (--debug=vnc for its trace; none
 # with a space in it), COMPARE_QUALITY is the JPEG quality of the rustytsc-jpeg row (8),
+# COMPARE_ENCODING is the encoding rustytsc asks for first (tight, zrle, hextile, raw),
+# COMPARE_COMPRESSION the compression level it asks for (0 to 9),
 # COMPARE_TIGERVNC_ARGS adds to TigerVNC's viewer's (-AutoSelect=0 keeps it to the quality
 # it starts with: left alone it goes from 8 to 6 on a link under 16 Mbit/s); COMPARE_WORK
 # names the runs to do, of "video text quiet slow" (with --still, of "still still-slow
@@ -377,6 +379,8 @@ start_viewer() {
     case "$name" in
         rustytsc | rustytsc-jpeg | rustytsc-jpeg-asis)
             printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\nvnc allow none:i:1\n' "$port" > "$W/compare.rustytsc"
+            [ -n "${COMPARE_ENCODING:-}" ] && echo "vnc encoding:s:$COMPARE_ENCODING" >> "$W/compare.rustytsc"
+            [ -n "${COMPARE_COMPRESSION:-}" ] && echo "vnc compression:i:$COMPARE_COMPRESSION" >> "$W/compare.rustytsc"
             [ "$name" != rustytsc ] && echo "vnc quality:i:${COMPARE_QUALITY:-8}" >> "$W/compare.rustytsc"
             [ "$name" = rustytsc-jpeg-asis ] && echo "vnc repair:i:0" >> "$W/compare.rustytsc"
             # With --still, its trace: what it asked for again, and how much that was.
@@ -416,6 +420,7 @@ stop_viewer() {
 # run VIEWER WORKLOAD: one connection, measured; a line of key=value in $OUT/results.txt.
 run() {
     local viewer=$1 work=$2 port=$PORT film= keys=0 seconds=$SECONDS_EACH still=
+    # (Looked for in either case: TigerVNC 1.15 says "Accepted", older ones "accepted".)
     local server_log=$W/xvnc.log accepted="Connections: accepted" closed="Connections: closed"
     RUN=$OUT/$viewer-$work
     case "$work" in
@@ -453,7 +458,7 @@ run() {
     VPIDS=() VKILL=()
     if [ "$viewer" != screen ]; then
         start_viewer "$viewer" "$port"
-        for _ in $(seq 100); do tail -n +"$(( mark + 1 ))" "$server_log" | grep -q "$accepted" && break; sleep 0.1; done
+        for _ in $(seq 100); do tail -n +"$(( mark + 1 ))" "$server_log" | grep -qi "$accepted" && break; sleep 0.1; done
         connected=$(now_ms)
     else
         VPIDS=("$local_x")
@@ -513,7 +518,7 @@ walk(json.load(sys.stdin))' > "$RUN.windows.txt" 2>&1
     stop_viewer
     if [ "$viewer" != screen ]; then
         # What the server sent on this connection, by its own count.
-        for _ in $(seq 30); do tail -n +"$(( mark + 1 ))" "$server_log" | grep -q "$closed" && break; sleep 0.1; done
+        for _ in $(seq 30); do tail -n +"$(( mark + 1 ))" "$server_log" | grep -qi "$closed" && break; sleep 0.1; done
         sleep 0.2
         tail -n +"$(( mark + 1 ))" "$server_log" > "$RUN.server.log"
         result="$result connected_ms=$(( ended - connected )) $(python3 "$ROOT/tests/compare/summary.py" server "$RUN.server.log")"

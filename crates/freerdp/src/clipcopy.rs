@@ -260,7 +260,11 @@ pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
         }
         match std::fs::DirBuilder::new().mode(0o700).create(&making) {
             Ok(()) => {
-                let owner = std::fs::File::create(making.join(OWNER)).and_then(|f| if try_lock(&f) { Ok(f) } else { Err(std::io::Error::last_os_error()) });
+                let owner = std::fs::File::create(making.join(OWNER)).and_then(|f| {
+                    // (It holds while the file stays open in this process.)
+                    f.try_lock()?;
+                    Ok(f)
+                });
                 let ready = owner.and_then(|f| std::fs::rename(&making, &path).map(|()| f));
                 return match ready {
                     Ok(f) => Ok(Folder { path, _owner: f }),
@@ -283,18 +287,6 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-/// Lock `f` for us alone, without waiting (`flock`: it holds while the file stays open
-/// in this process, and goes when the process does). False if another holds it.
-fn try_lock(f: &std::fs::File) -> bool {
-    use std::os::fd::AsRawFd;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
-}
-
 /// Remove the pastes under `root` no session holds: their lock file unlocked, or none
 /// and older than `age`; and folders still being made (hidden names) only once older
 /// than `age` (a session that died making one).
@@ -309,7 +301,7 @@ pub(crate) fn clean(root: &Path, age: Duration) {
             continue;
         }
         let gone = match std::fs::File::open(d.path().join(OWNER)) {
-            Ok(f) => try_lock(&f),
+            Ok(f) => f.try_lock().is_ok(),
             Err(_) => old(),
         };
         if gone {
@@ -414,13 +406,13 @@ mod tests {
             let (outstanding, most_out, sent) = (Cell::new(0usize), Cell::new(0usize), Cell::new(0usize));
             let send = |_, ask| {
                 let Ask::Range { at, len } = ask else { return None };
-                outstanding.set(outstanding.get() + 1);
+                outstanding.update(|n| n + 1);
                 most_out.set(most_out.get().max(outstanding.get()));
-                sent.set(sent.get() + 1);
+                sent.update(|n| n + 1);
                 Some((at, len))
             };
             let wait = |(at, len): (u64, u32)| {
-                outstanding.set(outstanding.get() - 1);
+                outstanding.update(|n| n - 1);
                 Some(data[at as usize..][..(len as usize).min(most)].to_vec())
             };
             copy(&entries, &dest, send, wait, || None, |_| {}).unwrap();
@@ -443,7 +435,7 @@ mod tests {
         let (sent, cut) = (Cell::new(0usize), Cell::new(true));
         let send = |_, ask| {
             let Ask::Range { at, len } = ask else { return None };
-            sent.set(sent.get() + 1);
+            sent.update(|n| n + 1);
             Some((at, len))
         };
         let wait = |(at, len): (u64, u32)| {
@@ -475,15 +467,15 @@ mod tests {
         }
         impl Drop for Req<'_> {
             fn drop(&mut self) {
-                self.open.set(self.open.get() - 1);
+                self.open.update(|n| n - 1);
             }
         }
         let (open, sent) = (Cell::new(0usize), Cell::new(0usize));
         let send = |_, ask| {
             let Ask::Range { at, len } = ask else { return None };
-            sent.set(sent.get() + 1);
+            sent.update(|n| n + 1);
             let beside = open.get() > 0;
-            open.set(open.get() + 1);
+            open.update(|n| n + 1);
             Some(Req { at, len, beside, open: &open })
         };
         let wait = |r: Req| (!r.beside).then(|| data[r.at as usize..][..r.len as usize].to_vec());
@@ -509,7 +501,7 @@ mod tests {
         let (newest, sent) = (Cell::new(0usize), Cell::new(0usize));
         let send = |_, ask| {
             let Ask::Range { at, len } = ask else { return None };
-            sent.set(sent.get() + 1);
+            sent.update(|n| n + 1);
             newest.set(sent.get());
             Some((sent.get(), at, len))
         };

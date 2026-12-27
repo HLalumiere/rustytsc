@@ -214,7 +214,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Event::CutText(text)) => println!("clipboard: {text:?}"),
             Ok(Event::CutTextTooLong(n)) => println!("clipboard: {n} bytes, dropped"),
             Ok(Event::Cursor(shape)) => {
-                let count = |pick: fn(u8) -> bool| shape.bgra.chunks_exact(4).filter(|p| pick(p[3])).count();
+                let count = |pick: fn(u8) -> bool| shape.bgra.as_chunks::<4>().0.iter().filter(|p| pick(p[3])).count();
                 println!(
                     "pointer: {}×{}, pointing at {},{}; {} pixels opaque, {} in part, {} clear",
                     shape.width,
@@ -295,7 +295,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(path) = ppm {
         let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
-        canvas.bgra.chunks_exact(4).for_each(|p| out.extend_from_slice(&[p[2], p[1], p[0]]));
+        canvas.bgra.as_chunks::<4>().0.iter().for_each(|p| out.extend_from_slice(&[p[2], p[1], p[0]]));
         std::fs::write(path, out)?;
     }
     Ok(())

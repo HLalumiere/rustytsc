@@ -35,7 +35,7 @@ pub(crate) fn jpeg(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> 
     if bgra.len() != width * height * 4 {
         return protocol(format!("a JPEG picture of {} bytes for a rectangle of {width}×{height}", bgra.len()));
     }
-    bgra.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 0xff);
     Ok(bgra)
 }
 
@@ -148,7 +148,7 @@ pub(crate) mod tests {
     /// The largest difference in any colour of any pixel.
     fn worst(bgra: &[u8], reference: impl Fn(usize, usize) -> [u8; 3]) -> u8 {
         let mut worst = 0;
-        for (i, p) in bgra.chunks_exact(4).enumerate() {
+        for (i, p) in bgra.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(p[3], 0xff);
             let r = reference(i % SIZE.0, i / SIZE.0);
             (0..3).for_each(|c| worst = worst.max(p[c].abs_diff(r[c])));
@@ -188,9 +188,9 @@ pub(crate) mod tests {
         // Brightness alone; another size than its rectangle's; half a picture; none.
         assert_eq!(jpeg_planes(JPEG_GREY, SIZE.0, SIZE.1), None);
         let grey = jpeg(JPEG_GREY, SIZE.0, SIZE.1).unwrap();
-        for (i, p) in grey.chunks_exact(4).enumerate() {
+        for (i, p) in grey.as_chunks::<4>().0.iter().enumerate() {
             let level = ((i % SIZE.0 / 8 + i / SIZE.0 / 8) * 16 + 40) as u8;
-            assert_eq!(p, [level, level, level, 255], "pixel {i}");
+            assert_eq!(*p, [level, level, level, 255], "pixel {i}");
         }
         assert_eq!(jpeg_planes(JPEG_420, 48, 33), None);
         assert_eq!(jpeg_planes(JPEG_ODD, 48, 32), None);

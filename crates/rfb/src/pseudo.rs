@@ -48,9 +48,9 @@ impl Cursor {
     pub(crate) fn classic(width: u16, height: u16, hot: (u16, u16), pixels: &[u8], mask: &[u8]) -> Self {
         let (w, row) = (usize::from(width), usize::from(width).div_ceil(8));
         let mut bgra = pixels.to_vec();
-        for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+        for (i, [.., a]) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
-            p[3] = if mask[y * row + x / 8] >> (7 - x % 8) & 1 == 1 { 0xff } else { 0 };
+            *a = if mask[y * row + x / 8] >> (7 - x % 8) & 1 == 1 { 0xff } else { 0 };
         }
         Self::new(width, height, hot, bgra)
     }
@@ -59,10 +59,10 @@ impl Cursor {
     /// already multiplied by the alpha.
     pub(crate) fn alpha(width: u16, height: u16, hot: (u16, u16), rgba: &[u8]) -> Self {
         let mut bgra = Vec::with_capacity(rgba.len());
-        for p in rgba.chunks_exact(4) {
-            let a = u32::from(p[3]);
+        for &[r, g, b, alpha] in rgba.as_chunks().0 {
+            let a = u32::from(alpha);
             let straight = |c: u8| (u32::from(c) * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255) as u8);
-            bgra.extend_from_slice(&[straight(p[2]), straight(p[1]), straight(p[0]), p[3]]);
+            bgra.extend_from_slice(&[straight(b), straight(g), straight(r), alpha]);
         }
         Self::new(width, height, hot, bgra)
     }
@@ -207,9 +207,9 @@ mod tests {
         let mask = [0b1010_0000, 0b1000_0000, 0b0000_0001, 0b0000_0000];
         let c = Cursor::classic(9, 2, (3, 1), &pixels, &mask);
         assert_eq!((c.width, c.height, c.hot_x, c.hot_y), (9, 2, 3, 1));
-        let shown: Vec<usize> = c.bgra.chunks_exact(4).enumerate().filter(|(_, p)| p[3] == 0xff).map(|(i, _)| i).collect();
+        let shown: Vec<usize> = c.bgra.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] == 0xff).map(|(i, _)| i).collect();
         assert_eq!(shown, [0, 2, 8, 9 + 7]);
-        assert!(c.bgra.chunks_exact(4).enumerate().all(|(i, p)| p[..3] == [i as u8, 100 + i as u8, 200 + i as u8] && (p[3] == 0 || p[3] == 0xff)));
+        assert!(c.bgra.as_chunks::<4>().0.iter().enumerate().all(|(i, p)| p[..3] == [i as u8, 100 + i as u8, 200 + i as u8] && (p[3] == 0 || p[3] == 0xff)));
         assert_eq!(Cursor::mask_bytes(9, 2), 4);
         assert_eq!(Cursor::mask_bytes(8, 3), 3);
     }

@@ -59,7 +59,7 @@ pub fn watch(v: &Viewport) {
     }
     if let Some(c) = clipboard() {
         c.connect_changed(|_| {
-            CHANGE.with(|n| n.set(n.get() + 1));
+            CHANGE.with(|n| n.update(|n| n + 1));
             offer_all();
         });
     }

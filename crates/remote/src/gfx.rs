@@ -519,7 +519,7 @@ mod tests {
         let kind = Planes { across: 2, down: 2, colours: Colours::Jpeg };
         let yuv = [[128; 8].as_slice(), &[228, 128], &[128, 128]].concat();
         let bgra = kind.to_bgra(4, 2, &yuv).unwrap();
-        let blue: Vec<u8> = bgra.chunks_exact(4).map(|p| p[0]).collect();
+        let blue: Vec<u8> = bgra.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         // U as the pixels see it: 228 (the edge), 203 and 153 (three parts to one, and
         // one to three), 128 (the edge); both rows alike. Blue is 128 + 1.772 (U - 128).
         let expect = |u: f32| (128.0 + 1.772 * (u - 128.0)).clamp(0.0, 255.0).round() as u8;
@@ -530,7 +530,7 @@ mod tests {
         // stand between their two rows, as JPEG's do.
         let video = Planes { across: 2, down: 2, colours: Colours::Video { hd: false, full: true } };
         assert_eq!((video.shift(), kind.shift(), Planes { across: 1, ..video }.shift()), (0.25, 0.0, 0.0));
-        let blue: Vec<u8> = video.to_bgra(4, 2, &yuv).unwrap().chunks_exact(4).map(|p| p[0]).collect();
+        let blue: Vec<u8> = video.to_bgra(4, 2, &yuv).unwrap().as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert_eq!(blue[..4], [expect(228.0), expect(178.0), expect(128.0), expect(128.0)]);
         assert_eq!(blue[..4], blue[4..]);
         // An odd width: the last column has a sample of its own.

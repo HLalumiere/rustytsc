@@ -820,7 +820,7 @@ mod tests {
         gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(t), 0);
         let mut px = vec![0u8; (size.0 * size.1 * 4) as usize];
         gl.read_pixels(0, 0, size.0 as i32, size.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
-        px.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        px.as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2], p[3]]).collect()
     }
 
     /// The GPU's combine and conversion against FreeRDP's own, on the same pictures: every
@@ -928,7 +928,7 @@ mod tests {
                         let bgra32 = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8;
                         let mut src = [theirs.as_ptr(), theirs.as_ptr().add(stride * rows), theirs.as_ptr().add(2 * stride * rows)];
                         assert_eq!(convert(src.as_mut_ptr(), [stride as u32; 3].as_ptr(), out.as_mut_ptr(), (w * 4) as u32, bgra32, &sys::prim_size_t { width: w as u32, height: h as u32 }), 0);
-                        for (i, (a, b)) in ours.iter().zip(out.chunks_exact(4)).enumerate() {
+                        for (i, (a, b)) in ours.iter().zip(out.as_chunks::<4>().0.iter()).enumerate() {
                             assert!((0..3).all(|k| a[k].abs_diff(b[k]) <= 1), "{w}x{h}, step {n}: pixel {},{} is {a:?}, FreeRDP's {b:?}", i % w, i / w);
                         }
                     }

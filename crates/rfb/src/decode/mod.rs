@@ -92,7 +92,7 @@ impl Painter {
     /// Whether all of it is one colour, and which. (None for one without pixels.)
     pub fn one_colour(&self) -> Option<Colour> {
         let first: Colour = *self.strips.first()?.first_chunk()?;
-        self.strips.iter().all(|s| s.chunks_exact(4).all(|p| p == first)).then_some(first)
+        self.strips.iter().all(|s| s.as_chunks().0.iter().all(|p| *p == first)).then_some(first)
     }
 
     /// What was painted.
@@ -109,7 +109,7 @@ impl Painter {
         if x + w > self.width || y + h > self.height {
             return false;
         }
-        self.each_row(x, y, w, h, |row| row.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&colour)));
+        self.each_row(x, y, w, h, |row| row.as_chunks_mut().0.fill(colour));
         true
     }
 
@@ -138,10 +138,10 @@ mod tests {
         assert_eq!(painter.one_colour(), None);
         let Decoded::Strips(rows, strips) = painter.done() else { panic!("strips") };
         assert_eq!((rows, strips.iter().map(|s| s.len() / width / 4).collect::<Vec<_>>()), (512, vec![512, 512, 76]));
-        for (i, p) in strips.concat().chunks_exact(4).enumerate() {
+        for (i, p) in strips.concat().as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (i % width, i / width);
             let is = if (5..8).contains(&x) && (510..514).contains(&y) { [9; 4] } else if x == 2047 && (1024..1026).contains(&y) { [7; 4] } else { [1, 2, 3, 255] };
-            assert_eq!(p, is, "{x},{y}");
+            assert_eq!(*p, is, "{x},{y}");
         }
         // Wider than a strip should be: a row of tiles all the same. And nothing at all.
         let Decoded::Strips(64, strips) = Painter::blank(65535, 65).done() else { panic!("strips") };
