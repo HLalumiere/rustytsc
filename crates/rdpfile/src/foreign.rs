@@ -333,6 +333,9 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
             if get("sharefolder").or_else(|| get("drive")).is_some() {
                 left_out.push("its shared folder (choose the folders on the Local Resources page)");
             }
+            if get("gateway_username").or_else(|| get("gateway_domain")).is_some() {
+                left_out.push("its gateway's user name");
+            }
             if get("gateway_password").is_some() {
                 left_out.push("its gateway's saved password");
             }
@@ -512,6 +515,10 @@ mod tests {
         for (value, on) in [("", None), ("0", None), ("1", Some(1)), ("sys:pulse", Some(1))] {
             assert_eq!(remmina(&format!("[remmina]\nprotocol=RDP\nserver=h\nmicrophone={value}\n")).file.get_int("audiocapturemode"), on, "{value}");
         }
+        // The gateway's account isn't brought over, and that is said.
+        let r = remmina("[remmina]\nprotocol=RDP\nserver=h\ngateway_server=rdgw.example.com\ngateway_username=gwuser\ngateway_password=x\n");
+        assert!(r.left_out.len() == 2 && r.left_out[0].contains("user name") && r.left_out[1].contains("password"), "{:?}", r.left_out);
+        assert_eq!(remmina("[remmina]\nprotocol=RDP\nserver=h\ngateway_domain=CORP\n").left_out.len(), 1);
         // An older profile's size, and one that follows the window: no size of ours.
         assert_eq!(remmina("[remmina]\nprotocol=RDP\nserver=h\nresolution=1280x720\n").file.get_int("desktopwidth"), Some(1280));
         assert!(remmina("[remmina]\nprotocol=RDP\nserver=h\nresolution_mode=2\nresolution_width=1280\nresolution_height=720\n").file.get("desktopwidth").is_none());
