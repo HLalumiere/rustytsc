@@ -86,6 +86,9 @@ pub struct Launcher {
     /// While the directory is opened or created with a password off the main thread:
     /// the calls that came meanwhile, run again in order once that is done.
     opening: RefCell<Option<Vec<Waiting>>>,
+    /// The question about a directory that changed on disk meanwhile, until it is settled.
+    question: RefCell<Option<Question>>,
+    questions: Cell<u32>,
     /// When one of our windows last had input, for the auto-lock ([`crate::prefs::since_boot`]).
     active: Cell<std::time::Duration>,
     /// The notification area's icon, while windows are hidden there.
@@ -96,6 +99,19 @@ pub struct Launcher {
 /// A call that needs the directory, made while it is being opened or created off the
 /// main thread.
 type Waiting = Box<dyn FnOnce(&Rc<Launcher>)>;
+
+/// The directory changed on disk since it was read, so a save waits for what the user says.
+struct Question {
+    id: u32,
+    /// Its dialog; `None` while an answer is being carried out.
+    dialog: Option<adw::AlertDialog>,
+    /// Told whether their changes were saved, once it is settled: the save that asked, and
+    /// those made since, which the one answer is for too.
+    waiting: Vec<Saved>,
+}
+
+/// What waits for a save of the directory, told whether it went through.
+type Saved = Box<dyn FnOnce(bool)>;
 
 /// Where a hosted session first shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +148,8 @@ impl Launcher {
             prefs: Cell::new(crate::prefs::Prefs::load()),
             locked: Cell::new(false),
             opening: Default::default(),
+            question: Default::default(),
+            questions: Cell::new(0),
             active: Cell::new(crate::prefs::since_boot()),
             tray: Default::default(),
             me: me.clone(),
@@ -242,10 +260,9 @@ impl Launcher {
         }
         self.locked.set(true);
         eprintln!("directory: locked");
-        let m = self.manager.borrow().clone();
-        if let Some(m) = m {
-            m.reload();
-        }
+        // Nothing is left to keep or to copy.
+        self.settle(false);
+        self.refresh_manager();
     }
 
     /// The directory's password came or went: the manager's tree and its Lock
@@ -870,80 +887,31 @@ impl Launcher {
     }
 
     /// Save the open directory. If it changed on disk meanwhile, ask: reload it (losing
-    /// this change), keep this version, or save this one as a copy. `done(true)` when
-    /// what is on disk is what is shown (saved, or reloaded).
+    /// this change), keep this version, or save this one as a copy. `done`, called once
+    /// that is settled, gets whether the change is on disk now: `false` when it couldn't
+    /// be saved (the user was told why), or the user took the other version or closed the
+    /// question.
     pub fn save_directory(self: &Rc<Self>, parent: Option<&gtk::Window>, done: impl FnOnce(bool) + 'static) {
         // Not borrowed while `done` runs: it may read the directory.
         let r = self.directory.borrow_mut().as_mut().map(|s| s.save());
         let Some(r) = r else { return done(false) };
         match r {
-            Ok(()) => done(true),
+            Ok(()) => {
+                // (What was asked about, too, if the file is as it was read again.)
+                self.settle(true);
+                done(true)
+            }
             Err(e @ (directory::Error::ChangedOnDisk | directory::Error::KeysChangedOnDisk)) => {
-                // A password changed elsewhere: keeping this version would bring the old
-                // password back, so it is not offered.
                 let keys = matches!(e, directory::Error::KeysChangedOnDisk);
-                // The password may have been changed because it leaked: the copy is
-                // then opened by the keyring alone, under a key of its own. Without a
-                // keyring slot, only the password from before can open it, and the
-                // dialog says so.
-                let keyring_copy = keys && self.directory.borrow().as_ref().is_some_and(|s| s.has_keyring());
-                let d = if keyring_copy {
-                    adw::AlertDialog::new(
-                        Some("The directory's password changed meanwhile"),
-                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy, which only your desktop keyring opens."),
-                    )
-                } else if keys {
-                    adw::AlertDialog::new(
-                        Some("The directory's password changed meanwhile"),
-                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy. The copy opens with the password the directory had before, not with the new one."),
-                    )
-                } else {
-                    adw::AlertDialog::new(
-                        Some("The directory changed meanwhile"),
-                        Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
-                    )
-                };
-                if keys {
-                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload")]);
-                    d.set_response_appearance("reload", adw::ResponseAppearance::Suggested);
-                    d.set_default_response(Some("reload"));
-                } else {
-                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
-                    d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
-                    d.set_default_response(Some("keep"));
-                }
-                d.set_close_response("reload");
-                let me = self.me.clone();
-                let parent2 = parent.cloned();
-                d.connect_response(None, move |_, resp| {
-                    let Some(l) = me.upgrade() else { return };
-                    match resp {
-                        "keep" => {
-                            let r = l.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
-                            match r {
-                                // Saved, as below: only its older backups wait.
-                                Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => l.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None),
-                                Some(Err(e)) => l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None),
-                                _ => {}
-                            }
-                        }
-                        // Saved, and reloaded, once the keyring gave its key.
-                        "copy" if keyring_copy => return l.save_keyring_copy(parent2.clone()),
-                        "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }),
-                        _ => l.reload_directory(),
-                    }
-                    if let Some(m) = l.manager.borrow().clone() {
-                        m.reload();
-                    }
-                    let _ = &parent2;
-                });
-                prompts::present(&d, parent);
-                done(false);
+                self.ask_changed(keys, parent, Box::new(done));
+                // What was changed shows behind the question.
+                self.refresh_manager();
             }
             // The directory itself was saved: what is on disk is what is shown, and only
             // its older backups wait for the next save.
             Err(e @ directory::Error::BackupsNotRekeyed(_)) => {
                 self.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None);
+                self.settle(true);
                 done(true)
             }
             Err(e) => {
@@ -953,19 +921,167 @@ impl Launcher {
         }
     }
 
+    /// Ask what to do about a directory that changed on disk, for `done`'s save. One
+    /// question at a time, for every save it holds up: asked already, it comes forward.
+    fn ask_changed(self: &Rc<Self>, keys: bool, parent: Option<&gtk::Window>, done: Saved) {
+        let (shows, waiting) = {
+            let mut question = self.question.borrow_mut();
+            match question.as_mut() {
+                // (Its dialog's window is gone when that was closed with the question in it.)
+                Some(q) if q.dialog.as_ref().is_none_or(|d| d.root().is_some()) => {
+                    q.waiting.push(done);
+                    (q.dialog.clone(), None)
+                }
+                q => {
+                    let mut waiting = q.map(|q| std::mem::take(&mut q.waiting)).unwrap_or_default();
+                    waiting.push(done);
+                    (None, Some(waiting))
+                }
+            }
+        };
+        match waiting {
+            Some(w) => self.question_changed(keys, parent, w),
+            None => {
+                if let Some(w) = shows.and_then(|d| d.root()).and_downcast::<gtk::Window>() {
+                    w.present();
+                }
+            }
+        }
+    }
+
+    /// The question itself; `waiting` for its answer.
+    fn question_changed(self: &Rc<Self>, keys: bool, parent: Option<&gtk::Window>, waiting: Vec<Saved>) {
+        // The password may have been changed because it leaked: the copy is then opened by
+        // the keyring alone, under a key of its own. Without a keyring slot, only the
+        // password from before can open it, and the dialog says so.
+        let keyring_copy = keys && self.directory.borrow().as_ref().is_some_and(|s| s.has_keyring());
+        let (title, body) = if keyring_copy {
+            (
+                "The directory's password changed meanwhile",
+                "Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy, which only your desktop keyring opens.",
+            )
+        } else if keys {
+            (
+                "The directory's password changed meanwhile",
+                "Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy. The copy opens with the password the directory had before, not with the new one.",
+            )
+        } else {
+            (
+                "The directory changed meanwhile",
+                "Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy.",
+            )
+        };
+        let d = adw::AlertDialog::new(Some(title), Some(body));
+        // A password changed elsewhere: keeping this version would bring the old password
+        // back, so it is not offered.
+        if keys {
+            d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload")]);
+            d.set_response_appearance("reload", adw::ResponseAppearance::Suggested);
+            d.set_default_response(Some("reload"));
+        } else {
+            d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+            d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+            d.set_default_response(Some("keep"));
+        }
+        let id = self.questions.get().wrapping_add(1);
+        self.questions.set(id);
+        *self.question.borrow_mut() = Some(Question { id, dialog: None, waiting });
+        let over = parent.cloned();
+        self.put_question(&d, parent, move |l, answer| match answer {
+            "keep" => l.keep_mine(over.as_ref()),
+            "copy" if keyring_copy => l.save_keyring_copy(id, over.clone()),
+            "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }),
+            "reload" => l.reload_directory(),
+            // Closed (as its window's close button does too): not an answer. Reload would
+            // lose the change, so it stays here, and the next save asks again.
+            _ => l.settle(false),
+        });
+    }
+
+    /// Show `d` as the question's dialog, and `then` carry out its answer: from the main
+    /// loop, as the dialog's own window may be closed by it.
+    fn put_question(self: &Rc<Self>, d: &adw::AlertDialog, parent: Option<&gtk::Window>, then: impl Fn(&Rc<Self>, &str) + 'static) {
+        d.set_close_response("close");
+        if let Some(q) = self.question.borrow_mut().as_mut() {
+            q.dialog = Some(d.clone());
+        }
+        let me = self.me.clone();
+        let then = Rc::new(then);
+        d.connect_response(None, move |d, answer| {
+            let Some(l) = me.upgrade() else { return };
+            // Settled without it (`settle` closes the dialog).
+            let id = match l.question.borrow_mut().as_mut() {
+                Some(q) if q.dialog.as_ref() == Some(d) => {
+                    q.dialog = None;
+                    q.id
+                }
+                _ => return,
+            };
+            let (then, answer) = (then.clone(), answer.to_string());
+            glib::idle_add_local_once(move || {
+                if l.asks(id) {
+                    then(&l, &answer);
+                }
+            });
+        });
+        prompts::present(d, parent);
+    }
+
+    /// Whether question `id` is still to be settled.
+    fn asks(&self, id: u32) -> bool {
+        self.question.borrow().as_ref().is_some_and(|q| q.id == id)
+    }
+
+    /// The question is settled, if there is one: what waits for it learns whether it was
+    /// `saved`.
+    fn settle(&self, saved: bool) {
+        let q = self.question.borrow_mut().take();
+        let Some(q) = q else { return };
+        if let Some(d) = q.dialog.filter(|d| d.root().is_some()) {
+            d.force_close();
+        }
+        for w in q.waiting {
+            w(saved);
+        }
+    }
+
+    /// "Keep Mine": this version over the one on disk.
+    fn keep_mine(self: &Rc<Self>, parent: Option<&gtk::Window>) {
+        let r = self.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
+        match r {
+            Some(Ok(())) => self.settle(true),
+            // Saved, as in `save_directory`: only its older backups wait.
+            Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => {
+                self.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None);
+                self.settle(true)
+            }
+            // Its password changed too, since the question.
+            Some(Err(directory::Error::KeysChangedOnDisk)) => {
+                let waiting = self.question.borrow_mut().take().map(|q| q.waiting).unwrap_or_default();
+                self.question_changed(true, parent, waiting)
+            }
+            Some(Err(e)) => {
+                self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                self.settle(false)
+            }
+            None => self.settle(false),
+        }
+    }
+
     /// The copy "Save a Copy…" makes when the directory's password changed elsewhere and
     /// it has a keyring slot: one only the keyring opens. The keyring's key is asked off
     /// the main thread (unlocking it may wait for the user), then the copy is saved and
     /// the directory reloaded. When the keyring can't give it, the user may still keep
-    /// the changes in a copy that the password from before opens.
-    fn save_keyring_copy(self: &Rc<Self>, parent: Option<gtk::Window>) {
+    /// the changes in a copy that the password from before opens. For question `question`.
+    fn save_keyring_copy(self: &Rc<Self>, question: u32, parent: Option<gtk::Window>) {
         let Some(id) = self.directory.borrow().as_ref().map(|s| s.id()) else {
             return self.save_copy_then_reload(CopyKeys::OldPassword);
         };
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let fetched = gio::spawn_blocking(move || directory::Secrets::get(&directory::keyring::Keyring, &id)).await.unwrap_or_else(|_| Err("it stopped unexpectedly".into()));
-            let Some(l) = me.upgrade() else { return };
+            // (Settled meanwhile: the directory was locked.)
+            let Some(l) = me.upgrade().filter(|l| l.asks(question)) else { return };
             let why = match fetched {
                 Ok(Some(key)) => return l.save_copy_then_reload(CopyKeys::KeyringOnly(id, crate::prefs::Fetched(Ok(Some(key))))),
                 Ok(None) => "the keyring doesn't have this directory's key".to_string(),
@@ -978,17 +1094,11 @@ impl Launcher {
             d.set_body_use_markup(false);
             d.add_responses(&[("reload", "_Reload"), ("copy", "Save a _Copy")]);
             d.set_default_response(Some("copy"));
-            d.set_close_response("reload");
-            let me = l.me.clone();
-            d.connect_response(None, move |_, resp| {
-                let Some(l) = me.upgrade() else { return };
-                if resp == "copy" {
-                    l.save_copy_then_reload(CopyKeys::OldPassword);
-                } else {
-                    l.reload_directory();
-                }
+            l.put_question(&d, parent.as_ref(), |l, answer| match answer {
+                "copy" => l.save_copy_then_reload(CopyKeys::OldPassword),
+                "reload" => l.reload_directory(),
+                _ => l.settle(false),
             });
-            prompts::present(&d, parent.as_ref());
         });
     }
 
@@ -1021,18 +1131,25 @@ impl Launcher {
     }
 
     /// Read the directory again from disk (it was opened, so the keyring or the password
-    /// opened it; asked again if needed).
-    pub fn reload_directory(self: &Rc<Self>) {
+    /// opened it; asked again if needed). What waits for the question learns that it wasn't
+    /// saved, once the other version is there (or couldn't be opened).
+    fn reload_directory(self: &Rc<Self>) {
+        // No longer asked: its dialog for the password may stay unanswered.
+        let waiting = self.question.borrow_mut().take().map(|q| q.waiting).unwrap_or_default();
         self.directory.borrow_mut().take();
         let me = self.me.clone();
         self.open_directory(
             None,
             Box::new(move |_| {
-                if let Some(m) = me.upgrade().and_then(|l| l.manager.borrow().clone()) {
-                    m.reload();
+                if let Some(l) = me.upgrade() {
+                    l.refresh_manager();
+                }
+                for w in waiting {
+                    w(false);
                 }
             }),
         );
+        self.refresh_manager();
     }
 
     /// The directory, open: opened if it exists (asking for its password if need be),

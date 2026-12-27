@@ -1870,13 +1870,21 @@ Only when {}", why.join(" and "));
                 self.toast(if l.is_locked() { "The directory is locked: unlock it in the connection manager, then save again." } else { "This entry is no longer in the directory." });
                 return then(false);
             };
-            n.settings = own;
-            n.server = account;
+            n.settings = own.clone();
+            n.server = account.clone();
         }
         let l2 = l.clone();
+        let me = Rc::downgrade(self);
         l.save_directory(Some(&self.window()), move |ok| {
             l2.refresh_manager();
-            then(ok);
+            let Some(d) = me.upgrade() else { return then(ok) };
+            // Changed since: a question about the directory may show over another window,
+            // and leave this one to go on in.
+            let more = ok && d.entry.as_ref().is_some_and(|e| e.changes(&d.doc.borrow().file) != (own, account));
+            if more {
+                d.toast("Saved, without what was changed here since.");
+            }
+            then(ok && !more);
         });
     }
 }
