@@ -136,8 +136,8 @@ fn flag(v: &str) -> Option<bool> {
 /// `host::port`, and `[v6]` before any of these. An address of ours has no displays
 /// ([`Protocol::target`]), so the port is worked out here. `fe80::1` could be either an
 /// IPv6 address or port 1 of a computer called fe80: a name made of hexadecimal digits
-/// alone is taken as the start of an address.
-fn vnc_address(s: &str) -> Option<Address> {
+/// alone is taken as the start of an address. Also whether the string names a port itself.
+fn vnc_address(s: &str) -> Option<(Address, bool)> {
     let s = s.trim();
     let base = Protocol::Vnc.default_port();
     let number = |n: &str, display: bool| -> Option<u16> {
@@ -148,22 +148,22 @@ fn vnc_address(s: &str) -> Option<Address> {
     let (host, port) = if let Some(rest) = s.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
         match (after.strip_prefix("::"), after.strip_prefix(':')) {
-            (Some(p), _) => (host, number(p, false)?),
-            (None, Some(n)) => (host, number(n, true)?),
-            (None, None) if after.is_empty() => (host, base),
+            (Some(p), _) => (host, Some(number(p, false)?)),
+            (None, Some(n)) => (host, Some(number(n, true)?)),
+            (None, None) if after.is_empty() => (host, None),
             _ => return None,
         }
     } else if let Some((host, p)) = s.rsplit_once("::").filter(|(h, p)| !h.contains(':') && !h.bytes().all(|b| b.is_ascii_hexdigit()) && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
-        (host, number(p, false)?)
+        (host, Some(number(p, false)?))
     } else if s.matches(':').count() == 1 {
         let (host, n) = s.split_once(':')?;
-        (host, number(n, true)?)
+        (host, Some(number(n, true)?))
     } else {
         // No colon, or a bare IPv6 address.
-        (s, base)
+        (s, None)
     };
     let host = host.trim();
-    (!host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))).then(|| Address { host: host.to_string(), port })
+    (!host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))).then(|| (Address { host: host.to_string(), port: port.unwrap_or(base) }, port.is_some()))
 }
 
 /// One line, as a value of ours is: a name with a line break in it would be two.
@@ -187,8 +187,8 @@ fn from_vnc(ini: &Ini) -> Result<Read, String> {
     // TigerVNC: ServerName=host:display. The others: Host=, and TightVNC and UltraVNC
     // with a port of its own beside it.
     let server = ini.get("servername").or_else(|| ini.get("host")).ok_or("it names no computer")?;
-    let mut address = vnc_address(server).ok_or_else(|| format!("its address can't be read ({})", server.escape_default()))?;
-    if let (Some(port), false) = (ini.get_in("connection", "port").and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0), server.contains(':')) {
+    let (mut address, has_port) = vnc_address(server).ok_or_else(|| format!("its address can't be read ({})", server.escape_default()))?;
+    if let (Some(port), false) = (ini.get_in("connection", "port").and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0), has_port) {
         address.port = port;
     }
     let mut f = RdpFile::new();
@@ -279,7 +279,7 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
             if server.starts_with("unix://") {
                 return Err("it connects to a socket on this computer, which rustytsc doesn't do".into());
             }
-            f.set_str("full address", protocol.place(&vnc_address(server).ok_or_else(unreadable)?));
+            f.set_str("full address", protocol.place(&vnc_address(server).ok_or_else(unreadable)?.0));
         }
     }
     if let Some(user) = get("username").and_then(one_line) {
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_viewers_server_string_is_a_display_or_a_port() {
-        let a = |s: &str| vnc_address(s).map(|a| (a.host, a.port));
+        let a = |s: &str| vnc_address(s).map(|(a, _)| (a.host, a.port));
         assert_eq!(a("host"), Some(("host".into(), 5900)));
         assert_eq!(a("host:0"), Some(("host".into(), 5900)));
         assert_eq!(a(" host:1 "), Some(("host".into(), 5901)));
@@ -436,7 +436,7 @@ mod tests {
         }
         // What is written is read back as the same place.
         for s in ["host:1", "host::80", "[fe80::1]:2", "fe80::1"] {
-            let address = vnc_address(s).unwrap();
+            let (address, _) = vnc_address(s).unwrap();
             let mut f = RdpFile::new();
             Protocol::Vnc.set_in(&mut f);
             f.set_str("full address", Protocol::Vnc.place(&address));
@@ -465,6 +465,10 @@ mod tests {
         assert_eq!((f.get_int("vnc view only"), f.get_int("vnc shared"), f.get_int("screen mode id"), f.get_int("redirectclipboard")), (Some(1), Some(1), Some(1), Some(0)));
         assert_eq!((f.get_str("vnc encoding"), f.get_int("vnc quality"), f.get("vnc compression").is_some()), (Some("hextile"), Some(10), false));
         assert_eq!(r.left_out, [PASSWORD]);
+        // The port beside the host counts for an IPv6 address too, unless the host names one.
+        for (host, at) in [("fe80::1", "[fe80::1]:5903"), ("[fe80::1]", "[fe80::1]:5903"), ("[fe80::1]:2", "[fe80::1]:5902"), ("[fe80::1]::80", "[fe80::1]:80"), ("pc", "pc:5903"), ("pc:1", "pc:5901"), ("pc::80", "pc:80")] {
+            assert_eq!(vnc(&format!("[connection]\nhost={host}\nport=5903\n")).file.get_str("full address"), Some(at), "{host}");
+        }
         let levels = vnc("[connection]\nhost=h\n[options]\ncompresslevel=7\nquality=6\npreferred_encoding=16\n");
         assert_eq!((levels.file.get_int("vnc compression"), levels.file.get_int("vnc quality"), levels.file.get_str("vnc encoding")), (Some(7), Some(6), Some("zrle")));
     }
