@@ -1157,6 +1157,7 @@ impl App {
             win.damage = vec![full];
         }
         self.gpu = None;
+        self.one_window_without_gpu();
     }
 
     /// End the session (once) because the graphics pipeline needs the GPU: drop every

@@ -664,7 +664,7 @@ fn plan(app: &App, shown: bool, span: bool, selected: &[u32]) -> Result<app::mul
     if !shown {
         return Err("multi-monitor needs fullscreen".into());
     }
-    if flags::shm() {
+    if app.gpu.is_none() {
         return Err("multi-monitor needs the GPU renderer".into());
     }
     app::multi::build_plan(app.outputs(), span, selected)

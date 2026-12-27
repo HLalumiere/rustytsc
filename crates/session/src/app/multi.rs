@@ -8,7 +8,7 @@
 //! entering it again brings them back.
 //!
 //! Extra windows draw only through the GPU renderer, so multi-monitor needs EGL; without
-//! it the session falls back to one window.
+//! it, or once it is lost, the session falls back to one window.
 //!
 //! Monitors plugged in, removed or changed while connected (with `dynamic resolution`
 //! on) give a new layout, sent over Display Control; the server resizes the desktop and
@@ -678,6 +678,24 @@ impl App {
         if self.dynamic_resolution {
             self.follow_window_size();
         }
+    }
+
+    /// The GPU was lost: only it draws the other monitors' windows, and a part of the
+    /// desktop in the main one, so several monitors end here, for good.
+    pub(super) fn one_window_without_gpu(&mut self) {
+        if self.hotplug.take().is_none() {
+            return;
+        }
+        self.layout_asked = Asked::default();
+        // Once the picture being drawn just now is done with: this draws, too.
+        let _ = self.loop_handle.insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
+            if app.plan.is_some() {
+                eprintln!("monitors: without the GPU, the remote desktop shows in one window");
+                app.set_plan(None);
+            }
+            app.one_window_follows();
+            TimeoutAction::Drop
+        });
     }
 
     /// Put a layout in force, or none (the main window shows the whole desktop): the
