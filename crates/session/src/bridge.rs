@@ -52,6 +52,8 @@ pub struct Start {
     public: bool,
     pinned: bool,
     always_prompt: bool,
+    /// The file isn't the user's own ([`cli::Options::file_from_elsewhere`]).
+    from_elsewhere: bool,
     /// Our own player's jitter buffer target, in ms; `None`: FreeRDP's PulseAudio
     /// backend (`--audio-backend=freerdp`, to compare).
     native_audio: Option<u32>,
@@ -67,6 +69,7 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, wid
         public: opts.public,
         pinned: !opts.cert_fingerprints.is_empty(),
         always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
+        from_elsewhere: opts.file_from_elsewhere(),
         native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
         // mstsc's default is to let the server adjust to the connection.
         audio_quality: file.and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16,
@@ -96,7 +99,7 @@ impl crate::module::Module for Start {
             pinned: self.pinned,
             authentication_level: self.settings.get_u32(U::FreeRDP_AuthenticationLevel),
             attempts: Default::default(),
-            keyring: KeyringState { allowed: !self.public, always_prompt: self.always_prompt, ..Default::default() },
+            keyring: KeyringState { allowed: !self.public, always_prompt: self.always_prompt, from_elsewhere: self.from_elsewhere, ..Default::default() },
             cursors: Default::default(),
             audio_quality: self.audio_quality,
             location: self.location,
@@ -241,6 +244,9 @@ pub struct KeyringState {
     pub allowed: bool,
     /// Ask even when credentials are saved (`/prompt`); saving is still offered.
     pub always_prompt: bool,
+    /// The file that names the computer isn't the user's own: a saved gateway password
+    /// that the computer would get too isn't given unasked ([`credentials_for`]).
+    pub from_elsewhere: bool,
     /// Hosts whose saved credentials were offered once; a second request for one means
     /// they were rejected, so it prompts.
     pub tried: std::collections::HashSet<Target>,
@@ -292,6 +298,10 @@ type Asked = (Target, bool);
 /// password is sent where. That holds for what asks here. A redirection while a
 /// connection is being made doesn't: FreeRDP passes on what the first computer was given
 /// (farms need it), and forgets it once the connection is up.
+/// The same for a computer named by a file from elsewhere, where it is given what the
+/// gateway is: the file mustn't choose who gets the gateway's saved password. It is given
+/// unasked only when the same account and password are saved for that computer too, which
+/// "remember" does, asked about both.
 fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &AuthRequest) -> Option<Credentials> {
     // A security key's PIN is asked for by a program on the remote computer, whenever
     // it uses the key: no part of the sign-in, so not counted with its requests (the
@@ -334,16 +344,22 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         return Some(c);
     }
     let mut can_save = false;
+    let shared = shared_with(req).filter(|_| keyring.from_elsewhere);
+    let computer = shared.and_then(|h| Target::new(Kind::Server, h));
     if !keyring.allowed && !keyring.said_unavailable {
         keyring.said_unavailable = true;
         eprintln!("keyring: not used (/public)");
     }
     if let Some(t) = &target {
         // A request again for the same host means what was given was rejected.
-        keyring.unsaved().retain(|(s, ..)| s != t);
+        keyring.unsaved().retain(|(s, ..)| s != t && Some(s) != computer.as_ref());
         let first = keyring.tried.insert(t.clone());
         let user = prompt::account(req.domain.as_deref(), req.username.as_deref());
         match keyring::lookup(t, user.as_deref()) {
+            Found::Yes(saved) if first && !keyring.always_prompt && shared.is_some() && !computer.as_ref().is_some_and(|c| saved_too(c, &saved)) => {
+                eprintln!("keyring: asking before the credentials saved for {} are used: the file isn't your own, and {} would get them too", t.describe(), prompt::clean(shared.unwrap_or_default(), false));
+                can_save = true;
+            }
             Found::Yes(saved) if first && !keyring.always_prompt => {
                 eprintln!("keyring: signing in to {} as {} with the saved credentials", t.describe(), prompt::clean(&saved.user, false));
                 let (domain, username) = prompt::split_account(&saved.user);
@@ -360,15 +376,32 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     if keyring.back && !(req.has_password || req.retry) {
         eprintln!("sign-in: asking for the credentials, to sign in again: the session keeps none, and none are held for it in the keyring");
     }
-    let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
+    let offer = target.as_ref().filter(|_| can_save).map(|t| match &computer {
+        Some(c) => format!("{} and {}", t.describe(), c.describe()),
+        None => t.describe(),
+    });
     let prompt::Answer { credentials: c, remember, .. } = prompt::credentials(&prompt_request(req), offer.as_deref())?;
     keyring.given(asked, &c);
     if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
         // Saved once they are accepted (see `logged_on`).
+        if let Some(c) = computer {
+            keyring.save_later(c, keyring::Saved { user: user.clone(), password: password.clone() });
+        }
         keyring.save_later(t, keyring::Saved { user, password: password.clone() });
     }
     Some(c)
+}
+
+/// The remote computer that gets the gateway's credentials too, unless it is the gateway.
+fn shared_with(req: &AuthRequest) -> Option<&str> {
+    req.also_for.as_deref().filter(|c| !req.host.as_deref().is_some_and(|gateway| gateway.eq_ignore_ascii_case(c)))
+}
+
+/// Whether the keyring holds the same account and password for `computer`: it would be
+/// given them unasked anyway.
+fn saved_too(computer: &Target, saved: &keyring::Saved) -> bool {
+    matches!(keyring::lookup(computer, Some(&saved.user)), Found::Yes(its) if its.user.eq_ignore_ascii_case(&saved.user) && its.password == saved.password)
 }
 
 impl KeyringState {
@@ -659,7 +692,7 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         _ => promptproto::AuthKind::Server,
     };
     let redirected = req.redirected.as_ref().map(|r| promptproto::Redirected { from: prompt::clean(&r.from, false), to: prompt::clean(&r.to, false) });
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected, accepted: false, allow_always: false }
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected, accepted: false, allow_always: false, also_for: shared_with(req).map(str::to_string) }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -691,7 +724,7 @@ mod tests {
     #[test]
     fn rdps_sign_ins_in_the_prompts_terms() {
         use promptproto::AuthKind as K;
-        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false, redirected: None };
+        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false, redirected: None, also_for: None };
         for (reason, kind) in [
             (AuthReason::Nla, K::Server),
             (AuthReason::Tls, K::Server),
@@ -703,11 +736,15 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false, also_for: None });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
         assert!(prompt_request(&AuthRequest { retry: true, ..req(AuthReason::Nla) }).retry);
+        // Review 2026-12-26 #19: the computer that gets the gateway's credentials too is
+        // said, unless it is the gateway itself.
+        let shared = |pc: &str| prompt_request(&AuthRequest { also_for: Some(pc.into()), ..req(AuthReason::Gateway) }).also_for;
+        assert_eq!((shared("pc"), shared("H")), (Some("pc".into()), None));
     }
 
     #[test]
@@ -723,7 +760,7 @@ mod tests {
             }
             _ => None,
         });
-        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let (gw, pc) = ("gw.held.example", "pc.held.example");
         let held = || (keyring::held_for(gw), keyring::held_for(pc));
         let parts = |c: &Credentials| (c.domain.clone(), c.username.clone(), c.password.clone());
@@ -807,7 +844,7 @@ mod tests {
             _ => None,
         });
         let (farm, pc) = ("farm.redirect.example", "pc7.redirect.example");
-        let req = |host: &str| AuthRequest { reason: AuthReason::Nla, host: Some(host.into()), username: Some("ada".into()), domain: None, has_password: false, retry: false, redirected: None };
+        let req = |host: &str| AuthRequest { reason: AuthReason::Nla, host: Some(host.into()), username: Some("ada".into()), domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let sent_on = || AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: format!("{pc}\u{1b}") }), ..req(pc) };
         let password = |c: Option<Credentials>| c.unwrap().password.clone().unwrap();
         let (mut attempts, mut k) = (Attempts::default(), KeyringState { allowed: true, said_unavailable: true, ..KeyringState::default() });
@@ -828,6 +865,67 @@ mod tests {
         detach();
         let asked: Vec<_> = launcher.join().unwrap().into_iter().filter_map(|m| if let ToLauncher::Credentials { host, remember, redirected, .. } = m { Some((host, remember, redirected)) } else { None }).collect();
         assert_eq!(asked, [(farm.to_string(), false, None), (pc.to_string(), false, Some(Redirected { from: farm.into(), to: format!("{pc}?") }))]);
+    }
+
+    /// Review 2026-12-26 #6, #19: a file from elsewhere doesn't choose who gets the
+    /// gateway's saved password, and the question names both computers.
+    #[test]
+    fn a_file_from_elsewhere_doesnt_share_the_gateways_saved_password() {
+        use crate::launcher::tests::{alone, detach, fake_launcher};
+        use promptproto::{CredAnswer, Secret, ToLauncher, ToSession};
+        let _g = alone();
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, .. } => Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\ada".into(), password: Secret::new("typed".into()), remember: true, always: false }) }),
+            _ => None,
+        });
+        let (gw, pc) = ("gw.shared.example", "pc.shared.example");
+        let (gateway, computer) = (Target::new(Kind::Gateway, gw).unwrap(), Target::new(Kind::Server, pc).unwrap());
+        let state = |from_elsewhere| KeyringState { allowed: true, said_unavailable: true, from_elsewhere, ..KeyringState::default() };
+        let req = |also_for: Option<&str>| AuthRequest { reason: AuthReason::Gateway, host: Some(gw.into()), username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: also_for.map(str::to_string) };
+        let ask = |k: &mut KeyringState, req: &AuthRequest| credentials_for(&mut Attempts::default(), k, req).unwrap().password.clone().unwrap();
+        let waiting = |k: &KeyringState| k.to_save.lock().unwrap().iter().map(|(t, s, _)| (t.clone(), s.user.clone(), s.password.clone())).collect::<Vec<_>>();
+        keyring::save_in_tests(&gateway, "CORP\\ada", "saved");
+        keyring::save_in_tests(&computer, "CORP\\ada", "another");
+        // The user's own file, credentials that aren't shared, and a computer that is the
+        // gateway itself: given as saved.
+        assert_eq!(ask(&mut state(false), &req(Some(pc))), "saved");
+        assert_eq!(ask(&mut state(true), &req(None)), "saved");
+        assert_eq!(ask(&mut state(true), &req(Some("GW.shared.example"))), "saved");
+        // A computer the file chose, for which another password is saved: asked, and
+        // "remember" is for both.
+        let mut k = state(true);
+        assert_eq!(ask(&mut k, &req(Some(pc))), "typed");
+        let both = |password: &str| [computer.clone(), gateway.clone()].map(|t| (t, "CORP\\ada".to_string(), password.to_string()));
+        assert_eq!(waiting(&k), both("typed"));
+        // Turned down: asked again, and only what is typed then is saved.
+        assert_eq!(ask(&mut k, &AuthRequest { retry: true, ..req(Some(pc)) }), "typed");
+        assert_eq!(waiting(&k), both("typed"));
+        // The connection breaks: what was typed, knowing both, signs in again.
+        k.hold();
+        k.again();
+        assert_eq!(ask(&mut k, &req(Some(pc))), "typed");
+        k.ended();
+        // Another account of the same password isn't the same.
+        keyring::save_in_tests(&computer, "bob", "saved");
+        assert_eq!(ask(&mut state(true), &req(Some(pc))), "typed");
+        // Saved for both: given unasked, to this computer and no other.
+        keyring::save_in_tests(&computer, "corp\\ada", "saved");
+        assert_eq!(ask(&mut state(true), &req(Some(pc))), "saved");
+        keyring::save_in_tests(&Target::new(Kind::Server, "evil.shared.example").unwrap(), "x", "x");
+        assert_eq!(ask(&mut state(true), &req(Some("evil.shared.example"))), "typed");
+        // /prompt asks for the user's own file too, and says the same; it saves the
+        // gateway's alone, as before.
+        let mut k = KeyringState { always_prompt: true, ..state(false) };
+        assert_eq!(ask(&mut k, &req(Some(pc))), "typed");
+        assert_eq!(waiting(&k), both("typed")[1..]);
+        // /public: nothing is looked up or saved.
+        let mut k = KeyringState { allowed: false, ..state(true) };
+        assert_eq!(ask(&mut k, &req(Some(pc))), "typed");
+        assert!(waiting(&k).is_empty());
+        detach();
+        let asked: Vec<_> = launcher.join().unwrap().into_iter().filter_map(|m| if let ToLauncher::Credentials { host, also_for, retry, remember, .. } = m { Some((host, also_for.unwrap(), retry, remember)) } else { None }).collect();
+        let of = |computer: &str, retry, remember| (gw.to_string(), computer.to_string(), retry, remember);
+        assert_eq!(asked, [of(pc, false, true), of(pc, true, true), of(pc, false, true), of("evil.shared.example", false, true), of(pc, false, true), of(pc, false, false)]);
     }
 
     #[test]
@@ -919,7 +1017,7 @@ mod tests {
         });
         let (gw, saved_gw, farm, pc) = ("gw.sent.example", "gw.saved.example", "farm.sent.example", "pc.sent.example");
         keyring::save_in_tests(&Target::new(Kind::Gateway, saved_gw).unwrap(), "ada", "saved");
-        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let sent_on = |reason, host: &str| AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: pc.into() }), ..req(reason, host) };
         let password = |c: Option<Credentials>| c.expect("given up").password.clone().unwrap();
         for (gateway, its) in [(gw, format!("typed for {gw}")), (saved_gw, "saved".to_string())] {

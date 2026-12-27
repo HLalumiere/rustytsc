@@ -180,6 +180,9 @@ pub struct Request {
     pub accepted: bool,
     /// They don't yet, and the app's question about it may offer not to ask again.
     pub allow_always: bool,
+    /// The remote computer that is given the gateway's credentials too, which the question
+    /// says. Untrusted text, as `host` is.
+    pub also_for: Option<String>,
 }
 
 /// What a question for credentials was answered with.
@@ -239,8 +242,9 @@ fn from_launcher(req: &Request, remember: bool) -> Option<Answer> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
+    let also_for = req.also_for.as_deref().map(|h| clean(h, false));
     let (retry, privacy, redirected, accepted, allow_always) = (req.retry, req.privacy, req.redirected.clone(), req.accepted, req.allow_always);
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always });
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -271,7 +275,7 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     };
     // Say where the password goes: the host comes from the file or a server redirection.
     if let (false, Some(h)) = (pin, &req.host) {
-        tell(&format!("Signing in to the {what} {}", clean(h, false)));
+        tell(&signing_in_to(what, h, req.also_for.as_deref()));
     }
     if let Some(r) = &req.redirected {
         tell(&r.text());
@@ -296,6 +300,16 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
         None => (req.domain.clone().filter(|_| user == req.username), user),
     };
     Some(Credentials { username, domain, password: Some(password) })
+}
+
+/// What the terminal says before it asks: who the credentials are for (`also_for`: the
+/// remote computer that gets the gateway's too).
+fn signing_in_to(what: &str, host: &str, also_for: Option<&str>) -> String {
+    let host = clean(host, false);
+    match also_for {
+        Some(computer) => format!("Signing in to the {what} {host} and to the remote computer {}, with the same credentials", clean(computer, false)),
+        None => format!("Signing in to the {what} {host}"),
+    }
 }
 
 /// The account as one would type it: `DOMAIN\user`, or the user alone (which may be
@@ -508,6 +522,14 @@ pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
 #[cfg(test)]
 mod tests {
     use super::{clean, read_credentials};
+
+    /// Review 2026-12-26 #19: the terminal names the computer that gets the gateway's
+    /// credentials too.
+    #[test]
+    fn the_terminal_says_who_gets_the_credentials() {
+        assert_eq!(super::signing_in_to("gateway", "gw", None), "Signing in to the gateway gw");
+        assert_eq!(super::signing_in_to("gateway", "gw", Some("p\u{1b}c")), "Signing in to the gateway gw and to the remote computer p?c, with the same credentials");
+    }
 
     /// Review 2026-12-20 #6: a question waiting for a line gives up once the cancel pipe
     /// is readable (a signal asked the session to end), and reads the line otherwise.

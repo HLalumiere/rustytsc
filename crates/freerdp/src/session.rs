@@ -1640,6 +1640,7 @@ unsafe extern "C" fn authenticate_ex(
             domain: read(domain),
             has_password: !password.is_null() && !(*password).is_null(),
             retry: for_server && state_of(instance).logon_retry.swap(false, Ordering::SeqCst),
+            also_for: settings.server_hostname().filter(|_| for_server && reason == AuthReason::Gateway),
         };
         let st = state_of(instance);
         let mut handler = st.handler();

@@ -596,7 +596,7 @@ impl SignIn {
         // it asks before it gives that is ours to say, as for one from the keyring.
         let accepted = self.open.is_some_and(|open| self.goes_on(open, false));
         let allow_always = self.open.is_some() && !accepted && self.pin(What::Unprotected).is_some();
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy(), redirected: None, accepted, allow_always };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy(), redirected: None, accepted, allow_always, also_for: None };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let prompt::Answer { credentials: typed, remember, always } = prompt::credentials(&request, offer.as_deref())?;
         if let (true, Some(open)) = (always, self.open) {
@@ -1226,7 +1226,7 @@ mod tests {
         assert!(s.to_save.is_none() && named.to_save.is_none());
         detach();
         let asked: Vec<_> = launcher.join().unwrap();
-        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None, accepted: false, allow_always: false };
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain, redirected: None, accepted: false, allow_always: false, also_for: None };
         let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
             (ToLauncher::Credentials { kind, host, user, retry, remember, privacy, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, privacy: p, .. }) => {
                 assert_eq!((*kind, host, user, *retry, *remember, *privacy), (k, &h, &u, r, m, p))

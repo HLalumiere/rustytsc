@@ -1272,13 +1272,13 @@ impl Launcher {
                             provided.push((kind, account_name(c), c.password.clone()));
                         }
                     }
-                    Ok((file, host, provided))
+                    Ok((file, host, provided, from_elsewhere(&s.dir, node)))
                 }
                 Some(_) => Err(format!("{} is a group; only a connection can be connected.", s.dir.path(node))),
                 None => Err("That entry is no longer in the directory.".to_string()),
             }
         };
-        let (file, host, provided) = match found {
+        let (file, host, provided, elsewhere) = match found {
             Ok(f) => f,
             Err(e) => {
                 self.show_error(&e, None, None);
@@ -1292,7 +1292,11 @@ impl Launcher {
                 return None;
             }
         };
-        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: true, switches: pass.to_vec() };
+        let mut switches = pass.to_vec();
+        if elsewhere {
+            switches.push("--from-elsewhere".into());
+        }
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: true, switches };
         let id = self.start_session(launch, &host, Some(temp), None, hosted)?;
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
             r.provided = provided;
@@ -1362,7 +1366,7 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows. It is for the computer the user chose, not
                 // for one a server redirected to.
@@ -1382,13 +1386,13 @@ impl Launcher {
                             let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, privacy, true));
                             match taken {
                                 Given::Now(user, password) => l.give_account(id, q, user, password, decision == CertDecision::Always),
-                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None, accepted, allow_always }),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None, accepted, allow_always, also_for: also_for.clone() }),
                             }
                         })
                     }
                     Given::None => {
                         eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, redirected.as_ref(), reply)
+                        prompts::credentials(q, kind, &host, also_for.as_deref(), &user, retry, remember, privacy, redirected.as_ref(), reply)
                     }
                 }
             }
@@ -1717,6 +1721,15 @@ enum Given {
     None,
 }
 
+/// Whether entry `node` came from someone else's file or directory: the import gives such
+/// a connection a gateway account of its own, empty when it had none. (So may folding the
+/// user's own groups together, rarely: then the session asks once more than it must.) The
+/// session then doesn't give the computer it names a gateway password saved in the keyring
+/// without asking.
+fn from_elsewhere(dir: &directory::Directory, node: directory::NodeId) -> bool {
+    dir.get(node).is_some_and(|n| n.gateway.is_some())
+}
+
 /// The directory's account for a question of `kind`, out of `provided`: given the first
 /// time one it answers is asked for, once the user agreed where `privacy` says that the
 /// connection isn't safe: just now, or for this server before (`accepted`, which is the
@@ -1761,6 +1774,21 @@ mod tests {
         assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
         // A PIN is nobody's account.
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
+
+    /// Review 2026-12-26 #6: the session is told which entries came from someone else.
+    #[test]
+    fn an_imported_entry_is_from_elsewhere() {
+        use directory::import::{add_connection, restrict, Kept};
+        let file = rdpfile::RdpFile::parse_str("full address:s:pc\ngatewayhostname:s:gw\n");
+        let mut d = directory::Directory::new();
+        let root = d.root;
+        d.get_mut(root).unwrap().gateway = Some(directory::Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("g".into()) });
+        let own = add_connection(&mut d, root, "own", &Kept::Own(file.clone())).unwrap();
+        let theirs = add_connection(&mut d, root, "theirs", &Kept::Foreign(file)).unwrap();
+        assert!(!super::from_elsewhere(&d, own) && super::from_elsewhere(&d, theirs));
+        // Every connection of a directory someone else exported.
+        assert!(super::from_elsewhere(&restrict(&d, &[]), own));
     }
 
     #[test]
