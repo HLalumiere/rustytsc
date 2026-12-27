@@ -42,6 +42,8 @@ pub struct Manager {
     tab_scaling_for: Cell<hostproto::Capabilities>,
     /// Closing with tabs open was answered: the window may close.
     close_answered: Cell<bool>,
+    /// The user closes it although the directory has changes that couldn't be saved.
+    unsaved_answered: Cell<bool>,
     me: Weak<Manager>,
 }
 
@@ -123,6 +125,7 @@ impl Manager {
             tab_scaling: crate::session_window::scaling_menu("win.tab-scaling", hostproto::Capabilities::ALL),
             tab_scaling_for: Cell::new(hostproto::Capabilities::ALL),
             close_answered: Cell::new(false),
+            unsaved_answered: Cell::new(false),
             me: me.clone(),
         });
         m.build();
@@ -936,29 +939,30 @@ impl Manager {
         pop.popup();
     }
 
-    /// Change the directory, save it, and show the result. Returns whether the change was
-    /// made; when it wasn't, the error has been shown.
-    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) -> bool {
-        let Some(l) = self.launcher() else { return false };
-        let r = match l.store_mut().as_mut() {
-            Some(s) => f(&mut s.dir),
-            None => return false,
-        };
+    /// Change the directory, save it, and show the result.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) {
+        self.change_then(f, |_, _| ());
+    }
+
+    /// [`change`](Self::change), then `then` with whether the change was saved. Not called
+    /// when it couldn't be made: the error has been shown.
+    fn change_then(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>, then: impl FnOnce(&Rc<Self>, bool) + 'static) {
+        let Some(l) = self.launcher() else { return };
+        let r = l.store_mut().as_mut().map(|s| f(&mut s.dir));
         match r {
-            Ok(select) => {
+            Some(Ok(select)) => {
                 let me = self.me.clone();
-                l.save_directory(Some(&self.window()), move |_| {
+                l.save_directory(Some(&self.window()), move |saved| {
                     if let Some(m) = me.upgrade() {
                         m.reload();
                         m.select(select);
+                        then(&m, saved);
                     }
                 });
-                true
             }
-            Err(e) => {
-                self.toast(&e.to_string());
-                false
-            }
+            Some(Err(e)) => self.toast(&e.to_string()),
+            // Locked while its dialog was up.
+            None => self.toast("The directory was locked meanwhile: nothing was changed."),
         }
     }
 
@@ -991,23 +995,29 @@ impl Manager {
         let me = self.me.clone();
         ask_name(&self.window(), &format!("New {what}"), "", move |name| {
             let Some(m) = me.upgrade() else { return };
-            let Some(parent) = m.target_group() else { return };
-            let made = std::cell::Cell::new(None);
+            // (Locked while the name was typed: `change_then` says so.)
+            let parent = m.target_group().unwrap_or_default();
+            let made = Rc::new(Cell::new(None));
+            let new = made.clone();
             // (A connection starts as the protocol its group gives its new ones.)
-            let changed = m.change(|d| {
+            let add = move |d: &mut directory::Directory| {
                 let id = d.add_new(parent, kind, &name)?;
                 made.set(Some(id));
                 Ok(Some(id))
+            };
+            m.change_then(add, move |m, _| {
+                // Straight to its settings, if it is still there (Reload takes it away). By
+                // its id, not as the entry selected: with a search it may not be among the
+                // rows shown, and another one stays selected.
+                if let (Kind::Connection, Some(id)) = (kind, new.get()) {
+                    let m = m.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(l) = m.launcher() {
+                            l.edit_node(id);
+                        }
+                    });
+                }
             });
-            if let (true, Kind::Connection, Some(id)) = (changed, kind, made.get()) {
-                // Straight to its settings. By its id, not as the entry selected: with a
-                // search it may not be among the rows shown, and another one stays selected.
-                glib::idle_add_local_once(move || {
-                    if let Some(l) = m.launcher() {
-                        l.edit_node(id);
-                    }
-                });
-            }
         });
     }
 
@@ -1078,12 +1088,15 @@ impl Manager {
         };
         let before = l.store().as_ref().and_then(|s| s.dir.get(dragged).and_then(|n| n.parent));
         // A refused move (a group onto its own subgroup, say) has shown its error: it
-        // mustn't also say where the entry now takes its settings from.
-        if self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged))) {
-            if let Some(t) = l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)) {
-                self.toast(&t);
+        // mustn't also say where the entry now takes its settings from. Nor does one that
+        // wasn't saved, which Reload may have undone.
+        let moved = move |d: &mut directory::Directory| d.move_to(dragged, parent, index).map(|_| Some(dragged));
+        self.change_then(moved, move |m, saved| {
+            let text = m.launcher().filter(|_| saved).and_then(|l| l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)));
+            if let Some(t) = text {
+                m.toast(&t);
             }
-        }
+        });
     }
 
     /// The tab showing entry `id`, if one does: the tab in front if that does (an entry
@@ -1248,8 +1261,15 @@ impl Manager {
     /// them, move them to windows of their own, or cancel), and closes again once
     /// answered.
     pub fn may_close(self: &Rc<Self>) -> bool {
+        if self.close_answered.get() {
+            return true;
+        }
+        if !self.unsaved_answered.replace(false) && self.launcher().is_some_and(|l| !l.all_saved()) {
+            self.ask_unsaved();
+            return false;
+        }
         let n = self.tabs.n_pages();
-        if n == 0 || self.close_answered.get() {
+        if n == 0 {
             return true;
         }
         // One write each: the sessions may share this log (--session-output=inherit).
@@ -1286,6 +1306,23 @@ impl Manager {
         });
         d.present(Some(&self.win));
         false
+    }
+
+    /// Closing it may end rustytsc, and with it the changes that couldn't be saved.
+    fn ask_unsaved(&self) {
+        let d = adw::AlertDialog::new(Some("Close without saving?"), Some("The directory has changes that couldn't be saved. They are lost when rustytsc closes."));
+        d.add_responses(&[("cancel", "_Cancel"), ("close", "C_lose")]);
+        d.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let me = self.me.clone();
+        d.connect_response(None, move |_, r| {
+            if let (Some(m), "close") = (me.upgrade(), r) {
+                m.unsaved_answered.set(true);
+                m.win.close();
+            }
+        });
+        d.present(Some(&self.win));
     }
 
     /// Show the next (`true`) or previous remote monitor in the tab the menu is for.
@@ -1726,10 +1763,13 @@ impl Manager {
                 return m.toast(&if skipped > 0 { format!("Nothing was imported ({skipped} skipped)") } else { "Nothing was imported".to_string() });
             }
             let me2 = m.me.clone();
-            l.save_directory(Some(&m.window()), move |_| {
+            l.save_directory(Some(&m.window()), move |saved| {
                 if let Some(m) = me2.upgrade() {
                     m.reload();
                     m.select(last);
+                    if !saved {
+                        return;
+                    }
                     let mut how = Vec::new();
                     if replaced > 0 {
                         how.push(format!("{replaced} replaced"));

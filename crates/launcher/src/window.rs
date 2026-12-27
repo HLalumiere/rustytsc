@@ -82,11 +82,28 @@ pub struct Entry {
     pub from: std::collections::HashMap<String, String>,
     /// The entry's own account, if it has one (else it inherits).
     pub own_account: Option<directory::Credentials>,
+    /// The settings it set itself when the editor opened.
+    pub own_settings: std::collections::BTreeMap<String, directory::Value>,
     pub password: adw::PasswordEntryRow,
     /// Set by Forget: the saved password goes on save.
     pub forget: Cell<bool>,
     /// What Save would write when the editor opened: anything else is a change.
     pub initial: EntryChanges,
+    /// What the directory may have for the entry without anyone else having changed it: what
+    /// it had when the editor opened (or last saved it), and what Save wrote since, though
+    /// it couldn't be saved.
+    pub seen: RefCell<Vec<EntryChanges>>,
+}
+
+impl Entry {
+    /// What Save would write, with `file` the settings shown.
+    fn changes(&self, file: &RdpFile) -> EntryChanges {
+        // Read without an unwiped copy (`text()` makes one).
+        let typed = crate::prompts::secret_text(&self.password);
+        let (mut own, account) = entry_changes(file, &self.base, self.own_account.as_ref(), &typed, self.forget.get());
+        keep_off(&mut own, &self.own_settings, file);
+        (own, account)
+    }
 }
 
 /// What an entry sets itself: its settings and its account (see [`entry_changes`]).
@@ -400,8 +417,19 @@ impl Dialog {
                 None => (RdpFile::new(), Default::default()),
             };
             let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
-            let initial = entry_changes(&file, &base, n.server.as_ref(), "", false);
-            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false), initial };
+            let mut entry = Entry {
+                node,
+                group: n.kind == NodeKind::Group,
+                base,
+                from,
+                own_account: n.server.clone(),
+                own_settings: n.settings.clone(),
+                password,
+                forget: Cell::new(false),
+                initial: Default::default(),
+                seen: RefCell::new(vec![(n.settings.clone(), n.server.clone())]),
+            };
+            entry.initial = entry.changes(&file);
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
             (file, entry, name)
         };
@@ -421,9 +449,7 @@ impl Dialog {
     /// Whether the directory entry it edits has changes Save would write.
     pub fn has_changes(&self) -> bool {
         let Some(e) = &self.entry else { return false };
-        // Read without an unwiped copy (`text()` makes one).
-        let typed = crate::prompts::secret_text(&e.password);
-        entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
+        e.changes(&self.doc.borrow().file) != e.initial
     }
 
     fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
@@ -1685,14 +1711,11 @@ Only when {}", why.join(" and "));
             }
         }
         {
-            let mut r = self.recent.borrow_mut();
             // What the Computer field holds, as typed (with its protocol's name, where the
             // address alone doesn't say it): choosing it fills that field again.
             let typed = model::recent_name(&file);
-            r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
-            if let Err(e) = r.save() {
-                eprintln!("rustytsc: couldn't save the recent computers: {e}");
-            }
+            let r = Recent::add(typed.as_deref().unwrap_or(&host), Some(&self.user.text()));
+            *self.recent.borrow_mut() = r;
         }
         let temp = match store::SessionFile::new("connect", &bytes) {
             Ok(t) => t,
@@ -1841,27 +1864,102 @@ Only when {}", why.join(" and "));
         });
     }
 
-    /// Write the entry into the directory and save it, then `then(saved)`.
+    /// Write the entry into the directory and save it, then `then(saved)`. Changed there by
+    /// someone else since the editor opened, it is asked about first.
     fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
         let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
-        let typed = crate::prompts::secret_text(&e.password);
-        let (own, account) = entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get());
-        {
-            let mut store = l.store_mut();
-            let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
-                drop(store);
-                self.toast(if l.is_locked() { "The directory is locked: unlock it in the connection manager, then save again." } else { "This entry is no longer in the directory." });
+        let new = e.changes(&self.doc.borrow().file);
+        // `Err`: what someone else made of it.
+        let written = l.store_mut().as_mut().and_then(|s| s.dir.get_mut(e.node)).map(|n| {
+            let now = (n.settings.clone(), n.server.clone());
+            if changed_elsewhere(&now, &e.seen.borrow(), &new) {
+                return Err(now);
+            }
+            (n.settings, n.server) = new.clone();
+            Ok(())
+        });
+        match written {
+            Some(Ok(())) => e.seen.borrow_mut().push(new.clone()),
+            Some(Err(theirs)) => return self.ask_changed(theirs, Box::new(then)),
+            None => {
+                self.toast(if l.is_locked() {
+                    "The directory is locked: unlock it in the connection manager, then save again."
+                } else if l.store().is_none() {
+                    "The directory isn't open: open it in the connection manager, then save again."
+                } else {
+                    "This entry is no longer in the directory."
+                });
                 return then(false);
-            };
-            n.settings = own;
-            n.server = account;
+            }
         }
         let l2 = l.clone();
+        let me = Rc::downgrade(self);
         l.save_directory(Some(&self.window()), move |ok| {
             l2.refresh_manager();
-            then(ok);
+            let Some(d) = me.upgrade() else { return then(ok) };
+            let Some(e) = d.entry.as_ref().filter(|_| ok) else { return then(false) };
+            // Changed since: a question about the directory may show over another window,
+            // and leave this one to go on in.
+            let more = e.changes(&d.doc.borrow().file) != new;
+            if more {
+                d.toast("Saved, without what was changed here since.");
+            }
+            *e.seen.borrow_mut() = vec![new];
+            then(!more);
         });
     }
+
+    /// The entry is `theirs` in the directory now, which isn't what the editor opened with:
+    /// ask whose version stays, then `then(saved)`.
+    fn ask_changed(self: &Rc<Self>, theirs: EntryChanges, then: Box<dyn FnOnce(bool)>) {
+        let what = match &self.entry {
+            Some(e) if !self.node_has_parent(e) => "The directory's defaults",
+            Some(e) if e.group => "This group",
+            _ => "This entry",
+        };
+        let d = adw::AlertDialog::new(
+            Some(&format!("{what} changed meanwhile")),
+            Some("Another rustytsc, a sync or an import changed the settings in the directory since this editor opened. Reload the editor to see them (the changes made here are lost), or keep what it shows (the other version stays in the directory's newest backup)."),
+        );
+        d.add_responses(&[("cancel", "_Cancel"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+        d.set_response_appearance("keep", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let me = Rc::downgrade(self);
+        let answer = RefCell::new(Some((theirs, then)));
+        d.connect_response(None, move |_, r| {
+            let Some((theirs, then)) = answer.borrow_mut().take() else { return };
+            let (me, r) = (me.clone(), r.to_string());
+            // From the main loop: this window may be closed by it.
+            glib::idle_add_local_once(move || {
+                let Some((d, e)) = me.upgrade().and_then(|d| d.node().map(|n| (d, n))) else { return then(false) };
+                match r.as_str() {
+                    // (Looked at again: it may have changed once more.)
+                    "keep" => {
+                        if let Some(e) = &d.entry {
+                            e.seen.borrow_mut().push(theirs);
+                        }
+                        d.save_then(then);
+                    }
+                    "reload" => {
+                        then(false);
+                        d.win.close();
+                        if let Some(l) = d.launcher.upgrade() {
+                            l.edit_node(e);
+                        }
+                    }
+                    _ => then(false),
+                }
+            });
+        });
+        d.present(Some(&self.win));
+    }
+}
+
+/// Whether someone else changed an entry whose settings and account the directory has as
+/// `now`: they are neither among those an editor has `seen` there, nor what it would write.
+fn changed_elsewhere(now: &EntryChanges, seen: &[EntryChanges], new: &EntryChanges) -> bool {
+    now != new && !seen.contains(now)
 }
 
 /// The compact dialog's width (with its options, `fit` gives it the width they need).
@@ -1932,6 +2030,34 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
     let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
+}
+
+/// Keep in `own` (what an entry sets itself) each redirection the entry had turned off
+/// itself (`had`) and that `file` still has off, though its groups have it off too.
+/// Import writes them so for a file from someone else, and left out here, turning the
+/// clipboard or the drives on for the group later would turn them on for that connection.
+/// (One turned on and off again isn't told apart from one left alone.)
+fn keep_off(own: &mut std::collections::BTreeMap<String, directory::Value>, had: &std::collections::BTreeMap<String, directory::Value>, file: &RdpFile) {
+    use rdpfile::{catalog, trust};
+    let off = |k: &str, v: &rdpfile::Value| trust::Redirection::says(k, v) == Some(trust::NEVER_REDIRECT.iter().any(|(never, _)| *never == k));
+    for k in trust::Redirection::keys() {
+        let Some(v) = had.get(k) else { continue };
+        let was = match v {
+            directory::Value::Int(i) => rdpfile::Value::Int(*i),
+            directory::Value::Str(s) => rdpfile::Value::Str(s.clone()),
+        };
+        // No line for it: as the catalog says (off for a list the picker emptied).
+        let shown = file.get_int(k).map(rdpfile::Value::Int).or_else(|| file.get_str(k).map(|s| rdpfile::Value::Str(s.into())));
+        let is = shown.or_else(|| {
+            catalog::find(k).map(|s| match s.default {
+                catalog::Default::Int(i) => rdpfile::Value::Int(i),
+                catalog::Default::Str(s) => rdpfile::Value::Str(s.into()),
+            })
+        });
+        if off(k, &was) && is.is_some_and(|is| off(k, &is)) {
+            own.insert(k.into(), v.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2037,6 +2163,28 @@ mod entry_tests {
     }
 
     #[test]
+    fn an_entry_changed_by_someone_else_is_told_from_the_editors_own_changes() {
+        // Review 2026-12-26 #3: after a reload, Save wrote the editor's version over
+        // another one, a new password included.
+        let version = |user: &str, pw: &str| -> EntryChanges {
+            let settings = [("full address".to_string(), directory::Value::Str("web01".into()))].into();
+            (settings, Some(directory::Credentials { user: user.into(), domain: String::new(), password: zeroize::Zeroizing::new(pw.into()) }))
+        };
+        let (opened, mine, theirs) = (version("alice", "old"), version("bob", "old"), version("alice", "new"));
+        let seen = [opened.clone(), mine.clone()];
+        assert!(changed_elsewhere(&theirs, &seen[..1], &mine));
+        assert!(changed_elsewhere(&theirs, &seen, &version("carol", "")));
+        // As it was, or as an earlier Save that failed left it; or the same change.
+        assert!(!changed_elsewhere(&opened, &seen[..1], &mine));
+        assert!(!changed_elsewhere(&mine, &seen, &version("carol", "")));
+        assert!(!changed_elsewhere(&theirs, &seen[..1], &theirs));
+        // A setting of its own counts too.
+        let mut other = opened.clone();
+        other.0.insert("audiomode".into(), directory::Value::Int(2));
+        assert!(changed_elsewhere(&other, &seen, &mine));
+    }
+
+    #[test]
     fn an_entry_unchanged_has_no_changes() {
         // Review 2026-12-20 #77: Lock Directory asks before closing an editor only when
         // Save would write something.
@@ -2070,6 +2218,47 @@ mod entry_tests {
         assert!(!own.contains_key("use multimon"));
         // Same user as the group's, no password: inherited.
         assert!(account.is_none());
+    }
+
+    #[test]
+    fn a_redirection_an_entry_had_off_stays_off_whatever_its_group_does_later() {
+        // Review 2026-12-26 #18: Save dropped an imported file's "off" when its group had
+        // it off too, and turning it on for the group then shared it with that computer.
+        use directory::{import, resolve, Directory, Kind, Value};
+        use rdpfile::trust::{assess, restrict_for_import, Redirection};
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, "Lab").unwrap();
+        let group = |d: &mut Directory, clipboard, drives: &str| {
+            let s = &mut d.get_mut(g).unwrap().settings;
+            s.insert("redirectclipboard".into(), Value::Int(clipboard));
+            s.insert("drivestoredirect".into(), Value::Str(drives.into()));
+        };
+        group(&mut d, 0, "");
+        let theirs = restrict_for_import(&rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\n"), &[]);
+        let id = import::add_connection(&mut d, g, "pc", &import::Kept::Foreign(theirs)).unwrap();
+        let save = |d: &mut Directory, edit: &dyn Fn(&mut RdpFile)| {
+            let had = d.get(id).unwrap().settings.clone();
+            let (mut file, base) = (resolve::editable(d, id), resolve::inherited(d, id));
+            edit(&mut file);
+            let mut own = entry_changes(&file, &base, None, "", false).0;
+            keep_off(&mut own, &had, &file);
+            d.get_mut(id).unwrap().settings = own;
+        };
+        let asked = |d: &Directory| assess(&import::to_rdp_file(d, id)).redirections;
+        save(&mut d, &|_| ());
+        group(&mut d, 1, "*");
+        assert_eq!(asked(&d), []);
+        // The picker takes the line of an empty list away (and the group has none): still off.
+        d.get_mut(g).unwrap().settings.clear();
+        save(&mut d, &|f| assert_eq!(f.remove("drivestoredirect"), 1));
+        group(&mut d, 1, "*");
+        assert_eq!(asked(&d), []);
+        // Turned on in the entry, it is on; and only what the entry had itself is kept.
+        save(&mut d, &|f| f.set_int("redirectclipboard", 1));
+        assert_eq!(asked(&d), [Redirection::Clipboard]);
+        let mut own = Default::default();
+        keep_off(&mut own, &Default::default(), &rdp("redirectclipboard:i:0\r\n"));
+        assert!(own.is_empty());
     }
 
     #[test]
