@@ -74,6 +74,10 @@ pub struct Options {
 
     // Ours: the file and trust.
     pub trust_file: bool,
+    /// `--from-elsewhere`, with `--trust-file`: the settings are applied as written, but
+    /// it isn't the user who chose the computers they name (an entry of the connections
+    /// directory that came from someone else's file). Not in the usage text.
+    pub from_elsewhere: bool,
     /// Shown in a tab of the app (with `--host-fd`): windowed on one monitor whatever
     /// the file says (not full screen, not several monitors).
     pub host_tab: bool,
@@ -154,6 +158,12 @@ impl Options {
     /// Is this `--debug` topic on?
     pub fn debug(&self, topic: &str) -> bool {
         self.debug.iter().any(|t| t == topic)
+    }
+
+    /// There is a file, and it isn't the user's own: what it names mustn't get a saved
+    /// password meant for another computer unasked.
+    pub fn file_from_elsewhere(&self) -> bool {
+        self.file.is_some() && (!self.trust_file || self.from_elsewhere)
     }
 
     /// Prints something and exits without needing a target.
@@ -243,7 +253,7 @@ Diagnostics:
 /// An option of ours, by whether it takes a value.
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
-        "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
+        "trust-file" | "from-elsewhere" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "test-decoder-fail" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
@@ -472,6 +482,7 @@ fn mstsc(o: &mut Options, arg: &str, name: &str, value: Option<&str>) -> Result<
 fn ours_flag(o: &mut Options, name: &str) {
     *match name {
         "trust-file" => &mut o.trust_file,
+        "from-elsewhere" => &mut o.from_elsewhere,
         "connect-untrusted" => &mut o.connect_untrusted,
         "check" => &mut o.check,
         "forget" => &mut o.forget,
@@ -797,6 +808,10 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("/v:h --prompt-fd=1").is_err());
         assert_eq!(p("/v:h --host-fd=9").unwrap().host_fd, Some(9));
         assert!(p("/v:h --host-tab").unwrap().host_tab);
+        // Whose file it is: with none, or one applied as written, the user's own.
+        for (args, elsewhere) in [("/v:h", false), ("a.rdp", true), ("a.rdp /v:h", true), ("a.rdp --trust-file", false), ("a.rdp --trust-file --from-elsewhere", true)] {
+            assert_eq!(p(args).unwrap().file_from_elsewhere(), elsewhere, "{args}");
+        }
         let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
         assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
         assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");
