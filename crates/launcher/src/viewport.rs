@@ -69,6 +69,11 @@ type StatsFn = Box<dyn Fn(bool)>;
 /// Called with how the desktop fits the view.
 type ScalingFn = Box<dyn Fn(Scaling)>;
 type CapabilitiesFn = Box<dyn Fn(Capabilities)>;
+type RefusedFn = Box<dyn Fn(&str)>;
+
+/// What the user is told when a session speaks another host protocol: the package was
+/// updated while the app ran, and the app starts the new session program.
+const UPDATED: &str = "rustytsc was updated while it was open, so this connection shows in a window of its own. To use tabs again, close all of rustytsc's windows and start it again.";
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -213,6 +218,7 @@ struct Inner {
     swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
     on_hello: RefCell<Option<HelloFn>>,
+    on_refused: RefCell<Option<RefusedFn>>,
     on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
     on_picture: RefCell<Option<Box<dyn Fn()>>>,
     on_want_attach: RefCell<Option<Box<dyn Fn()>>>,
@@ -327,6 +333,7 @@ impl Viewport {
             swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
             on_hello: RefCell::new(None),
+            on_refused: RefCell::new(None),
             on_fullscreen: RefCell::new(None),
             on_picture: RefCell::new(None),
             on_want_attach: RefCell::new(None),
@@ -407,6 +414,12 @@ impl Viewport {
     /// its own because this view can't draw (no OpenGL ES 3): its place can go.
     pub fn on_hello(&self, f: impl Fn(bool, bool) + 'static) {
         *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Called with what to tell the user when the session can't be shown here at all: it
+    /// is of another version, and goes on in a window of its own.
+    pub fn on_refused(&self, f: impl Fn(&str) + 'static) {
+        *self.inner.on_refused.borrow_mut() = Some(Box::new(f));
     }
 
     /// Called on Ctrl+Alt+Enter (full screen and back, as in the session's own window).
@@ -649,6 +662,9 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
+            // The session may still run (it was given up on here): at the end of its
+            // socket it moves to a window of its own, instead of going on unseen.
+            let _ = self.inner.chan.borrow().socket().shutdown(std::net::Shutdown::Both);
             // Pastes waiting for it get nothing, and its remote copy leaves the clipboard.
             self.inner.clip_waits.borrow_mut().clear();
             crate::clipboard::session_closed(self);
@@ -675,6 +691,9 @@ impl Viewport {
             ToApp::Hello { version, .. } if version != hostproto::VERSION => {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
+                if let Some(f) = inner.on_refused.borrow().as_ref() {
+                    f(UPDATED);
+                }
             }
             ToApp::Hello { own_window, fullscreen, dmabuf, .. } => {
                 inner.detached.set(own_window);

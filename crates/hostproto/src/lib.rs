@@ -1179,6 +1179,16 @@ impl Channel {
         self.out.borrow().iter().map(Vec::len).sum::<usize>() - self.out_at.get()
     }
 
+    /// Whether the other end has read all that was written to it.
+    pub fn all_read(&self) -> io::Result<bool> {
+        let mut left: libc::c_int = 0;
+        // SAFETY: SIOCOUTQ (unix(7)'s, under its terminal name) writes one int.
+        if unsafe { libc::ioctl(self.sock.as_raw_fd(), libc::TIOCOUTQ, &mut left) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(left == 0)
+    }
+
     /// Read what has arrived (blocking if the socket blocks): bytes and descriptors.
     /// `Ok(false)` once the other end has closed.
     pub fn fill(&mut self) -> Result<bool, Error> {
@@ -1412,6 +1422,19 @@ mod tests {
         assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Stats(true)));
         assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
         writer.join().unwrap();
+    }
+
+    /// Whether the peer reads can be seen: a session tells so an app that gave up on it
+    /// from one that has nothing to say (review 2026-12-26 #2).
+    #[test]
+    fn a_peer_that_reads_is_told_from_one_that_doesnt() {
+        let (app, sock) = Channel::pair().unwrap();
+        let mut session = Channel::new(sock);
+        assert!(app.all_read().unwrap());
+        app.send(&ToSession::Attach).unwrap();
+        assert!(!app.all_read().unwrap());
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
+        assert!(app.all_read().unwrap());
     }
 
     fn round_app(m: ToApp) -> ToApp {

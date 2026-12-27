@@ -15,7 +15,7 @@
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use remote::{InputEvent, MouseButton, Rect};
+use remote::{EndReason, InputEvent, MouseButton, Rect};
 use hostproto::{fourcc, shm, BufferInfo, BufferKind, Channel, Scaling, ToApp, ToSession};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -347,7 +347,8 @@ impl App {
         let chan = Channel::new(sock);
         let dmabuf = self.gpu.as_ref().is_some_and(|g| g.can_share());
         chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf, own_window, fullscreen }).map_err(|e| e.to_string())?;
-        chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
+        // (An app that refuses that has closed its end already: seen below, as its end.)
+        let _ = chan.send(&ToApp::Title(self.title.clone()));
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
@@ -366,11 +367,20 @@ impl App {
             let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(h.chan.socket()), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+                // An app of 1.6.2 or before that refuses our version keeps the socket open.
+                if !app_reads(&h.chan) {
+                    eprintln!("host: the app doesn't read what it is sent");
+                    let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
+                    self.host_gone();
+                    return Ok(());
+                }
                 eprintln!("host: no tab size from the app; starting at the usual size");
                 break;
             }
-            if !self.host_readable() {
-                return Err("the app closed the tab's connection".into());
+            // Refused (another version's app) or gone: we go on in a window of our own,
+            // made once we are connected.
+            if !self.host_readable() || self.ended.is_some() {
+                return Ok(());
             }
         }
         Ok(())
@@ -753,8 +763,10 @@ impl App {
                 if let Some(h) = self.hosted.as_mut() {
                     h.bye = true;
                 }
-                if let Some(s) = &self.session {
-                    s.disconnect();
+                match &self.session {
+                    Some(s) => s.disconnect(),
+                    // Closed before there is a connection: none is made.
+                    None => self.ended = Some(EndReason::Local),
                 }
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
@@ -1419,6 +1431,22 @@ pub(super) fn drawn_to_fit<T>(scale: f64, step: f64, draw: impl Fn(f64) -> Optio
     }
 }
 
+/// Whether the app at the other end reads: something sent to it is read within a second.
+/// (Its Title again, which changes nothing: the first ones it may have read together
+/// with a Hello it then refused.)
+fn app_reads(chan: &Channel) -> bool {
+    if chan.send(&ToApp::Title(String::new())).is_err() {
+        return false;
+    }
+    (0..100).any(|_| {
+        let read = chan.all_read().unwrap_or(true);
+        if !read {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        read
+    })
+}
+
 /// The scaling asked for, as far as the connection can do it: a desktop that can't be
 /// resized is stretched to its view (mstsc's smart sizing) instead.
 fn allowed_scaling(s: Scaling, caps: remote::Capabilities) -> Scaling {
@@ -1442,6 +1470,19 @@ mod tests {
         assert_eq!(allowed_scaling(Scaling::Resize, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Stretch, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Fit, fixed), Scaling::Fit);
+    }
+
+    /// An app that refused us and keeps the socket open is told from one with nothing to
+    /// say (review 2026-12-26 #2).
+    #[test]
+    fn an_app_that_stopped_reading_is_noticed() {
+        let (mut app, sock) = Channel::pair().unwrap();
+        let session = Channel::new(sock);
+        assert!(!app_reads(&session));
+        let reader = std::thread::spawn(move || while app.recv::<ToApp>().is_ok() {});
+        assert!(app_reads(&session));
+        drop(session);
+        reader.join().unwrap();
     }
 
     #[test]
