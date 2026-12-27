@@ -423,7 +423,7 @@ impl Viewport {
         crate::clipboard::watch(&v);
         // Messages from the session, read as they come.
         let weak = Rc::downgrade(&v.inner);
-        glib::unix_fd_add_local(fd, glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
+        glib_unix::unix_fd_add_local(fd, glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
             let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
             if (Viewport { inner }).readable() {
                 glib::ControlFlow::Continue
@@ -673,7 +673,7 @@ impl Viewport {
         eprintln!("tab: the session isn't reading; {} bytes wait", self.inner.chan.borrow().queued());
         let fd = self.inner.chan.borrow().socket().as_raw_fd();
         let weak = Rc::downgrade(&self.inner);
-        glib::unix_fd_add_local(fd, glib::IOCondition::OUT | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
+        glib_unix::unix_fd_add_local(fd, glib::IOCondition::OUT | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
             let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
             let v = Viewport { inner };
             let flushed = if v.inner.closed.get() { Ok(None) } else { v.inner.chan.borrow().flush().map(Some) };
