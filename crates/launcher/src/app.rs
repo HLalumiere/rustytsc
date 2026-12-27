@@ -446,7 +446,7 @@ impl Launcher {
     /// for the recent ones: noted now if the user asked for it (their own file, or none),
     /// else once it is connected.
     pub fn start_opened(&self, mut launch: Launch, settings: Option<&rdpfile::RdpFile>, host: &str, recent: Option<String>, temp: Option<store::SessionFile>) -> Option<u32> {
-        let own = launch.trusted || launch.file.is_none();
+        let own = launch.trust.trusted() || launch.file.is_none();
         let later = if own {
             if let Some(r) = &recent {
                 store::Recent::note(r);
@@ -1456,13 +1456,13 @@ impl Launcher {
                             provided.push((kind, account_name(c), c.password.clone()));
                         }
                     }
-                    Ok((file, host, provided, from_elsewhere(&s.dir, node)))
+                    Ok((file, host, provided, trust_of(&s.dir, node)))
                 }
                 Some(_) => Err(format!("{} is a group; only a connection can be connected.", s.dir.path(node))),
                 None => Err("That entry is no longer in the directory.".to_string()),
             }
         };
-        let (file, host, provided, elsewhere) = match found {
+        let (file, host, provided, trust) = match found {
             Ok(f) => f,
             Err(e) => {
                 self.show_error(&e, None, None);
@@ -1476,11 +1476,7 @@ impl Launcher {
                 return None;
             }
         };
-        let mut switches = pass.to_vec();
-        if elsewhere {
-            switches.push("--from-elsewhere".into());
-        }
-        let launch = Launch { file: Some(temp.path().to_path_buf()), trusted: true, switches };
+        let launch = Launch { file: Some(temp.path().to_path_buf()), trust, switches: pass.to_vec() };
         let id = self.start_session(launch, &host, Some(temp), None, hosted)?;
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
             r.provided = provided;
@@ -1923,13 +1919,14 @@ enum Given {
     None,
 }
 
-/// Whether entry `node` came from someone else's file or directory: the import gives such
-/// a connection a gateway account of its own, empty when it had none. (So may folding the
-/// user's own groups together, rarely: then the session asks once more than it must.) The
-/// session then doesn't give the computer it names a gateway password saved in the keyring
-/// without asking.
-fn from_elsewhere(dir: &directory::Directory, node: directory::NodeId) -> bool {
-    dir.get(node).is_some_and(|n| n.gateway.is_some())
+/// How far entry `node`'s settings are trusted, to connect it or to save it as a file: as
+/// they are (what it asks for was asked about when it came in), but as someone else's if it
+/// came from someone else's file or directory. The import gives such a connection a gateway
+/// account of its own, empty when it had none. (So may the user, or folding their own groups
+/// together, rarely: then the session asks once more than it must.) The session then doesn't
+/// give the computer it names a gateway password saved in the keyring without asking.
+pub(crate) fn trust_of(dir: &directory::Directory, node: directory::NodeId) -> store::Trust {
+    if dir.get(node).is_some_and(|n| n.gateway.is_some()) { store::Trust::Answered } else { store::Trust::Own }
 }
 
 /// The directory's account for a question of `kind`, out of `provided`: given the first
@@ -1978,19 +1975,30 @@ mod tests {
         assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
     }
 
-    /// Review 2026-12-26 #6: the session is told which entries came from someone else.
+    /// Review 2026-12-26 #6: the session is told which entries came from someone else, and
+    /// so is the record of a file one is saved to.
     #[test]
-    fn an_imported_entry_is_from_elsewhere() {
-        use directory::import::{add_connection, restrict, Kept};
+    fn an_imported_entry_stays_someone_elses() {
+        use super::trust_of;
+        use crate::store::Trust;
+        use directory::import::{add_connection, merge, restrict, subtree, GroupSettings, Kept, OnConflict};
         let file = rdpfile::RdpFile::parse_str("full address:s:pc\ngatewayhostname:s:gw\n");
         let mut d = directory::Directory::new();
         let root = d.root;
         d.get_mut(root).unwrap().gateway = Some(directory::Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("g".into()) });
         let own = add_connection(&mut d, root, "own", &Kept::Own(file.clone())).unwrap();
         let theirs = add_connection(&mut d, root, "theirs", &Kept::Foreign(file)).unwrap();
-        assert!(!super::from_elsewhere(&d, own) && super::from_elsewhere(&d, theirs));
+        assert_eq!((trust_of(&d, own), trust_of(&d, theirs)), (Trust::Own, Trust::Answered));
         // Every connection of a directory someone else exported.
-        assert!(super::from_elsewhere(&restrict(&d, &[]).unwrap(), own));
+        assert_eq!(trust_of(&restrict(&d, &[]).unwrap(), own), Trust::Answered);
+        // The user's own export of it, imported again.
+        let mut back = directory::Directory::new();
+        let top = back.root;
+        merge(&mut back, top, &d, OnConflict::KeepBoth, GroupSettings::Theirs).unwrap();
+        let theirs = back.nodes().find(|n| n.name == "theirs").unwrap().id;
+        assert_eq!(trust_of(&back, theirs), Trust::Answered);
+        let one = subtree(&d, d.nodes().find(|n| n.name == "theirs").unwrap().id).unwrap();
+        assert_eq!(trust_of(&one, one.nodes().find(|n| n.name == "theirs").unwrap().id), Trust::Answered);
     }
 
     #[test]

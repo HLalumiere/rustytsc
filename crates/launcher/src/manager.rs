@@ -1413,7 +1413,7 @@ impl Manager {
     fn save_rdp_selected(self: &Rc<Self>) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
-        let Some((name, file)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id)))) else { return };
+        let Some((name, file, trust)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id), crate::app::trust_of(&s.dir, id)))) else { return };
         // An .rdp file for an RDP connection, a .rustytsc file for another's.
         let extension = crate::model::entry_protocol_of(&file).extension();
         let (filters, filter) = crate::window::rdp_filters();
@@ -1425,7 +1425,7 @@ impl Manager {
             if let Some(why) = crate::model::save_refusal(&file, &path) {
                 return m.toast(&why);
             }
-            match crate::store::save_rdp(&path, &file.to_bytes(), crate::store::Trust::Own) {
+            match crate::store::save_rdp(&path, &file.to_bytes(), trust) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }

@@ -756,9 +756,6 @@ unsafe fn session_loop(
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
             // Reconnect with the monitors there are now, not those at the start.
             use_latest_layout(ctx);
-            // Whatever else asked for this has it now.
-            state(ctx).reconnect.store(false, Ordering::SeqCst);
-            state(ctx).graphics_failed.store(false, Ordering::SeqCst);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
@@ -1339,6 +1336,8 @@ unsafe fn channel_connected(context: *mut c_void, e: *const sys::ChannelConnecte
         // GDI has set the channel up; on the GPU path our callbacks replace its drawing.
         if state(ctx).handler().gpu_pipeline() {
             crate::gfx::install((*e).pInterface as *mut sys::RdpgfxClientContext);
+        } else {
+            crate::gfx::watch((*e).pInterface as *mut sys::RdpgfxClientContext);
         }
         crate::stats::hook_gfx(&state(ctx).stats, (*e).pInterface as *mut sys::RdpgfxClientContext);
     }
@@ -1621,9 +1620,18 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
 /// only after this. FreeRDP calls [`desktop_resize`] for a change on a connection that is
 /// up, but not for a new one's (a reconnect or a redirection), which would draw on the old
 /// one's surface.
+///
+/// On a new connection the old one's channels are gone and its own not open yet: what the
+/// old one's graphics still asked for, up to its last message, isn't for this one (it would
+/// connect again for nothing, or take the one new connection a failure is worth).
 unsafe extern "C" fn on_activated(context: *mut c_void, e: *const sys::ActivatedEventArgs) {
     if (*e).firstActivation != 0 {
-        guard((), || fit_surface(context as *mut sys::rdpContext));
+        guard((), || {
+            let ctx = context as *mut sys::rdpContext;
+            state(ctx).reconnect.store(false, Ordering::SeqCst);
+            state(ctx).graphics_failed.store(false, Ordering::SeqCst);
+            fit_surface(ctx);
+        });
     }
 }
 
@@ -1978,7 +1986,7 @@ unsafe extern "C" fn verify_changed_certificate_ex(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc::channel;
     use std::time::Duration;
@@ -1990,7 +1998,7 @@ mod tests {
         }
     }
 
-    fn settings_for(host: &str, port: u16) -> Settings {
+    pub(crate) fn settings_for(host: &str, port: u16) -> Settings {
         let mut s = Settings::new().unwrap();
         s.apply_client_defaults().unwrap();
         s.set_server(host, port).unwrap();
@@ -2268,7 +2276,7 @@ mod tests {
     }
 
     /// Runs `f` with a context that isn't connected, our state behind it.
-    fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
+    pub(crate) fn with_context(settings: Settings, handler: impl Handler, f: impl FnOnce(*mut sys::rdpContext)) {
         unsafe {
             let wake = Handle(sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()));
             let shared = Shared { wake, stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() };
@@ -2366,7 +2374,25 @@ mod tests {
         });
     }
 
-    /// Review 2026-12-26 #29. (The surface itself needs a real connection.)
+    /// Review 2026-12-26 #28, #30 (second round): a redirection left the failure of the old
+    /// connection's graphics to be held against the new computer.
+    #[test]
+    fn a_new_connection_isnt_blamed_for_the_old_ones_graphics() {
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            let st = state(ctx);
+            let activated = |first| {
+                st.request_reconnect();
+                st.graphics_failed();
+                on_activated(ctx.cast(), &sys::ActivatedEventArgs { firstActivation: first, ..Default::default() });
+                (st.reconnect.load(Ordering::SeqCst), st.graphics_failed.load(Ordering::SeqCst))
+            };
+            assert_eq!(activated(1), (false, false));
+            // The same connection activated anew (a resize, say): they are its own.
+            assert_eq!(activated(0), (true, true));
+        });
+    }
+
+    /// Review 2026-12-26 #29.
     #[test]
     fn a_new_connection_draws_on_a_surface_of_its_size() {
         assert_eq!(other_size((1920, 1080), (2560, 1440)), Some((2560, 1440)));
@@ -2377,6 +2403,106 @@ mod tests {
             on_activated(ctx as *mut c_void, &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
             assert!(state(ctx).refused_picture().is_none());
         });
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            use sys::FreeRDP_Settings_Keys_UInt32 as U;
+            // GDI hooks into the caches a connection makes. Nothing is drawn here, so
+            // empty ones do: room for each, and for the list of them.
+            let mut caches = [[0usize; 1024]; 8];
+            let mut list = [std::ptr::null_mut::<usize>(); 64];
+            for (at, cache) in list.iter_mut().zip(&mut caches) {
+                *at = cache.as_mut_ptr();
+            }
+            (*ctx).cache = list.as_mut_ptr().cast();
+            let mut s = SettingsRef::from_raw((*ctx).settings);
+            let mut desktop = |w, h| {
+                s.set_u32(U::FreeRDP_DesktopWidth, w).unwrap();
+                s.set_u32(U::FreeRDP_DesktopHeight, h).unwrap();
+            };
+            desktop(800, 600);
+            assert_eq!(sys::gdi_init((*ctx).instance, PIXEL_FORMAT_BGRA32), 1);
+            let update = &mut *(*ctx).update;
+            update.BeginPaint = Some(begin_paint);
+            update.EndPaint = Some(end_paint);
+            let activated = |first| {
+                on_activated(ctx.cast(), &sys::ActivatedEventArgs { firstActivation: first, ..Default::default() });
+                ((*(*ctx).gdi).width, (*(*ctx).gdi).height)
+            };
+            // The same connection activated anew is FreeRDP's to resize.
+            desktop(1600, 900);
+            assert_eq!(activated(0), (800, 600));
+            assert_eq!(activated(1), (1600, 900));
+            let gdi = &*(*ctx).gdi;
+            std::slice::from_raw_parts_mut(gdi.primary_buffer, gdi.stride as usize * 900).fill(1);
+            assert!(state(ctx).refused_picture().is_none());
+            // The channels' thread can paint: the lock was given back.
+            let (update, (done, is_done)) = ((*ctx).update as usize, channel());
+            std::thread::spawn(move || {
+                sys::rdp_update_lock(update as *mut _);
+                sys::rdp_update_unlock(update as *mut _);
+                done.send(()).unwrap();
+            });
+            is_done.recv_timeout(Duration::from_secs(20)).expect("the update lock is free");
+            // No surface can be made: the session ends, saying so.
+            desktop(0, 0);
+            activated(1);
+            assert_eq!(state(ctx).refused_picture(), Some((0, 0)));
+            sys::gdi_free((*ctx).instance);
+            (*ctx).cache = std::ptr::null_mut();
+        });
+    }
+
+    /// Review 2026-12-26 #30 (second round): with the GPU and without, a message that can't
+    /// be followed is the session's to know, and a connection that is going isn't one.
+    #[test]
+    fn a_graphics_channel_that_fails_is_noticed_with_and_without_the_gpu() {
+        struct Draws(bool);
+        impl Handler for Draws {
+            fn gpu_pipeline(&self) -> bool {
+                self.0
+            }
+        }
+        static ANSWER: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn receive(_: *mut sys::IWTSVirtualChannelCallback, _: *mut sys::wStream) -> u32 {
+            ANSWER.load(Ordering::SeqCst)
+        }
+        let _alone = crate::gfx::WRAPPING.lock().unwrap_or_else(PoisonError::into_inner);
+        for gpu in [true, false] {
+            with_context(settings_for("192.0.2.1", 3389), Draws(gpu), |ctx| unsafe {
+                let mut gdi = sys::rdpGdi { context: ctx, ..Default::default() };
+                let mut plugin = sys::GENERIC_DYNVC_PLUGIN::default();
+                let mut listener = sys::GENERIC_LISTENER_CALLBACK::default();
+                let mut callback = sys::GENERIC_CHANNEL_CALLBACK::default();
+                let mut gfx = sys::RdpgfxClientContext { custom: (&mut gdi as *mut sys::rdpGdi).cast(), ..Default::default() };
+                callback.iface.OnDataReceived = Some(receive);
+                callback.plugin = &mut plugin.iface;
+                listener.channel_callback = &mut callback;
+                plugin.listener_callback = &mut listener;
+                plugin.iface.pInterface = (&mut gfx as *mut sys::RdpgfxClientContext).cast();
+                gfx.handle = (&mut plugin as *mut sys::GENERIC_DYNVC_PLUGIN).cast();
+                let name = sys::RDPGFX_DVC_CHANNEL_NAME;
+                let connected = sys::ChannelConnectedEventArgs { name: name.as_ptr().cast(), pInterface: plugin.iface.pInterface, ..Default::default() };
+                channel_connected(ctx.cast(), &connected);
+                // FreeRDP goes on acknowledging frames only where it draws them.
+                let (mut caps, mut acks) = (1, 1);
+                assert_eq!(gfx.OnOpen.unwrap()(&mut gfx, &mut caps, &mut acks), 0);
+                assert_eq!((caps, acks), (1, i32::from(!gpu)));
+                let data = callback.iface.OnDataReceived.unwrap();
+                let mut failed = |rc: u32| {
+                    ANSWER.store(rc, Ordering::SeqCst);
+                    assert_eq!(data(&mut callback.iface, std::ptr::null_mut()), rc);
+                    state(ctx).graphics_failed.swap(false, Ordering::SeqCst)
+                };
+                assert!(!failed(sys::CHANNEL_RC_OK));
+                for gone in [sys::CHANNEL_RC_NOT_CONNECTED, sys::CHANNEL_RC_BAD_CHANNEL_HANDLE, sys::CHANNEL_RC_BAD_INIT_HANDLE, sys::CHANNEL_RC_NOT_OPEN] {
+                    assert!(!failed(gone), "gpu {gpu}: {gone}");
+                }
+                // ERROR_INVALID_DATA, ERROR_INTERNAL_ERROR, a codec that isn't allowed.
+                for rc in [13, 1359, sys::CHANNEL_RC_NULL_DATA] {
+                    assert!(failed(rc), "gpu {gpu}: {rc}");
+                }
+                crate::gfx::disconnected(&state(ctx).gfx, &state(ctx).gfx_acks);
+            });
+        }
     }
 
     #[test]
