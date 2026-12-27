@@ -133,8 +133,9 @@ impl H264Decoder {
         if self.backend != Backend::Vaapi {
             return self.hold(self.frame, None).map(Some);
         }
-        match unsafe { share(self.frame) } {
-            Ok(shared) => self.hold(self.frame, Some(shared)).map(Some),
+        // (Shared, but in a way that can't be drawn from, is no better than not shared.)
+        match unsafe { share(self.frame) }.and_then(|shared| self.hold(self.frame, Some(shared))) {
+            Ok(kept) => Ok(Some(kept)),
             Err(e) => {
                 eprintln!("H.264: {e}; pictures are copied through memory");
                 keep(self.backend, false);
