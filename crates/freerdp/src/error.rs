@@ -26,9 +26,14 @@ pub enum Error {
     /// One server sent the connection on to the next too many times.
     #[error("the remote computer kept redirecting the connection to another one")]
     TooManyRedirections,
-    /// The server draws on a surface of this size, past what the graphics pipeline takes.
+    /// The server's desktop, or a surface it draws on, is of this size, past what the
+    /// graphics pipeline takes.
     #[error("the remote computer's picture, {width}x{height}, is larger than rustytsc can show; use fewer monitors or a smaller size")]
-    PictureTooLarge { width: u16, height: u16 },
+    PictureTooLarge { width: u32, height: u32 },
+    /// The graphics channel failed on what the server sent, and connecting again didn't
+    /// help or isn't on: nothing more would show.
+    #[error("the picture stopped: rustytsc couldn't follow the graphics the remote computer sent")]
+    GraphicsFailed,
 }
 
 impl Error {

@@ -363,8 +363,12 @@ pub(crate) struct State {
     /// Nothing the server sent brought that decoder back: the session loop connects again
     /// ([`State::request_reconnect`]).
     reconnect: AtomicBool,
-    /// A graphics surface we couldn't take: the session ends with it.
-    refused_surface: Mutex<Option<(u16, u16)>>,
+    /// The graphics channel failed, so nothing more shows ([`State::graphics_failed`]): the
+    /// session loop connects again, or ends the session (then `no_graphics` says why).
+    graphics_failed: AtomicBool,
+    no_graphics: AtomicBool,
+    /// The size of a surface or desktop we couldn't take: the session ends with it.
+    refused_picture: Mutex<Option<(u32, u32)>>,
     /// The session loop's command event, to wake it for those.
     wake: Handle,
 }
@@ -383,15 +387,22 @@ impl State {
         unsafe { sys::SetEvent(self.wake.0) };
     }
 
-    /// End the session: the server draws on a surface of this size, which we can't take
-    /// (from any thread).
-    pub(crate) fn refuse_surface(&self, width: u16, height: u16) {
-        *self.refused_surface.lock().unwrap_or_else(PoisonError::into_inner) = Some((width, height));
+    /// The graphics channel closes on what the server sent (from any thread): have the
+    /// session thread do what [`after_failure`] says.
+    pub(crate) fn graphics_failed(&self) {
+        self.graphics_failed.store(true, Ordering::SeqCst);
         unsafe { sys::SetEvent(self.wake.0) };
     }
 
-    fn refused_surface(&self) -> Option<(u16, u16)> {
-        *self.refused_surface.lock().unwrap_or_else(PoisonError::into_inner)
+    /// End the session: the server's desktop, or a surface it draws on, has this size,
+    /// which we can't take (from any thread).
+    pub(crate) fn refuse_picture(&self, width: u32, height: u32) {
+        *self.refused_picture.lock().unwrap_or_else(PoisonError::into_inner) = Some((width, height));
+        unsafe { sys::SetEvent(self.wake.0) };
+    }
+
+    fn refused_picture(&self) -> Option<(u32, u32)> {
+        *self.refused_picture.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lock the handler. A panic in an earlier callback must not wedge the session.
@@ -463,7 +474,9 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
         reconnect: AtomicBool::new(false),
-        refused_surface: Mutex::new(None),
+        graphics_failed: AtomicBool::new(false),
+        no_graphics: AtomicBool::new(false),
+        refused_picture: Mutex::new(None),
         wake: Handle(shared.wake.0),
     }));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
@@ -620,6 +633,8 @@ unsafe fn session_loop(
     let mut locks = 0u16;
     // The picture isn't on screen (Suppress Output sent).
     let mut hidden = false;
+    // When it last connected again for a graphics channel that failed.
+    let mut graphics_failed: Option<std::time::Instant> = None;
     loop {
         if sys::freerdp_shall_disconnect_context(ctx) != 0 {
             break;
@@ -663,7 +678,7 @@ unsafe fn session_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if state(ctx).refused_surface().is_some() {
+        if state(ctx).refused_picture().is_some() {
             break;
         }
         if state(ctx).refresh.swap(false, Ordering::SeqCst) && !redrawn_when_shown(hidden, suppresses_output(ctx)) {
@@ -671,7 +686,21 @@ unsafe fn session_loop(
         }
 
         state(ctx).redirections.begin();
-        let again = state(ctx).reconnect.swap(false, Ordering::SeqCst) && reconnects(ctx);
+        let mut again = state(ctx).reconnect.swap(false, Ordering::SeqCst) && reconnects(ctx);
+        if state(ctx).graphics_failed.swap(false, Ordering::SeqCst) {
+            match after_failure(auto_reconnects(ctx), sys::freerdp_error_info(instance), graphics_failed.map(|at| at.elapsed())) {
+                AfterFailure::Reconnect => {
+                    eprintln!("graphics: the channel failed; connecting again");
+                    graphics_failed = Some(std::time::Instant::now());
+                    again = true;
+                }
+                AfterFailure::End => {
+                    state(ctx).no_graphics.store(true, Ordering::SeqCst);
+                    break;
+                }
+                AfterFailure::Ending => {}
+            }
+        }
         if again || sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
@@ -681,6 +710,9 @@ unsafe fn session_loop(
                     eprintln!("reconnect: keeping the old monitor layout ({e})");
                 }
             }
+            // Whatever else asked for this has it now.
+            state(ctx).reconnect.store(false, Ordering::SeqCst);
+            state(ctx).graphics_failed.store(false, Ordering::SeqCst);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
@@ -727,8 +759,37 @@ fn ended_here(st: &State) -> Option<DisconnectReason> {
         Some(DisconnectReason::Error(Error::TooManyAttempts))
     } else if st.redirections.too_many() {
         Some(DisconnectReason::Error(Error::TooManyRedirections))
+    } else if let Some((width, height)) = st.refused_picture() {
+        Some(DisconnectReason::Error(Error::PictureTooLarge { width, height }))
     } else {
-        st.refused_surface().map(|(width, height)| DisconnectReason::Error(Error::PictureTooLarge { width, height }))
+        st.no_graphics.load(Ordering::SeqCst).then_some(DisconnectReason::Error(Error::GraphicsFailed))
+    }
+}
+
+/// What the session does once its graphics channel failed.
+#[derive(Debug, PartialEq)]
+enum AfterFailure {
+    Reconnect,
+    End,
+    /// The server is ending the connection, with a reason of its own: that is what counts.
+    Ending,
+}
+
+/// How long after connecting again for a graphics channel that failed another failure ends
+/// the session: the server sends the same again.
+const GRAPHICS_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What to do once the graphics channel failed: connect again (`reconnects`: automatic
+/// reconnecting is on), but not over and over (`last`: how long ago it did so before);
+/// otherwise end, rather than stay with a still picture. `error_info`: the server's reason
+/// for ending the connection, or 0.
+fn after_failure(reconnects: bool, error_info: u32, last: Option<std::time::Duration>) -> AfterFailure {
+    if error_info != 0 {
+        AfterFailure::Ending
+    } else if reconnects && last.is_none_or(|ago| ago >= GRAPHICS_AGAIN) {
+        AfterFailure::Reconnect
+    } else {
+        AfterFailure::End
     }
 }
 
@@ -912,14 +973,21 @@ unsafe fn refresh(ctx: *mut sys::rdpContext) {
     }
 }
 
+/// Whether automatic reconnecting is on.
+///
+/// # Safety
+/// As for [`suppress_output`].
+unsafe fn auto_reconnects(ctx: *mut sys::rdpContext) -> bool {
+    SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AutoReconnectionEnabled)
+}
+
 /// Whether FreeRDP would connect again now, rather than end the session: automatic
 /// reconnecting is on, and the server hasn't said why it is ending the connection.
 ///
 /// # Safety
 /// As for [`suppress_output`].
 unsafe fn reconnects(ctx: *mut sys::rdpContext) -> bool {
-    let on = SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AutoReconnectionEnabled);
-    let yes = on && sys::freerdp_error_info((*ctx).instance) == 0;
+    let yes = auto_reconnects(ctx) && sys::freerdp_error_info((*ctx).instance) == 0;
     eprintln!("graphics: still no picture; {}", if yes { "connecting again" } else { "automatic reconnecting is off, so it stays" });
     yes
 }
@@ -1785,6 +1853,19 @@ mod tests {
         s.set_server(host, port).unwrap();
         s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_TcpConnectTimeout, 2000).unwrap();
         s
+    }
+
+    /// A graphics channel that failed is worth one new connection, not one after another.
+    #[test]
+    fn failed_graphics_connect_again_once() {
+        let s = Duration::from_secs;
+        assert_eq!(after_failure(true, 0, None), AfterFailure::Reconnect);
+        assert_eq!(after_failure(true, 0, Some(s(2))), AfterFailure::End);
+        assert_eq!(after_failure(true, 0, Some(s(3600))), AfterFailure::Reconnect);
+        assert_eq!(after_failure(false, 0, None), AfterFailure::End);
+        // (Logged off elsewhere, say, while its last graphics came.)
+        assert_eq!(after_failure(true, 5, None), AfterFailure::Ending);
+        assert_eq!(after_failure(false, 5, Some(s(2))), AfterFailure::Ending);
     }
 
     #[test]

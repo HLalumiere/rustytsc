@@ -584,6 +584,9 @@ fn desktop_fits(w: u32, h: u32) -> bool {
 unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_RESET_GRAPHICS_PDU) -> u32 {
     let (w, h) = ((*pdu).width, (*pdu).height);
     if !desktop_fits(w, h) {
+        if w > 0 && h > 0 {
+            guard((), || refuse(gfx, "desktop", w, h));
+        }
         return ERROR_INVALID_DATA;
     }
     with_pipeline(gfx, |p| {
@@ -655,7 +658,7 @@ unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys:
         a.channel = Channel(gfx);
         a.acked = 0;
         drop(a);
-        wrap_close(gfx);
+        wrap_channel(gfx);
         OK
     })
 }
@@ -755,10 +758,18 @@ type CloseFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback) -> u32
 /// rdpgfx's; the same for every channel).
 static CLOSE: Mutex<Option<CloseFn>> = Mutex::new(None);
 
+/// A channel callback's OnDataReceived.
+type DataFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback, *mut sys::wStream) -> u32;
+
+/// The OnDataReceived [`on_data`] stands in front of (rdpgfx's; the same for every
+/// channel).
+static DATA: Mutex<Option<DataFn>> = Mutex::new(None);
+
 /// Put [`on_close`] in front of the open channel's OnClose. rdpgfx frees the channel
 /// callback there, which [`ack`] writes through, and only reports the channel
 /// disconnected afterwards (on the channel thread, while acks come from the session's).
-unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
+/// And [`on_data`] in front of its OnDataReceived.
+unsafe fn wrap_channel(gfx: *mut sys::RdpgfxClientContext) {
     let plugin = (*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN;
     if plugin.is_null() || (*plugin).listener_callback.is_null() {
         return;
@@ -772,6 +783,34 @@ unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
         *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(close);
         iface.OnClose = Some(on_close);
     }
+    if let Some(data) = iface.OnDataReceived.filter(|&f| f as usize != on_data as DataFn as usize) {
+        *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data);
+        iface.OnDataReceived = Some(on_data);
+    }
+}
+
+/// The rdpgfx context a channel callback belongs to, or null.
+unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> *mut sys::RdpgfxClientContext {
+    let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
+    if plugin.is_null() { std::ptr::null_mut() } else { (*plugin).pInterface.cast() }
+}
+
+/// Graphics arrived. On an error, ours or rdpgfx's own, FreeRDP closes the channel and
+/// goes on without: nothing would show from then on, so the session is told. (A close the
+/// server asks for, or the session's end, doesn't come through here.)
+unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, data: *mut sys::wStream) -> u32 {
+    let receive = *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rc = receive.map_or(OK, |f| f(callback, data));
+    if rc != OK {
+        guard((), || {
+            eprintln!("graphics: the server's message can't be followed (error {rc})");
+            let gfx = gfx_of(callback);
+            if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
+                state(ctx).graphics_failed();
+            }
+        });
+    }
+    rc
 }
 
 /// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
@@ -779,11 +818,7 @@ unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
 /// as before and hand on what that deleted.
 unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
     let gfx = guard(std::ptr::null_mut(), || {
-        let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
-        if plugin.is_null() {
-            return std::ptr::null_mut();
-        }
-        let gfx = (*plugin).pInterface as *mut sys::RdpgfxClientContext;
+        let gfx = gfx_of(callback);
         if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
             let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if a.channel.0 == gfx {
@@ -848,12 +883,12 @@ fn surface_fits(w: u32, h: u32) -> bool {
     (1..=MAX_DESKTOP_SIDE).contains(&w) && (1..=MAX_DESKTOP_SIDE).contains(&h)
 }
 
-/// A surface we can't take: rdpgfx closes the graphics channel on it, and nothing would
-/// show from then on, so the session ends and says why.
-unsafe fn refuse(gfx: *mut sys::RdpgfxClientContext, pdu: &sys::RDPGFX_CREATE_SURFACE_PDU) {
-    eprintln!("graphics: the server's {}x{} surface is more than this client takes", pdu.width, pdu.height);
+/// A surface or desktop (`what`) we can't take: rdpgfx closes the graphics channel on it,
+/// and nothing would show from then on, so the session ends and says why.
+unsafe fn refuse(gfx: *mut sys::RdpgfxClientContext, what: &str, width: u32, height: u32) {
+    eprintln!("graphics: the server's {width}x{height} {what} is more than this client takes");
     if let Some(ctx) = context(gfx) {
-        state(ctx).refuse_surface(pdu.width, pdu.height);
+        state(ctx).refuse_picture(width, height);
     }
 }
 
@@ -863,7 +898,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         let align = |v: u32| v.div_ceil(16) * 16;
         let (w, h) = (align(u32::from(pdu.width)), align(u32::from(pdu.height)));
         if !surface_fits(pdu.width.into(), pdu.height.into()) {
-            refuse(gfx, pdu);
+            refuse(gfx, "surface", pdu.width.into(), pdu.height.into());
             return ERROR_INVALID_DATA;
         }
         // A surface with this id already exists: drop it first.
@@ -874,7 +909,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let px = u64::from(w) * u64::from(h);
         if p.pixels + px > MAX_PIXELS {
-            refuse(gfx, pdu);
+            refuse(gfx, "surface", pdu.width.into(), pdu.height.into());
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
@@ -1801,33 +1836,42 @@ mod tests {
         assert!(add(&mut p, GfxOp::Delete { id: 1 }).is_some());
     }
 
-    /// The channel's close goes through ours once however often it opens, and on to the
-    /// one it had.
+    /// The channel's data and its close go through ours once however often it opens, and
+    /// on to those it had, whose answer counts.
     #[test]
-    fn channel_close_is_wrapped_once() {
+    fn the_channel_is_wrapped_once() {
         static CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         unsafe extern "C" fn generic(_: *mut sys::IWTSVirtualChannelCallback) -> u32 {
             CLOSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             7
+        }
+        static RECEIVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "C" fn receive(_: *mut sys::IWTSVirtualChannelCallback, _: *mut sys::wStream) -> u32 {
+            // The first message is followed, the second not.
+            if RECEIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { OK } else { ERROR_NOT_FOUND }
         }
         let mut gfx = sys::RdpgfxClientContext::default();
         let mut plugin = sys::GENERIC_DYNVC_PLUGIN::default();
         let mut listener = sys::GENERIC_LISTENER_CALLBACK::default();
         let mut callback = sys::GENERIC_CHANNEL_CALLBACK::default();
         callback.iface.OnClose = Some(generic);
+        callback.iface.OnDataReceived = Some(receive);
         callback.plugin = &mut plugin.iface;
         listener.channel_callback = &mut callback;
         plugin.listener_callback = &mut listener;
         plugin.iface.pInterface = (&mut gfx as *mut sys::RdpgfxClientContext).cast();
         gfx.handle = (&mut plugin as *mut sys::GENERIC_DYNVC_PLUGIN).cast();
         unsafe {
-            wrap_close(&mut gfx);
-            wrap_close(&mut gfx);
+            wrap_channel(&mut gfx);
+            wrap_channel(&mut gfx);
+            let data = callback.iface.OnDataReceived.unwrap();
+            assert_eq!(data as usize, on_data as DataFn as usize);
+            assert_eq!([(); 2].map(|()| data(&mut callback.iface, std::ptr::null_mut())), [OK, ERROR_NOT_FOUND]);
             let close = callback.iface.OnClose.unwrap();
             assert_eq!(close as usize, on_close as CloseFn as usize);
             assert_eq!(close(&mut callback.iface), 7);
         }
-        assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!((CLOSED.load(std::sync::atomic::Ordering::SeqCst), RECEIVED.load(std::sync::atomic::Ordering::SeqCst)), (1, 2));
     }
 
     /// A slot stored again isn't evicted first (its texture is used again); one whose new
