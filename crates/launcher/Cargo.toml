@@ -17,7 +17,7 @@ rdpfile = { path = "../rdpfile" }
 promptproto = { path = "../promptproto" }
 layout = { path = "../layout" }
 # The numbers in the picture of the monitors.
-pangocairo = "0.21"
+pangocairo = "0.22"
 hostproto = { path = "../hostproto" }
 # The tab viewport draws with GLES (GtkGLArea); functions come from EGL, as GTK uses it.
 glow = "0.18"
@@ -25,9 +25,11 @@ khronos-egl = { version = "6", features = ["dynamic"] }
 zeroize.workspace = true
 libc = "0.2"
 directory = { path = "../directory" }
-gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
-adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
-gdk-wayland = { package = "gdk4-wayland", version = "0.10", features = ["wayland_crate"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gdk-wayland = { package = "gdk4-wayland", version = "0.11", features = ["wayland_crate"] }
+# The watches on the session's socket and the Wayland connection, on the GTK main loop.
+glib-unix = "0.22"
 # The pointer lock (relative mouse in a tab), which GTK has no call for, on its connection.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

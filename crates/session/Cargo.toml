@@ -48,11 +48,11 @@ glow = "0.18"
 libc = "0.2"
 libloading = "0.8"
 # Connection bar and statistics overlay drawing (same libraries GTK4 uses).
-cairo-rs = "0.21.5"
-pango = "0.21.5"
-pangocairo = "0.21.5"
+cairo-rs = "0.22"
+pango = "0.22"
+pangocairo = "0.22"
 # Desktop notifications (a paste copying files from the remote).
-gio = "0.21.5"
+gio = "0.22"
 # GNOME's saved monitor arrangement (monitors.xml), where its D-Bus service is out of reach.
 quick-xml = "0.41"
 sctk-adwaita = "0.10"

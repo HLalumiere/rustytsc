@@ -84,7 +84,7 @@ impl Lock {
         conn.flush().map_err(|e| e.to_string())?;
         let mut heard = Heard::default();
         let fd = conn.backend().poll_fd().as_fd().as_raw_fd();
-        lock.watch = Some(glib::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, _| {
+        lock.watch = Some(glib_unix::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, _| {
             // An error is the connection's end, which GTK sees too.
             let _ = conn.backend().dispatch_inner_queue();
             let _ = queue.dispatch_pending(&mut heard);
