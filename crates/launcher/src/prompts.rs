@@ -68,10 +68,14 @@ fn warning(text: &str) -> gtk::Box {
     row
 }
 
-/// The credentials dialog's words: its title and its body.
-fn credentials_text(kind: AuthKind, host: &str, retry: bool) -> (&'static str, String) {
+/// The credentials dialog's words: its title and its body. `also_for`: the remote
+/// computer that gets the gateway's credentials too.
+fn credentials_text(kind: AuthKind, host: &str, also_for: Option<&str>, retry: bool) -> (&'static str, String) {
     let target = match kind {
-        AuthKind::Gateway => format!("the RD Gateway {host}"),
+        AuthKind::Gateway => match also_for {
+            Some(computer) => format!("the RD Gateway {host} and to the remote computer {computer}"),
+            None => format!("the RD Gateway {host}"),
+        },
         AuthKind::SmartcardPin => "your smart card".to_string(),
         AuthKind::FidoPin => "your security key".to_string(),
         AuthKind::Server | AuthKind::Password if host.is_empty() => "the remote computer".to_string(),
@@ -94,12 +98,13 @@ const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't 
 /// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `privacy`:
 /// the session won't be encrypted, or will be with a server nobody checked, which is
 /// said above the fields. `redirected`: they are for a computer a server redirected to,
-/// which is said too.
+/// which is said too. `also_for`: as [`credentials_text`] has it.
 #[allow(clippy::too_many_arguments)]
 pub fn credentials(
     id: u32,
     kind: AuthKind,
     host: &str,
+    also_for: Option<&str>,
     user: &str,
     retry: bool,
     remember: bool,
@@ -107,7 +112,7 @@ pub fn credentials(
     redirected: Option<&promptproto::Redirected>,
     reply: impl Fn(ToSession) + 'static,
 ) -> adw::AlertDialog {
-    let (title, body) = credentials_text(kind, host, retry);
+    let (title, body) = credentials_text(kind, host, also_for, retry);
     let body = redirected.map_or_else(|| body.clone(), |r| format!("{body}\n\n{}", r.text()));
     let d = adw::AlertDialog::new(Some(title), Some(&body));
     d.set_body_use_markup(false);
@@ -583,12 +588,13 @@ mod tests {
 
     #[test]
     fn the_credentials_dialog_says_what_is_asked_for() {
-        assert_eq!(credentials_text(AuthKind::Server, "h", false), ("Enter your credentials", "These credentials will be used to connect to h.".into()));
-        assert_eq!(credentials_text(AuthKind::Gateway, "gw", false).1, "These credentials will be used to connect to the RD Gateway gw.");
-        assert_eq!(credentials_text(AuthKind::FidoPin, "", true), ("Enter your PIN", "The PIN was not accepted. Try again.\n\nEnter the PIN for your security key.".into()));
+        assert_eq!(credentials_text(AuthKind::Server, "h", None, false), ("Enter your credentials", "These credentials will be used to connect to h.".into()));
+        assert_eq!(credentials_text(AuthKind::Gateway, "gw", None, false).1, "These credentials will be used to connect to the RD Gateway gw.");
+        assert_eq!(credentials_text(AuthKind::Gateway, "gw", Some("pc"), false).1, "These credentials will be used to connect to the RD Gateway gw and to the remote computer pc.");
+        assert_eq!(credentials_text(AuthKind::FidoPin, "", None, true), ("Enter your PIN", "The PIN was not accepted. Try again.\n\nEnter the PIN for your security key.".into()));
         // A password alone: no account is spoken of.
-        assert_eq!(credentials_text(AuthKind::Password, "h:5901", false), ("Enter the password", "This password will be used to connect to h:5901.".into()));
-        assert_eq!(credentials_text(AuthKind::Password, "", true).1, "The password was not accepted. Try again.\n\nThis password will be used to connect to the remote computer.");
+        assert_eq!(credentials_text(AuthKind::Password, "h:5901", None, false), ("Enter the password", "This password will be used to connect to h:5901.".into()));
+        assert_eq!(credentials_text(AuthKind::Password, "", None, true).1, "The password was not accepted. Try again.\n\nThis password will be used to connect to the remote computer.");
     }
 
     #[test]

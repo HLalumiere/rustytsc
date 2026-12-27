@@ -77,6 +77,10 @@ pub struct AuthRequest {
     /// The credentials sign in to a host the user didn't choose: a server redirected the
     /// connection there. No saved ones may be given without asking.
     pub redirected: Option<Redirection>,
+    /// For [`AuthReason::Gateway`]: the remote computer, when it is signed in to with the
+    /// same credentials (`promptcredentialonce`), for which nothing is asked then. Text from
+    /// the file or the server, as `host` is.
+    pub also_for: Option<String>,
 }
 
 /// A server redirection to another host (as a farm's broker does).
@@ -319,6 +323,6 @@ mod tests {
             redirect: false,
         };
         assert_eq!(h.verify_certificate(&info), CertificateDecision::Reject);
-        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, host: None, username: None, domain: None, has_password: false, retry: false, redirected: None }).is_none());
+        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, host: None, username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: None }).is_none());
     }
 }

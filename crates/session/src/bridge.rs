@@ -371,6 +371,11 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     Some(c)
 }
 
+/// The remote computer that gets the gateway's credentials too, unless it is the gateway.
+fn shared_with(req: &AuthRequest) -> Option<&str> {
+    req.also_for.as_deref().filter(|c| !req.host.as_deref().is_some_and(|gateway| gateway.eq_ignore_ascii_case(c)))
+}
+
 impl KeyringState {
     /// The credentials waiting to be saved.
     fn unsaved(&self) -> std::sync::MutexGuard<'_, Vec<(Target, keyring::Saved, Instant)>> {
@@ -659,7 +664,7 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         _ => promptproto::AuthKind::Server,
     };
     let redirected = req.redirected.as_ref().map(|r| promptproto::Redirected { from: prompt::clean(&r.from, false), to: prompt::clean(&r.to, false) });
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected, accepted: false, allow_always: false }
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private, redirected, accepted: false, allow_always: false, also_for: shared_with(req).map(str::to_string) }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -691,7 +696,7 @@ mod tests {
     #[test]
     fn rdps_sign_ins_in_the_prompts_terms() {
         use promptproto::AuthKind as K;
-        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false, redirected: None };
+        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false, redirected: None, also_for: None };
         for (reason, kind) in [
             (AuthReason::Nla, K::Server),
             (AuthReason::Tls, K::Server),
@@ -703,11 +708,15 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private, redirected: None, accepted: false, allow_always: false, also_for: None });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
         assert!(prompt_request(&AuthRequest { retry: true, ..req(AuthReason::Nla) }).retry);
+        // Review 2026-12-26 #19: the computer that gets the gateway's credentials too is
+        // said, unless it is the gateway itself.
+        let shared = |pc: &str| prompt_request(&AuthRequest { also_for: Some(pc.into()), ..req(AuthReason::Gateway) }).also_for;
+        assert_eq!((shared("pc"), shared("H")), (Some("pc".into()), None));
     }
 
     #[test]
@@ -723,7 +732,7 @@ mod tests {
             }
             _ => None,
         });
-        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let (gw, pc) = ("gw.held.example", "pc.held.example");
         let held = || (keyring::held_for(gw), keyring::held_for(pc));
         let parts = |c: &Credentials| (c.domain.clone(), c.username.clone(), c.password.clone());
@@ -807,7 +816,7 @@ mod tests {
             _ => None,
         });
         let (farm, pc) = ("farm.redirect.example", "pc7.redirect.example");
-        let req = |host: &str| AuthRequest { reason: AuthReason::Nla, host: Some(host.into()), username: Some("ada".into()), domain: None, has_password: false, retry: false, redirected: None };
+        let req = |host: &str| AuthRequest { reason: AuthReason::Nla, host: Some(host.into()), username: Some("ada".into()), domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let sent_on = || AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: format!("{pc}\u{1b}") }), ..req(pc) };
         let password = |c: Option<Credentials>| c.unwrap().password.clone().unwrap();
         let (mut attempts, mut k) = (Attempts::default(), KeyringState { allowed: true, said_unavailable: true, ..KeyringState::default() });
@@ -919,7 +928,7 @@ mod tests {
         });
         let (gw, saved_gw, farm, pc) = ("gw.sent.example", "gw.saved.example", "farm.sent.example", "pc.sent.example");
         keyring::save_in_tests(&Target::new(Kind::Gateway, saved_gw).unwrap(), "ada", "saved");
-        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None };
+        let req = |reason, host: &str| AuthRequest { reason, host: Some(host.into()), username: None, domain: None, has_password: false, retry: false, redirected: None, also_for: None };
         let sent_on = |reason, host: &str| AuthRequest { redirected: Some(freerdp::Redirection { from: farm.into(), to: pc.into() }), ..req(reason, host) };
         let password = |c: Option<Credentials>| c.expect("given up").password.clone().unwrap();
         for (gateway, its) in [(gw, format!("typed for {gw}")), (saved_gw, "saved".to_string())] {

@@ -1362,7 +1362,7 @@ impl Launcher {
                 }
                 return;
             }
-            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always } => {
+            ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows. It is for the computer the user chose, not
                 // for one a server redirected to.
@@ -1382,13 +1382,13 @@ impl Launcher {
                             let taken = l.sessions.borrow_mut().get_mut(&id).map_or(Given::None, |r| directory_account(&mut r.provided, kind, false, privacy, true));
                             match taken {
                                 Given::Now(user, password) => l.give_account(id, q, user, password, decision == CertDecision::Always),
-                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None, accepted, allow_always }),
+                                _ => l.on_message(id, ToLauncher::Credentials { id: q, kind, host: host.clone(), user: user.clone(), retry, remember, privacy, redirected: None, accepted, allow_always, also_for: also_for.clone() }),
                             }
                         })
                     }
                     Given::None => {
                         eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else if kind.has_user() { "an account" } else { "a password" });
-                        prompts::credentials(q, kind, &host, &user, retry, remember, privacy, redirected.as_ref(), reply)
+                        prompts::credentials(q, kind, &host, also_for.as_deref(), &user, retry, remember, privacy, redirected.as_ref(), reply)
                     }
                 }
             }
