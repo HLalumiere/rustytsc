@@ -764,9 +764,9 @@ fn session_pid(text: &str) -> Option<i32> {
 /// Whether a process that isn't our child (a killed app's session) still runs. A zombie
 /// doesn't count: the session's parent died, so init reaps it, but not at once.
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks.
-    let exists = unsafe { libc::kill(pid, 0) } == 0;
-    exists && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
+    // Read once: gone between two looks, it would count as running.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    stat.is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
 }
 
 /// "exit 0", "exit 1" or "killed by signal 11".

@@ -114,6 +114,7 @@ The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90
   - An import that replaces a connection whose editor is open: Save there says "This entry is no longer in the directory", and what was typed can't be saved (Replace makes a new entry). The question of #3's fix comes for a group only.
   - A saved gateway password refused with nobody to ask ends the session with status 0, as if cancelled.
 - **Checked:** 1,219 unit tests, clippy, all 23 smoke scripts (1,985 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
+- **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
 - **Not checked:** the new live cases on Windows; the pointer's size on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
 ## Left to do
