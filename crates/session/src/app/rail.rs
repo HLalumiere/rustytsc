@@ -951,6 +951,11 @@ impl Rail {
         self.resync = None;
         let shown = self.windows.values().any(|r| r.was_shown);
         self.back = Some(Back { earlier: self.windows.keys().copied().collect(), shown, ..Back::default() });
+        // The server tells anew which windows are cloaked, and may say nothing of one that
+        // no longer is. Forgotten here, before anything of the new connection, since those
+        // messages and the window orders come on two channels, in any order. (One that
+        // still is and isn't told would show only if the server draws it.)
+        self.windows.values_mut().for_each(|r| r.cloaked = false);
     }
 
     /// The desktop is hooked, in `session`. After a reconnect to a new session: the
@@ -2742,6 +2747,24 @@ mod tests {
         rail.logging_off = true;
         rail.reconnected();
         assert_eq!(rail.hooked(RailSession::Another), None);
+    }
+
+    /// Uncloaked while the connection was down, a window shows again; one the server says
+    /// is cloaked stays hidden, whether it says so before its list of windows or after.
+    #[test]
+    fn a_reconnect_forgets_which_windows_were_cloaked() {
+        let mut rail = Rail::default();
+        for id in [1, 2] {
+            rail.entry(id).unwrap().cloaked = true;
+        }
+        rail.reconnected();
+        rail.entry(2).unwrap().cloaked = true;
+        rail.resync = Some(HashSet::new());
+        rail.entry(1);
+        rail.entry(2);
+        rail.resync_end();
+        rail.hooked(RailSession::Same);
+        assert_eq!([1, 2].map(|id| rail.windows[&id].cloaked), [false, true]);
     }
 
     #[test]
