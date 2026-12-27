@@ -313,7 +313,8 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
                 Some("remote") => f.set_int("audiomode", 1),
                 _ => {}
             }
-            if get("microphone").is_some() {
+            // (Remmina itself takes 0 as off; anything else names the device to record from.)
+            if get("microphone").is_some_and(|m| m != "0") {
                 f.set_int("audiocapturemode", 1);
             }
             for (theirs, ours) in [("shareprinter", "redirectprinters"), ("sharesmartcard", "redirectsmartcards"), ("multimon", "use multimon"), ("console", "administrative session")] {
@@ -502,6 +503,10 @@ mod tests {
         assert!(r.left_out[0].contains("certificate") && r.left_out[1].contains("shared folder") && r.left_out[2] == PASSWORD);
         for e in f.entries() {
             assert!(crate::catalog::find(&e.key).is_some(), "{}", e.key);
+        }
+        // The microphone: 0 is off, as nothing is; the other values turn it on.
+        for (value, on) in [("", None), ("0", None), ("1", Some(1)), ("sys:pulse", Some(1))] {
+            assert_eq!(remmina(&format!("[remmina]\nprotocol=RDP\nserver=h\nmicrophone={value}\n")).file.get_int("audiocapturemode"), on, "{value}");
         }
         // An older profile's size, and one that follows the window: no size of ours.
         assert_eq!(remmina("[remmina]\nprotocol=RDP\nserver=h\nresolution=1280x720\n").file.get_int("desktopwidth"), Some(1280));
