@@ -33,6 +33,8 @@ panelproto = { path = "../panelproto" }
 # Prompts and status for the rustytsc launcher (used only under --prompt-fd).
 promptproto = { path = "../promptproto" }
 hostproto = { path = "../hostproto" }
+# The AppImage's own files.
+bundle = { path = "../bundle" }
 # Clipboard images (PNG to and from Windows bitmaps).
 png = "0.18"
 zeroize.workspace = true

@@ -196,7 +196,9 @@ ppm() { grim -t ppm "$W/$ID/$1.ppm" 2> /dev/null; }
 PIX="python3 $ROOT/tests/smoke/pix.py"
 # libadwaita's minor version (1.x): its questions are laid out differently since some
 # version after 1.5 (Ubuntu 24.04's, and CI's); the places below were measured in 1.5 and 1.9.
-ADW=$(python3 -c 'import ctypes; print(ctypes.CDLL("libadwaita-1.so.0").adw_get_minor_version())' 2> /dev/null || echo 5)
+# (The program's own, which in the AppImage isn't the system's.)
+ADW=$(python3 -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).adw_get_minor_version())' \
+    "$(ldd "$(readlink -f "$BIN/rustytsc")" | awk '$1 == "libadwaita-1.so.0" { print $3 }')" 2> /dev/null || echo 5)
 check() {
     local what=$1 out
     shift

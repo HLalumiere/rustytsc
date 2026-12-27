@@ -2,8 +2,8 @@
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
 apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
-1.7.0; the others aren't begun.** What is marked *assumed* was not
-tried. It takes in the AppImage's own plan of 2026-12-26 (until
+1.7.0; step 3 is built and not released; step 4 isn't begun.** What is marked *assumed* was
+not tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
 Each step stands on its own and can be released without the next. A new package raises the
@@ -63,8 +63,9 @@ release was downloaded by hand.
    locally (`scripts/repos-test.sh`), in a clean container of each release: a changed index,
    one signed by someone else and a changed package are refused, and `apt upgrade` or `dnf
    upgrade` takes an older version to this one.
-6. **Left:** once 1.7.0 is out, the published repositories, signed with the real key, tried
-   on this machine.
+6. **Tried, published** (2026-12-27): this machine runs 1.7.0 from the apt repository; dnf
+   and Flatpak took it in clean containers. **Left:** an update from one published release to
+   the next, once there is a second.
 
 After an upgrade of the distribution, Ubuntu's upgrader turns other people's repositories
 off, and each release has a suite of its own: the `.sources` file is fetched again (the page
@@ -81,48 +82,56 @@ distribution the .deb and the .rpm aren't for. Against it: a much bigger downloa
 60 to 100 MB, against 5 MB), and the libraries inside get security fixes only when we
 release.
 
-### Settle first, with a test build
+### Settled with a test build (2026-12-27)
 
-1. **Sessions that outlive the app.** `rustytsc-session` is a process of its own, started
-   from beside the launcher (`session_binary` in `crates/launcher/src/spawn.rs`), so from
-   inside the AppImage's mount. If the mount goes when the launcher ends (*assumed*, to be
-   tried), an open session loses its files. Ways out: the launcher starts sessions through
-   `$APPIMAGE` itself, so each has a mount of its own; or the start script stays until the
-   last session ends.
-2. **FFmpeg's licence.** Ubuntu's build is GPL (*assumed*; `ffmpeg -L` says), which would
-   count for the whole bundle. Otherwise build a small LGPL one, with only the codecs used:
-   H.264 decoding in `crates/media`, and what FreeRDP takes from it (sound, video, camera
-   and scaling; list them from `crates/freerdp-sys/build.rs` and FreeRDP's sources).
-   H.264's patents are a separate question, for the user.
-3. **VA-API.** libva has to fit the user's driver, which is outside the bundle. Try with
-   the system's libva, and with ours, on another distribution than the build's.
+1. **Sessions outlive the app** as they are. The AppImage stays mounted while any program
+   holds the pipe its runtime gave it, and a session inherits it: with the app gone the
+   session keeps its files, and the mount goes with the last session.
+2. **FFmpeg.** Ubuntu's is GPL and brings about 97 libraries, so `scripts/appimage.sh`
+   builds FFmpeg 8.1.4 as LGPL 2.1, with only the codecs used. Cameras are encoded with
+   OpenH264 (BSD, Ubuntu's build).
+3. **VA-API** works with the system's libva, tried with NVIDIA's driver for it (not on AMD
+   or Intel). Ours is only for a system that has none: a driver asks for a libva as new as
+   the one it was built with, and Ubuntu 24.04's is older than many.
 
-If 1 or 2 has no good answer, stop there and go on with Arch.
+### What it is
 
-### Then
+`scripts/appimage.sh` makes one file of about 41 MB, for glibc 2.39 or newer.
 
-1. **`scripts/package.sh --appimage`.** The staged folder (`dist/stage`) can be moved
-   already: FreeRDP is found through `$ORIGIN/../lib/rustytsc`. Add GTK 4, libadwaita,
-   OpenSSL, FFmpeg and the rest of what `ldd` names, and GTK's data: GSettings schemas,
-   gdk-pixbuf loaders, icons. Built on Ubuntu 24.04, for that glibc or newer.
-2. **Left to the system:** glibc, the graphics drivers with EGL and Wayland's client
-   libraries, NVIDIA's `libcuda.so.1`, `libpipewire-0.3.so.0`. libsecret is loaded at run
-   time too, so `ldd` doesn't name it: bundle it.
-3. **A start script of our own.** linuxdeploy's GTK plugin is said to force X11
-   (*assumed*); rustytsc needs Wayland. No environment of the bundle may reach programs
-   that rustytsc opens, such as the browser.
-4. **Desktop integration.** An AppImage installs no menu entry, icon or file types, and
-   GNOME asks again for every window about shortcuts when it finds no entry (see
-   `scripts/install-desktop.sh`). An "Add to my desktop" choice, whose entry names the
-   AppImage's own path, and a way to take it out again.
-5. **CI.** A build job; then `--version` and a start under a headless compositor on clean
-   Ubuntu, Fedora, Debian and Arch. Pin the AppImage tools by digest, as the actions are.
-   Whether FUSE is needed to start it belongs in the install instructions.
-6. **Release.** The file among the release's assets and in `SHA256SUMS`, the notices of
-   what it bundles in `THIRD-PARTY-NOTICES.md`, a signature and update information, and
-   README, wiki and release notes.
-7. **Live:** a session each on GNOME and KDE, with NVDEC and VA-API, sound, a saved
-   password, and closing the launcher while the session runs.
+- **Bundled:** GTK 4, libadwaita, OpenSSL, FFmpeg, libsecret and the rest, with GTK's
+  settings, icons and picture loaders. Each library finds the others beside itself
+  (`$ORIGIN`), so there is no `LD_LIBRARY_PATH`.
+- **Left to the system:** glibc, the C++ runtime, the graphics drivers with EGL and GBM,
+  Wayland's and X11's libraries, NVIDIA's, PipeWire, and also GLib, fontconfig, FreeType and
+  HarfBuzz: with ours, a system's video driver didn't load, and newer font settings gave
+  warnings.
+- **No start script:** `AppRun` is the program. `crates/bundle` sets what GTK and OpenSSL
+  need and gives programs rustytsc opens (the browser) their environment back.
+- **The menu entry:** "Add to the Applications Menu" and "Remove from the Applications Menu"
+  in the menus of the dialog and the manager, and `--add-to-menu` and `--remove-from-menu`
+  (`crates/launcher/src/appimage.rs`). An entry whose file is gone is put right by the next
+  start.
+- **CI:** the `appimage` job builds it; `appimage-run` starts it in clean containers of
+  Ubuntu 24.04, Debian 13, Fedora 45 and Arch (`scripts/appimage-test.sh`), Arch without
+  holding up a merge. FFmpeg and the AppImage runtime are pinned by checksum, and
+  `scripts/newer-releases.sh` says when FFmpeg has a newer one.
+- **Release:** the file and its `.zsync` (for update tools) are among the assets, the file in
+  `SHA256SUMS`, and the bundled libraries, their licences and sources are listed inside, in
+  `usr/share/doc/rustytsc`.
+
+- **Without FUSE:** `--appimage-extract` once, then `squashfs-root/AppRun`. Not
+  `--appimage-extract-and-run`: all its starts share one folder in `/tmp`, whose name
+  anybody can work out, and the end of any of them deletes it, under a running session too.
+
+### Left
+
+1. **For the user, before a release:** H.264's patents. The AppImage would be the first
+   package of ours to carry an H.264 decoder and encoder; the others use the
+   distribution's.
+2. **Live:** a session each on GNOME and KDE, with NVDEC and VA-API, sound, a saved
+   password, and closing the app while the session runs.
+3. **A signature** in the file. Nothing checks one when it starts; `SHA256SUMS` is there.
+4. The wiki's Installing page, with the release.
 
 ## 4. Arch (AUR)
 

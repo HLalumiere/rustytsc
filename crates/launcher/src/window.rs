@@ -556,6 +556,14 @@ impl Dialog {
         }
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
         menu.append(Some("_Preferences…"), Some("win.preferences"));
+        {
+            let me = Rc::downgrade(self);
+            crate::appimage::choices(&menu, &self.win, move |text| {
+                if let Some(d) = me.upgrade() {
+                    d.toast(text);
+                }
+            });
+        }
         // Our icon where Windows puts a window's (built in: shown before any install).
         let icon = gtk::Image::from_paintable(Some(&app_icon()));
         icon.set_pixel_size(20);

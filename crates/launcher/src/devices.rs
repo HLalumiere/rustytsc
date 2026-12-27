@@ -56,7 +56,7 @@ impl Devices {
 
     /// Run `session --list-devices` (it connects to the display for the monitors).
     pub fn list(session: &Path) -> Result<Devices, String> {
-        let out = std::process::Command::new(session).arg("--list-devices").stdin(std::process::Stdio::null()).output().map_err(|e| format!("{}: {e}", session.display()))?;
+        let out = bundle::session(session).arg("--list-devices").stdin(std::process::Stdio::null()).output().map_err(|e| format!("{}: {e}", session.display()))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(err.lines().last().unwrap_or("couldn't list the devices").to_string());

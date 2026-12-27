@@ -30,6 +30,8 @@ pub enum Action {
     DirectoryPassword,
     /// `--manager`: the connection manager window.
     Manager,
+    /// `--add-to-menu` and `--remove-from-menu` (false): the AppImage's menu entry.
+    Menu(bool),
     Help,
     Version,
 }
@@ -107,6 +109,10 @@ the desktop keyring, else its password):
                            (the others are asked on the terminal, else refused)
   --directory-password     set, change or remove the directory's password
   --manager                open the connection manager (the directory as a tree)
+
+From rustytsc's AppImage (the other packages do it when they are installed):
+  --add-to-menu            add it to the applications menu, with its icon and file types
+  --remove-from-menu       take them out again
 
   /?, --help       this help
   --version        print the version
@@ -186,6 +192,7 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     let mut into: Option<String> = None;
     let mut directory_password = false;
     let mut manager = false;
+    let mut menu: Option<bool> = None;
     // `--connect NAME` and `--import PATH`: the next argument is the value.
     let mut wants: Option<&str> = None;
     for a in args {
@@ -258,6 +265,8 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
             (true, "into") => into = Some(a.split_once('=').map(|(_, v)| v.to_string()).ok_or("--into=Group/Sub")?),
             (true, "directory-password") => directory_password = true,
             (true, "manager") => manager = true,
+            (true, "add-to-menu") => menu = Some(true),
+            (true, "remove-from-menu") => menu = Some(false),
             (true, "session-binary") => {
                 let v = a.split_once('=').map(|(_, v)| v).filter(|v| !v.is_empty()).ok_or("--session-binary=PATH")?;
                 session_binary = Some(PathBuf::from(v));
@@ -292,10 +301,15 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     if link.is_some() && (file.is_some() || edit || server || directory_actions == 1) {
         return Err("a link goes alone: without a file, /edit, /v: or a directory option".into());
     }
+    if menu.is_some() && (file.is_some() || edit || server || link.is_some() || directory_actions == 1) {
+        return Err("--add-to-menu and --remove-from-menu go alone".into());
+    }
     let action = if help {
         Action::Help
     } else if version {
         Action::Version
+    } else if let Some(adds) = menu {
+        Action::Menu(adds)
     } else if let Some(e) = entry {
         Action::Entry(e)
     } else if list {
@@ -369,6 +383,9 @@ mod tests {
         );
         assert_eq!(pv(&["--directory-password"]).unwrap().action, Action::DirectoryPassword);
         assert_eq!(pv(&["--manager"]).unwrap().action, Action::Manager);
+        assert_eq!(pv(&["--add-to-menu"]).unwrap().action, Action::Menu(true));
+        assert_eq!(pv(&["--remove-from-menu"]).unwrap().action, Action::Menu(false));
+        assert!(pv(&["--add-to-menu", "a.rdp"]).is_err());
         assert!(pv(&["--manager", "--list"]).is_err());
         assert!(pv(&["--connect"]).is_err());
         assert!(pv(&["--connect="]).is_err());

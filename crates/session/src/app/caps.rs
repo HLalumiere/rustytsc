@@ -99,7 +99,11 @@ impl App {
 /// (GNOME) pass over an entry whose program they don't find.
 pub(super) fn desktop_entry() -> Result<String, String> {
     let file = "applications/io.github.hlalumiere.rustytsc.desktop";
-    let how = if is_wslg() { "sudo bash scripts/install-desktop.sh" } else { "bash scripts/install-desktop.sh --user" };
+    let how = match () {
+        _ if bundle::appimage().is_some() => "rustytsc's menu, Add to the Applications Menu",
+        _ if is_wslg() => "sudo bash scripts/install-desktop.sh",
+        _ => "bash scripts/install-desktop.sh --user",
+    };
     let var = |name| std::env::var(name).ok();
     let home = var("HOME");
     let found = entry_dirs(var("XDG_DATA_HOME").as_deref(), var("XDG_DATA_DIRS").as_deref(), var("HOME").as_deref(), is_wslg())

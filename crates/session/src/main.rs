@@ -95,6 +95,7 @@ fn line_buffered_stdout() {
 
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
+    bundle::enter(bundle::Program::Session);
     // Parsing opens nothing, so the runner's pipes are still the only descriptors we
     // didn't open ourselves when they are claimed, first thing, on this only thread.
     let parsed = cli::parse(std::env::args_os().skip(1));

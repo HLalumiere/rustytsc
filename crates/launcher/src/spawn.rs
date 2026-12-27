@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use crate::store::Trust;
 
@@ -138,7 +138,7 @@ pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -
         }
         false => (None, None),
     };
-    let mut cmd = Command::new(binary);
+    let mut cmd = bundle::session(binary);
     // Both numbers are free here (chosen after the pairs exist), so neither copy below
     // lands on a descriptor the other still needs.
     let target = prompt_fd();
@@ -176,6 +176,8 @@ pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]

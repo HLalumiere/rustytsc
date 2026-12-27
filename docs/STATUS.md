@@ -136,6 +136,11 @@ Only the connection dialog had Save to Directory, and it is hidden once its sess
 FreeRDP keeps a picture of the whole desktop for classic updates, which a server using the graphics pipeline never draws on: 14 MB at 2560x1440. At each reset of the pipeline its pages go back to Linux (`release_gdi_picture`, `freerdp/src/gfx.rs`); the buffer stays, and takes memory again where something draws on it. Done under the update lock, which the proposal lacked: the reset comes on the channels' thread, and a resize on the session's frees the buffer.
 - **Measured:** a session 9600x1000 holds 37 MB less (331 to 294), the picture's size. Not measured against Windows.
 
+## The AppImage (2026-12-27, not released)
+One file for distributions without a package (`scripts/appimage.sh`, `crates/bundle`); what is in it, why, and what is left is in [PACKAGES-PLAN.md](PACKAGES-PLAN.md), step 3.
+- **Checked:** unit tests and clippy; `scripts/appimage-test.sh` in clean systems of Ubuntu 24.04, Debian 13, Fedora 45, Arch and openSUSE Tumbleweed; a session signing in with NLA on the last four; the smoke scripts with the AppImage's programs in place of the debug build's. They found one fault: links went past the desktop's portal (fixed). Two scripts asked the system's libadwaita where to click, and ask the program's own now.
+- **Not checked:** a live session against Windows, a desktop's menu with the entry in it, AMD and Intel graphics.
+
 ## Left to do
 On this machine:
 - **Speed on bare metal:** `scripts/compare-tab.sh` on GNOME with the tabs' shared pictures; video with the host at 60 (`DWMFRAMEINTERVAL` 15), against WSLg's figures of 2026-12-17: a tab at 2560x1360 33 to 50 frames a second (held back by the copies that are gone now), a tab at 1080p 60 to 62, the session's own full screen 37 to 57. And UDP over Wi-Fi.

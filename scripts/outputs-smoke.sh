@@ -721,7 +721,9 @@ if u29_said 15 "session 1: asks where the monitors are" && until_ok 5 u29_blue; 
     # And 100 higher than the other: its Y, typed (where the field was measured, in
     # libadwaita 1.9; an older one lays the question out differently).
     top=0 high=1000
-    if [ "$(python3 -c 'import ctypes; print(ctypes.CDLL("libadwaita-1.so.0").adw_get_minor_version())' 2> /dev/null || echo 5)" -gt 5 ]; then
+    # (The program's own, which in the AppImage isn't the system's.)
+    adw=$(ldd "$(readlink -f "$BIN/rustytsc")" | awk '$1 == "libadwaita-1.so.0" { print $3 }')
+    if [ "$(python3 -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).adw_get_minor_version())' "$adw" 2> /dev/null || echo 5)" -gt 5 ]; then
         top=-100 high=1100
         u29_type_y $top
     else
