@@ -72,7 +72,7 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30); V31 against our own RFB test server, playing a tone as QEMU's display sends sound |
 | `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer; the picture shared on the GPU, and falling back to copies) |
-| `scripts/gfx-smoke.sh` | A1, D1, D3, D6 and H4 (the graphics pipeline on our own test server: EGL, drawing compared with the server's picture, software H.264, frame pacing, the system build) |
+| `scripts/gfx-smoke.sh` | A1, D1, D3, D6, D12 and H4 (the graphics pipeline on our own test server: EGL, drawing compared with the server's picture, software H.264, frame pacing, a graphics message that can't be followed, the system build) |
 | `scripts/classic-smoke.sh` | D9 (classic drawing at 32, 24 and 16 bpp, resizes, the planar fix), R8 (a hidden tab with video: the switch back, memory, the app answering) |
 | `scripts/devices-smoke.sh` | I1, I2, L4, L5 (with a stand-in for the desktop's portal), and the server's half of A9 and A10 |
 | `scripts/reconnect-smoke.sh` | A24 (sound, the clipboard both ways and the home drive, before the cut and on the connection that comes back) |
