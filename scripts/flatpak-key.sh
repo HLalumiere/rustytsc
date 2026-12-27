@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Make the key that signs rustytsc's Flatpak repository, once, and give it to CI.
+# Make the key that signs rustytsc's package repositories (Flatpak's, apt's and dnf's), once,
+# and give it to CI.
 # Run it yourself (Git Bash on Windows, or Linux), with gpg and a signed-in gh:
 #
 #   bash scripts/flatpak-key.sh
@@ -8,8 +9,8 @@
 # the repository secret FLATPAK_GPG_KEY, and keeps a copy in ~/rustytsc-flatpak-key.asc,
 # readable only by you on Linux (Windows ignores that): put that copy in your password
 # manager, then delete the file.
-# Lose the key and every installed copy has to re-add the repository to get updates, so
-# keep the copy. The key itself is never printed.
+# Lose the key and every installed copy, of all three, has to re-add its repository to get
+# updates, so keep the copy. The key itself is never printed.
 set -euo pipefail
 REPO=HLalumiere/rustytsc
 BACKUP=$HOME/rustytsc-flatpak-key.asc

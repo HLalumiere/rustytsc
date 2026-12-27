@@ -1,8 +1,8 @@
 # More packages: the plan
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
-apt and dnf repositories, the AppImage, then Arch's AUR. **Step 1 is built, on the branch
-`packages`, and not released; the others aren't begun.** What is marked *assumed* was not
+apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are built, on the
+branch `packages`, and not released; the others aren't begun.** What is marked *assumed* was not
 tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
@@ -44,23 +44,34 @@ and one session has run from the 26.04 package on a real desktop. Both done on 2
 
 ## 2. The apt and dnf repositories
 
-Beside the Flatpak repository on GitHub Pages (`gh-pages`: about 8 MB now; a package is
-about 5 MB). They give the `.deb` and `.rpm` updates; today each release is downloaded by
-hand.
+Beside the Flatpak repository on GitHub Pages (`gh-pages`: about 8 MB with the Flatpak
+alone, about 27 MB with these). They give the `.deb` and `.rpm` updates; until now each
+release is downloaded by hand.
 
-1. **Publishing.** The `flatpak-repo` job replaces the whole `gh-pages` branch, so one job
-   has to make all three repositories, with its rule that only the newest release is
-   published. Newest build only, as for the Flatpak.
+1. **Publishing.** `scripts/package-repos.sh` makes all three from one run's packages, with
+   Ubuntu 26.04's tools, and a page that says how to use them; the `publish-repos` job (it
+   was `flatpak-repo`) puts them in place of the whole `gh-pages` branch. Only the newest
+   release is published, and only its build is in them.
 2. **apt.** A suite each for `noble`, `resolute` and `trixie`, with `InRelease` signed, and
-   a `.sources` file whose `Signed-By` names our key alone.
-3. **dnf.** A folder per Fedora release (45 is the only one built), the packages and
-   `repomd.xml` signed, and a `.repo` file with both checks on.
-4. **The key.** The Flatpak's (`FLATPAK_GPG_KEY`), if apt on all three and rpm take its type
-   (*assumed*): one secret to guard, though losing it would touch all three repositories.
-   Otherwise one more, made as `scripts/flatpak-key.sh` does.
-5. **Tests on every merge,** with a key made for the run and the repository served locally:
-   install from it; upgrade from an older version; an index that was tampered with is
-   refused.
+   a `SUITE.sources` file that holds our key in its `Signed-By`: one file to fetch, and the
+   key counts for no other repository. The `.deb`s are the release's own; their names in
+   the repository leave out the `+` part, which not every server reads alike in a URL.
+3. **dnf.** A folder per Fedora release (45 is the only one built), the package and
+   `repomd.xml` signed, and `rustytsc.repo` with both checks on. The `.rpm` there differs
+   from the release's by its signature. On a Fedora release we have no folder for, dnf goes
+   on without us.
+4. **The key** is the Flatpak's (`FLATPAK_GPG_KEY`, ed25519): apt on all three and Fedora's
+   rpm take its type. So one secret to guard, and losing it would touch all three.
+5. **Tests, on every run of CI,** with a key made for the run and the repositories served
+   locally (`scripts/repos-test.sh`), in a clean container of each release: a changed index,
+   one signed by someone else and a changed package are refused, and `apt upgrade` or `dnf
+   upgrade` takes an older version to this one.
+6. **Left for the release:** README's and the wiki's install lines; and once it is out,
+   the published repositories tried on this machine, before the release is announced.
+
+After an upgrade of the distribution, Ubuntu's upgrader turns other people's repositories
+off, and each release has a suite of its own: the `.sources` file is fetched again (the page
+says so).
 
 **Done when** `apt upgrade` and `dnf upgrade` take an installed release to the next one.
 
