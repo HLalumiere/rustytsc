@@ -69,6 +69,11 @@ type StatsFn = Box<dyn Fn(bool)>;
 /// Called with how the desktop fits the view.
 type ScalingFn = Box<dyn Fn(Scaling)>;
 type CapabilitiesFn = Box<dyn Fn(Capabilities)>;
+type RefusedFn = Box<dyn Fn(&str)>;
+
+/// What the user is told when a session speaks another host protocol: the package was
+/// updated while the app ran, and the app starts the new session program.
+const UPDATED: &str = "rustytsc was updated while it was open, so this connection shows in a window of its own. To use tabs again, close all of rustytsc's windows and start it again.";
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -91,6 +96,12 @@ struct TabPerf {
 thread_local! {
     /// libEGL, to look GL functions up (GTK draws with EGL on Wayland).
     static EGL: Option<Rc<Egl>> = unsafe { Egl::load_required() }.ok().map(Rc::new);
+}
+
+/// The words over the picture while the session `name` reconnects, as its own window has.
+fn reconnecting_text(name: &str, (attempt, max): (u32, u32), in_window: bool) -> String {
+    let place = if in_window { "window" } else { "tab" };
+    format!("Reconnecting to {name}…\nAttempt {attempt} of {max}. The connection to the remote computer was lost.\nClose the {place} to stop.")
 }
 
 struct Gl {
@@ -172,7 +183,16 @@ impl ClipWait {
 }
 
 struct Inner {
+    /// What a tab or window holds: the area, and over it the word of a broken connection.
+    /// (The area alone has the input: the overlay takes neither focus nor pointer.)
+    frame: gtk::Overlay,
     area: gtk::GLArea,
+    /// "Reconnecting…", while the session tries to bring its connection back.
+    notice: gtk::Label,
+    /// The remote pointer's image, while it has one of its own.
+    cursor: RefCell<Option<crate::cursor::Image>>,
+    /// The attempt it is at, of how many.
+    reconnecting: Cell<Option<(u32, u32)>>,
     chan: RefCell<Channel>,
     pool: Cell<u32>,
     bufs: RefCell<Vec<Buf>>,
@@ -213,6 +233,7 @@ struct Inner {
     swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
     on_hello: RefCell<Option<HelloFn>>,
+    on_refused: RefCell<Option<RefusedFn>>,
     on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
     on_picture: RefCell<Option<Box<dyn Fn()>>>,
     on_want_attach: RefCell<Option<Box<dyn Fn()>>>,
@@ -301,9 +322,20 @@ impl Viewport {
         area.set_vexpand(true);
         area.set_focusable(true);
         area.set_can_focus(true);
+        let notice = gtk::Label::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).justify(gtk::Justification::Center).wrap(true).can_target(false).visible(false).build();
+        notice.add_css_class("osd");
+        notice.add_css_class("reconnecting");
+        crate::window::style_once(&notice.display(), "label.reconnecting { padding: 18px 24px; border-radius: 12px; }");
+        let frame = gtk::Overlay::new();
+        frame.set_child(Some(&area));
+        frame.add_overlay(&notice);
         let fd = sock.as_raw_fd();
         let inner = Rc::new(Inner {
+            frame,
             area: area.clone(),
+            notice,
+            cursor: RefCell::new(None),
+            reconnecting: Cell::new(None),
             chan: RefCell::new(Channel::new(sock)),
             pool: Cell::new(0),
             bufs: RefCell::new(Vec::new()),
@@ -327,6 +359,7 @@ impl Viewport {
             swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
             on_hello: RefCell::new(None),
+            on_refused: RefCell::new(None),
             on_fullscreen: RefCell::new(None),
             on_picture: RefCell::new(None),
             on_want_attach: RefCell::new(None),
@@ -378,6 +411,13 @@ impl Viewport {
         }
         v.connect_gl();
         v.connect_input();
+        // Moved between a tab and a window, it says how to stop it there.
+        let weak = v.downgrade();
+        v.inner.frame.connect_map(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.show_reconnecting();
+            }
+        });
         crate::clipboard::watch(&v);
         // Messages from the session, read as they come.
         let weak = Rc::downgrade(&v.inner);
@@ -392,8 +432,24 @@ impl Viewport {
         v
     }
 
-    pub fn widget(&self) -> &gtk::GLArea {
-        &self.inner.area
+    /// What goes in a tab or window. It takes no focus itself: [`grab_focus`](Self::grab_focus).
+    pub fn widget(&self) -> &gtk::Overlay {
+        &self.inner.frame
+    }
+
+    /// Give the picture the keyboard.
+    pub fn grab_focus(&self) {
+        self.inner.area.grab_focus();
+    }
+
+    /// Say over the picture that the session is reconnecting, or no longer.
+    fn show_reconnecting(&self) {
+        let inner = &self.inner;
+        if let Some(attempt) = inner.reconnecting.get() {
+            let in_window = crate::session_window::window_of(inner.frame.upcast_ref()).is_some();
+            inner.notice.set_text(&reconnecting_text(&self.name(), attempt, in_window));
+        }
+        inner.notice.set_visible(inner.reconnecting.get().is_some());
     }
 
     /// Called once the session closed its end (it ended).
@@ -407,6 +463,12 @@ impl Viewport {
     /// its own because this view can't draw (no OpenGL ES 3): its place can go.
     pub fn on_hello(&self, f: impl Fn(bool, bool) + 'static) {
         *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Called with what to tell the user when the session can't be shown here at all: it
+    /// is of another version, and goes on in a window of its own.
+    pub fn on_refused(&self, f: impl Fn(&str) + 'static) {
+        *self.inner.on_refused.borrow_mut() = Some(Box::new(f));
     }
 
     /// Called on Ctrl+Alt+Enter (full screen and back, as in the session's own window).
@@ -526,7 +588,16 @@ impl Viewport {
     /// cursor a removed widget set until the pointer moves onto another (seen live: no
     /// cursor after closing a tab; likely the remote one, hidden as the session ended).
     pub fn reset_cursor(&self) {
+        self.inner.cursor.take();
         self.inner.area.set_cursor(None);
+    }
+
+    /// The remote pointer's image on the view, for the scale of the screen it is on.
+    fn show_cursor(&self) {
+        let inner = &self.inner;
+        if let Some(image) = inner.cursor.borrow().as_ref() {
+            inner.area.set_cursor(Some(&image.cursor(inner.size.get().2)));
+        }
     }
 
     /// Ask the session to end.
@@ -649,6 +720,9 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
+            // The session may still run (it was given up on here): at the end of its
+            // socket it moves to a window of its own, instead of going on unseen.
+            let _ = self.inner.chan.borrow().socket().shutdown(std::net::Shutdown::Both);
             // Pastes waiting for it get nothing, and its remote copy leaves the clipboard.
             self.inner.clip_waits.borrow_mut().clear();
             crate::clipboard::session_closed(self);
@@ -675,6 +749,9 @@ impl Viewport {
             ToApp::Hello { version, .. } if version != hostproto::VERSION => {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
+                if let Some(f) = inner.on_refused.borrow().as_ref() {
+                    f(UPDATED);
+                }
             }
             ToApp::Hello { own_window, fullscreen, dmabuf, .. } => {
                 inner.detached.set(own_window);
@@ -731,25 +808,33 @@ impl Viewport {
                 *inner.pending.borrow_mut() = Some((buffer, all));
                 inner.area.queue_render();
             }
-            ToApp::Cursor { width, height, hot_x, hot_y, pixels } => {
-                let bytes = glib::Bytes::from_owned(pixels);
-                let tex = gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, width as usize * 4);
-                inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, hot_x as i32, hot_y as i32, None)));
+            ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels } => {
+                *inner.cursor.borrow_mut() = Some(crate::cursor::Image { width, height, hotspot: (hot_x, hot_y), pixels: pixels.into(), scale });
+                self.show_cursor();
             }
             ToApp::HoldPointer(Hold::Free) => {
                 inner.pointer_held.set(Hold::Free);
                 inner.pointer_lock.take();
             }
             ToApp::HoldPointer(how) => self.hold_pointer(how),
-            ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
+            ToApp::CursorNamed(name) => {
+                inner.cursor.take();
+                inner.area.set_cursor_from_name(Some(&name));
+            }
             // A single transparent pixel, not GTK's "none" (no cursor), which WSLg
             // ignores: the last one stayed. The same on every compositor.
             ToApp::CursorHidden => {
+                inner.cursor.take();
                 let tex = gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::B8g8r8a8Premultiplied, &glib::Bytes::from_static(&[0; 4]), 4);
                 inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, 0, 0, None)));
             }
             ToApp::Attached => {
                 inner.detached.set(false);
+                // Back from its own full screen to a view that can't draw (made for it only
+                // now): to a window of its own.
+                if inner.gl_failed.get() {
+                    return self.send(&ToSession::Detach(hostproto::Detach::Window));
+                }
                 self.update_shortcuts();
                 // It ignored our focus while in its own windows: it has the keyboard here
                 // again, with the lock keys as they are now.
@@ -762,6 +847,9 @@ impl Viewport {
             }
             ToApp::Detached => {
                 inner.detached.set(true);
+                // Its own window says it from now on.
+                inner.reconnecting.set(None);
+                self.show_reconnecting();
                 self.update_shortcuts();
                 // The statistics and the test panel stay with the session's own window.
                 inner.test_panel.borrow_mut().take();
@@ -821,6 +909,10 @@ impl Viewport {
                         f(index, count);
                     }
                 }
+            }
+            ToApp::Reconnecting { attempt, max } => {
+                inner.reconnecting.set((attempt > 0).then_some((attempt, max)));
+                self.show_reconnecting();
             }
             ToApp::Capabilities(c) => {
                 if inner.capabilities.replace(c) != c {
@@ -975,7 +1067,9 @@ impl Viewport {
         let surface = a.native().and_then(|n| n.surface());
         let scale = surface.as_ref().map_or(a.scale_factor() as f64, |s| s.scale());
         let (w, h) = device_size((a.width(), a.height()), scale);
-        inner.size.set((w, h, scale));
+        if inner.size.replace((w, h, scale)).2 != scale {
+            self.show_cursor();
+        }
         // Follow the surface's scale (the window may move to another monitor).
         let watched = inner.scale_watch.borrow().as_ref().map(|(s, _)| s.clone());
         if surface != watched {
@@ -1703,6 +1797,13 @@ unsafe fn upload(g: &mut Gl, data: &[u8], stride: usize, size: (u32, u32), damag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_connection_says_how_to_stop_it() {
+        let tab = reconnecting_text("Work", (2, 20), false);
+        assert_eq!(tab.lines().collect::<Vec<_>>(), ["Reconnecting to Work…", "Attempt 2 of 20. The connection to the remote computer was lost.", "Close the tab to stop."]);
+        assert!(reconnecting_text("Work", (2, 20), true).ends_with("Close the window to stop."));
+    }
 
     #[test]
     fn device_pixels_at_fractional_scales() {

@@ -497,6 +497,14 @@ impl Launcher {
             });
         }
         {
+            let me = self.me.clone();
+            v.on_refused(move |why| {
+                if let Some(l) = me.upgrade() {
+                    l.show_error(why, None, None);
+                }
+            });
+        }
+        {
             let (me, w) = (self.me.clone(), v.widget().downgrade());
             v.on_picture(move || {
                 if let (Some(l), Some(w)) = (me.upgrade(), w.upgrade()) {

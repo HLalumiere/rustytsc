@@ -56,8 +56,9 @@ pub struct Hosted {
     /// How it was asked to (the file, then the app's menu): `scaling` is that as far as
     /// the connection can do it, which may change while the session runs.
     wanted: Scaling,
-    /// The cursor last sent (the server repeats the same one often).
-    cursor: Option<CursorShape>,
+    /// The cursor last sent (the server repeats the same one often), and its scale (see
+    /// [`cursor_scale`]).
+    cursor: Option<(CursorShape, f64)>,
     /// Moved to a window of our own: no more frames to the app, and its going away no
     /// longer ends the session.
     detached: bool,
@@ -134,6 +135,16 @@ pub(super) struct HostPerf {
     /// From starting a read-back to sending its frame.
     pub ready_ns: u64,
     pub ready_max_ns: u64,
+}
+
+/// The tab's pixels for one of the pointer's, `side` its longer side: the pointer is
+/// scaled as the desktop is, as in our own window. It grows to no more than 1024 pixels.
+fn cursor_scale(shown: Shown, side: u32) -> f64 {
+    if shown.view.width <= 0 || shown.place.width <= 0 {
+        return 1.0;
+    }
+    let most = (1024.0 / f64::from(side.max(1))).clamp(1.0, hostproto::CURSOR_SCALE_MAX);
+    (f64::from(shown.place.width) / f64::from(shown.view.width)).clamp(hostproto::CURSOR_SCALE_MIN, most)
 }
 
 /// Whether two cursor shapes look the same.
@@ -350,7 +361,8 @@ impl App {
         let chan = Channel::new(sock);
         let dmabuf = self.gpu.as_ref().is_some_and(|g| g.can_share());
         chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf, own_window, fullscreen }).map_err(|e| e.to_string())?;
-        chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
+        // (An app that refuses that has closed its end already: seen below, as its end.)
+        let _ = chan.send(&ToApp::Title(self.title.clone()));
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
@@ -369,11 +381,20 @@ impl App {
             let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(h.chan.socket()), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+                // An app of 1.6.2 or before that refuses our version keeps the socket open.
+                if !app_reads(&h.chan) {
+                    eprintln!("host: the app doesn't read what it is sent");
+                    let _ = h.chan.socket().shutdown(std::net::Shutdown::Both);
+                    self.host_gone();
+                    return Ok(());
+                }
                 eprintln!("host: no tab size from the app; starting at the usual size");
                 break;
             }
-            if !self.host_readable() {
-                return Err("the app closed the tab's connection".into());
+            // Refused (another version's app) or gone: we go on in a window of our own,
+            // made once we are connected.
+            if !self.host_readable() || self.ended.is_some() {
+                return Ok(());
             }
         }
         Ok(())
@@ -442,7 +463,7 @@ impl App {
     /// remote's cursor comes back with [`App::host_cursor`].
     pub(super) fn host_cursor_default(&mut self) {
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
-        h.cursor = Some(CursorShape::Default);
+        h.cursor = Some((CursorShape::Default, 1.0));
         self.host_send(ToApp::CursorNamed("default".into()));
     }
 
@@ -540,6 +561,7 @@ impl App {
         self.host_send(ToApp::Attached);
         self.host_send_monitor();
         self.host_send(ToApp::Scaling(scaling));
+        self.host_send_reconnecting();
         eprintln!("host: back in the app");
         if self.win.as_ref().is_some_and(|w| w.fullscreen) {
             self.leave_fullscreen();
@@ -758,7 +780,8 @@ impl App {
                 if let Some(h) = self.hosted.as_mut() {
                     h.bye = true;
                 }
-                self.disconnect();
+                // (Closed before there is a connection: none is made.)
+                self.end_session();
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
             ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
@@ -1071,6 +1094,14 @@ impl App {
         self.host_send(ToApp::Marks(hostproto::Marks { view_only: self.view_only, unencrypted: self.unencrypted }));
     }
 
+    /// While the app shows us, tell it which attempt to reconnect runs, or none.
+    pub(super) fn host_send_reconnecting(&self) {
+        if self.shown_by_app() {
+            let (attempt, max) = self.reconnecting.unwrap_or_default();
+            self.host_send(ToApp::Reconnecting { attempt, max });
+        }
+    }
+
     /// Send `m` to the app, if there is one. True if it goes.
     pub(super) fn host_send(&self, m: ToApp) -> bool {
         self.host_send_any(&m)
@@ -1176,6 +1207,10 @@ impl App {
         }
         let shown = self.host_shows();
         let Shown { view, place, .. } = shown;
+        // Scaled otherwise, or back in the app: so is the pointer.
+        if self.host_size().is_some() && self.hosted.as_ref().is_some_and(|h| h.cursor.is_none() || h.drawn_as != Some(shown)) {
+            self.host_cursor();
+        }
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
@@ -1391,7 +1426,11 @@ impl App {
         let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
         // Relative mouse mode hides the local cursor while the pointer is locked.
         let shape = if self.rel.locked() { CursorShape::Hidden } else { self.cursor.clone() };
-        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &shape)) {
+        let scale = match &shape {
+            CursorShape::Image(img) => cursor_scale(self.host_shows(), img.width.max(img.height)),
+            _ => 1.0,
+        };
+        if h.cursor.as_ref().is_some_and(|(c, s)| same_cursor(c, &shape) && *s == scale) {
             return;
         }
         let m = match &shape {
@@ -1400,11 +1439,11 @@ impl App {
             CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
             // Too large for a message: an arrow is better than the shape before it.
             CursorShape::Image(img) if !hostproto::image_fits(img.width, img.height) => ToApp::CursorNamed("default".into()),
-            CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
+            CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), scale, pixels: img.argb.clone() },
         };
         if self.host_send(m) {
             if let Some(h) = self.hosted.as_mut() {
-                h.cursor = Some(shape);
+                h.cursor = Some((shape, scale));
             }
         }
     }
@@ -1425,6 +1464,22 @@ pub(super) fn drawn_to_fit<T>(scale: f64, step: f64, draw: impl Fn(f64) -> Optio
         }
         s = (s - step).max(1.0);
     }
+}
+
+/// Whether the app at the other end reads: something sent to it is read within a second.
+/// (Its Title again, which changes nothing: the first ones it may have read together
+/// with a Hello it then refused.)
+fn app_reads(chan: &Channel) -> bool {
+    if chan.send(&ToApp::Title(String::new())).is_err() {
+        return false;
+    }
+    (0..100).any(|_| {
+        let read = chan.all_read().unwrap_or(true);
+        if !read {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        read
+    })
 }
 
 /// The scaling asked for, as far as the connection can do it: a desktop that can't be
@@ -1450,6 +1505,19 @@ mod tests {
         assert_eq!(allowed_scaling(Scaling::Resize, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Stretch, fixed), Scaling::Stretch);
         assert_eq!(allowed_scaling(Scaling::Fit, fixed), Scaling::Fit);
+    }
+
+    /// An app that refused us and keeps the socket open is told from one with nothing to
+    /// say (review 2026-12-26 #2).
+    #[test]
+    fn an_app_that_stopped_reading_is_noticed() {
+        let (mut app, sock) = Channel::pair().unwrap();
+        let session = Channel::new(sock);
+        assert!(!app_reads(&session));
+        let reader = std::thread::spawn(move || while app.recv::<ToApp>().is_ok() {});
+        assert!(app_reads(&session));
+        drop(session);
+        reader.join().unwrap();
     }
 
     #[test]
@@ -1600,6 +1668,18 @@ mod tests {
             }
             assert_eq!(dst[y * stride + ow * 4..(y + 1) * stride], [0xAA; 8], "past the row, untouched");
         }
+    }
+
+    /// The pointer is scaled with the desktop (review 2026-12-26 #42).
+    #[test]
+    fn the_pointer_is_scaled_as_the_desktop() {
+        let shown = |from: i32, to: i32| Shown { view: Rect { x: 0, y: 0, width: from, height: 100 }, place: Rect { x: 0, y: 0, width: to, height: 100 }, gpu: true };
+        assert_eq!(cursor_scale(shown(1920, 1920), 32), 1.0);
+        assert_eq!(cursor_scale(shown(1920, 960), 32), 0.5);
+        assert_eq!(cursor_scale(shown(800, 1600), 32), 2.0);
+        assert_eq!(cursor_scale(shown(0, 1600), 32), 1.0);
+        assert_eq!(cursor_scale(shown(800, 1600), 2000), 1.0);
+        assert_eq!(cursor_scale(shown(8000, 2), 32), hostproto::CURSOR_SCALE_MIN);
     }
 
     #[test]

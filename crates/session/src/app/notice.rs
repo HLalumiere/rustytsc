@@ -1,6 +1,7 @@
 //! A notice centred on the main window while auto-reconnect tries to bring the session
 //! back: "Reconnecting…, attempt 2 of 20", as mstsc shows. It takes no input (empty
-//! input region); closing the window stops reconnecting.
+//! input region); closing the window stops reconnecting. Shown by the app, it is told
+//! instead, and says so over its picture.
 
 use smithay_client_toolkit::compositor::Region;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -51,6 +52,7 @@ impl App {
     /// Show, redraw or remove the notice to match `self.reconnecting`. Called when an
     /// attempt starts or the session is back, and on every window configure.
     pub(super) fn update_notice(&mut self) {
+        self.host_send_reconnecting();
         let Some(win) = self.win.as_ref().filter(|w| w.configured) else {
             self.notice = None;
             return;

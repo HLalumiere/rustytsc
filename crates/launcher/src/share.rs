@@ -149,8 +149,10 @@ fn ask_mastodon(b: &gtk::Button) {
         entry.connect_changed(move |e| share.set_sensitive(server_host(&e.text()).is_some()));
     }
     let go = {
-        let (entry, pop) = (entry.clone(), pop.clone());
+        // Weakly: the entry and the button in the popover keep this.
+        let (entry, pop) = (entry.downgrade(), pop.downgrade());
         move || {
+            let (Some(entry), Some(pop)) = (entry.upgrade(), pop.upgrade()) else { return };
             let Some(host) = server_host(&entry.text()) else { return };
             if let Some(p) = mastodon_file() {
                 let _ = crate::store::write_setting(&p, host.as_bytes());

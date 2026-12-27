@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 
 pub use remote::Capabilities;
 
@@ -147,8 +147,9 @@ pub enum ToApp {
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
     /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
     Frame { pool: u32, buffer: u8, damage: Vec<Rect> },
-    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot.
-    Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, pixels: Vec<u8> },
+    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot, one
+    /// of its pixels `scale` device pixels large (as the desktop's are in the view).
+    Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, scale: f64, pixels: Vec<u8> },
     /// A system cursor by its CSS name (`text`, `pointer`, ...).
     CursorNamed(String),
     CursorHidden,
@@ -197,6 +198,9 @@ pub enum ToApp {
     /// What the session's own windows say of it where their titles start, for the app's
     /// windows and tabs to say too; sent when one comes true. None unless sent.
     Marks(Marks),
+    /// The connection broke and the session tries to bring it back: attempt `attempt` of
+    /// `max`, which the app says over the picture; attempt 0 once it is over.
+    Reconnecting { attempt: u32, max: u32 },
 }
 
 /// What a session says of itself wherever it is named.
@@ -582,6 +586,10 @@ const IMAGE_REST: usize = 64;
 /// The most an image may be a side.
 const IMAGE_SIDE: u32 = 4096;
 
+/// How small and how large a cursor's pixels may be shown ([`ToApp::Cursor`]).
+pub const CURSOR_SCALE_MIN: f64 = 0.05;
+pub const CURSOR_SCALE_MAX: f64 = 16.0;
+
 /// Whether an image of this size goes in one message: a larger one can't be sent.
 pub fn image_fits(width: u32, height: u32) -> bool {
     width <= IMAGE_SIDE && height <= IMAGE_SIDE && width as usize * height as usize * 4 <= MAX_MESSAGE - IMAGE_REST
@@ -632,10 +640,11 @@ impl Encode for ToApp {
                 }
                 3
             }
-            ToApp::Cursor { width, height, hot_x, hot_y, pixels } => {
+            ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels } => {
                 for v in [*width, *height, *hot_x, *hot_y] {
                     w.u32(v);
                 }
+                w.f64(*scale);
                 w.bytes(pixels);
                 4
             }
@@ -708,6 +717,11 @@ impl Encode for ToApp {
                 w.bool(m.unencrypted);
                 22
             }
+            ToApp::Reconnecting { attempt, max } => {
+                w.u32(*attempt);
+                w.u32(*max);
+                23
+            }
         };
         *out = w.buf;
         (tag, fds)
@@ -762,7 +776,7 @@ impl Message for ToApp {
                 ToApp::Frame { pool, buffer, damage }
             }
             4 => {
-                let (width, height, hot_x, hot_y) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let (width, height, hot_x, hot_y, scale) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.f64()?);
                 let pixels = r.bytes()?;
                 check_image(width, height, &pixels)?;
                 // An empty image is no cursor (GTK makes no texture of it): the session
@@ -773,7 +787,10 @@ impl Message for ToApp {
                 if hot_x >= width || hot_y >= height {
                     return bad("cursor hotspot outside the image");
                 }
-                ToApp::Cursor { width, height, hot_x, hot_y, pixels }
+                if !(CURSOR_SCALE_MIN..=CURSOR_SCALE_MAX).contains(&scale) {
+                    return bad("cursor scale out of range");
+                }
+                ToApp::Cursor { width, height, hot_x, hot_y, scale, pixels }
             }
             5 => ToApp::CursorNamed(r.str()?),
             6 => ToApp::CursorHidden,
@@ -821,6 +838,7 @@ impl Message for ToApp {
             20 => ToApp::Shortcuts(r.bool()?),
             21 => ToApp::Capabilities(Capabilities::from_bits(r.u32()?)),
             22 => ToApp::Marks(Marks { view_only: r.bool()?, unencrypted: r.bool()? }),
+            23 => ToApp::Reconnecting { attempt: r.u32()?, max: r.u32()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1179,6 +1197,16 @@ impl Channel {
         self.out.borrow().iter().map(Vec::len).sum::<usize>() - self.out_at.get()
     }
 
+    /// Whether the other end has read all that was written to it.
+    pub fn all_read(&self) -> io::Result<bool> {
+        let mut left: libc::c_int = 0;
+        // SAFETY: SIOCOUTQ (unix(7)'s, under its terminal name) writes one int.
+        if unsafe { libc::ioctl(self.sock.as_raw_fd(), libc::TIOCOUTQ, &mut left) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(left == 0)
+    }
+
     /// Read what has arrived (blocking if the socket blocks): bytes and descriptors.
     /// `Ok(false)` once the other end has closed.
     pub fn fill(&mut self) -> Result<bool, Error> {
@@ -1375,7 +1403,7 @@ mod tests {
     /// doesn't fit is neither sent nor taken.
     #[test]
     fn images_that_fit_can_be_sent() {
-        let cursor = |width: u32, height: u32| ToApp::Cursor { width, height, hot_x: 0, hot_y: 0, pixels: vec![0; (width * height * 4) as usize] };
+        let cursor = |width: u32, height: u32| ToApp::Cursor { width, height, hot_x: 0, hot_y: 0, scale: 1.0, pixels: vec![0; (width * height * 4) as usize] };
         assert!(image_fits(1024, 1023) && !image_fits(1024, 1024) && !image_fits(u32::MAX, u32::MAX));
         assert!(matches!(round_app(cursor(1024, 1023)), ToApp::Cursor { height: 1023, .. }));
         assert!(frame(&cursor(1024, 1024)).is_err());
@@ -1412,6 +1440,19 @@ mod tests {
         assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Stats(true)));
         assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
         writer.join().unwrap();
+    }
+
+    /// Whether the peer reads can be seen: a session tells so an app that gave up on it
+    /// from one that has nothing to say (review 2026-12-26 #2).
+    #[test]
+    fn a_peer_that_reads_is_told_from_one_that_doesnt() {
+        let (app, sock) = Channel::pair().unwrap();
+        let mut session = Channel::new(sock);
+        assert!(app.all_read().unwrap());
+        app.send(&ToSession::Attach).unwrap();
+        assert!(!app.all_read().unwrap());
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
+        assert!(app.all_read().unwrap());
     }
 
     fn round_app(m: ToApp) -> ToApp {
@@ -1490,7 +1531,7 @@ mod tests {
         let damage = vec![Rect { x: 1, y: 2, width: 3, height: 4 }];
         assert!(matches!(round_app(ToApp::Frame { pool: 3, buffer: 1, damage: damage.clone() }), ToApp::Frame { pool: 3, buffer: 1, damage: d } if d == damage));
         let px = vec![7u8; 2 * 3 * 4];
-        assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, pixels, .. } if pixels == px));
+        assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, scale: 0.5, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, scale: 0.5, pixels, .. } if pixels == px));
         assert!(matches!(round_app(ToApp::CursorNamed("text".into())), ToApp::CursorNamed(n) if n == "text"));
         assert!(matches!(round_app(ToApp::CursorHidden), ToApp::CursorHidden));
         assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));
@@ -1501,6 +1542,9 @@ mod tests {
         assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
         let fixed = Capabilities { resize: false, ..Capabilities::ALL };
         assert!(matches!(round_app(ToApp::Capabilities(fixed)), ToApp::Capabilities(c) if c == fixed));
+        for (attempt, max) in [(2, 20), (0, 0)] {
+            assert!(matches!(round_app(ToApp::Reconnecting { attempt, max }), ToApp::Reconnecting { attempt: a, max: m } if (a, m) == (attempt, max)));
+        }
         for marks in [Marks::default(), Marks { view_only: true, unencrypted: false }, Marks { view_only: false, unencrypted: true }] {
             assert!(matches!(round_app(ToApp::Marks(marks)), ToApp::Marks(m) if m == marks));
         }

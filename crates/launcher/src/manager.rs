@@ -1206,7 +1206,7 @@ impl Manager {
         self.tabs.set_selected_page(&page);
         // Its connection selected, so the tab shows (also when it came from a window).
         self.right.set_visible_child_name("tabs");
-        v.widget().grab_focus();
+        v.grab_focus();
         self.refresh_tab_buttons();
     }
 
@@ -1216,7 +1216,10 @@ impl Manager {
             self.tabs.set_selected_page(&p);
             self.right.set_visible_child_name("tabs");
             self.win.present();
-            widget.grab_focus();
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { p.child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.grab_focus();
+            }
         }
     }
 

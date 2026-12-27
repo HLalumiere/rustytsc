@@ -382,6 +382,10 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         let several = cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span;
         let own = cfg.remote_app.is_some() || (!opts.host_tab && (several || starts_fullscreen));
         app.attach_host(s, own, own && cfg.remote_app.is_none())?;
+        // Its tab was closed already.
+        if app.ended.is_some() {
+            return Ok(ExitCode::SUCCESS);
+        }
     }
     let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.

@@ -159,7 +159,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     crate::window::fix_app_id(win.upcast_ref());
     crate::surfaces::fix_popups(win.upcast_ref());
     win.present();
-    v.widget().grab_focus();
+    v.grab_focus();
     win
 }
 
