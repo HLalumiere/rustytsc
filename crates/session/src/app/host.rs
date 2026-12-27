@@ -546,6 +546,7 @@ impl App {
         self.host_send(ToApp::Attached);
         self.host_send_monitor();
         self.host_send(ToApp::Scaling(scaling));
+        self.host_send_reconnecting();
         eprintln!("host: back in the app");
         if self.win.as_ref().is_some_and(|w| w.fullscreen) {
             self.leave_fullscreen();
@@ -1078,6 +1079,14 @@ impl App {
     /// session: its windows and tabs say it in their way.
     pub fn host_send_marks(&self) {
         self.host_send(ToApp::Marks(hostproto::Marks { view_only: self.view_only, unencrypted: self.unencrypted }));
+    }
+
+    /// While the app shows us, tell it which attempt to reconnect runs, or none.
+    pub(super) fn host_send_reconnecting(&self) {
+        if self.shown_by_app() {
+            let (attempt, max) = self.reconnecting.unwrap_or_default();
+            self.host_send(ToApp::Reconnecting { attempt, max });
+        }
     }
 
     /// Send `m` to the app, if there is one. True if it goes.

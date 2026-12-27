@@ -98,6 +98,12 @@ thread_local! {
     static EGL: Option<Rc<Egl>> = unsafe { Egl::load_required() }.ok().map(Rc::new);
 }
 
+/// The words over the picture while the session `name` reconnects, as its own window has.
+fn reconnecting_text(name: &str, (attempt, max): (u32, u32), in_window: bool) -> String {
+    let place = if in_window { "window" } else { "tab" };
+    format!("Reconnecting to {name}…\nAttempt {attempt} of {max}. The connection to the remote computer was lost.\nClose the {place} to stop.")
+}
+
 struct Gl {
     gl: glow::Context,
     program: glow::Program,
@@ -177,7 +183,14 @@ impl ClipWait {
 }
 
 struct Inner {
+    /// What a tab or window holds: the area, and over it the word of a broken connection.
+    /// (The area alone has the input: the overlay takes neither focus nor pointer.)
+    frame: gtk::Overlay,
     area: gtk::GLArea,
+    /// "Reconnecting…", while the session tries to bring its connection back.
+    notice: gtk::Label,
+    /// The attempt it is at, of how many.
+    reconnecting: Cell<Option<(u32, u32)>>,
     chan: RefCell<Channel>,
     pool: Cell<u32>,
     bufs: RefCell<Vec<Buf>>,
@@ -307,9 +320,19 @@ impl Viewport {
         area.set_vexpand(true);
         area.set_focusable(true);
         area.set_can_focus(true);
+        let notice = gtk::Label::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).justify(gtk::Justification::Center).wrap(true).can_target(false).visible(false).build();
+        notice.add_css_class("osd");
+        notice.add_css_class("reconnecting");
+        crate::window::style_once(&notice.display(), "label.reconnecting { padding: 18px 24px; border-radius: 12px; }");
+        let frame = gtk::Overlay::new();
+        frame.set_child(Some(&area));
+        frame.add_overlay(&notice);
         let fd = sock.as_raw_fd();
         let inner = Rc::new(Inner {
+            frame,
             area: area.clone(),
+            notice,
+            reconnecting: Cell::new(None),
             chan: RefCell::new(Channel::new(sock)),
             pool: Cell::new(0),
             bufs: RefCell::new(Vec::new()),
@@ -385,6 +408,13 @@ impl Viewport {
         }
         v.connect_gl();
         v.connect_input();
+        // Moved between a tab and a window, it says how to stop it there.
+        let weak = v.downgrade();
+        v.inner.frame.connect_map(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.show_reconnecting();
+            }
+        });
         crate::clipboard::watch(&v);
         // Messages from the session, read as they come.
         let weak = Rc::downgrade(&v.inner);
@@ -399,8 +429,24 @@ impl Viewport {
         v
     }
 
-    pub fn widget(&self) -> &gtk::GLArea {
-        &self.inner.area
+    /// What goes in a tab or window. It takes no focus itself: [`grab_focus`](Self::grab_focus).
+    pub fn widget(&self) -> &gtk::Overlay {
+        &self.inner.frame
+    }
+
+    /// Give the picture the keyboard.
+    pub fn grab_focus(&self) {
+        self.inner.area.grab_focus();
+    }
+
+    /// Say over the picture that the session is reconnecting, or no longer.
+    fn show_reconnecting(&self) {
+        let inner = &self.inner;
+        if let Some(attempt) = inner.reconnecting.get() {
+            let in_window = crate::session_window::window_of(inner.frame.upcast_ref()).is_some();
+            inner.notice.set_text(&reconnecting_text(&self.name(), attempt, in_window));
+        }
+        inner.notice.set_visible(inner.reconnecting.get().is_some());
     }
 
     /// Called once the session closed its end (it ended).
@@ -786,6 +832,9 @@ impl Viewport {
             }
             ToApp::Detached => {
                 inner.detached.set(true);
+                // Its own window says it from now on.
+                inner.reconnecting.set(None);
+                self.show_reconnecting();
                 self.update_shortcuts();
                 // The statistics and the test panel stay with the session's own window.
                 inner.test_panel.borrow_mut().take();
@@ -845,6 +894,10 @@ impl Viewport {
                         f(index, count);
                     }
                 }
+            }
+            ToApp::Reconnecting { attempt, max } => {
+                inner.reconnecting.set((attempt > 0).then_some((attempt, max)));
+                self.show_reconnecting();
             }
             ToApp::Capabilities(c) => {
                 if inner.capabilities.replace(c) != c {
@@ -1727,6 +1780,13 @@ unsafe fn upload(g: &mut Gl, data: &[u8], stride: usize, size: (u32, u32), damag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_connection_says_how_to_stop_it() {
+        let tab = reconnecting_text("Work", (2, 20), false);
+        assert_eq!(tab.lines().collect::<Vec<_>>(), ["Reconnecting to Work…", "Attempt 2 of 20. The connection to the remote computer was lost.", "Close the tab to stop."]);
+        assert!(reconnecting_text("Work", (2, 20), true).ends_with("Close the window to stop."));
+    }
 
     #[test]
     fn device_pixels_at_fractional_scales() {
