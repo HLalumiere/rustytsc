@@ -11,8 +11,10 @@
 //! `SessionHandle`).
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::session::{guard, state};
+use crate::settings::SettingsRef;
 use crate::sys;
 
 /// Most window ids a z-order may carry that we pass on.
@@ -59,9 +61,12 @@ pub enum RailEvent {
     Desktop { active: Option<u32>, z_order: Option<Vec<u32>> },
     /// The desktop is hooked and the program was asked to start.
     Started,
-    /// The desktop is hooked again (after a monitor layout, or a reconnect), the program
-    /// still running: Windows may have started its work areas over.
-    Rehooked,
+    /// The desktop is hooked again (after a monitor layout, or a reconnect). The program
+    /// still runs if it is the same `session`; Windows may have started its work areas over.
+    Rehooked { session: RailSession },
+    /// The connection was made again (a reconnect, or a redirection) since the program was
+    /// started. Comes before anything the server tells on the new one.
+    Reconnected,
     /// After an auto-reconnect the server sends every window again: it began (`begin`)
     /// or finished (MS-RDPERP's ARC began and completed). A window it didn't send is
     /// gone, closed while the connection was down.
@@ -84,6 +89,15 @@ pub enum RailEvent {
     /// Windows hid the window from view (`cloaked`), or showed it again, keeping its
     /// show state: framed apps' host windows, windows on another virtual desktop.
     Cloak { id: u32, cloaked: bool },
+}
+
+/// Whether the remote session is the one the program was started in, by the computer's name
+/// and the session's number there (from the server's logon notice, which may not come).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailSession {
+    Same,
+    Another,
+    Unknown,
 }
 
 /// A window icon from the server: straight-alpha pixels, B, G, R, A in memory (as
@@ -124,6 +138,8 @@ pub enum RailCommand {
     /// bars (MS-RDPERP Client System Parameters Update, SPI_SETWORKAREA); Windows sets
     /// the work area of the monitor the rectangle is on.
     WorkArea { left: i16, top: i16, right: i16, bottom: i16 },
+    /// Start the program asked for at connection again: the session is a new one.
+    Start,
     /// Start a program in the session (MS-RDPERP Client Execute PDU), as the program
     /// asked for at connection is started: `logoff.exe` ends the session.
     Execute { program: String, arguments: String },
@@ -132,9 +148,14 @@ pub enum RailCommand {
 /// The rail channel, while connected.
 pub(crate) struct Channel {
     ptr: AtomicPtr<sys::RailClientContext>,
-    /// The program was started. Once per session: the server says the desktop is ready
-    /// again (after a monitor layout, or a reconnect), with the program still running.
+    /// The program was started. Once: the server says the desktop is ready again (after a
+    /// monitor layout, or a reconnect), with the program still running. Should that be
+    /// another session, the front end starts it again ([`RailCommand::Start`]).
     started: AtomicBool,
+    /// The connection was made again, and the server hasn't had our state on it yet.
+    fresh: AtomicBool,
+    /// Which session the program was started in, and which this is.
+    sessions: Mutex<Sessions>,
     /// The session shows a screen that isn't the program's desktop, and the handler was
     /// told ([`RailEvent::Monitored`]).
     unmonitored: AtomicBool,
@@ -143,9 +164,65 @@ pub(crate) struct Channel {
     icons: std::sync::Mutex<std::collections::HashMap<(u32, u32), RailIcon>>,
 }
 
+/// The remote sessions of one connection made again and again, each by the computer's name
+/// and its number there.
+#[derive(Default)]
+struct Sessions {
+    /// Where the program was started, once known.
+    started_in: Option<(String, u32)>,
+    /// This connection's, once the server told.
+    now: Option<(String, u32)>,
+    /// The program was started on this connection.
+    here: bool,
+}
+
+impl Sessions {
+    fn signed_in(&mut self, host: String, id: u32) {
+        self.now = Some((host.to_ascii_lowercase(), id));
+        // Told after the program was started.
+        if self.here {
+            self.started_in.clone_from(&self.now);
+        }
+    }
+
+    fn start(&mut self) {
+        self.here = true;
+        self.started_in.clone_from(&self.now);
+    }
+
+    /// The connection is gone.
+    fn left(&mut self) {
+        self.here = false;
+        self.now = None;
+    }
+
+    fn which(&self) -> RailSession {
+        match (&self.started_in, &self.now) {
+            _ if self.here => RailSession::Same,
+            (Some(a), Some(b)) if a == b => RailSession::Same,
+            (Some(_), Some(_)) => RailSession::Another,
+            _ => RailSession::Unknown,
+        }
+    }
+}
+
 impl Channel {
     pub(crate) fn new() -> Self {
-        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: AtomicBool::new(false), unmonitored: AtomicBool::new(false), icons: Default::default() }
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: AtomicBool::new(false), fresh: AtomicBool::new(false), sessions: Default::default(), unmonitored: AtomicBool::new(false), icons: Default::default() }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The server named the session signed in to: number `id` on `host`.
+    pub(crate) fn signed_in(&self, host: String, id: u32) {
+        self.sessions().signed_in(host, id);
+    }
+
+    /// The connection is gone, or goes elsewhere.
+    pub(crate) fn left(&self) {
+        self.sessions().left();
     }
 
     fn icons(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<(u32, u32), RailIcon>> {
@@ -174,9 +251,14 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
     window.WindowCachedIcon = Some(window_cached_icon);
     window.MonitoredDesktop = Some(monitored_desktop);
     window.NonMonitoredDesktop = Some(non_monitored_desktop);
+    let channel = &state(ctx).rail;
+    if channel.started.load(Ordering::Acquire) {
+        channel.fresh.store(true, Ordering::Release);
+        emit(ctx, RailEvent::Reconnected);
+    }
     // A new connection says anew what the session shows.
     monitored(ctx, true);
-    state(ctx).rail.ptr.store(rail, Ordering::Release);
+    channel.ptr.store(rail, Ordering::Release);
 }
 
 /// The channel is going away: forget it so no command uses it.
@@ -184,7 +266,38 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
 /// # Safety
 /// As for [`connected`].
 pub(crate) unsafe fn disconnected(ctx: *mut sys::rdpContext, rail: *mut sys::RailClientContext) {
+    state(ctx).rail.left();
     let _ = state(ctx).rail.ptr.compare_exchange(rail, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Start the program from the settings, as FreeRDP's clients do: our status, the system
+/// parameters, then the program.
+unsafe fn start(ctx: *mut sys::rdpContext, rail: *mut sys::RailClientContext) -> u32 {
+    state(ctx).rail.sessions().start();
+    sys::client_rail_server_start_cmd(rail)
+}
+
+/// What [`start`] sends besides the program, for a connection made again: a server that
+/// takes it for a new client's goes by nothing said before. Not the whole desktop as the
+/// work area: the front end sends the monitors' own again ([`RailEvent::Rehooked`]), and
+/// what the session has until then is better.
+unsafe fn send_state(ctx: *mut sys::rdpContext, rail: *mut sys::RailClientContext) -> u32 {
+    use sys::TS_SPI_MASK as M;
+    let settings = SettingsRef::from_raw((*ctx).settings);
+    let mut flags = settings.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_RemoteAppFeatureFlags) & !sys::RAIL_CLIENTSTATUS_AUTORECONNECT;
+    if settings.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AutoReconnectionEnabled) {
+        flags |= sys::RAIL_CLIENTSTATUS_AUTORECONNECT;
+    }
+    let status = sys::RAIL_CLIENT_STATUS_ORDER { flags };
+    let rc = (*rail).ClientInformation.map_or(0, |f| f(rail, &status));
+    if rc != 0 {
+        return rc;
+    }
+    let mut o: sys::RAIL_SYSPARAM_ORDER = std::mem::zeroed();
+    o.params = M::SPI_MASK_SET_HIGH_CONTRAST | M::SPI_MASK_SET_MOUSE_BUTTON_SWAP | M::SPI_MASK_SET_KEYBOARD_PREF | M::SPI_MASK_SET_DRAG_FULL_WINDOWS | M::SPI_MASK_SET_KEYBOARD_CUES;
+    // As `client_rail_server_start_cmd`: everything but "on".
+    o.highContrast.flags = 0x7E;
+    (*rail).ClientSystemParam.map_or(0, |f| f(rail, &o))
 }
 
 /// Send a client message, if the channel is up.
@@ -222,6 +335,7 @@ pub(crate) unsafe fn send(ctx: *mut sys::rdpContext, c: RailCommand) {
             let o = sys::RAIL_SYSMENU_ORDER { windowId: id, left: x, top: y };
             r.ClientSystemMenu.map(|f| f(rail, &o))
         }
+        RailCommand::Start => Some(start(ctx, rail)),
         RailCommand::Execute { program, arguments } => {
             let (Ok(p), Ok(a)) = (std::ffi::CString::new(program), std::ffi::CString::new(arguments)) else {
                 eprintln!("remoteapp: a program name holds a NUL");
@@ -448,10 +562,17 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
                 return 0;
             }
             if channel.started.swap(true, Ordering::AcqRel) {
-                emit(ctx, RailEvent::Rehooked);
+                if channel.fresh.swap(false, Ordering::AcqRel) {
+                    let rc = send_state(ctx, rail);
+                    if rc != 0 {
+                        eprintln!("remoteapp: telling the server our settings again failed (0x{rc:x})");
+                    }
+                }
+                let session = channel.sessions().which();
+                emit(ctx, RailEvent::Rehooked { session });
                 return 1;
             }
-            let rc = sys::client_rail_server_start_cmd(rail);
+            let rc = start(ctx, rail);
             if rc != 0 {
                 eprintln!("remoteapp: starting the program failed (0x{rc:x})");
                 return 0;
@@ -518,7 +639,49 @@ pub fn exec_error(code: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_icon, fix_alpha, RailIcon, MAX_CACHED_ICONS};
+    use super::{cache_icon, fix_alpha, RailIcon, RailSession, Sessions, MAX_CACHED_ICONS};
+
+    #[test]
+    fn a_session_is_known_by_its_computer_and_number() {
+        let mut s = Sessions::default();
+        // Named before the program is started, and again after, in other letters.
+        s.signed_in("Host1.example".into(), 3);
+        s.start();
+        assert_eq!(s.which(), RailSession::Same);
+        // Cut off: nothing is known until the server says.
+        s.left();
+        assert_eq!(s.which(), RailSession::Unknown);
+        s.signed_in("host1.example".into(), 3);
+        assert_eq!(s.which(), RailSession::Same);
+        // The same number on another computer, and another one on the same.
+        for (host, id) in [("host2.example", 3), ("host1.example", 4)] {
+            s.left();
+            s.signed_in(host.into(), id);
+            assert_eq!(s.which(), RailSession::Another);
+        }
+        // Started again there: that is its session now.
+        s.start();
+        assert_eq!(s.which(), RailSession::Same);
+        s.left();
+        s.signed_in("host1.example".into(), 4);
+        assert_eq!(s.which(), RailSession::Same);
+    }
+
+    #[test]
+    fn a_session_named_only_after_the_start_is_its_session() {
+        let mut s = Sessions::default();
+        s.start();
+        s.signed_in("host".into(), 1);
+        s.left();
+        s.signed_in("host".into(), 2);
+        assert_eq!(s.which(), RailSession::Another);
+        // Never named: unknown, however often the connection is made again.
+        let mut s = Sessions::default();
+        s.start();
+        s.left();
+        s.signed_in("host".into(), 2);
+        assert_eq!(s.which(), RailSession::Unknown);
+    }
 
     #[test]
     fn an_icon_that_cant_be_read_empties_its_cache_slot() {

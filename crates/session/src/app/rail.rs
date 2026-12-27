@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use freerdp::{RailCommand, RailEvent, RailWindow};
+use freerdp::{RailCommand, RailEvent, RailSession, RailWindow};
 use remote::Rect;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
@@ -783,6 +783,12 @@ pub(crate) struct Rail {
     /// While the server sends every window again (after an auto-reconnect): the windows
     /// named since it began. The others are gone ([`Rail::resync_end`]).
     resync: Option<HashSet<u32>>,
+    /// The connection was made again and the desktop isn't hooked yet: what was there
+    /// before, to tell whether the session is still the same one.
+    back: Option<Back>,
+    /// The program was started again, in a new session, and has shown nothing yet: the
+    /// old session's windows going is no reason to log off.
+    starting_again: bool,
     /// The session shows a screen that isn't the program's desktop.
     other_screen: bool,
     /// Counts those screens, so that an OTHER_SCREEN_AFTER timer acts only on its own.
@@ -793,6 +799,33 @@ pub(crate) struct Rail {
     not_started: Option<String>,
     /// [`MAX_WINDOWS`] was reached, and said (once).
     full_said: bool,
+}
+
+/// What we had when the connection was made again, and heard since ([`Rail::back`]).
+#[derive(Default)]
+struct Back {
+    /// The windows known then.
+    earlier: HashSet<u32>,
+    /// One of them had been on screen.
+    shown: bool,
+    /// The server has named one of them since: it is the same session.
+    named: bool,
+    /// The server has sent every window it has.
+    resynced: bool,
+}
+
+/// Whether the program is to be started again, the desktop being hooked on a new
+/// connection: only in a session that is clearly a new one, or two copies would run in the
+/// old one. That is one the server gives another number, or, if it gives none, one that
+/// was sent whole and has none of the windows that were on screen, nor any other to see
+/// (`any`: the program may have swapped its windows meanwhile).
+fn starts_again(session: RailSession, back: &Back, any: bool) -> bool {
+    !back.named
+        && match session {
+            RailSession::Same => false,
+            RailSession::Another => true,
+            RailSession::Unknown => back.resynced && back.shown && !any,
+        }
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -854,6 +887,9 @@ impl Rail {
 
     /// The server named window `id` (an order for it): it is still there.
     fn heard(&mut self, id: u32) {
+        if let Some(back) = self.back.as_mut() {
+            back.named |= back.earlier.contains(&id);
+        }
         if let Some(seen) = self.resync.as_mut().filter(|_| self.windows.contains_key(&id)) {
             seen.insert(id);
         }
@@ -909,11 +945,36 @@ impl Rail {
         failed
     }
 
+    /// The connection was made again: what the server tells from here on is of the session
+    /// it leads to, perhaps another.
+    fn reconnected(&mut self) {
+        self.resync = None;
+        let shown = self.windows.values().any(|r| r.was_shown);
+        self.back = Some(Back { earlier: self.windows.keys().copied().collect(), shown, ..Back::default() });
+    }
+
+    /// The desktop is hooked, in `session`. After a reconnect to a new session: the
+    /// windows of the old one still here, the program being started again.
+    fn hooked(&mut self, session: RailSession) -> Option<Vec<u32>> {
+        let back = self.back.take()?;
+        let any = self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX)));
+        if self.logging_off || self.backgrounded || !starts_again(session, &back, any) {
+            return None;
+        }
+        self.starting_again = true;
+        self.shown_once = false;
+        self.server_active = None;
+        Some(back.earlier.into_iter().filter(|id| self.windows.contains_key(id)).collect())
+    }
+
     /// The server finished sending every window again: those it didn't send, which
     /// closed while the connection was down (no delete comes for them). None if it
     /// never began.
     fn resync_end(&mut self) -> Vec<u32> {
         let Some(seen) = self.resync.take() else { return Vec::new() };
+        if let Some(back) = self.back.as_mut() {
+            back.resynced = true;
+        }
         let mut gone: Vec<u32> = self.windows.keys().copied().filter(|k| !seen.contains(k)).collect();
         gone.sort_unstable();
         gone
@@ -1111,7 +1172,7 @@ impl App {
     fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
-            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } | RailEvent::WindowDeleted(id) => rail.heard(*id),
             RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
             _ => {}
         }
@@ -1221,11 +1282,17 @@ impl App {
                     w.commit();
                 }
             }
-            RailEvent::Rehooked => {
+            RailEvent::Reconnected => rail.reconnected(),
+            RailEvent::Rehooked { session } => {
+                let old = rail.hooked(session);
                 // Asked for while the connection was down, the logoff never got there.
                 if rail.logging_off {
                     eprintln!("remoteapp: logging off again, after the reconnect");
                     self.rail_log_off();
+                } else if let Some(old) = old {
+                    eprintln!("remoteapp: the connection came back to a new session; starting the program again");
+                    old.into_iter().for_each(|id| self.rail_window_deleted(id));
+                    self.rail_send(RailCommand::Start);
                 }
                 self.rail_relearn_work_areas();
             }
@@ -2084,6 +2151,7 @@ impl App {
                         committed.push(*id);
                         r.was_shown = true;
                         rail.not_started = None;
+                        rail.starting_again = false;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -2429,7 +2497,7 @@ impl App {
         let mut rounds = 0;
         let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
-            if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
+            if rail.toplevels() > 0 || rail.logging_off || rail.starting_again || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
             if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
@@ -2618,6 +2686,63 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second copy in the same session is worse than none: only a session that is
+    /// clearly a new one gets the program again.
+    #[test]
+    fn only_a_new_session_gets_the_program_again() {
+        use RailSession::{Another, Same, Unknown};
+        let back = |shown, named, resynced| Back { shown, named, resynced, ..Back::default() };
+        assert!(starts_again(Another, &back(true, false, true), false));
+        // Whatever it shows already, and if nothing was shown before the cut.
+        assert!(starts_again(Another, &back(false, false, false), true));
+        // The windows are back: whatever the number, it is the same.
+        assert!(!starts_again(Another, &back(true, true, true), false));
+        // The program closed while the connection was down.
+        assert!(!starts_again(Same, &back(true, false, true), false));
+        // No number to go by: all the windows gone, and nothing else to see.
+        assert!(starts_again(Unknown, &back(true, false, true), false));
+        assert!(!starts_again(Unknown, &back(true, false, true), true));
+        assert!(!starts_again(Unknown, &back(true, false, false), false));
+        assert!(!starts_again(Unknown, &back(false, false, true), false));
+    }
+
+    #[test]
+    fn a_reconnect_tells_a_new_session_from_the_old() {
+        let known = |ids: &[u32]| {
+            let mut rail = Rail::default();
+            for &id in ids {
+                rail.entry(id).unwrap().was_shown = true;
+            }
+            rail
+        };
+        // Sent again, one of the two: the same session, and the other closed meanwhile.
+        let mut rail = known(&[1, 2]);
+        rail.reconnected();
+        rail.resync = Some(HashSet::new());
+        rail.entry(1);
+        assert_eq!(rail.resync_end(), [2]);
+        assert_eq!(rail.hooked(RailSession::Unknown), None);
+        assert!(!rail.starting_again);
+        // A window named only as it goes was there too.
+        let mut rail = known(&[1]);
+        rail.reconnected();
+        rail.heard(1);
+        rail.forget(1);
+        assert_eq!(rail.hooked(RailSession::Another), None);
+        // Another session, whose server sends no list: the old windows are to go.
+        let mut rail = known(&[1]);
+        rail.reconnected();
+        assert_eq!(rail.hooked(RailSession::Another), Some(vec![1]));
+        assert!(rail.starting_again);
+        // Hooked again later on the same connection (a monitor layout): nothing to do.
+        assert_eq!(rail.hooked(RailSession::Same), None);
+        // The old one was being logged off: this one is too.
+        let mut rail = known(&[1]);
+        rail.logging_off = true;
+        rail.reconnected();
+        assert_eq!(rail.hooked(RailSession::Another), None);
+    }
 
     #[test]
     fn a_session_that_ends_is_no_other_screen_to_wait_on() {

@@ -776,6 +776,7 @@ impl Redirections {
 unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
+        st.rail.left();
         i32::from(!st.disconnect_requested() && st.redirections.follow())
     })
 }
@@ -1563,10 +1564,15 @@ fn checked_by_nla(selected_protocol: u32) -> bool {
 /// Save Session Info (session thread): a logon notice says the user is signed in
 /// (`INFO_TYPE_LOGON`, `_LONG`, `_PLAIN_NOTIFY`); the auto-reconnect cookie and logon
 /// errors (`INFO_TYPE_LOGON_EXTENDED_INF`) are FreeRDP's to keep. Always returns TRUE.
-unsafe extern "C" fn save_session_info(ctx: *mut sys::rdpContext, kind: u32, _data: *const c_void) -> sys::BOOL {
+unsafe extern "C" fn save_session_info(ctx: *mut sys::rdpContext, kind: u32, data: *const c_void) -> sys::BOOL {
     guard(1, || {
         if kind <= 2 {
             state(ctx).handler().logged_on();
+            // The first two name the session.
+            if kind < 2 && !data.is_null() {
+                let host = SettingsRef::from_raw((*ctx).settings).server_hostname().unwrap_or_default();
+                state(ctx).rail.signed_in(host, (*data.cast::<sys::logon_info>()).sessionId);
+            }
         }
         1
     })
