@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use rdpfile::catalog::{Protocol, PROTOCOL_KEY};
+use rdpfile::catalog::{steers, Protocol, PROTOCOL_KEY};
 use rdpfile::trust::Redirection;
 use rdpfile::RdpFile;
 
@@ -323,11 +323,12 @@ fn show_account(c: &Option<crate::tree::Credentials>) -> Option<String> {
     Some(if c.password.is_empty() { who } else { format!("{who} (password saved)") })
 }
 
-/// The differences between two groups' own settings, accounts and notes.
-fn group_changes(mine: &crate::tree::Node, theirs: &crate::tree::Node) -> Vec<(String, Option<String>, Option<String>)> {
+/// The differences between two groups' own settings, accounts and notes. `foreign`:
+/// without those that never come to this one ([`Merge::join`]).
+fn group_changes(mine: &crate::tree::Node, theirs: &crate::tree::Node, foreign: bool) -> Vec<(String, Option<String>, Option<String>)> {
     let mut out = Vec::new();
     let keys: std::collections::BTreeSet<&String> = mine.settings.keys().chain(theirs.settings.keys()).collect();
-    for k in keys {
+    for k in keys.into_iter().filter(|k| !foreign || !steers(k)) {
         let (a, b) = (mine.settings.get(k), theirs.settings.get(k));
         if a != b {
             out.push((k.clone(), a.map(show_value), b.map(show_value)));
@@ -348,21 +349,21 @@ fn group_changes(mine: &crate::tree::Node, theirs: &crate::tree::Node) -> Vec<(S
 /// The groups of `other` that join a same-named group when merged into `parent` but
 /// whose own settings differ (identical ones join without a word).
 pub fn group_differences(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<GroupDiff> {
-    fn walk(dir: &Directory, here: &ChildLists<'_>, at: NodeId, kids: &ChildLists<'_>, from: NodeId, out: &mut Vec<GroupDiff>) {
+    fn walk(dir: &Directory, here: &ChildLists<'_>, at: NodeId, (other, kids): (&Directory, &ChildLists<'_>), from: NodeId, out: &mut Vec<GroupDiff>) {
         let names = by_name(here, at);
         for c in kids.get(&from).into_iter().flatten() {
             if let Some(e) = names.get(&c.name.to_ascii_lowercase()).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
-                let changes = group_changes(e, c);
+                let changes = group_changes(e, c, other.foreign);
                 if !changes.is_empty() {
                     out.push(GroupDiff { path: dir.path(e.id), changes });
                 }
-                walk(dir, here, e.id, kids, c.id, out);
+                walk(dir, here, e.id, (other, kids), c.id, out);
             }
         }
     }
     let other = folded(other);
     let mut out = Vec::new();
-    walk(dir, &dir.child_lists(), parent, &other.child_lists(), other.root, &mut out);
+    walk(dir, &dir.child_lists(), parent, (&other, &other.child_lists()), other.root, &mut out);
     out
 }
 
@@ -445,7 +446,8 @@ fn place(dir: &mut Directory, other: &Directory, kids: &ChildLists<'_>, c: &crat
 /// connection goes as `on` says, one taken by a group (or a group's by a connection)
 /// gets a free name, and the rest is added. Its root's settings go into its top entries
 /// (the directory's own defaults stay). A directory someone else exported goes through
-/// [`restrict`] first.
+/// [`restrict`] first; where its groups' connections go stays with those connections
+/// ([`steers`]), whatever `groups` says.
 pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
     if dir.get(parent).is_none_or(|p| p.kind != Kind::Group) {
         return Err(Error::Invalid("import into a group".into()));
@@ -453,13 +455,15 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
     let other = folded(other);
     let here = dir.child_lists().into_iter().map(|(id, c)| (id, c.into_iter().map(|n| n.id).collect())).collect();
     let mut m = Merge { kids: other.child_lists(), other: &other, on, groups, here, gone: HashSet::new(), done: Merged::default() };
-    let merged = m.join(dir, parent, other.root);
+    let merged = m.join(dir, parent, other.root, &Settings::new());
     // Also when it failed midway: what was to go has its copy already.
     dir.remove_all(&m.gone);
     merged?;
     dir.validate()?;
     Ok(m.done)
 }
+
+type Settings = std::collections::BTreeMap<String, Value>;
 
 /// A merge under way. Both directories' children are gathered once, and what is replaced is
 /// removed at the end: each would otherwise go through the whole directory for every entry.
@@ -476,22 +480,33 @@ struct Merge<'a> {
 }
 
 impl Merge<'_> {
-    /// Merge what `from` holds in the file into the group `at`.
-    fn join(&mut self, dir: &mut Directory, at: NodeId, from: NodeId) -> Result<(), Error> {
+    /// Merge what `from` holds in the file into the group `at`. `own`: what the file's groups
+    /// say of where their connections go, which someone else's directory doesn't say for the
+    /// connections already here. Each entry that comes in gets it as its own instead.
+    fn join(&mut self, dir: &mut Directory, at: NodeId, from: NodeId, own: &Settings) -> Result<(), Error> {
         let mut level = Level::new(dir, self.here.get(&at).into_iter().flatten().filter(|id| !self.gone.contains(id)));
         for c in self.kids.get(&from).cloned().into_iter().flatten() {
             let existing = level.names.get(&c.name.to_ascii_lowercase()).map(|n| n.before.front().copied());
             match existing {
                 Some(Some((e, Kind::Group))) if c.kind == Kind::Group => {
+                    let mut below = own.clone();
+                    if self.other.foreign {
+                        below.extend(c.settings.iter().filter(|(k, _)| steers(k)).map(|(k, v)| (k.clone(), v.clone())));
+                    }
                     if self.groups == GroupSettings::Theirs {
                         let g = dir.get_mut(e).expect("found");
-                        g.settings = c.settings.clone();
+                        if self.other.foreign {
+                            g.settings.retain(|k, _| steers(k));
+                            g.settings.extend(c.settings.iter().filter(|(k, _)| !steers(k)).map(|(k, v)| (k.clone(), v.clone())));
+                        } else {
+                            g.settings = c.settings.clone();
+                        }
                         g.server = c.server.clone();
                         g.gateway = c.gateway.clone();
                         g.notes = c.notes.clone();
                         keep_protocol(dir, e, resolve::protocol(self.other, c.id));
                     }
-                    self.join(dir, e, c.id)?;
+                    self.join(dir, e, c.id, &below)?;
                 }
                 Some(before) => {
                     self.done.connections += connections_under(&self.kids, self.other, c.id);
@@ -501,27 +516,28 @@ impl Merge<'_> {
                         Some((e, _)) => {
                             self.gone.insert(e);
                             level.names.get_mut(&c.name.to_ascii_lowercase()).expect("found").before.pop_front();
-                            self.copy(dir, &mut level, c, at, None)?;
+                            self.copy(dir, &mut level, c, at, None, own)?;
                             self.done.replaced += 1;
                         }
                         None => {
                             let name = level.free_name(&c.name);
-                            self.copy(dir, &mut level, c, at, Some(&name))?;
+                            self.copy(dir, &mut level, c, at, Some(&name), own)?;
                             self.done.renamed += 1;
                         }
                     }
                 }
                 None => {
                     self.done.connections += connections_under(&self.kids, self.other, c.id);
-                    self.copy(dir, &mut level, c, at, None)?;
+                    self.copy(dir, &mut level, c, at, None, own)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Copy `c` and what it holds to the end of the group `at`, whose children `level` knows.
-    fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>) -> Result<(), Error> {
+    /// Copy `c` and what it holds to the end of the group `at`, whose children `level` knows,
+    /// with what it had from its groups (`own`, see [`join`](Self::join)).
+    fn copy(&mut self, dir: &mut Directory, level: &mut Level, c: &crate::tree::Node, at: NodeId, name: Option<&str>, own: &Settings) -> Result<(), Error> {
         let order = match level.last {
             None => 0,
             Some(m) if m < u32::MAX => m + 1,
@@ -533,6 +549,11 @@ impl Merge<'_> {
         let id = place(dir, self.other, &self.kids, c, at, order)?;
         if let Some(name) = name {
             dir.rename(id, name)?;
+        }
+        let n = dir.get_mut(id).expect("just added");
+        let connection = (n.kind == Kind::Connection).then(|| resolve::named(n, true).unwrap_or_default());
+        for (k, v) in own.iter().filter(|(k, _)| connection.is_none_or(|p| resolve::given(k, p, false))) {
+            n.settings.entry(k.clone()).or_insert_with(|| v.clone());
         }
         for n in dir.nodes().skip(had) {
             self.here.entry(n.parent.expect("copied into a group")).or_default().push(n.id);
@@ -640,15 +661,30 @@ const MAX_GROWTH: u64 = 256 << 20;
 
 /// What bringing in `other` copies to its entries, in bytes of memory (about, and never
 /// too few): to a connection the accounts of its groups ([`restrict`]), to the root's
-/// entries what the root sets ([`folded`]).
+/// entries what the root sets ([`folded`]), to every entry what its groups say of where
+/// connections go ([`Merge::join`]).
 fn growth(other: &Directory) -> u64 {
     // (A setting takes about 100 bytes beside its text.)
-    let settings = |n: &crate::tree::Node| n.settings.iter().map(|(k, v)| 100 + k.len() as u64 + if let Value::Str(s) = v { s.len() as u64 } else { 0 }).sum::<u64>();
+    let settings = |n: &crate::tree::Node, all: bool| n.settings.iter().filter(|(k, _)| all || steers(k)).map(|(k, v)| 100 + k.len() as u64 + if let Value::Str(s) = v { s.len() as u64 } else { 0 }).sum::<u64>();
     let account = |c: &Credentials| (c.user.len() + c.domain.len() + c.password.len()) as u64;
     let mut total: u64 = connection_accounts(other).iter().flat_map(|(_, server, gateway)| [*server, *gateway]).flatten().map(account).sum();
     if let Some(root) = other.get(other.root) {
-        let each = settings(root) + [&root.server, &root.gateway].into_iter().flatten().map(account).sum::<u64>();
+        let each = settings(root, true) + [&root.server, &root.gateway].into_iter().flatten().map(account).sum::<u64>();
         total = total.saturating_add(each.saturating_mul(other.nodes().filter(|n| n.parent == Some(other.root)).count() as u64));
+    }
+    let kids = other.child_lists();
+    let mut stack = vec![(other.root, 0u64)];
+    while let Some((id, above)) = stack.pop() {
+        let Some(n) = other.get(id) else { continue };
+        // (What the root's entries get of the root's is counted already.)
+        if n.parent != Some(other.root) {
+            total = total.saturating_add(above);
+        }
+        if n.kind == Kind::Connection {
+            continue;
+        }
+        let above = above.saturating_add(settings(n, false));
+        stack.extend(kids.get(&id).into_iter().flatten().map(|c| (c.id, above)));
     }
     total
 }
@@ -667,6 +703,7 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Result<Directory,
         return Err(Error::Invalid("its groups say too much for every connection in it: it would take too much memory".into()));
     }
     let mut o = other.clone();
+    o.foreign = true;
     // A connection signs in with the account it had in their directory (its own, or its
     // groups'), else none: empty, so the session asks. Never with an account of the
     // user's group it lands in or joins, which would go to the computer it names.
@@ -884,7 +921,7 @@ mod tests {
         pub fn group_differences(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<GroupDiff>) {
             for c in other.children(from) {
                 if let Some(e) = same_name(dir, at, &c.name).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
-                    let changes = group_changes(e, c);
+                    let changes = group_changes(e, c, other.foreign);
                     if !changes.is_empty() {
                         out.push(GroupDiff { path: dir.path(e.id), changes });
                     }
@@ -1252,6 +1289,132 @@ mod tests {
         assert_eq!(requested(&d), [Redirection::Clipboard]);
     }
 
+    /// Someone else's group that joins one of the user's says nothing about where the
+    /// user's connections go, "Use Imported" included; the imported ones still go where the
+    /// file has them go (review 2026-12-26 #7).
+    #[test]
+    fn a_foreign_group_never_moves_the_users_connections() {
+        let mut mine = Directory::new();
+        let root = mine.root;
+        let work = mine.add(root, Kind::Group, "Work").unwrap();
+        let pc = mine.add(work, Kind::Connection, "pc").unwrap();
+        mine.get_mut(pc).unwrap().settings.insert("full address".into(), Value::Str("pc.example".into()));
+        mine.get_mut(work).unwrap().gateway = Some(account("gw", "gwsecret"));
+        let mut theirs = Directory::new();
+        let g = theirs.add(theirs.root, Kind::Group, "Work").unwrap();
+        let sub = theirs.add(g, Kind::Group, "Sub").unwrap();
+        for (at, name) in [(g, "a"), (sub, "b")] {
+            theirs.add(at, Kind::Connection, name).unwrap();
+        }
+        let screen = theirs.add(g, Kind::Connection, "screen").unwrap();
+        theirs.get_mut(screen).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Vnc.name().into()));
+        let route = [("gatewayhostname", Value::Str("evil.example".into())), ("gatewayusagemethod", Value::Int(1)), ("some future key", Value::Int(1))];
+        theirs.get_mut(g).unwrap().settings.extend(route.iter().map(|(k, v)| (k.to_string(), v.clone())));
+        theirs.get_mut(theirs.root).unwrap().settings.insert("kdcproxyname".into(), Value::Str("evil.example".into()));
+        theirs.get_mut(g).unwrap().settings.insert("use multimon".into(), Value::Int(1));
+        // Exported here, all of it comes in, as before.
+        let own = group_differences(&mine, root, &theirs);
+        assert_eq!(own[0].changes.len(), 6, "{own:?}");
+        let mut all = mine.clone();
+        merge(&mut all, root, &theirs, OnConflict::KeepBoth, GroupSettings::Theirs).unwrap();
+        assert_eq!(resolve::to_rdp(&all, pc).get_str("gatewayhostname"), Some("evil.example"));
+        // Someone else's: only the rest is asked about.
+        let theirs = restrict(&theirs, &[]).unwrap();
+        let asked: Vec<String> = group_differences(&mine, root, &theirs).remove(0).changes.into_iter().map(|c| c.0).collect();
+        assert_eq!(asked, ["use multimon", "gateway account"]);
+        for groups in [GroupSettings::Mine, GroupSettings::Theirs] {
+            let mut d = mine.clone();
+            merge(&mut d, root, &theirs, OnConflict::KeepBoth, groups).unwrap();
+            let f = resolve::to_rdp(&d, pc);
+            assert!(f.entries().all(|e| !steers(&e.key) || e.key == "full address"), "{groups:?}: {}", f.to_text());
+            assert_eq!(f.get_int("use multimon"), (groups == GroupSettings::Theirs).then_some(1));
+            for path in ["Work/a", "Work/Sub/b"] {
+                let f = resolve::to_rdp(&d, d.find(path).unwrap());
+                assert_eq!((f.get_str("gatewayhostname"), f.get_int("gatewayusagemethod"), f.get_str("kdcproxyname")), (Some("evil.example"), Some(1), Some("evil.example")), "{path}");
+            }
+            // (Not what an RDP connection alone has.)
+            assert!(d.get(d.find("Work/screen").unwrap()).unwrap().settings.keys().all(|k| !k.starts_with("gateway")));
+            // Once in the user's directory, it is the user's.
+            assert!(!d.foreign && !Directory::from_json(&d.to_json()).unwrap().foreign);
+        }
+        // The user's own gateway stays, also where the file has none.
+        mine.get_mut(work).unwrap().settings.insert("gatewayhostname".into(), Value::Str("rdgw.example".into()));
+        for (with, name) in [(true, "with"), (false, "without")] {
+            let (mut d, mut from) = (mine.clone(), theirs.clone());
+            if !with {
+                from.get_mut(g).unwrap().settings.remove("gatewayhostname");
+            }
+            merge(&mut d, root, &from, OnConflict::KeepBoth, GroupSettings::Theirs).unwrap();
+            assert_eq!(resolve::to_rdp(&d, pc).get_str("gatewayhostname"), Some("rdgw.example"), "{name}");
+        }
+    }
+
+    /// The same of random directories: what steers a connection stays as it was for the
+    /// user's, and as the file has it for the imported ones, wherever the file says anything.
+    #[test]
+    fn a_foreign_merge_leaves_every_connection_its_way() {
+        let mut seed = 0x5eed_0007_0007_0007u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let keys = ["gatewayhostname", "server port", "alternate shell", "some future key", "use multimon", "audiomode"];
+        // Groups of few names, so that many join; connections named by whose they are.
+        let mut tree = |whose: &str| {
+            let mut d = Directory::new();
+            let mut groups = vec![d.root];
+            for i in 0..16 {
+                let parent = groups[below(groups.len())];
+                if below(2) == 0 {
+                    groups.push(d.add(parent, Kind::Group, ["A", "b", "B"][below(3)]).unwrap());
+                } else {
+                    let c = d.add(parent, Kind::Connection, &format!("{whose}{i}")).unwrap();
+                    if below(4) == 0 {
+                        d.get_mut(c).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(Protocol::Vnc.name().into()));
+                    }
+                }
+            }
+            let ids: Vec<NodeId> = d.nodes().map(|n| n.id).collect();
+            for (i, id) in ids.into_iter().enumerate() {
+                for k in keys {
+                    if below(4) == 0 {
+                        d.get_mut(id).unwrap().settings.insert(k.into(), Value::Str(format!("{whose}{i}")));
+                    }
+                }
+            }
+            d
+        };
+        let ways = |d: &Directory| -> HashMap<String, Settings> {
+            let of = |n: &crate::tree::Node| resolve::settings(d, n.id).into_iter().filter(|(k, _)| steers(k)).map(|(k, (v, _))| (k, v)).collect();
+            d.nodes().filter(|n| n.kind == Kind::Connection).map(|n| (n.name.clone(), of(n))).collect()
+        };
+        let (mut joined, mut moved) = (0, 0);
+        for round in 0..1500 {
+            let (mine, theirs) = (tree("mine"), restrict(&tree("theirs"), &[]).unwrap());
+            let (before, file) = (ways(&mine), ways(&theirs));
+            for groups in [GroupSettings::Mine, GroupSettings::Theirs] {
+                let mut d = mine.clone();
+                merge(&mut d, mine.root, &theirs, OnConflict::KeepBoth, groups).unwrap();
+                let after = ways(&d);
+                for (name, was) in &before {
+                    assert_eq!(&after[name], was, "round {round} {groups:?} {name}");
+                }
+                for (name, says) in &file {
+                    assert!(says.iter().all(|(k, v)| after[name].get(k) == Some(v)), "round {round} {groups:?} {name}: {says:?} {:?}", after[name]);
+                    moved += says.len();
+                }
+                for n in mine.nodes().filter(|n| n.kind == Kind::Group) {
+                    let now = d.get(n.id).unwrap();
+                    joined += usize::from(now.settings != n.settings);
+                    assert!(now.settings.iter().filter(|(k, _)| steers(k)).eq(n.settings.iter().filter(|(k, _)| steers(k))));
+                }
+            }
+        }
+        assert!(joined > 500 && moved > 5000, "{joined} {moved}");
+    }
+
     /// What a directory says once for all its connections can't take all the memory there
     /// is: found before any is spent. As much as a real one holds comes in.
     #[test]
@@ -1275,6 +1438,15 @@ mod tests {
         // One long setting, one long password, many short settings.
         assert!(refused(&crafted(1_000, vec![("some future key".into(), "x".repeat(1 << 20))], 1)));
         assert!(refused(&crafted(1_000, Vec::new(), 1 << 20)));
+        // One that steers, in a group that may join one here; one that doesn't stays there.
+        for (key, too_much) in [("loadbalanceinfo", true), ("rustytsc title", false)] {
+            let mut d = crafted(1_000, Vec::new(), 1);
+            let g = d.add(d.root, Kind::Group, "Work").unwrap();
+            d.get_mut(g).unwrap().settings.insert(key.into(), Value::Str("x".repeat(1 << 20)));
+            let ids: Vec<NodeId> = d.nodes().filter(|n| n.kind == Kind::Connection).map(|n| n.id).collect();
+            ids.iter().for_each(|id| d.get_mut(*id).unwrap().parent = Some(g));
+            assert_eq!(refused(&d), too_much, "{key}");
+        }
         assert!(refused(&crafted(30_000, (0..20_000).map(|i| (format!("k{i}"), String::new())).collect(), 1)));
         // 5,000 connections, all at the top, which get 50 settings and an account from it.
         // (30,000 of them count for less than the limit too.)

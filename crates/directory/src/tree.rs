@@ -315,6 +315,10 @@ pub struct Directory {
     /// requires. Not part of the file, and not compared.
     #[serde(skip)]
     at: HashMap<NodeId, usize>,
+    /// Someone else's, as [`crate::import::restrict`] made it: merged, its groups don't say
+    /// where the user's connections go. Not part of the file, and not compared.
+    #[serde(skip)]
+    pub(crate) foreign: bool,
 }
 
 impl PartialEq for Directory {
@@ -370,7 +374,7 @@ pub(crate) fn sibling_order(a: &&Node, b: &&Node) -> std::cmp::Ordering {
 impl Directory {
     pub fn new() -> Directory {
         let root = Node::new(None, Kind::Group, "");
-        let mut d = Directory { version: VERSION, root: root.id, nodes: Vec::new(), at: HashMap::new() };
+        let mut d = Directory { version: VERSION, root: root.id, nodes: Vec::new(), at: HashMap::new(), foreign: false };
         d.push(root);
         d
     }
@@ -1113,7 +1117,7 @@ mod tests {
             node.id = id;
             nodes.push(node);
         }
-        let mut d = Directory { version: VERSION, root: ids[0], nodes, at: HashMap::new() };
+        let mut d = Directory { version: VERSION, root: ids[0], nodes, at: HashMap::new(), foreign: false };
         d.reindex();
         d
     }

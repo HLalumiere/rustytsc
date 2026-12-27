@@ -741,6 +741,27 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc log file", page: Page::Diagnostics, section: "Logging", label: "Log file", help: "Instead of the session's log", widget: Widget::Path, option: Some("--log-file"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
 ];
 
+/// Settings that [`steers`] can't tell by their page or trust.
+const STEERS: &[&str] = &[
+    "full address",
+    "alternate full address",
+    "server port",
+    "loadbalanceinfo",
+    "administrative session",
+    "connect to console",
+    "alternate shell",
+    "shell working directory",
+    "kdcproxyname",
+];
+
+/// Whether `key` says where a connection goes, which way (a gateway, a proxy, a broker's
+/// route), or what is started there. Someone else's directory says that for its own
+/// connections only, never through a group for the user's. A key the catalog doesn't have
+/// counts too: nobody knows here what it does.
+pub fn steers(key: &str) -> bool {
+    find(key).is_none_or(|s| matches!(s.page, Page::Gateway | Page::RemoteApp) || s.trust == Trust::Trusted || STEERS.contains(&s.key))
+}
+
 /// The setting for `key`, in any case.
 pub fn find(key: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.key.eq_ignore_ascii_case(key.trim()))
@@ -773,6 +794,51 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A setting new on one of these pages goes into this list, or into [`STEERS`] when it
+    /// names a computer, a way to it, or a program. (The other pages' are about what is
+    /// shown, heard and shared; the Gateway and RemoteApp pages' all steer.)
+    #[test]
+    fn every_setting_is_known_to_steer_or_not() {
+        const DONT: &[&str] = &[
+            "rustytsc protocol",
+            "username",
+            "domain",
+            "prompt for credentials",
+            "vnc view only",
+            "vnc shared",
+            "rustytsc title",
+            "authentication level",
+            "rustytsc kerberos lifetime",
+            "rustytsc kerberos start time",
+            "rustytsc kerberos renewable lifetime",
+            "vnc security",
+            "enablerdsaadauth",
+            "targetisaadjoined",
+            "restricted administrative mode",
+            "redirectedauthentication",
+            "public mode",
+            "disableconnectionsharing",
+            "signature",
+            "signscope",
+            "rustytsc tcp only",
+            "rustytsc connect timeout",
+            "rustytsc ack timeout",
+            "rustytsc keepalive",
+            "rustytsc keepalive delay",
+            "rustytsc keepalive interval",
+            "rustytsc keepalive retries",
+            "rustytsc client name",
+        ];
+        let asked = |s: &&Setting| matches!(s.page, Page::General | Page::Advanced | Page::Security | Page::Network);
+        let dont: Vec<&str> = SETTINGS.iter().filter(asked).filter(|s| !steers(s.key)).map(|s| s.key).collect();
+        assert_eq!(dont, DONT);
+        assert!(STEERS.iter().all(|k| find(k).is_some_and(|s| s.key == *k)));
+        for k in ["gatewayhostname", "GatewayUsageMethod", "remoteapplicationprogram", "rustytsc proxy host", "workspace id", "some future key"] {
+            assert!(steers(k), "{k}");
+        }
+        assert!(!steers("use multimon") && !steers("redirectclipboard"));
+    }
     use crate::{keys, RdpFile};
 
     #[test]

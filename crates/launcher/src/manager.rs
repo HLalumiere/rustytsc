@@ -1553,8 +1553,9 @@ impl Manager {
                     directory::import::GroupSettings::Mine
                 } else {
                     let body = format!(
-                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.",
-                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n")
+                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.{}",
+                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n"),
+                        if trusted { String::new() } else { format!(" {}", crate::dircli::FOREIGN_GROUPS) }
                     );
                     let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
                     d.set_body_use_markup(false);
