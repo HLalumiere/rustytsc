@@ -136,6 +136,27 @@ fn waits_for_frame(resizing: bool, frame_pending: bool, drawn_at: Option<Instant
     resizing && frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZE_FRAME_WAIT)
 }
 
+/// What a window whose turn it is to draw shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The desktop.
+    Picture,
+    /// Black: the desktop is half made, and a window without a picture wouldn't show at all.
+    Blank,
+    /// Nothing new: its last picture stays, and what changed is drawn later.
+    Wait,
+}
+
+/// See [`Turn`]. `held`: the desktop is being drawn anew ([`App::picture_held`]);
+/// `drawn`: the window has a picture.
+fn turn(held: bool, drawn: bool) -> Turn {
+    match (held, drawn) {
+        (false, _) => Turn::Picture,
+        (true, false) => Turn::Blank,
+        (true, true) => Turn::Wait,
+    }
+}
+
 /// How many of `pending` frames to acknowledge on a turn while the picture isn't on
 /// screen: one, and any past [`ACK_HIDDEN_MAX`].
 fn hidden_acks(pending: usize) -> usize {
@@ -1022,6 +1043,19 @@ impl App {
         }).ok();
     }
 
+    /// Whether the last picture stays on screen for now ([`hold_picture`](Self::hold_picture),
+    /// or a connection being made again): whatever has a window or the tab draw meanwhile
+    /// (a new size, a frame callback, a buffer back) mustn't show the desktop half made.
+    /// Only what graphics frames draw is held: they end it ([`frame_drawn`](Self::frame_drawn)).
+    pub(super) fn picture_held(&self) -> bool {
+        self.hold_frames
+            && self.rail.is_none()
+            && match &self.gpu {
+                Some(g) => g.pipeline_active(),
+                None => self.shared.desktop().by_steps(),
+            }
+    }
+
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
     /// in every window.
     fn gfx_frame(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
@@ -1183,9 +1217,14 @@ impl App {
 
     /// Draw the main window: its damage, scaled from its view to its size.
     fn present_main(&mut self, qh: &QueueHandle<Self>) {
+        let held = self.picture_held();
         let Self { win, pool, shared, gpu, loop_handle, compositor, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
+            return;
+        }
+        let turn = turn(held, win.drawn_at.is_some());
+        if turn == Turn::Wait {
             return;
         }
         // The size only: the GPU draws without the desktop's lock (`present` uploaded
@@ -1239,7 +1278,9 @@ impl App {
                 let src = win.view.unwrap_or(full);
                 // Only that part of the window goes to the compositor again.
                 t.set_damage(&damage);
-                let drawn = if parity_only((src.width as u32, src.height as u32), out) {
+                let drawn = if turn == Turn::Blank {
+                    g.draw_blank(t, out)
+                } else if parity_only((src.width as u32, src.height as u32), out) {
                     g.draw_unscaled(t, src, out)
                 } else {
                     g.draw(t, src, out)
@@ -1249,7 +1290,11 @@ impl App {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.drawn_at = Some(Instant::now());
-                        win.presented += 1;
+                        if turn == Turn::Blank {
+                            win.damage = vec![full];
+                        } else {
+                            win.presented += 1;
+                        }
                         return;
                     }
                     Err(e) => gpu_failed = Some(e),
@@ -1268,7 +1313,7 @@ impl App {
             return;
         }
         // Without the GPU, a desktop the graphics pipeline has can't be shown.
-        if !desk.has_pixels() {
+        if turn != Turn::Blank && !desk.has_pixels() {
             return;
         }
         for b in &mut win.bufs {
@@ -1314,8 +1359,14 @@ impl App {
         };
         let b = &mut win.bufs[idx];
         let Some(canvas) = b.buffer.canvas(pool) else { return };
-        for r in b.pending.drain(..) {
-            desk.copy_to(canvas, w as usize * 4, r);
+        if turn == Turn::Blank {
+            canvas.fill(0);
+            // All of it is still to draw, in this buffer too.
+            win.damage = vec![full];
+        } else {
+            for r in b.pending.drain(..) {
+                desk.copy_to(canvas, w as usize * 4, r);
+            }
         }
         drop(desk);
         let surface = win.window.wl_surface();
@@ -1330,7 +1381,9 @@ impl App {
         win.window.commit();
         win.frame_pending = true;
         win.drawn_at = Some(Instant::now());
-        win.presented += 1;
+        if turn == Turn::Picture {
+            win.presented += 1;
+        }
     }
 
     /// Show the server's current pointer shape, if the pointer is over our window. Images
@@ -2579,6 +2632,17 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64, mut plain: impl FnMut(u16, re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_desktop_half_made_is_never_drawn() {
+        // Review 2026-12-26 #12.
+        use super::{turn, Turn};
+        assert_eq!(turn(false, true), Turn::Picture);
+        assert_eq!(turn(false, false), Turn::Picture);
+        assert_eq!(turn(true, true), Turn::Wait, "the last picture stays");
+        // A window made meanwhile maps only with a picture.
+        assert_eq!(turn(true, false), Turn::Blank);
+    }
+
     #[test]
     fn sizes_of_a_drag_wait_for_the_frame_on_its_way() {
         use super::{waits_for_frame, RESIZE_FRAME_WAIT};

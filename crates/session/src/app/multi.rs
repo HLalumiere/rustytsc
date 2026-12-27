@@ -34,7 +34,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{Proxy, QueueHandle};
 
-use super::{size_win, App};
+use super::{size_win, turn, App, Turn};
 use crate::outputs::LocalOutput;
 
 
@@ -854,10 +854,15 @@ impl App {
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
     /// renderer can't be set up stays black (and says so once).
     pub(super) fn present_extra(&mut self, i: usize, qh: &QueueHandle<Self>) {
+        let held = self.picture_held();
         let Self { extras, shared, gpu, compositor, .. } = self;
         let Some(g) = gpu.as_mut() else { return };
         let Some(win) = extras.get_mut(i) else { return };
         if !win.configured || win.frame_pending || win.size.0 == 0 || win.size.1 == 0 {
+            return;
+        }
+        let turn = turn(held, win.drawn_at.is_some());
+        if turn == Turn::Wait {
             return;
         }
         let desk = shared.desktop();
@@ -893,10 +898,14 @@ impl App {
         // Only that part of the window goes to the compositor again.
         t.set_damage(&damage);
         super::debug_window(|| format!("monitor window {i}: draws {}x{} at {},{} as {}x{} (was {:?})", view.width, view.height, view.x, view.y, out.0, out.1, t.output_size()));
-        match g.draw(t, view, out) {
+        let drawn = if turn == Turn::Blank { g.draw_blank(t, out) } else { g.draw(t, view, out) };
+        match drawn {
             Ok(()) => {
                 win.frame_pending = true;
                 win.drawn_at = Some(std::time::Instant::now());
+                if turn == Turn::Blank {
+                    win.damage = vec![view];
+                }
             }
             Err(e) => eprintln!("monitor window: {e}"),
         }
