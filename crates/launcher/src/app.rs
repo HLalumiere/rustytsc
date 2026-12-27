@@ -225,6 +225,13 @@ impl Launcher {
             editors
         };
         for d in editors {
+            // Out of the notification area first: nothing would tell it that a window it
+            // hides is gone, and with none left the icon would stay, bringing back nothing.
+            let empty = self.tray.borrow().as_ref().is_some_and(|t| t.forget(&d.window()));
+            if empty {
+                let tray = self.tray.borrow_mut().take();
+                drop(tray);
+            }
             d.window().destroy();
         }
         // Its decrypted contents are wiped as it drops, and so are the accounts kept for
