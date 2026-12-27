@@ -756,9 +756,6 @@ unsafe fn session_loop(
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
             // Reconnect with the monitors there are now, not those at the start.
             use_latest_layout(ctx);
-            // Whatever else asked for this has it now.
-            state(ctx).reconnect.store(false, Ordering::SeqCst);
-            state(ctx).graphics_failed.store(false, Ordering::SeqCst);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
@@ -1623,9 +1620,18 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
 /// only after this. FreeRDP calls [`desktop_resize`] for a change on a connection that is
 /// up, but not for a new one's (a reconnect or a redirection), which would draw on the old
 /// one's surface.
+///
+/// On a new connection the old one's channels are gone and its own not open yet: what the
+/// old one's graphics still asked for, up to its last message, isn't for this one (it would
+/// connect again for nothing, or take the one new connection a failure is worth).
 unsafe extern "C" fn on_activated(context: *mut c_void, e: *const sys::ActivatedEventArgs) {
     if (*e).firstActivation != 0 {
-        guard((), || fit_surface(context as *mut sys::rdpContext));
+        guard((), || {
+            let ctx = context as *mut sys::rdpContext;
+            state(ctx).reconnect.store(false, Ordering::SeqCst);
+            state(ctx).graphics_failed.store(false, Ordering::SeqCst);
+            fit_surface(ctx);
+        });
     }
 }
 
@@ -2365,6 +2371,24 @@ mod tests {
             tx.send(Command::Disconnect).unwrap();
             let ended = connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected());
             assert_eq!((ended, was_told.try_recv().ok()), (Some(DisconnectReason::Local), None));
+        });
+    }
+
+    /// Review 2026-12-26 #28, #30 (second round): a redirection left the failure of the old
+    /// connection's graphics to be held against the new computer.
+    #[test]
+    fn a_new_connection_isnt_blamed_for_the_old_ones_graphics() {
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            let st = state(ctx);
+            let activated = |first| {
+                st.request_reconnect();
+                st.graphics_failed();
+                on_activated(ctx.cast(), &sys::ActivatedEventArgs { firstActivation: first, ..Default::default() });
+                (st.reconnect.load(Ordering::SeqCst), st.graphics_failed.load(Ordering::SeqCst))
+            };
+            assert_eq!(activated(1), (false, false));
+            // The same connection activated anew (a resize, say): they are its own.
+            assert_eq!(activated(0), (true, true));
         });
     }
 
