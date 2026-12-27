@@ -522,7 +522,7 @@ impl Identity {
         (Self::make(name, Some(&authority), false), authority)
     }
 
-    fn acceptor(&self) -> openssl::ssl::SslAcceptor {
+    pub(crate) fn acceptor(&self) -> openssl::ssl::SslAcceptor {
         use openssl::ssl::{SslAcceptor, SslMethod};
         let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).expect("a TLS server");
         b.set_private_key(&openssl::pkey::PKey::private_key_from_der(&self.key).expect("the key")).expect("the key");

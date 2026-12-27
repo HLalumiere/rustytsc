@@ -655,8 +655,9 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     threads' commands together (`poll` on the socket and on a wake-up pair; `libc` is
     the crate's one new dependency) and reads an update a rectangle at a time
     (`Connection::advance`), so input goes out between the rectangles of a long update.
-    Under the parser sits a read buffer of 64 KiB that counts what came in; what TLS
-    or AES-EAX has decrypted already is read before any wait. `disconnect` ends the
+    Under the parser sits a read buffer of 64 KiB that counts what came in, and above
+    TLS one of 16 KiB, a record; what TLS or AES-EAX has decrypted already is read
+    before any wait. `disconnect` ends the
     socket both ways, which ends a sign-in that waits and a read in the middle of a
     rectangle alike.
   - **What comes back** goes to a `Handler`, on that thread: the sign-in's questions,
