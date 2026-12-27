@@ -1776,6 +1776,8 @@ impl CompositorHandler for App {
             if let Some(win) = &self.win {
                 win.window.commit();
             }
+            // On the GPU path the picture is drawn at the window's device pixels.
+            self.present(qh);
         }
     }
 
@@ -2332,10 +2334,11 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         ev: wp_fractional_scale_v1::Event,
         surface: &wl_surface::WlSurface,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
             let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
+            let ours = win.is_some();
             if let Some(win) = win {
                 set_scale(win, scale.max(1) as f64 / 120.0);
             }
@@ -2346,6 +2349,11 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
                 if win.configured {
                     win.window.commit();
                 }
+            }
+            // On the GPU path the picture is drawn at a window's device pixels: again, for
+            // each whose have changed.
+            if ours {
+                app.present(qh);
             }
         }
     }
