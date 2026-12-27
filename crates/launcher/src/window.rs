@@ -1685,14 +1685,11 @@ Only when {}", why.join(" and "));
             }
         }
         {
-            let mut r = self.recent.borrow_mut();
             // What the Computer field holds, as typed (with its protocol's name, where the
             // address alone doesn't say it): choosing it fills that field again.
             let typed = model::recent_name(&file);
-            r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
-            if let Err(e) = r.save() {
-                eprintln!("rustytsc: couldn't save the recent computers: {e}");
-            }
+            let r = Recent::add(typed.as_deref().unwrap_or(&host), Some(&self.user.text()));
+            *self.recent.borrow_mut() = r;
         }
         let temp = match store::SessionFile::new("connect", &bytes) {
             Ok(t) => t,
