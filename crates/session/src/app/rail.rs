@@ -737,6 +737,9 @@ pub(crate) struct Rail {
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
+    /// The server was told that focus left, and of no window active since: what it last
+    /// said is active may be from before that.
+    let_go: bool,
     /// Some window was shown once (the session then ends when the last one goes).
     shown_once: bool,
     /// The last window closed and the session is being logged off (until a window shows
@@ -864,6 +867,17 @@ impl Rail {
             seen.remove(&id);
         }
         self.windows.remove(&id)
+    }
+
+    /// Whether the server has window `id` active, as far as we know.
+    fn has_active(&self, id: u32) -> bool {
+        self.server_active == Some(id) && !self.let_go
+    }
+
+    /// The server is told that window `id` is active.
+    fn activates(&mut self, id: u32) {
+        self.server_active = Some(id);
+        self.let_go = false;
     }
 
     /// The server finished sending every window again: those it didn't send, which
@@ -1576,10 +1590,10 @@ impl App {
         let back = rail.windows.get_mut(&id).is_some_and(|r| r.ask_back(std::time::Instant::now()));
         // Compared with what the server last said, not with what we asked: it may not
         // have followed, or moved on since.
-        if rail.server_active == Some(id) && !back {
+        if rail.has_active(id) && !back {
             return;
         }
-        rail.server_active = Some(id);
+        rail.activates(id);
         if back {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
@@ -2488,9 +2502,9 @@ impl App {
             // Back (from one of its menus, say) to the window the server has active: an
             // activate now would close its menus, and the click that brought it here with
             // them.
-            (_, Some(n)) if rail.server_active == Some(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
+            (_, Some(n)) if rail.has_active(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
             (_, Some(n)) => {
-                rail.server_active = Some(n);
+                rail.activates(n);
                 // Brought back from the taskbar: restored remotely too.
                 let back = rail.windows.get_mut(&n).is_some_and(|r| r.ask_back(std::time::Instant::now()));
                 if back {
@@ -2504,7 +2518,8 @@ impl App {
             (Some(o), None) => {
                 let timer = Timer::from_duration(DEACTIVATE_AFTER);
                 let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
-                    if app.rail.as_ref().is_some_and(|r| r.focused.is_none()) {
+                    if let Some(rail) = app.rail.as_mut().filter(|r| r.focused.is_none()) {
+                        rail.let_go = true;
                         app.rail_send(RailCommand::Activate { id: o, active: false });
                     }
                     TimeoutAction::Drop
@@ -2518,6 +2533,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Back before the server answered that focus left (or with its word from before
+    /// that still coming in): the window is activated again.
+    #[test]
+    fn a_window_let_go_is_activated_again() {
+        let mut rail = Rail::default();
+        rail.activates(7);
+        assert!(rail.has_active(7) && !rail.has_active(8));
+        rail.let_go = true;
+        assert!(!rail.has_active(7));
+        rail.server_active = Some(7);
+        assert!(!rail.has_active(7));
+        rail.activates(7);
+        assert!(rail.has_active(7));
+    }
 
     /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
     /// restore, not two.
