@@ -482,10 +482,7 @@ farm() {
     kb +38 -38 -37 s10
     expect "farm: the session goes to the second server and signs in there" heard farm2 0 "connection 1: activated" 15
     expect "farm: with the user's name and password (NLA)" heard farm2 0 "logon nla=yes user=\"$RT_USER\" .* password=delegated" 1
-    # A size alone isn't kept as a layout is (farm_app below): FreeRDP goes back to the start
-    # one for the new connection, and the session asks for its own once that is up.
-    expect "farm: at the size of now, 900x600" heard farm2 0 "(post-connect .* desktop=|resized to )900x600( |\$)" 5
-    heard farm2 0 "post-connect .* desktop=900x600 " 0 || echo "NOTE: farm: the second server had the start size first ($(slog farm2 | grep -aoE "post-connect .* desktop=[0-9x]+" | grep -oE "[0-9x]+\$" | head -1)), then 900x600"
+    expect "farm: at the size of now, 900x600, from the start" heard farm2 0 "post-connect .* desktop=900x600 " 5
     expect "farm: the first server's connection is over, and no other came to it" \
         eval 'heard farm "$m" "connection 1: ended" 5 && [ "$(times farm 0 "connection [0-9]+: from ")" = 1 ]'
     expect "farm: the same window here" eval 'settled 3 count_is farm 1 && [ "$(windows farm | cut -d" " -f1,4,5)" = "$id 900 600" ]'

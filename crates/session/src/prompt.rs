@@ -3,6 +3,7 @@
 //! every prompt answers "cancel".
 
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use remote::{CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
@@ -52,6 +53,23 @@ fn deceives(c: char) -> bool {
     )
 }
 
+/// A question had no terminal to be asked on, and no launcher.
+static NO_TERMINAL: AtomicBool = AtomicBool::new(false);
+
+/// What is said where that ended the connection.
+pub const NOBODY_TO_ASK: &str = "The connection needs an answer from you, and there is no terminal to ask on.";
+
+/// A question of this connection found nobody to ask, and it hasn't connected since: that
+/// isn't the user's no.
+pub fn nobody_to_ask() -> bool {
+    NO_TERMINAL.load(Ordering::Acquire)
+}
+
+/// The connection is up: what couldn't be asked before no longer matters.
+pub fn connected() {
+    NO_TERMINAL.store(false, Ordering::Release);
+}
+
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
 /// passwords). `None` without a terminal, on read errors, for an empty answer, or once the
 /// session is ending.
@@ -61,7 +79,10 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
     if crate::signals::cancelled() {
         return None;
     }
-    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+        NO_TERMINAL.store(true, Ordering::Release);
+        return None;
+    };
     let mut out = tty.try_clone().ok()?;
     loop {
         write!(out, "{label}").ok()?;

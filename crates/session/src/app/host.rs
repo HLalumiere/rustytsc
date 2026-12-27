@@ -604,6 +604,11 @@ impl App {
         self.hosted.as_ref().and_then(|h| h.size)
     }
 
+    /// The scale of the app's view, while it shows us (or will) and has said.
+    pub(super) fn host_scale(&self) -> Option<f64> {
+        self.hosted.as_ref().filter(|h| !h.detached && h.size.is_some()).map(|h| h.scale)
+    }
+
     /// The host socket has something: read it, act on each message. False once it is
     /// gone (then the session ends: detaching into a window of our own comes later).
     fn host_readable(&mut self) -> bool {

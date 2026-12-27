@@ -334,6 +334,8 @@ pub struct App {
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// What was asked of the server, and what it answered.
     resize_asked: resize::Asked,
+    /// The scale the remote desktop draws at.
+    remote_scale: resize::RemoteScale,
     /// Follow monitor changes in a multi-monitor session (see `multi.rs`). Also: several
     /// monitors were asked for, whether or not a layout is in force (`plan`) yet.
     pub hotplug: Option<multi::Hotplug>,
@@ -559,6 +561,7 @@ impl App {
             caps: remote::Capabilities::ALL,
             resize_timer: None,
             resize_asked: Default::default(),
+            remote_scale: Default::default(),
             hotplug: None,
             hotplug_timer: None,
             remote_screens: Vec::new(),

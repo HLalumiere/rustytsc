@@ -107,15 +107,16 @@ A review of all our code at 1.6.2 (test code left out): 58 findings, 1 high, 14 
 The live catalogue had grown to 185 cases, 133 of them needing someone. It is 90 now, 35 needing someone, about 27 in any one run (8 are for one kind of VNC server each). [LIVE-TESTS.md](LIVE-TESTS.md), "Retired cases", says what took over each of the others.
 - **New smoke tests:** `rail-smoke.sh` (RemoteApp on our own test server, a computer that restarted, a farm that sends the client on), `gateway-smoke.sh` (through a stand-in RD Gateway), `directory-smoke.sh` (export and merge, someone else's copy, Trust These Settings…, a password changed elsewhere). Added to the others: the notice over a tab whose connection was cut, the remote pointer in a scaled tab, a full-screen start on the right output, a quick resize over a slow VNC link, a key held across two VNC screens, credentials saved after NLA; and `qemu-heads.sh` has a real QEMU's keys, sizes, mouse and sound.
 - **What stays live** is combined: a video, the clipboard, the keyboard and the devices in one session on Windows, RemoteApp in one, the app in one. A2, A36 and V9 type both passwords by themselves. The cases that need someone come first, and the runner says when the rest needs nobody.
-- **Found on the way, not fixed:**
-  - A session in one window or tab asks the remote computer for 100 % whatever the monitor's scale: only several monitors, span and RemoteApp send it. The setting's tip says that 0 follows this computer's scaling.
-  - After a farm sends the client on, a window resized before starts there at its first size, and is resized at once (#27's fix keeps a layout of monitors, not a plain size).
-  - A tab's picture at 125 % can sit a quarter of a pixel off, so that vertical lines are a little soft.
-  - An import that replaces a connection whose editor is open: Save there says "This entry is no longer in the directory", and what was typed can't be saved (Replace makes a new entry). The question of #3's fix comes for a group only.
-  - A saved gateway password refused with nobody to ask ends the session with status 0, as if cancelled.
-- **Checked:** 1,219 unit tests, clippy, all 23 smoke scripts (1,985 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
+- **Found on the way, and fixed the same day:**
+  - **Scale:** a session in one window or tab asked the remote computer for 100 % whatever the monitor's scale. It is told the monitor's now, as it connects and when that changes; the file's own scale (`desktopscalefactor`, and `devicescalefactor`, which nothing read) wins. On a scaled monitor, remote text gets as large as local text.
+  - **Import:** Replace made a new entry, so an editor open on the old one couldn't save. The entry stays the same one, and the editor's Save asks as it does for a group.
+  - **Farm:** a session sent on to another server, or reconnecting, starts there at the size and scale it has now, as it did with a layout of monitors only.
+  - **Tabs at 125 %** are sharp: GTK drew the picture at twice its size, shrank it, and began it at a part of a pixel. A pixel of the picture is one of the screen's now (`pixels.rs`).
+  - **Nobody to ask:** a question that needs an answer, with no terminal and no app to ask it (a refused gateway password in a script), ends the session with status 1 and says why, where it was 0, as if cancelled.
+  - Each has a check in the smoke tests that fails on the code before it.
+- **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks, the 37 unattended live cases among them; gfx's H4 skipped: no system build here), and `qemu-heads.sh`'s one-screen part (16). Not yet on CI, which gains the package `at-spi2-core`.
 - **Fixed on the way:** the live runner could count a process that had just gone as still running, which failed one of its unit tests now and then on a busy machine (7 of 120 runs, none of 300 since).
-- **Not checked:** the new live cases on Windows; the pointer's size on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
+- **Not checked:** the new live cases on Windows; the pointer's size and the tabs' sharpness on GTK 4.14 (CI has it); `qemu-heads.sh`'s two screens since its functions moved (it needs a kernel, `--fetch`); that the checks for #15, #38 and #39 fail on the code before their fixes.
 
 ## Left to do
 On this machine:

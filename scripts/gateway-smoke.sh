@@ -164,8 +164,8 @@ unasked() {
 signed_in() {
     rt_wait "$LOG" "signed in to the remote computer" 30 && pass "$1" || { fail "$1 (see $LOG and $GW_LOG)"; return 1; }
 }
-# ended WHAT: the session ends by itself within 20 s, not signed in and not by a signal.
-# (Its status is 0: a question left unanswered counts as the user's cancel.)
+# ended WHAT STATUS: the session ends by itself within 20 s, not signed in, with STATUS (0:
+# the user said no; 1: a failure, which a question with nobody to ask is).
 ended() {
     local i rc
     for i in $(seq 100); do smoke_child "$SPID" || break; sleep 0.2; done
@@ -175,7 +175,7 @@ ended() {
         return
     fi
     wait "$SPID"; rc=$?
-    [ $rc -lt 124 ] && ! has "signed in to the remote computer" && pass "$1" || fail "$1 (exit $rc, see $LOG)"
+    [ $rc = "$2" ] && ! has "signed in to the remote computer" && pass "$1, status $2" || fail "$1 (exit $rc, see $LOG)"
 }
 end_session() {
     smoke_term "$OURS" 5
@@ -235,7 +235,7 @@ case_R() {
     # The same settings from elsewhere, refused (Ctrl+D at the password).
     mark
     asked "$W/R6.log" "$W/same.rdp" --answer "Username for the gateway" "$RT_USER" --answer "Password:" $'\x04' -- --connect-untrusted
-    ended "R6: a file from elsewhere, its question refused: the session ends"
+    ended "R6: a file from elsewhere, its question refused: the session ends" 0
     want "R6: it asks before the saved credentials are used" "keyring: asking before the credentials saved for the gateway $GATEWAY are used"
     want "R6: the question names the gateway and the computer" "tty: $BOTH"
     never "R6: the saved credentials aren't used" "with the saved credentials"
@@ -262,7 +262,8 @@ case_R() {
     gw_accounts "$GW_PASSWORD" changed-twice
     mark
     unasked "$W/R9-nobody.log" "$W/apart.rdp" --trust-file
-    ended "R9: with nobody to ask, the session ends"
+    ended "R9: with nobody to ask, the session ends" 1
+    want "R9: and says why" "The connection needs an answer from you, and there is no terminal to ask on."
     want "R9: with nobody to ask, the saved one was tried" "with the saved credentials"
     equal "R9: with nobody to ask, once" "$(gw "sign-in as $RT_USER refused")" 1
 }

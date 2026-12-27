@@ -27,6 +27,8 @@ enum Command {
     Input(InputEvent, std::time::Instant),
     Clip(ClipCommand),
     Resize(u32, u32),
+    /// The desktop's and the device's scale, in percent.
+    Scale(u32, u32),
     GfxAck(u32),
     /// Whether the server may send display updates (Suppress Output).
     Display(bool),
@@ -113,6 +115,17 @@ impl SessionHandle {
     /// Answer the server's [`ClipboardEvent::DataRequest`] (`None` reports failure).
     pub fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
         self.clip(ClipCommand::Respond(data))
+    }
+
+    /// The remote desktop's scale from now on, in percent: `desktop` (100 to 500), and
+    /// `device`, 100, 140 or 180. The server hears it with the next size, or with the one
+    /// the desktop has. Returns false if the session has ended.
+    pub fn set_desktop_scale(&self, desktop: u32, device: u32) -> bool {
+        let ok = self.tx.send(Command::Scale(desktop, device)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
     }
 
     /// Ask the server to resize the desktop to `width`×`height` pixels (dynamic
@@ -237,6 +250,10 @@ impl remote::Backend for SessionHandle {
 
     fn resize_desktop(&self, width: u32, height: u32) -> bool {
         SessionHandle::resize_desktop(self, width, height)
+    }
+
+    fn set_desktop_scale(&self, desktop: u32, device: u32) -> bool {
+        SessionHandle::set_desktop_scale(self, desktop, device)
     }
 
     fn send_layout(&self, layout: &layout::Layout) -> bool {
@@ -712,6 +729,7 @@ unsafe fn session_loop(
                 }
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h, crate::display::Scale::of(&SettingsRef::from_raw((*ctx).settings))),
+                Ok(Command::Scale(desktop, device)) => rescale(ctx, desktop, device),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
                 Ok(Command::Display(on)) => {
                     if on == hidden {
@@ -754,8 +772,8 @@ unsafe fn session_loop(
         if again || sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
-            // Reconnect with the monitors there are now, not those at the start.
-            use_latest_layout(ctx);
+            // Reconnect with the size and the monitors there are now, not those at the start.
+            use_latest_size(ctx);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }
@@ -876,23 +894,38 @@ unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
         st.rail.left();
-        // FreeRDP has just gone back to the settings of the start, the monitors too.
-        use_latest_layout((*instance).context);
+        // FreeRDP has just gone back to the settings of the start, the size too.
+        use_latest_size((*instance).context);
         i32::from(!st.disconnect_requested() && st.redirections.follow())
     })
 }
 
-/// Connect again with the monitor layout last asked for, if one was: FreeRDP's settings
-/// keep the one the session started with.
+/// Connect again with the size or the monitor layout last asked for, if one was: FreeRDP
+/// goes back to the settings the session started with.
 ///
 /// # Safety
 /// `ctx` must be a live context, on the session thread, with no connection up.
-unsafe fn use_latest_layout(ctx: *mut sys::rdpContext) {
-    if let Some(l) = state(ctx).display.latest_layout() {
-        if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
-            eprintln!("connecting again: keeping the old monitor layout ({e})");
-        }
+unsafe fn use_latest_size(ctx: *mut sys::rdpContext) {
+    let mut settings = SettingsRef::from_raw((*ctx).settings);
+    let set = match state(ctx).display.latest() {
+        Some(crate::display::Latest::Layout(l)) => settings.set_layout(&l),
+        Some(crate::display::Latest::Size(w, h, scale)) => settings.set_one_size(w, h, scale.desktop, scale.device),
+        None => return,
+    };
+    if let Err(e) = set {
+        eprintln!("connecting again: keeping the old size ({e})");
     }
+}
+
+/// The desktop's scale from now on ([`Display::rescale`](crate::display::Display::rescale)).
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread.
+unsafe fn rescale(ctx: *mut sys::rdpContext, desktop: u32, device: u32) {
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let now = (s.get_u32(U::FreeRDP_DesktopWidth), s.get_u32(U::FreeRDP_DesktopHeight));
+    state(ctx).display.rescale(crate::display::Scale::from_factors(desktop, device), now);
 }
 
 /// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
@@ -981,6 +1014,7 @@ unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>,
             Ok(Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
             Ok(Command::Display(on)) => *hidden = !on,
             Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h, crate::display::Scale::of(&SettingsRef::from_raw((*ctx).settings))),
+            Ok(Command::Scale(desktop, device)) => rescale(ctx, desktop, device),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                 state(ctx).request_disconnect();
@@ -2331,6 +2365,31 @@ pub(crate) mod tests {
             state(ctx).display.request_layout(&one_monitor(2560, 1440));
             assert_eq!(redirect((*ctx).instance), 1);
             assert_eq!(size(), (2560, 1440));
+        });
+    }
+
+    /// A plain size and its scale are kept as a layout is, and take the place of the
+    /// monitors the session started with.
+    #[test]
+    fn a_redirection_keeps_the_size_and_scale_of_now() {
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        let mut settings = settings_for("192.0.2.1", 3389);
+        settings.set_layout(&one_monitor(1920, 1080)).unwrap();
+        with_context(settings, Recorder(channel().0), |ctx| unsafe {
+            let now = || {
+                let s = SettingsRef::from_raw((*ctx).settings);
+                [U::FreeRDP_DesktopWidth, U::FreeRDP_DesktopHeight, U::FreeRDP_DesktopScaleFactor, U::FreeRDP_DeviceScaleFactor, U::FreeRDP_MonitorCount].map(|k| s.get_u32(k))
+            };
+            // The scale alone goes with the size there is.
+            rescale(ctx, 125, 140);
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(now(), [1920, 1080, 125, 140, 0]);
+            state(ctx).display.request(900, 600, crate::display::Scale::default());
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(now(), [900, 600, 125, 140, 0]);
+            rescale(ctx, 200, 180);
+            assert_eq!(redirect((*ctx).instance), 1);
+            assert_eq!(now(), [900, 600, 200, 180, 0]);
         });
     }
 

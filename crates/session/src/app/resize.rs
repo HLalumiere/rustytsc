@@ -31,6 +31,22 @@ pub(super) fn even(px: (u32, u32)) -> (u32, u32) {
     (px.0.clamp(200, 8192) & !1, px.1.clamp(200, 8192))
 }
 
+/// The remote desktop's scale, for a desktop on one monitor.
+#[derive(Default)]
+pub(super) struct RemoteScale {
+    /// The file's own (`desktopscalefactor`, `devicescalefactor`); `None`: this computer's.
+    given: (Option<u32>, Option<u32>),
+    /// The one the server was last told.
+    told: Option<(u32, u32)>,
+}
+
+impl RemoteScale {
+    /// The desktop's and the device's, in percent, where a pixel is `local` of a logical one.
+    fn at(&self, local: f64) -> (u32, u32) {
+        (self.given.0.unwrap_or_else(|| layout::desktop_scale_factor(local)), self.given.1.unwrap_or_else(|| layout::device_scale_factor(local)))
+    }
+}
+
 /// The most requests kept in flight; an older one landing after that counts as the
 /// server's own size.
 const IN_FLIGHT: usize = 8;
@@ -106,6 +122,26 @@ impl Asked {
 }
 
 impl App {
+    /// The scale the remote desktop starts at: the file's (`desktop`, `device`), where it
+    /// gives one a server takes, else that of the view it is shown in.
+    pub fn start_scale(&mut self, desktop: Option<u32>, device: Option<u32>) -> (u32, u32) {
+        self.remote_scale.given = (desktop.filter(|d| (100..=500).contains(d)), device.filter(|d| matches!(d, 100 | 140 | 180)));
+        let scale = self.remote_scale.at(self.local_scale());
+        self.remote_scale.told = Some(scale);
+        scale
+    }
+
+    /// Device pixels per logical one where the desktop is shown, or will be.
+    fn local_scale(&self) -> f64 {
+        if let Some(scale) = self.host_scale() {
+            return scale;
+        }
+        match self.win.as_ref().filter(|w| w.configured) {
+            Some(w) => w.scale,
+            None => self.start_output().map_or(1.0, |o| o.info.scale),
+        }
+    }
+
     /// The window's size or scale may have changed: ask for a matching desktop once
     /// things settle. Does nothing if the desktop already matches or that size was
     /// already asked for.
@@ -137,7 +173,11 @@ impl App {
         if let Some(t) = self.resize_timer.take() {
             self.loop_handle.remove(t);
         }
-        if !self.resize_asked.needs(want, current) {
+        // The scale changes with the monitor the view is on, the size not always.
+        let scale = self.remote_scale.at(self.local_scale());
+        let rescale = self.remote_scale.told != Some(scale);
+        let resize = self.resize_asked.needs(want, current);
+        if !resize && !rescale {
             return;
         }
         self.resize_timer = self
@@ -145,8 +185,14 @@ impl App {
             .insert_source(Timer::from_duration(settle), move |_, _, app: &mut App| {
                 app.resize_timer = None;
                 if let Some(s) = &app.session {
-                    s.resize_desktop(want.0, want.1);
-                    app.resize_asked.sent(want);
+                    if rescale {
+                        s.set_desktop_scale(scale.0, scale.1);
+                        app.remote_scale.told = Some(scale);
+                    }
+                    if resize {
+                        s.resize_desktop(want.0, want.1);
+                        app.resize_asked.sent(want);
+                    }
                 }
                 TimeoutAction::Drop
             })
@@ -239,7 +285,17 @@ fn takes_start_size(configured: bool, floating: bool, fullscreen: bool, has_view
 
 #[cfg(test)]
 mod tests {
-    use super::{follows_desktop, takes_start_size, target, Asked};
+    use super::{follows_desktop, takes_start_size, target, Asked, RemoteScale};
+
+    #[test]
+    fn the_files_scale_wins_over_this_computers() {
+        let mut s = RemoteScale::default();
+        assert_eq!([1.0, 1.25, 2.0].map(|l| s.at(l)), [(100, 100), (125, 140), (200, 180)]);
+        s.given = (Some(150), None);
+        assert_eq!(s.at(1.0), (150, 100));
+        s.given = (None, Some(180));
+        assert_eq!(s.at(1.25), (125, 180));
+    }
 
     #[test]
     fn a_window_of_the_desktops_size_follows_it() {

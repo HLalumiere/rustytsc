@@ -277,6 +277,7 @@ static void follow(rtDisplay* d, const DISPLAY_CONTROL_MONITOR_LAYOUT* m, UINT32
 	rt_say("connection %u: layout %" PRIu32 " monitor(s): %s", d->c->id, n, line);
 	if (n == 0)
 		return;
+	rt_scale(d->c, m[0].DesktopScaleFactor, m[0].DeviceScaleFactor);
 	if (d->hold)
 	{
 		rt_say("connection %u: held: not resized", d->c->id);

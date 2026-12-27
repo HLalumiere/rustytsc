@@ -60,6 +60,7 @@ typedef struct
 	UINT64 close_deadline; /* GetTickCount64() past which it stops waiting */
 	unsigned id;
 	UINT32 frame_id;
+	UINT32 desktop_scale, device_scale; /* as the client last gave them, in percent */
 	volatile BOOL output_off; /* the client sent Suppress Output (display updates off) */
 	char pending[RT_COMMAND_MAX]; /* a command for this connection (under the lock) */
 	void* m[RT_MODULES];          /* each module's own state */
@@ -103,6 +104,9 @@ void rt_wake(rtPeerContext* c);
 /* The desktop drawn again whole, at its size now (after a resize): the connection's
  * thread only. */
 BOOL rt_draw(rtPeerContext* c);
+
+/* The client gave this scale (rt-server.c): logged when it is another than before. */
+void rt_scale(rtPeerContext* c, UINT32 desktop, UINT32 device);
 
 /* A connection command ("logoff", ...), from the connection's own thread. FALSE: the
  * connection ends. */

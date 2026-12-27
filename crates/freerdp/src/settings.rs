@@ -396,6 +396,24 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// One monitor of this size and scale (in percent: the desktop's, and the device's), in
+    /// place of any layout.
+    pub fn set_one_size(&mut self, width: u32, height: u32, desktop_scale: u32, device_scale: u32) -> Result<(), Error> {
+        for key in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_HasMonitorAttributes] {
+            self.set_bool(key, false)?;
+        }
+        check!(sys::freerdp_settings_set_monitor_def_array_sorted(self.ptr, std::ptr::null(), 0), "monitor layout");
+        self.set_u32(U::FreeRDP_DesktopWidth, width)?;
+        self.set_u32(U::FreeRDP_DesktopHeight, height)?;
+        self.set_scale(desktop_scale, device_scale)
+    }
+
+    /// The scale of a desktop on one monitor, in percent: the desktop's, and the device's.
+    pub fn set_scale(&mut self, desktop: u32, device: u32) -> Result<(), Error> {
+        self.set_u32(U::FreeRDP_DesktopScaleFactor, desktop)?;
+        self.set_u32(U::FreeRDP_DeviceScaleFactor, device)
+    }
+
     /// Defaults this client always wants: GFX with H.264/AVC444, dynamic resize, extended
     /// mouse, client identity. Call before applying a file so the file can override them.
     pub fn apply_client_defaults(&mut self) -> Result<(), Error> {

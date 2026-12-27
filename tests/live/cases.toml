@@ -200,8 +200,8 @@ forbid_log = ["can't be drawn from its memory", "decoding in software"]
 # after each; scripts/display-smoke.sh: the server's resize after each change of the
 # window, 1:1, every pixel (B2), on scaled outputs too (B9: scripts/outputs-smoke.sh).
 # Here, Windows' own drawing, its scale, and an edge dragged by hand.
-# (Found 2026-12-27: a session in one window or tab asks Windows for 100 % whatever the
-# monitor's scale; until that is fixed, text on a scaled monitor is smaller than yours.)
+# (Until 2026-12-27 a session in one window or tab asked Windows for 100 % whatever the
+# monitor's scale: that Windows' text now has the size of ours is new to see here.)
 [[case]]
 id = "D1"
 area = "graphics"

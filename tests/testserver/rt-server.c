@@ -369,6 +369,15 @@ static BOOL rt_logon(freerdp_peer* client, const SEC_WINNT_AUTH_IDENTITY* identi
 	return TRUE;
 }
 
+void rt_scale(rtPeerContext* c, UINT32 desktop, UINT32 device)
+{
+	if (desktop == c->desktop_scale && device == c->device_scale)
+		return;
+	c->desktop_scale = desktop;
+	c->device_scale = device;
+	say("connection %u: scale %" PRIu32 " %%, device %" PRIu32 " %%", c->id, desktop, device);
+}
+
 /* After the Client Info PDU, which carries a password too unless the client leaves it
  * out (info.c: restricted admin and Remote Guard do). */
 static BOOL rt_post_connect(freerdp_peer* client)
@@ -382,6 +391,8 @@ static BOOL rt_post_connect(freerdp_peer* client)
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight),
 	    freerdp_settings_get_uint32(s, FreeRDP_MonitorCount), password_state(s));
+	rt_scale(c, freerdp_settings_get_uint32(s, FreeRDP_DesktopScaleFactor),
+	         freerdp_settings_get_uint32(s, FreeRDP_DeviceScaleFactor));
 	for (size_t i = 0; i < MODULE_COUNT; i++)
 		if (modules[i]->post_connect && !modules[i]->post_connect(c))
 			return FALSE;
