@@ -36,6 +36,7 @@ enum Seen {
     Sound(crate::Audio),
     Paced(bool),
     TextTooLong(usize),
+    TheirTextTooLong(usize),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
     /// A step of a still picture's repair.
@@ -131,6 +132,9 @@ impl Handler for Recorder {
     }
     fn text_too_long(&mut self, bytes: usize) {
         self.tx.send(Seen::TextTooLong(bytes)).unwrap();
+    }
+    fn their_text_too_long(&mut self, bytes: usize) {
+        self.tx.send(Seen::TheirTextTooLong(bytes)).unwrap();
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
@@ -928,6 +932,27 @@ fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
             Message::CutText(b"longer than it takes: ?".to_vec()),
         ]
     );
+}
+
+#[test]
+fn a_text_copied_there_that_is_too_long_leaves_nothing_to_paste() {
+    let long = crate::MAX_CUT_TEXT + 1;
+    let script = vec![Step::Update(vec![]), Step::CutText(b"first".to_vec()), Step::CutText(vec![b'a'; long]), Step::Update(vec![]), Step::CutText(b"next".to_vec())];
+    let s = start(Server { script, ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let text = || Seen::Formats(vec![ClipFormat { id: CF_UNICODETEXT, name: None }]);
+    // The server's clipboard has another text than the first, and none that we have.
+    assert_eq!(s.after(1), []);
+    assert_eq!([s.next(), s.next(), s.next()], [text(), Seen::Formats(vec![]), Seen::TheirTextTooLong(long)]);
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, None, 2));
+    // The next is one like any other.
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), text());
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("next")), 3));
+    s.end();
 }
 
 fn monitor(output_id: u32, left: i32, width: i32, height: i32) -> layout::Monitor {

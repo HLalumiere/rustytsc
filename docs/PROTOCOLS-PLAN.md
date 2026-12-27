@@ -685,7 +685,8 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     "provide" nobody asked for, up to the length the server says it takes; longer
     text, or a server without the extension, gets ClientCutText in Latin-1, up to a
     megabyte: libvncserver closes the connection of a client that sends more). A plain
-    ServerCutText is "the clipboard holds text", kept for whoever asks.
+    ServerCutText is "the clipboard holds text", kept for whoever asks; one too long
+    to keep empties what was kept.
   - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
     first, by its number), `send_layout` our monitors as its screens; neither is sent
     before the server has reported its screens, nor again once it said "prohibited".

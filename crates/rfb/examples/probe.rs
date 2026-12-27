@@ -212,7 +212,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(Event::Bell) => println!("bell"),
             Ok(Event::CutText(text)) => println!("clipboard: {text:?}"),
-            Ok(Event::CutTextTooLong(n)) => println!("clipboard: {n} bytes, dropped"),
+            Ok(Event::CutTextTooLong(n) | Event::ClipboardTooLong(n)) => println!("clipboard: {n} bytes, dropped"),
             Ok(Event::Cursor(shape)) => {
                 let count = |pick: fn(u8) -> bool| shape.bgra.as_chunks::<4>().0.iter().filter(|p| pick(p[3])).count();
                 println!(

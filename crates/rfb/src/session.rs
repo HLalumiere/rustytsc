@@ -234,6 +234,11 @@ pub trait Handler: Ask + Send + 'static {
     fn text_too_long(&mut self, bytes: usize) {
         let _ = bytes;
     }
+    /// The server's clipboard has a text of this many bytes, which isn't taken: longer
+    /// than [`crate::MAX_CUT_TEXT`]. (Its clipboard then holds nothing for us.)
+    fn their_text_too_long(&mut self, bytes: usize) {
+        let _ = bytes;
+    }
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
     fn paced(&mut self, continuous: bool) {
@@ -1358,7 +1363,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
     fn event<H: Handler>(&mut self, handler: &mut H, event: Event) -> Result<()> {
         // A clipboard that isn't shared: the server's is dropped. Looking only: ours
         // isn't given either, asked for or not.
-        let theirs = matches!(event, Event::CutText(_) | Event::ClipboardFormats(_) | Event::Clipboard(_) | Event::CutTextTooLong(_));
+        let theirs = matches!(event, Event::CutText(_) | Event::ClipboardFormats(_) | Event::Clipboard(_) | Event::CutTextTooLong(_) | Event::ClipboardTooLong(_));
         let wants_ours = matches!(event, Event::ClipboardRequest(_));
         if (theirs || wants_ours) && !self.clipboard || wants_ours && self.view_only {
             return Ok(());
@@ -1465,8 +1470,17 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     }
                 }
             }
+            // Copied there, and too long to keep. What was copied before it is gone from
+            // the server's clipboard: a paste here mustn't give that.
+            Event::CutTextTooLong(bytes) => {
+                self.unanswered(handler);
+                self.theirs = Theirs::Nothing;
+                self.list += 1;
+                handler.clipboard(ClipboardEvent::RemoteFormats(&[]));
+                handler.their_text_too_long(bytes);
+            }
             // Too long to keep: a request for it has failed, and nothing else is said.
-            Event::CutTextTooLong(_) => self.other_answer(handler, |_| true)?,
+            Event::ClipboardTooLong(_) => self.other_answer(handler, |_| true)?,
             Event::ClipboardRequest(formats) => {
                 let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(asked_as).filter(|(f, _)| formats.has(*f)).collect();
                 self.begin_giving(Some(Giving::Formats(wanted, Clip::default())));
