@@ -1539,7 +1539,13 @@ impl Manager {
                             _ => continue 'files,
                         }
                     }
-                    directory::import::restrict(&other, &allowed)
+                    match directory::import::restrict(&other, &allowed) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            m.toast(&format!("Couldn't import {name}: {e}"));
+                            continue 'files;
+                        }
+                    }
                 };
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
@@ -1690,7 +1696,9 @@ impl Manager {
             let mut errors = Vec::new();
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
+            let mut too_large = None;
             if let Some(s) = l.store_mut().as_mut() {
+                let was = s.dir.clone();
                 // (A merge may join groups without adding one.)
                 changed = !merging.is_empty();
                 let before = s.dir.nodes().count();
@@ -1716,6 +1724,14 @@ impl Manager {
                     }
                 }
                 changed |= s.dir.nodes().count() != before;
+                // Kept, it would fail this save and every later one.
+                too_large = s.check_size().err().filter(|_| changed);
+                if too_large.is_some() {
+                    s.dir = was;
+                }
+            }
+            if let Some(e) = too_large {
+                return m.toast(&format!("Nothing was imported: {e}"));
             }
             for e in &errors {
                 eprintln!("import: {e}");

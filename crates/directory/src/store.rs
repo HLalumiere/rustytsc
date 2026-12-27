@@ -17,7 +17,8 @@ use crate::Error;
 pub const BACKUPS: usize = 5;
 
 /// The largest directory file opened (tens of thousands of connections fit in a few
-/// MiB): an `.rtd` from someone else is otherwise read whole, whatever its size.
+/// MiB): an `.rtd` from someone else is otherwise read whole, whatever its size. Nothing
+/// larger is written either: it couldn't be opened again.
 pub const MAX_FILE: u64 = 64 << 20;
 
 /// Where the wrapping key of a keyring slot is kept (the desktop keyring, or a stand-in
@@ -295,9 +296,29 @@ impl Store {
         }
     }
 
+    /// Whether the directory, as it is now, can be saved: `Invalid` when its file would be
+    /// larger than one that is opened ([`MAX_FILE`]).
+    pub fn check_size(&self) -> Result<(), Error> {
+        self.encoded(&self.header, &self.key).map(drop)
+    }
+
+    /// The directory's file under `header` and `key`, unless it would be too large to open.
+    fn encoded(&self, header: &Header, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, Error> {
+        let bytes = format::encode(header, key, &self.dir.to_json());
+        if bytes.len() as u64 > MAX_FILE {
+            let mib = |n: u64| n as f64 / (1 << 20) as f64;
+            return Err(Error::Invalid(format!(
+                "the file would be larger than can be opened again ({:.1} MiB, and the most is {} MiB)",
+                mib(bytes.len() as u64),
+                mib(MAX_FILE)
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// The save itself, under [`lock`].
     fn write(&mut self) -> Result<(), Error> {
-        let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
+        let bytes = self.encoded(&self.header, &self.key)?;
         remove_leftovers(&self.path);
         // The new file is on disk before a backup is touched: a save that fails for want
         // of space changes none of them.
@@ -366,7 +387,7 @@ impl Store {
         if path.exists() {
             return Err(Error::Exists(path.into()));
         }
-        let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
+        let bytes = self.encoded(&self.header, &self.key)?;
         write_atomic(path, &bytes)?;
         Ok(crypto::sha256(&bytes))
     }
@@ -386,7 +407,7 @@ impl Store {
         let w = keyring.get(&id).map_err(Error::Keyring)?.ok_or_else(|| Error::Keyring("the keyring doesn't have this directory's key".into()))?;
         let key = crypto::new_key();
         let header = Header { id, slots: vec![Slot::wrap(&id, SlotKind::Keyring, &w, &key)] };
-        let bytes = format::encode(&header, &key, &self.dir.to_json());
+        let bytes = self.encoded(&header, &key)?;
         write_atomic(path, &bytes)?;
         Ok(crypto::sha256(&bytes))
     }
@@ -401,7 +422,7 @@ impl Store {
 
     pub fn export_with_cost(path: &Path, dir: Directory, password: &str, cost: Cost) -> Result<[u8; 32], Error> {
         let s = Self::new_at(path, dir, None, Some(password), cost)?;
-        let bytes = format::encode(&s.header, &s.key, &s.dir.to_json());
+        let bytes = s.encoded(&s.header, &s.key)?;
         write_atomic(path, &bytes)?;
         Ok(crypto::sha256(&bytes))
     }
@@ -1112,6 +1133,40 @@ pub(crate) mod tests {
             Err(Error::Invalid(m)) => assert!(m.contains("too large"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// What couldn't be opened again isn't written, and pushes no backup out (review
+    /// 2026-12-26 #11).
+    #[test]
+    fn a_directory_too_large_to_open_is_not_written() {
+        let t = temp_dir("too-large");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        s.save().unwrap();
+        s.save().unwrap();
+        let there = || {
+            let mut all: Vec<_> = fs::read_dir(&t).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), fs::read(p).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let before = there();
+        let (small, root) = (s.dir.clone(), s.dir.root);
+        // As large as it may be: all of the file but the notes, then the notes.
+        let rest = fs::metadata(&path).unwrap().len() + r#""notes":"","#.len() as u64;
+        s.dir.get_mut(root).unwrap().notes = "x".repeat((MAX_FILE - rest) as usize);
+        s.check_size().unwrap();
+        s.dir.get_mut(root).unwrap().notes.push('x');
+        let refused = |r: Result<(), Error>| assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("larger than can be opened")), "{r:?}");
+        refused(s.save());
+        refused(s.save_anyway());
+        refused(s.save_copy(&t.join("copy.rtd")).map(drop));
+        refused(s.save_copy_keyring_only(&t.join("copy.rtd"), &k).map(drop));
+        refused(Store::export_with_cost(&t.join("export.rtd"), s.dir.clone(), "pw", TEST_COST).map(drop));
+        assert!(there() == before, "nothing on disk changed");
+        // Once it fits, it saves.
+        s.dir = small;
+        s.save().unwrap();
     }
 
     #[test]

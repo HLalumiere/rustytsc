@@ -522,7 +522,7 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
                 allowed.extend(asked);
             }
         }
-        other.dir = import::restrict(&other.dir, &allowed);
+        other.dir = import::restrict(&other.dir, &allowed)?;
     }
     let diffs = import::group_differences(dir, group, &other.dir);
     let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs) };

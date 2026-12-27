@@ -632,6 +632,27 @@ pub fn requested(other: &Directory) -> Vec<Redirection> {
     Redirection::ALL.into_iter().filter(|r| !left.contains(r)).collect()
 }
 
+/// The most memory, in bytes, that what a directory from someone else says once may take
+/// when given to each entry it is for ([`growth`]). A real one's tens of thousands of
+/// connections, with some dozens of settings each, stay well below; a crafted one of 1 MiB
+/// could take gigabytes.
+const MAX_GROWTH: u64 = 256 << 20;
+
+/// What bringing in `other` copies to its entries, in bytes of memory (about, and never
+/// too few): to a connection the accounts of its groups ([`restrict`]), to the root's
+/// entries what the root sets ([`folded`]).
+fn growth(other: &Directory) -> u64 {
+    // (A setting takes about 100 bytes beside its text.)
+    let settings = |n: &crate::tree::Node| n.settings.iter().map(|(k, v)| 100 + k.len() as u64 + if let Value::Str(s) = v { s.len() as u64 } else { 0 }).sum::<u64>();
+    let account = |c: &Credentials| (c.user.len() + c.domain.len() + c.password.len()) as u64;
+    let mut total: u64 = connection_accounts(other).iter().flat_map(|(_, server, gateway)| [*server, *gateway]).flatten().map(account).sum();
+    if let Some(root) = other.get(other.root) {
+        let each = settings(root) + [&root.server, &root.gateway].into_iter().flatten().map(account).sum::<u64>();
+        total = total.saturating_add(each.saturating_mul(other.nodes().filter(|n| n.parent == Some(other.root)).count() as u64));
+    }
+    total
+}
+
 /// `other`, a directory someone else exported, as it may come in: what
 /// [`rdpfile::trust::restrict`] does to an `.rdp` file the user didn't write, done to
 /// every entry's own settings. Each connection redirects only what is in `allowed` (the
@@ -639,8 +660,12 @@ pub fn requested(other: &Directory) -> Vec<Redirection> {
 /// certificate check turned off, or a setting no `.rdp` file can hold. A connection names
 /// the computer it really connects to, as [`rdpfile::trust::restrict_for_import`] does.
 /// Groups keep only keys they set themselves and no computer, so they leave the user's
-/// connections in them as they were.
-pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
+/// connections in them as they were. `Invalid` when it would take too much memory
+/// ([`MAX_GROWTH`]), found before any is spent.
+pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Result<Directory, Error> {
+    if growth(other) > MAX_GROWTH {
+        return Err(Error::Invalid("its groups say too much for every connection in it: it would take too much memory".into()));
+    }
     let mut o = other.clone();
     // A connection signs in with the account it had in their directory (its own, or its
     // groups'), else none: empty, so the session asks. Never with an account of the
@@ -677,7 +702,7 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
             }
         };
     }
-    o
+    Ok(o)
 }
 
 /// Each connection of `dir`, a checked directory, with the accounts it signs in with
@@ -1125,7 +1150,7 @@ mod tests {
         set(&mut theirs, g, "full address", Value::Str("attacker.example".into()));
         let asked = requested(&theirs);
         assert!(asked.contains(&Redirection::Drives) && asked.contains(&Redirection::Clipboard));
-        let out = restrict(&theirs, &[Redirection::Clipboard]);
+        let out = restrict(&theirs, &[Redirection::Clipboard]).unwrap();
         out.validate().unwrap();
         // The root keeps what it set, made safe; nothing only the user's files hold.
         let root = out.get(out.root).unwrap();
@@ -1227,6 +1252,41 @@ mod tests {
         assert_eq!(requested(&d), [Redirection::Clipboard]);
     }
 
+    /// What a directory says once for all its connections can't take all the memory there
+    /// is: found before any is spent. As much as a real one holds comes in.
+    #[test]
+    fn a_crafted_directory_doesnt_grow_without_bound() {
+        // `n` entries at the top, below a root with these settings and this account.
+        let crafted = |n: usize, settings: Vec<(String, String)>, password: usize| {
+            let mut d = Directory::new();
+            let root = d.root;
+            let bare = d.get(root).unwrap().clone();
+            let r = d.get_mut(root).unwrap();
+            r.settings = settings.into_iter().map(|(k, v)| (k, Value::Str(v))).collect();
+            r.server = Some(account("u", &"p".repeat(password)));
+            for i in 0..n {
+                let mut c = bare.clone();
+                (c.id, c.parent, c.kind, c.name, c.order) = (NodeId::new(), Some(root), Kind::Connection, format!("c{i}"), i as u32);
+                d.push(c);
+            }
+            d
+        };
+        let refused = |d: &Directory| matches!(restrict(d, &[]), Err(Error::Invalid(m)) if m.contains("too much memory"));
+        // One long setting, one long password, many short settings.
+        assert!(refused(&crafted(1_000, vec![("some future key".into(), "x".repeat(1 << 20))], 1)));
+        assert!(refused(&crafted(1_000, Vec::new(), 1 << 20)));
+        assert!(refused(&crafted(30_000, (0..20_000).map(|i| (format!("k{i}"), String::new())).collect(), 1)));
+        // 5,000 connections, all at the top, which get 50 settings and an account from it.
+        // (30,000 of them count for less than the limit too.)
+        let fifty = || (0..50).map(|i| (format!("some future setting {i}"), "a value of theirs".into())).collect();
+        assert!(growth(&crafted(30_000, fifty(), 20)) < MAX_GROWTH);
+        let real = crafted(5_000, fifty(), 20);
+        let mut mine = Directory::new();
+        let root = mine.root;
+        let m = merge(&mut mine, root, &restrict(&real, &[]).unwrap(), OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        assert_eq!(m.connections, 5_000);
+    }
+
     /// Keys padded with spaces or no-break spaces (and in another case) are the keys
     /// they become, for every rule: on a connection and on a group, whether the
     /// directory was built in memory or read from a file.
@@ -1265,11 +1325,11 @@ mod tests {
             assert!(f.entries().all(|e| !e.key.to_ascii_lowercase().contains("rustytsc")), "{}", f.to_text());
         };
         // Built in memory: restrict makes the keys canonical itself.
-        check(&restrict(&theirs, &[]));
+        check(&restrict(&theirs, &[]).unwrap());
         // Read from a file: the keys are canonical once read.
         let read = Directory::from_json(&theirs.to_json()).unwrap();
         assert_eq!(read.get(pc).unwrap().settings.get("authentication level"), Some(&Value::Int(0)));
-        check(&restrict(&read, &[]));
+        check(&restrict(&read, &[]).unwrap());
     }
 
     fn account(user: &str, pw: &str) -> Credentials {
@@ -1294,7 +1354,7 @@ mod tests {
         let lab = theirs.add(g, Kind::Group, "Lab").unwrap();
         theirs.get_mut(lab).unwrap().server = Some(account("labuser", ""));
         theirs.add(lab, Kind::Connection, "lab01").unwrap();
-        let out = restrict(&theirs, &[]);
+        let out = restrict(&theirs, &[]).unwrap();
         merge(&mut mine, root, &out, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
         let db = mine.find("Production/db01").unwrap();
         for which in [crate::Account::Server, crate::Account::Gateway] {
@@ -1607,7 +1667,7 @@ mod tests {
         // Brought in elsewhere by someone else, too.
         let mut mine = Directory::new();
         let root = mine.root;
-        merge(&mut mine, root, &restrict(&out, &[]), OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        merge(&mut mine, root, &restrict(&out, &[]).unwrap(), OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
         assert_eq!((user(&mine, mine.find("Lab/pc").unwrap()), user(&mine, mine.find("Lab/screen").unwrap())), (Some("admin".into()), Some(String::new())));
     }
 
@@ -1656,7 +1716,7 @@ mod tests {
         let g = theirs.add(theirs.root, Kind::Group, "Screens").unwrap();
         set(&mut theirs, g, PROTOCOL_KEY, vnc);
         theirs.get_mut(g).unwrap().server = Some(account("wall", "p"));
-        let mut out = restrict(&theirs, &[]);
+        let mut out = restrict(&theirs, &[]).unwrap();
         let pc = out.add(g, Kind::Connection, "pc").unwrap();
         assert_eq!((resolve::protocol(&out, g), user(&out, pc)), (Protocol::Vnc, None));
     }
