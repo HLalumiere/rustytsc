@@ -14,6 +14,7 @@
 //! signed one, since the last occurrence of a key counts, so such a file counts as
 //! invalid rather than as signed.
 
+use crate::catalog::{Protocol, PROTOCOL_KEY};
 use crate::{Entry, RdpFile};
 
 /// The secure settings and their names in `signscope`, as mstsc and rdpsign use them.
@@ -137,6 +138,11 @@ pub fn signed_parts(file: &RdpFile) -> Result<Option<SignedParts>, String> {
     // A secure setting outside the signature would win over the signed value.
     if let Some(i) = (0..SCOPE.len()).find(|i| entries[*i].len() > signed[*i]) {
         return Err(format!("{:?} isn't covered by the signature (added after signing?)", SCOPE[i].0));
+    }
+    // So would another protocol. rdpsign signs only RDP files, and no scope names this key.
+    let other = |e: &Entry| !e.str_value().is_empty() && Protocol::from_name(e.str_value()) != Some(Protocol::Rdp);
+    if file.entries().any(|e| e.key.eq_ignore_ascii_case(PROTOCOL_KEY) && other(e)) {
+        return Err(format!("{PROTOCOL_KEY:?} isn't covered by the signature (added after signing?)"));
     }
 
     let mut text = lines.join("\r\n");
@@ -405,6 +411,17 @@ mod tests {
         assert!(signed_parts(&RdpFile::parse_str(&added)).unwrap_err().contains("drivestoredirect"));
         let twice = format!("{base}full address:s:evil.example\r\n");
         assert!(signed_parts(&RdpFile::parse_str(&twice)).unwrap_err().contains("full address"));
+        // Another protocol, one of ours or not, wherever it stands; rdp is what the file is anyway.
+        for (protocol, holds) in [("vnc", false), (" VNC ", false), ("ssh", false), ("rdp", true), ("RDP", true), ("", true)] {
+            for f in [format!("{base}rustytsc protocol:s:{protocol}\r\n"), format!("Rustytsc Protocol:s:{protocol}\r\n{base}")] {
+                let r = signed_parts(&RdpFile::parse_str(&f));
+                assert_eq!(r.is_ok(), holds, "{protocol:?}");
+                assert!(r.err().is_none_or(|e| e.contains("rustytsc protocol")));
+            }
+        }
+        for twice in ["rdp\r\nrustytsc protocol:s:vnc", "vnc\r\nrustytsc protocol:s:rdp"] {
+            assert!(signed_parts(&RdpFile::parse_str(&format!("{base}rustytsc protocol:s:{twice}\r\n"))).is_err());
+        }
         let unknown = base.replace("signscope:s:Full Address", "signscope:s:Full Address,Teleport");
         assert!(signed_parts(&RdpFile::parse_str(&unknown)).unwrap_err().contains("Teleport"));
         let missing = base.replace("signscope:s:Full Address", "signscope:s:Full Address,Server Port");

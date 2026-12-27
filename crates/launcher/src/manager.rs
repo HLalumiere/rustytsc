@@ -3,7 +3,7 @@
 //! sessions on the right. Connections open in their own windows (tabs come in P5).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -1579,7 +1579,13 @@ impl Manager {
                             _ => continue 'files,
                         }
                     }
-                    directory::import::restrict(&other, &allowed)
+                    match directory::import::restrict(&other, &allowed) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            m.toast(&format!("Couldn't import {name}: {e}"));
+                            continue 'files;
+                        }
+                    }
                 };
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
@@ -1587,8 +1593,9 @@ impl Manager {
                     directory::import::GroupSettings::Mine
                 } else {
                     let body = format!(
-                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.",
-                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n")
+                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.{}",
+                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n"),
+                        if trusted { String::new() } else { format!(" {}", crate::dircli::FOREIGN_GROUPS) }
                     );
                     let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
                     d.set_body_use_markup(false);
@@ -1650,25 +1657,26 @@ impl Manager {
                     files.push(p.clone());
                 }
             }
-            let mut answers: Vec<(std::path::PathBuf, Vec<rdpfile::trust::Redirection>)> = Vec::new();
+            let mut answers: HashMap<std::path::PathBuf, Vec<rdpfile::trust::Redirection>> = HashMap::new();
             // The trusted ones, as read here: a file still reading the same at import
             // comes in as its trust says, without a second look at the disk.
-            let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
+            let mut trusted: HashMap<std::path::PathBuf, (String, crate::store::Trust)> = HashMap::new();
+            let saved = crate::store::SavedFiles::load();
             let mut asking = Vec::new();
             for f in &files {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
-                let Ok((bytes, trust)) = crate::store::read_trusted(f, crate::store::RDP_MAX) else { continue };
+                let Ok((bytes, trust)) = crate::store::read_trusted_by(&saved, f, crate::store::RDP_MAX) else { continue };
                 // (Another program's file as the connection it gives: what is asked about
                 // and what comes in are that.)
                 let Ok(file) = rdpfile::foreign::read(f, &bytes).map(|r| r.file) else { continue };
                 if trust.trusted() {
-                    trusted.push((f.clone(), file.to_text(), trust));
+                    trusted.insert(f.clone(), (file.to_text(), trust));
                     continue;
                 }
                 let wanted = rdpfile::trust::requested(&file);
                 if wanted.is_empty() {
-                    answers.push((f.clone(), wanted));
+                    answers.insert(f.clone(), wanted);
                 } else {
                     asking.push((f.clone(), wanted));
                 }
@@ -1700,7 +1708,7 @@ impl Manager {
                 };
                 let rest = if all.is_active() { std::mem::take(&mut asking) } else { Default::default() };
                 for (f, wanted) in std::iter::once((f, wanted)).chain(rest) {
-                    answers.push((f, if allow { wanted } else { Vec::new() }));
+                    answers.insert(f, if allow { wanted } else { Vec::new() });
                 }
             }
             // Fails closed: a file nobody answered for (one that came in after the
@@ -1709,10 +1717,10 @@ impl Manager {
             // come in as someone else's (accounts of their own).
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| {
                 let restricted = |allowed: &[rdpfile::trust::Redirection]| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed));
-                if let Some((_, allowed)) = answers.iter().find(|(a, _)| a == p) {
+                if let Some(allowed) = answers.get(p) {
                     return restricted(allowed);
                 }
-                let trust = trusted.iter().find(|(t, text, _)| t == p && *text == file.to_text()).map_or(crate::store::Trust::None, |(_, _, trust)| *trust);
+                let trust = trusted.get(p).filter(|(text, _)| *text == file.to_text()).map_or(crate::store::Trust::None, |(_, trust)| *trust);
                 crate::store::kept(trust, file).unwrap_or_else(|| restricted(&[]))
             };
             let Some(l) = m.launcher() else { return };
@@ -1730,7 +1738,9 @@ impl Manager {
             let mut errors = Vec::new();
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
+            let mut too_large = None;
             if let Some(s) = l.store_mut().as_mut() {
+                let was = s.dir.clone();
                 // (A merge may join groups without adding one.)
                 changed = !merging.is_empty();
                 let before = s.dir.nodes().count();
@@ -1756,6 +1766,14 @@ impl Manager {
                     }
                 }
                 changed |= s.dir.nodes().count() != before;
+                // Kept, it would fail this save and every later one.
+                too_large = s.check_size().err().filter(|_| changed);
+                if too_large.is_some() {
+                    s.dir = was;
+                }
+            }
+            if let Some(e) = too_large {
+                return m.toast(&format!("Nothing was imported: {e}"));
             }
             for e in &errors {
                 eprintln!("import: {e}");

@@ -164,35 +164,57 @@ fn confirm(question: &str) -> bool {
 }
 
 /// Group setting differences as lines for a question: `Work: Use all my monitors (use
-/// multimon): not set → 1`, at most `max` lines.
+/// multimon): not set → 1`. Those that matter come first, all of them (accounts, what is
+/// shared with the computer, security, where a connection goes and what it starts), then
+/// others up to `max` lines: a file can hold any number of settings nobody knows, which
+/// would otherwise fill the list.
 pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let total: usize = diffs.iter().map(|d| d.changes.len()).sum();
-    'all: for d in diffs {
-        for (key, mine, theirs) in &d.changes {
-            if lines.len() == max {
-                break 'all;
-            }
-            let name = match rdpfile::catalog::find(key) {
+    use rdpfile::catalog::{find, steers, Page, Trust};
+    let matters = |key: &str| matches!(key, "account" | "gateway account") || find(key).is_some_and(|s| s.trust != Trust::Applied || s.page == Page::Security || steers(key));
+    let all = || diffs.iter().flat_map(|d| d.changes.iter().map(move |c| (d, c)));
+    let (first, rest): (Vec<_>, Vec<_>) = all().partition(|(_, c)| matters(&c.0));
+    let (total, room) = (first.len() + rest.len(), max.saturating_sub(first.len()));
+    let mut lines: Vec<String> = first
+        .into_iter()
+        .chain(rest.into_iter().take(room))
+        .map(|(d, (key, mine, theirs))| {
+            let name = match find(key) {
                 Some(s) => format!("{} ({key})", s.label),
-                None => key.clone(),
+                None => brief(key),
             };
-            let v = |x: &Option<String>| x.clone().unwrap_or_else(|| "not set".into());
-            lines.push(format!("{}: {name}: {} → {}", d.path, v(mine), v(theirs)));
-        }
-    }
+            let v = |x: &Option<String>| x.as_deref().map_or("not set".into(), brief);
+            format!("{}: {name}: {} → {}", shown(&d.path), v(mine), v(theirs))
+        })
+        .collect();
     if total > lines.len() {
         lines.push(format!("… and {} more", total - lines.len()));
     }
     lines
 }
 
+/// A file's text as part of a line of a question: on one line, and not so long that it
+/// pushes the other lines out of sight.
+fn brief(s: &str) -> String {
+    const MOST: usize = 200;
+    let mut out = shown(s.chars().take(MOST).collect::<String>());
+    if s.chars().nth(MOST).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// What isn't asked about groups in someone else's directory ([`import::merge`]).
+pub const FOREIGN_GROUPS: &str = "The gateways, ports and programs your groups set stay as they are either way.";
+
 /// Ask whose settings same-named groups keep when they differ: `None` skips the file.
-/// With no terminal, this directory's are kept.
-fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import::GroupSettings> {
+/// With no terminal, this directory's are kept. `foreign`: the file is someone else's.
+fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff], foreign: bool) -> Option<import::GroupSettings> {
     eprintln!("Groups in {} have other settings than the same groups here (here → in the file):", shown(file.display()));
     for l in describe_group_differences(diffs, 30) {
         eprintln!("  {}", shown(l));
+    }
+    if foreign {
+        eprintln!("{FOREIGN_GROUPS}");
     }
     if !interactive() {
         eprintln!("Keeping this directory's group settings (nobody to ask: standard input isn't a terminal).");
@@ -383,8 +405,9 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
-fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
-    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
+/// `saved`: the files rustytsc saved.
+fn consent(saved: &crate::store::SavedFiles, path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
+    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(saved, path, file), file) {
         return kept;
     }
     let (mut allowed, asked): (Vec<_>, Vec<_>) = rdpfile::trust::requested(file).into_iter().partition(|r| allow.contains(r));
@@ -428,7 +451,8 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
 
 /// [`import`] into the open directory, saved: what to print.
 fn import_into(s: &mut Store, paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> Result<String, String> {
-    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
+    let saved = crate::store::SavedFiles::load();
+    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(&saved, p, f, allow);
     let group = match into.map(|g| s.dir.find(g)) {
         None => s.dir.root,
         Some(Ok(g)) if s.dir.get(g).is_some_and(|n| n.kind == Kind::Group) => g,
@@ -540,10 +564,10 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
                 allowed.extend(asked);
             }
         }
-        other.dir = import::restrict(&other.dir, &allowed);
+        other.dir = import::restrict(&other.dir, &allowed)?;
     }
     let diffs = import::group_differences(dir, group, &other.dir);
-    let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs) };
+    let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs, trust != crate::store::Trust::Own) };
     let Some(groups) = groups else { return Ok(None) };
     let clash = import::conflicts(dir, group, &other.dir);
     let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
@@ -657,6 +681,22 @@ mod tests {
         assert_eq!(lines[1], "Lab: notes: a → b");
         let cut = describe_group_differences(&d, 1);
         assert_eq!(cut, vec![lines[0].clone(), "… and 1 more".to_string()]);
+        // Any number of keys nobody knows hide none that matters, nor does a long value or
+        // one with lines of its own.
+        let set = |k: &str, v: &str| (k.to_string(), None, Some(v.to_string()));
+        let mut changes: Vec<_> = (0..50).map(|i| set(&format!("a{i}"), "1")).collect();
+        changes.extend([set("notes", &"x\n".repeat(5000)), set("redirectclipboard", "1"), set("gatewayhostname", "rdgw.example"), set("authentication level", "2"), set("gateway account", "bob")]);
+        let d = vec![directory::import::GroupDiff { path: "Lab".into(), changes }];
+        for (max, others) in [(10, 6), (2, 0)] {
+            let lines = describe_group_differences(&d, max);
+            assert_eq!(lines.len(), 4 + others + 1);
+            for (l, has) in lines.iter().zip(["redirectclipboard", "rdgw.example", "authentication level", "gateway account: not set → bob"]) {
+                assert!(l.contains(has), "{l}");
+            }
+            assert_eq!(lines.last().unwrap(), &format!("… and {} more", 51 - others));
+        }
+        let all = describe_group_differences(&d, 100);
+        assert!(all.len() == 55 && all.iter().all(|l| l.len() < 300 && !l.contains('\n')));
     }
 
     use super::*;

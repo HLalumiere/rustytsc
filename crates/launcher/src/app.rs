@@ -1990,7 +1990,7 @@ mod tests {
         let theirs = add_connection(&mut d, root, "theirs", &Kept::Foreign(file)).unwrap();
         assert!(!super::from_elsewhere(&d, own) && super::from_elsewhere(&d, theirs));
         // Every connection of a directory someone else exported.
-        assert!(super::from_elsewhere(&restrict(&d, &[]), own));
+        assert!(super::from_elsewhere(&restrict(&d, &[]).unwrap(), own));
     }
 
     #[test]

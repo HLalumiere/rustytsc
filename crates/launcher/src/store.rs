@@ -563,9 +563,9 @@ fn parse_path(text: &str) -> Option<PathBuf> {
 }
 
 /// How far `data`, read from `path`, is trusted (see [`SavedFiles::trust`]).
-pub fn trust_of_bytes(path: &Path, data: &[u8]) -> Trust {
+fn trust_of_bytes(saved: &SavedFiles, path: &Path, data: &[u8]) -> Trust {
     let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
-    SavedFiles::load().trust(&p, data)
+    saved.trust(&p, data)
 }
 
 /// The most [`read_trusted`] reads of an `.rdp` file: the most `rdpfile` reads.
@@ -589,8 +589,13 @@ pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// The bytes of the file at `path`, at most `max` ([`RDP_MAX`] or [`RTD_MAX`]), and
 /// how far they are trusted: one read, so the answer is about the bytes returned.
 pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> {
+    read_trusted_by(&SavedFiles::load(), path, max)
+}
+
+/// [`read_trusted`] with the list of saved files at hand, for many files.
+pub fn read_trusted_by(saved: &SavedFiles, path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> {
     let data = read_capped(path, max)?;
-    let trust = trust_of_bytes(path, &data);
+    let trust = trust_of_bytes(saved, path, &data);
     Ok((data, trust))
 }
 
@@ -602,16 +607,16 @@ pub fn read_rdp(path: &Path) -> Result<(rdpfile::RdpFile, Trust), String> {
     Ok((file, trust))
 }
 
-/// How far `file`, read from `path`, is trusted: as recorded when the bytes on disk are
-/// what rustytsc saved there and read as `file` does. A file swapped after it was read
-/// isn't trusted.
-pub fn trust_of_content(path: &Path, file: &rdpfile::RdpFile) -> Trust {
+/// How far `file`, read from `path`, is trusted by the list `saved`: as recorded when the
+/// bytes on disk are what rustytsc saved there and read as `file` does. A file swapped
+/// after it was read isn't trusted.
+pub fn trust_of_content(saved: &SavedFiles, path: &Path, file: &rdpfile::RdpFile) -> Trust {
     let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
     let Ok(data) = read_capped(&p, RDP_MAX) else { return Trust::None };
     if !same_content(&data, file) {
         return Trust::None;
     }
-    SavedFiles::load().trust(&p, &data)
+    saved.trust(&p, &data)
 }
 
 /// Whether `data` reads as `file`.
@@ -1008,7 +1013,7 @@ mod tests {
         // With a blocking open this would wait for a writer for good.
         assert!(read_capped(&fifo, RDP_MAX).is_err());
         assert!(read_trusted(&fifo, RDP_MAX).is_err());
-        assert_eq!(trust_of_content(&fifo, &rdpfile::RdpFile::new()), Trust::None);
+        assert_eq!(trust_of_content(&SavedFiles::default(), &fifo, &rdpfile::RdpFile::new()), Trust::None);
         assert!(read_capped(&dir, RDP_MAX).is_err(), "a folder isn't read either");
         std::fs::remove_dir_all(&dir).unwrap();
     }
