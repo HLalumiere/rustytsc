@@ -1337,8 +1337,10 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         let ps = (*ctx).pubSub;
         let connected: sys::pChannelConnectedEventHandler = Some(on_channel_connected);
         let disconnected: sys::pChannelDisconnectedEventHandler = Some(on_channel_disconnected);
+        let activated: sys::pActivatedEventHandler = Some(on_activated);
         if sys::PubSub_Subscribe(ps, c"ChannelConnected".as_ptr(), connected) < 0
             || sys::PubSub_Subscribe(ps, c"ChannelDisconnected".as_ptr(), disconnected) < 0
+            || sys::PubSub_Subscribe(ps, c"Activated".as_ptr(), activated) < 0
         {
             return 0;
         }
@@ -1544,6 +1546,54 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
         state(ctx).handler().desktop_resized(w, h);
         1
     })
+}
+
+/// PubSub `Activated` (session thread): the server has said its desktop's size, and draws
+/// only after this. FreeRDP calls [`desktop_resize`] for a change on a connection that is
+/// up, but not for a new one's (a reconnect or a redirection), which would draw on the old
+/// one's surface.
+unsafe extern "C" fn on_activated(context: *mut c_void, e: *const sys::ActivatedEventArgs) {
+    if (*e).firstActivation != 0 {
+        guard((), || fit_surface(context as *mut sys::rdpContext));
+    }
+}
+
+/// Make the GDI surface the size in the settings, if there is one of another size (none
+/// before the first connection is up). Ends the session if it can't be.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread.
+unsafe fn fit_surface(ctx: *mut sys::rdpContext) {
+    let gdi = (*ctx).gdi;
+    if gdi.is_null() {
+        return;
+    }
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let desktop = (
+        s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth),
+        s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight),
+    );
+    let Some((w, h)) = other_size(((*gdi).width, (*gdi).height), desktop) else { return };
+    sys::rdp_update_lock((*ctx).update);
+    let resized = desktop_resize(ctx) != 0 && {
+        // The classic codecs were made for the size asked for, which the server needn't
+        // have taken: sized anew, as FreeRDP does after a resize of its own.
+        use sys::FreeRDP_CodecFlags as C;
+        let classic = C::FREERDP_CODEC_INTERLEAVED | C::FREERDP_CODEC_PLANAR | C::FREERDP_CODEC_NSCODEC | C::FREERDP_CODEC_REMOTEFX;
+        let codecs = (*ctx).codecs;
+        codecs.is_null() || sys::freerdp_client_codecs_reset(codecs, classic, w, h) != 0
+    };
+    sys::rdp_update_unlock((*ctx).update);
+    if !resized {
+        eprintln!("no surface for the new connection's desktop, {w}x{h}");
+        state(ctx).refuse_surface(w as u16, h as u16);
+        sys::SetEvent(sys::freerdp_abort_event(ctx));
+    }
+}
+
+/// The size a surface has to get to hold the `desktop`, if it isn't that already.
+fn other_size(surface: (i32, i32), desktop: (u32, u32)) -> Option<(u32, u32)> {
+    (surface != (desktop.0 as i32, desktop.1 as i32)).then_some(desktop)
 }
 
 /// Keyboard LED state from the server (session thread, no update lock).
@@ -2225,6 +2275,19 @@ mod tests {
             tx.send(Command::Disconnect).unwrap();
             let ended = connected_again(ctx, &rx, &mut locks, &mut hidden, |h| h.redirected());
             assert_eq!((ended, was_told.try_recv().ok()), (Some(DisconnectReason::Local), None));
+        });
+    }
+
+    /// Review 2026-12-26 #29. (The surface itself needs a real connection.)
+    #[test]
+    fn a_new_connection_draws_on_a_surface_of_its_size() {
+        assert_eq!(other_size((1920, 1080), (2560, 1440)), Some((2560, 1440)));
+        assert_eq!(other_size((1920, 1080), (1920, 1079)), Some((1920, 1079)));
+        assert_eq!(other_size((1920, 1080), (1920, 1080)), None, "drawn on as it is");
+        // Before the first connection is up there is no surface to fit.
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| unsafe {
+            on_activated(ctx as *mut c_void, &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
+            assert!(state(ctx).refused_surface().is_none());
         });
     }
 
