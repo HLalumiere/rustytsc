@@ -1,6 +1,7 @@
 //! A session in a window of its own, of the same kind as the manager's: a libadwaita
 //! window whose header bar has minimize, maximize and close and a menu (Move to Tab,
-//! Full Screen, Statistics, Next and Previous Monitor, Ctrl+Alt+Del, Disconnect), around
+//! Full Screen, Statistics, Save to Directory, Next and Previous Monitor, Ctrl+Alt+Del,
+//! Disconnect), around
 //! the session's viewport. With several remote monitors it shows one at a time, as the
 //! session's own window did, and says which in its title. Full screen is
 //! the session's own window, as before (its connection bar): this one hides meanwhile. The session
@@ -38,6 +39,10 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     menu.append(Some("Move to _Tab"), Some("win.to-tab"));
     menu.append(Some("_Full Screen"), Some("win.fullscreen"));
     menu.append(Some("_Statistics"), Some("win.statistics"));
+    // Left out where the session is of an entry already.
+    let save = gio::MenuItem::new(Some("Save to D_irectory"), Some("win.save-directory"));
+    save.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+    menu.append_item(&save);
     let scaling = scaling_menu("win.scaling", v.capabilities());
     menu.append_section(None, &scaling);
     // The viewport keeps this callback; it holds the menu, not the window.
@@ -91,6 +96,15 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
                 crate::surfaces::hide(w.upcast_ref());
             }
         });
+    }
+    {
+        let me = Rc::downgrade(l);
+        add_action(&win, v, "save-directory", move |v| {
+            if let Some(l) = me.upgrade() {
+                l.save_view(v);
+            }
+        });
+        refresh_save(&win, l.can_save_view(v));
     }
     {
         // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+Shift+F12 too).
@@ -161,6 +175,14 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     win.present();
     v.grab_focus();
     win
+}
+
+/// Offer Save to Directory in session window `win`, or not (any more).
+pub fn refresh_save(win: &adw::ApplicationWindow, can: bool) {
+    // The action itself: `action_set_enabled` is for those of a widget's class.
+    if let Some(a) = win.lookup_action("save-directory").and_downcast::<gio::SimpleAction>() {
+        a.set_enabled(can);
+    }
 }
 
 /// Full screen for the session in our window `widget` is in; false if in none.

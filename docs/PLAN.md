@@ -124,7 +124,7 @@ Done (P3): the file format (3.1), keys, the keyring and memory (3.2), and inheri
 
 ### 4. The manager and the plain dialog
 
-- **The plain dialog** is mstsc's dialog as built, using the catalog. Its menu adds "Save to Directory" and "Open Connection Manager".
+- **The plain dialog** is mstsc's dialog as built, using the catalog. Its menu adds "Save to Directory" and "Open Connection Manager". A connection already open is saved from its window's menu or its tab's button.
 - **The manager window** (libadwaita):
   - **Left: the tree.** A `GtkListView` over a `GtkTreeListModel` of groups and connections, as deep as wanted, with a search box that filters by name, host or notes. Drag and drop moves items and reorders them. The context menu offers: connect (in a tab or its own window), full screen, edit, duplicate, new connection or group here, move, export, delete (asks first). Each connection shows its state (connected, reconnecting, detached).
   - **"Active sessions"** is a section above the tree listing every running session, including RemoteApp and detached ones, with focus and disconnect.

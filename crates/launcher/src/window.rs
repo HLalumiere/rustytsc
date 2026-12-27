@@ -1760,30 +1760,12 @@ Only when {}", why.join(" and "));
             self.computer.grab_focus();
             return;
         }
-        let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::requested(&file) };
-        if wanted.is_empty() {
-            return l.add_to_directory(for_directory(&file, trust, &[]));
-        }
-        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
-        let d = adw::AlertDialog::new(
-            Some("Allow what this file asks for?"),
-            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow is kept with the connection.", names.join(", "))),
-        );
-        d.set_body_use_markup(false);
-        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
-        d.set_close_response("cancel");
         let lw = Rc::downgrade(&l);
-        d.connect_response(None, move |_, resp| {
-            let allowed = match resp {
-                "allow" => wanted.clone(),
-                "deny" => Vec::new(),
-                _ => return,
-            };
+        ask_for_directory(Some(self.win.upcast_ref()), file, trust, move |kept| {
             if let Some(l) = lw.upgrade() {
-                l.add_to_directory(for_directory(&file, Trust::None, &allowed));
+                l.add_to_directory(kept);
             }
         });
-        d.present(Some(&self.win));
     }
 
     /// Trust settings from a file rustytsc didn't save: a Default.rdp, or the user's own
@@ -2011,6 +1993,38 @@ fn trusted_settings(file: &RdpFile, allowed: &[rdpfile::trust::Redirection]) -> 
 /// redirections in `allowed`. Someone else's entry gets accounts of its own.
 fn for_directory(file: &RdpFile, trust: Trust, allowed: &[rdpfile::trust::Redirection]) -> directory::import::Kept {
     store::kept(trust, file).unwrap_or_else(|| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed)))
+}
+
+/// Ask over `parent` what Save to Directory may keep of `file`, trusted as `trust`, and give
+/// it to `then`: at once when there is nothing to ask (settings that are trusted, or that
+/// ask for nothing), never when the user cancels.
+pub fn ask_for_directory(parent: Option<&gtk::Window>, file: RdpFile, trust: Trust, then: impl FnOnce(directory::import::Kept) + 'static) {
+    let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::requested(&file) };
+    if wanted.is_empty() {
+        return then(for_directory(&file, trust, &[]));
+    }
+    let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+    let d = adw::AlertDialog::new(
+        Some("Allow what this file asks for?"),
+        Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow is kept with the connection.", names.join(", "))),
+    );
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+    d.set_close_response("cancel");
+    // (Answered once.)
+    let then = Cell::new(Some(then));
+    d.connect_response(None, move |_, resp| {
+        let then = then.take();
+        let allowed = match resp {
+            "allow" => wanted.clone(),
+            "deny" => Vec::new(),
+            _ => return,
+        };
+        if let Some(then) = then {
+            then(for_directory(&file, trust, &allowed));
+        }
+    });
+    crate::prompts::present(&d, parent);
 }
 
 /// Whether a text row shows another value than the one stored. The stored one has no

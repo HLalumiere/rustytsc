@@ -54,6 +54,9 @@ struct Running {
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
+    /// What Save to Directory keeps of it, while no entry has it: `None` for a session
+    /// started from an entry, or saved as one since.
+    settings: Option<Settings>,
     pid: u32,
     /// The computer's name for the recent ones, noted once it is connected: from a file or
     /// a link the user may still decline.
@@ -61,6 +64,45 @@ struct Running {
     /// The app's end of the host socket, until its viewport takes it.
     host_socket: Option<std::os::unix::net::UnixStream>,
     _hold: gio::ApplicationHoldGuard,
+}
+
+/// The settings a session was started with, as they were then, for Save to Directory.
+struct Settings {
+    file: rdpfile::RdpFile,
+    trust: store::Trust,
+    /// The user's switches, over the file's settings and trusted whatever it is.
+    switches: Vec<String>,
+    /// The entry made of them that couldn't be saved: saved the next time, not made twice.
+    unsaved: Option<directory::NodeId>,
+    /// Alive while they are being saved (a question shows, or the directory is opened).
+    saving: Weak<()>,
+}
+
+impl Settings {
+    /// Of what `launch` starts; `file` is what its file holds. Without a file, all there is
+    /// is what the user typed.
+    fn of(launch: &Launch, file: Option<&rdpfile::RdpFile>) -> Self {
+        let trust = if launch.file.is_none() { store::Trust::Own } else { launch.trust };
+        Settings { file: file.cloned().unwrap_or_default(), trust, switches: launch.switches.clone(), unsaved: None, saving: Weak::new() }
+    }
+}
+
+/// What the directory gets of `kept` (settings from a file, once the user was asked what
+/// they may do) for a session started with `switches`: the user typed those, so they go
+/// over what is left of the file, which stays someone else's if it was.
+fn kept_with_switches(kept: directory::import::Kept, switches: &[String]) -> directory::import::Kept {
+    use directory::import::Kept;
+    match kept {
+        Kept::Own(f) => Kept::Own(crate::model::with_switches(&f, switches)),
+        Kept::Foreign(f) => Kept::Foreign(crate::model::with_switches(&f, switches)),
+    }
+}
+
+/// The session an entry is being made of, to link to it once it is saved.
+struct Saving {
+    session: u32,
+    /// Held until it is settled ([`Settings::saving`]).
+    _busy: Rc<()>,
 }
 
 /// The launcher.
@@ -461,7 +503,11 @@ impl Launcher {
     /// monitors and RemoteApp).
     pub fn start(&self, launch: Launch, settings: &rdpfile::RdpFile, host: &str, temp: Option<store::SessionFile>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
         let size = windowed_size(&launch.switches, Some(settings));
+        let kept = Settings::of(&launch, Some(settings));
         let id = self.start_session(launch, host, temp, dialog, true)?;
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.settings = Some(kept);
+        }
         self.host_view(id, host, None, Place::Window(size));
         Some(id)
     }
@@ -481,6 +527,7 @@ impl Launcher {
             recent
         };
         let size = windowed_size(&launch.switches, settings);
+        let kept = Settings::of(&launch, settings);
         let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch.switches, settings);
         if tab {
             launch.switches.push("--host-tab".into());
@@ -488,6 +535,7 @@ impl Launcher {
         let id = self.start_session(launch, host, temp, None, true)?;
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
             r.recent = later;
+            r.settings = Some(kept);
         }
         self.host_view(id, host, None, if tab { Place::Tab } else { Place::Window(size) });
         Some(id)
@@ -681,6 +729,7 @@ impl Launcher {
                 dialogs: Vec::new(),
                 provided: Vec::new(),
                 node: None,
+                settings: None,
                 pid,
                 recent: None,
                 host_socket: started.host,
@@ -813,11 +862,17 @@ impl Launcher {
     /// created, first), named after its computer, then show it in the manager. Someone
     /// else's file gets accounts of its own, as Import gives it.
     pub fn add_to_directory(self: &Rc<Self>, kept: directory::import::Kept) {
+        self.add_entry(kept, None);
+    }
+
+    /// As [`add_to_directory`](Self::add_to_directory); `of`: the open session it is made
+    /// of, which is the entry's from then on.
+    fn add_entry(self: &Rc<Self>, kept: directory::import::Kept, of: Option<Saving>) {
         if self.directory.borrow().is_none() {
             let me = self.me.clone();
             self.ensure_directory(move |ok| {
                 if let (true, Some(l)) = (ok, me.upgrade()) {
-                    l.add_to_directory(kept);
+                    l.add_entry(kept, of);
                 }
             });
             return;
@@ -831,25 +886,105 @@ impl Launcher {
             directory::import::add_connection(&mut s.dir, root, &stem, &kept)
         };
         match added {
-            Ok(id) => {
-                let me = self.me.clone();
-                self.save_directory(None, move |saved| {
-                    let Some(l) = me.upgrade() else { return };
-                    // Not saved: the error shows, over the dialog perhaps, or the user took
-                    // the directory's other version.
-                    if !saved {
-                        return l.refresh_manager();
-                    }
-                    l.show_manager();
-                    let m = l.manager.borrow().clone();
-                    if let Some(m) = m {
-                        m.reload();
-                        m.show_node(id);
-                        m.toast("Saved to the directory");
-                    }
-                });
-            }
+            Ok(id) => self.save_entry(id, of),
             Err(e) => self.show_error(&format!("Couldn't add it to the directory: {e}"), None, None),
+        }
+    }
+
+    /// Save the directory with its new entry `id`, made of the session `of` if given, and
+    /// show it in the manager.
+    fn save_entry(self: &Rc<Self>, id: directory::NodeId, of: Option<Saving>) {
+        let over = of.as_ref().and_then(|s| self.session_parent(s.session));
+        if let Some(s) = &of {
+            if let Some(kept) = self.sessions.borrow_mut().get_mut(&s.session).and_then(|r| r.settings.as_mut()) {
+                kept.unsaved = Some(id);
+            }
+        }
+        let me = self.me.clone();
+        self.save_directory(over.as_ref(), move |saved| {
+            let Some(l) = me.upgrade() else { return };
+            // Not saved: the error shows, over the dialog perhaps, or the user took
+            // the directory's other version.
+            if !saved {
+                return l.refresh_manager();
+            }
+            if let Some(s) = &of {
+                l.link_session(s.session, id);
+            }
+            l.show_manager();
+            let m = l.manager.borrow().clone();
+            if let Some(m) = m {
+                m.reload();
+                m.show_node(id);
+                m.toast("Saved to the directory");
+            }
+        });
+    }
+
+    /// The session `v` shows, if any.
+    fn session_of(&self, v: &Viewport) -> Option<u32> {
+        self.views.borrow().iter().find(|(_, (x, _))| x.same(v)).map(|(id, _)| *id)
+    }
+
+    /// Whether the session `v` shows can be saved to the directory: no entry has it.
+    pub fn can_save_view(&self, v: &Viewport) -> bool {
+        self.session_of(v).is_some_and(|id| self.sessions.borrow().get(&id).is_some_and(|r| r.settings.is_some()))
+    }
+
+    /// Save to Directory for the open session `v` shows: the settings it was started with
+    /// become an entry, which it is a session of from then on. What a file rustytsc didn't
+    /// save asks for is asked here, as the dialog's Save to Directory does. No password
+    /// goes in: none typed for the session is kept here.
+    pub fn save_view(self: &Rc<Self>, v: &Viewport) {
+        let Some(id) = self.session_of(v) else { return };
+        let busy = Rc::new(());
+        let (file, trust, switches, unsaved) = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(s) = sessions.get_mut(&id).and_then(|r| r.settings.as_mut()) else { return };
+            // Being saved already.
+            if s.saving.upgrade().is_some() {
+                return;
+            }
+            s.saving = Rc::downgrade(&busy);
+            (s.file.clone(), s.trust, s.switches.clone(), s.unsaved)
+        };
+        let of = Saving { session: id, _busy: busy };
+        // In the directory already, but the save failed.
+        let there = unsaved.filter(|n| self.directory.borrow().as_ref().is_some_and(|s| s.dir.get(*n).is_some()));
+        if let Some(node) = there {
+            return self.save_entry(node, Some(of));
+        }
+        let me = self.me.clone();
+        crate::window::ask_for_directory(self.session_parent(id).as_ref(), file, trust, move |kept| {
+            if let Some(l) = me.upgrade() {
+                l.add_entry(kept_with_switches(kept, &switches), Some(of));
+            }
+        });
+    }
+
+    /// Session `id` is a session of entry `node` from now on, wherever it shows. It isn't
+    /// given the entry's accounts: it didn't ask the directory for any when it started.
+    fn link_session(&self, id: u32, node: directory::NodeId) {
+        {
+            let mut sessions = self.sessions.borrow_mut();
+            // (Ended meanwhile: the entry stays.)
+            let Some(r) = sessions.get_mut(&id) else { return };
+            r.node = Some(node);
+            r.settings = None;
+        }
+        let view = self.views.borrow_mut().get_mut(&id).map(|(v, n)| {
+            *n = Some(node);
+            v.clone()
+        });
+        eprintln!("session {id}: saved to the directory");
+        let Some(v) = view else { return };
+        v.widget().set_widget_name(&node.to_string());
+        if let Some(w) = crate::session_window::window_of(v.widget().upcast_ref()) {
+            crate::session_window::refresh_save(&w, false);
+        }
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            m.tab_linked(v.widget().upcast_ref());
         }
     }
 
@@ -912,8 +1047,7 @@ impl Launcher {
         if v.is_closed() {
             return;
         }
-        let id = self.views.borrow().iter().find(|(_, (x, _))| x.same(v)).map(|(id, _)| *id);
-        match id {
+        match self.session_of(v) {
             Some(id) => self.disconnect(id),
             None => v.disconnect(),
         }
@@ -2012,9 +2146,44 @@ fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, directory_account, ending, first_open, full_screen, log_end, lost_by_locking, opens_without_password, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, DISCONNECT_GRACE};
+    use super::{always_asks, directory_account, ending, first_open, full_screen, kept_with_switches, log_end, lost_by_locking, opens_without_password, own_windows, same_dialog, stand_in_for, windowed_size, Ending, Given, Settings, DISCONNECT_GRACE};
     use promptproto::{AuthKind, Privacy};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn a_session_keeps_the_settings_it_was_started_with_and_their_trust() {
+        use crate::{spawn::Launch, store::Trust};
+        let file = rdpfile::RdpFile::parse_str("full address:s:pc\n");
+        let launch = |path: Option<&str>, trust| Launch { file: path.map(Into::into), trust, switches: vec!["/admin".into()] };
+        for trust in [Trust::None, Trust::Answered, Trust::Own] {
+            let s = Settings::of(&launch(Some("/run/c1.rdp"), trust), Some(&file));
+            assert_eq!((s.trust, s.file.to_text(), s.switches), (trust, file.to_text(), vec!["/admin".to_string()]));
+        }
+        // `/v:` alone, with no settings of rustytsc's own to go with it: all typed by the
+        // user, though the launch has no file to trust.
+        assert_eq!(Settings::of(&launch(None, Trust::None), Some(&rdpfile::RdpFile::new())).trust, Trust::Own);
+        // `/v:` over the dialog's last settings: as far as those are trusted.
+        assert_eq!(Settings::of(&launch(Some("/run/c1.rdp"), Trust::Answered), Some(&file)).trust, Trust::Answered);
+    }
+
+    #[test]
+    fn someone_elses_file_stays_so_under_the_users_switches() {
+        use directory::import::Kept;
+        let f = |t: &str| rdpfile::RdpFile::parse_str(t);
+        let switches = ["/v:mine", "--set=redirectclipboard:i:1"].map(String::from);
+        let Kept::Foreign(kept) = kept_with_switches(Kept::Foreign(f("full address:s:theirs\ngatewayhostname:s:their-gw\nredirectclipboard:i:0\n")), &switches) else { panic!("someone else's no more") };
+        // The gateway is still the file's: its entry mustn't sign in there with saved accounts.
+        assert_eq!((kept.get_str("full address"), kept.get_str("gatewayhostname"), kept.get_int("redirectclipboard")), (Some("mine"), Some("their-gw"), Some(1)));
+        assert!(matches!(kept_with_switches(Kept::Own(f("")), &switches), Kept::Own(_)));
+        // A password typed as a setting doesn't get into the entry.
+        let secret = ["/v:mine", "--set=password:s:secret", "--set=password 51:b:0102"].map(String::from);
+        let mut d = directory::Directory::new();
+        let root = d.root;
+        let id = directory::import::add_connection(&mut d, root, "mine", &kept_with_switches(Kept::Own(f("username:s:bob\n")), &secret)).unwrap();
+        let n = d.get(id).unwrap();
+        assert!(n.server.as_ref().is_some_and(|c| c.user == "bob" && c.password.is_empty()));
+        assert!(!n.settings.keys().any(|k| k.starts_with("password")), "{:?}", n.settings);
+    }
 
     #[test]
     fn the_directorys_account_answers_once() {
