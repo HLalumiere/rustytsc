@@ -82,11 +82,24 @@ pub struct Entry {
     pub from: std::collections::HashMap<String, String>,
     /// The entry's own account, if it has one (else it inherits).
     pub own_account: Option<directory::Credentials>,
+    /// The settings it set itself when the editor opened.
+    pub own_settings: std::collections::BTreeMap<String, directory::Value>,
     pub password: adw::PasswordEntryRow,
     /// Set by Forget: the saved password goes on save.
     pub forget: Cell<bool>,
     /// What Save would write when the editor opened: anything else is a change.
     pub initial: EntryChanges,
+}
+
+impl Entry {
+    /// What Save would write, with `file` the settings shown.
+    fn changes(&self, file: &RdpFile) -> EntryChanges {
+        // Read without an unwiped copy (`text()` makes one).
+        let typed = crate::prompts::secret_text(&self.password);
+        let (mut own, account) = entry_changes(file, &self.base, self.own_account.as_ref(), &typed, self.forget.get());
+        keep_off(&mut own, &self.own_settings, file);
+        (own, account)
+    }
 }
 
 /// What an entry sets itself: its settings and its account (see [`entry_changes`]).
@@ -400,8 +413,18 @@ impl Dialog {
                 None => (RdpFile::new(), Default::default()),
             };
             let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
-            let initial = entry_changes(&file, &base, n.server.as_ref(), "", false);
-            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false), initial };
+            let mut entry = Entry {
+                node,
+                group: n.kind == NodeKind::Group,
+                base,
+                from,
+                own_account: n.server.clone(),
+                own_settings: n.settings.clone(),
+                password,
+                forget: Cell::new(false),
+                initial: Default::default(),
+            };
+            entry.initial = entry.changes(&file);
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
             (file, entry, name)
         };
@@ -421,9 +444,7 @@ impl Dialog {
     /// Whether the directory entry it edits has changes Save would write.
     pub fn has_changes(&self) -> bool {
         let Some(e) = &self.entry else { return false };
-        // Read without an unwiped copy (`text()` makes one).
-        let typed = crate::prompts::secret_text(&e.password);
-        entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
+        e.changes(&self.doc.borrow().file) != e.initial
     }
 
     fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
@@ -1841,8 +1862,7 @@ Only when {}", why.join(" and "));
     /// Write the entry into the directory and save it, then `then(saved)`.
     fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
         let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
-        let typed = crate::prompts::secret_text(&e.password);
-        let (own, account) = entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get());
+        let (own, account) = e.changes(&self.doc.borrow().file);
         {
             let mut store = l.store_mut();
             let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
@@ -1929,6 +1949,34 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
     let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
+}
+
+/// Keep in `own` (what an entry sets itself) each redirection the entry had turned off
+/// itself (`had`) and that `file` still has off, though its groups have it off too.
+/// Import writes them so for a file from someone else, and left out here, turning the
+/// clipboard or the drives on for the group later would turn them on for that connection.
+/// (One turned on and off again isn't told apart from one left alone.)
+fn keep_off(own: &mut std::collections::BTreeMap<String, directory::Value>, had: &std::collections::BTreeMap<String, directory::Value>, file: &RdpFile) {
+    use rdpfile::{catalog, trust};
+    let off = |k: &str, v: &rdpfile::Value| trust::Redirection::says(k, v) == Some(trust::NEVER_REDIRECT.iter().any(|(never, _)| *never == k));
+    for k in trust::Redirection::keys() {
+        let Some(v) = had.get(k) else { continue };
+        let was = match v {
+            directory::Value::Int(i) => rdpfile::Value::Int(*i),
+            directory::Value::Str(s) => rdpfile::Value::Str(s.clone()),
+        };
+        // No line for it: as the catalog says (off for a list the picker emptied).
+        let shown = file.get_int(k).map(rdpfile::Value::Int).or_else(|| file.get_str(k).map(|s| rdpfile::Value::Str(s.into())));
+        let is = shown.or_else(|| {
+            catalog::find(k).map(|s| match s.default {
+                catalog::Default::Int(i) => rdpfile::Value::Int(i),
+                catalog::Default::Str(s) => rdpfile::Value::Str(s.into()),
+            })
+        });
+        if off(k, &was) && is.is_some_and(|is| off(k, &is)) {
+            own.insert(k.into(), v.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2067,6 +2115,47 @@ mod entry_tests {
         assert!(!own.contains_key("use multimon"));
         // Same user as the group's, no password: inherited.
         assert!(account.is_none());
+    }
+
+    #[test]
+    fn a_redirection_an_entry_had_off_stays_off_whatever_its_group_does_later() {
+        // Review 2026-12-26 #18: Save dropped an imported file's "off" when its group had
+        // it off too, and turning it on for the group then shared it with that computer.
+        use directory::{import, resolve, Directory, Kind, Value};
+        use rdpfile::trust::{assess, restrict_for_import, Redirection};
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, "Lab").unwrap();
+        let group = |d: &mut Directory, clipboard, drives: &str| {
+            let s = &mut d.get_mut(g).unwrap().settings;
+            s.insert("redirectclipboard".into(), Value::Int(clipboard));
+            s.insert("drivestoredirect".into(), Value::Str(drives.into()));
+        };
+        group(&mut d, 0, "");
+        let theirs = restrict_for_import(&rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\n"), &[]);
+        let id = import::add_connection(&mut d, g, "pc", &import::Kept::Foreign(theirs)).unwrap();
+        let save = |d: &mut Directory, edit: &dyn Fn(&mut RdpFile)| {
+            let had = d.get(id).unwrap().settings.clone();
+            let (mut file, base) = (resolve::editable(d, id), resolve::inherited(d, id));
+            edit(&mut file);
+            let mut own = entry_changes(&file, &base, None, "", false).0;
+            keep_off(&mut own, &had, &file);
+            d.get_mut(id).unwrap().settings = own;
+        };
+        let asked = |d: &Directory| assess(&import::to_rdp_file(d, id)).redirections;
+        save(&mut d, &|_| ());
+        group(&mut d, 1, "*");
+        assert_eq!(asked(&d), []);
+        // The picker takes the line of an empty list away (and the group has none): still off.
+        d.get_mut(g).unwrap().settings.clear();
+        save(&mut d, &|f| assert_eq!(f.remove("drivestoredirect"), 1));
+        group(&mut d, 1, "*");
+        assert_eq!(asked(&d), []);
+        // Turned on in the entry, it is on; and only what the entry had itself is kept.
+        save(&mut d, &|f| f.set_int("redirectclipboard", 1));
+        assert_eq!(asked(&d), [Redirection::Clipboard]);
+        let mut own = Default::default();
+        keep_off(&mut own, &Default::default(), &rdp("redirectclipboard:i:0\r\n"));
+        assert!(own.is_empty());
     }
 
     #[test]
