@@ -3191,3 +3191,71 @@ expect = [
 ]
 require_log = ["drawn from the decoder's memory"]
 forbid_log = ["can't be drawn from its memory", "decoding in software"]
+
+# The review of 2026-12-26: what only a real server, network or desktop shows.
+
+# The refusal came back as an end of the connection (review 2026-12-26 #9): tried against a
+# stand-in gateway only.
+[[case]]
+id = "A36"
+area = "connection"
+title = "A wrong password through the RD Gateway is asked for again"
+group = "rd-gateway-wrong-password"
+args = ["/w:1600", "/h:900"]
+requires = ["gateway"]
+credentials = "wrong-first"
+require_log = ["signed in to the remote computer"]
+auto = true
+expect = [
+    "A second prompt says the gateway didn't accept the credentials.",
+    { see = "Then it connects.", do = ["Type your username and password at that prompt."] },
+]
+allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT", "nla_recv", "transport", "rdg_", "rpc_", "tsg_", "com.freerdp.core.gateway"]
+
+[[case]]
+id = "K16"
+area = "remoteapp"
+title = "A program that isn't on the server ends the session and says why"
+group = "remoteapp-not-started"
+terminal = true
+auto = true
+args = ["--app=||rustytsc-no-such-program", "--debug=rail"]
+exit = "any"
+expect = [
+    "No window comes, and the session ends by itself.",
+    "The message names the program and the reason.",
+]
+require_log = ["didn't start:"]
+
+[[case]]
+id = "K17"
+area = "remoteapp"
+title = "The remote computer's own screens are told of while a program is open"
+group = "remoteapp-other-screen"
+terminal = true
+args = ["--app=notepad", "--debug=rail"]
+expect = [
+    { see = "After about 5 s a notification says the remote computer shows a screen that can't be seen here.", do = ["In Notepad, press Ctrl+Alt+End (Windows' security screen)."] },
+    { see = "The notification goes, and Notepad takes typing again.", do = ["Press Escape."] },
+    { see = "No notification for a menu or a dialog of Notepad's.", do = ["Open File, then File › Open…; leave each open for 10 s."], then = ["Close Notepad (×, Don't save)."] },
+]
+require_log = ["shows a screen that isn't the program's"]
+
+[[case]]
+id = "U30"
+area = "launcher"
+title = "A cut network, seen from a tab"
+group = "tab-reconnect"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_DEBUG = "host" }
+expect = [
+    { see = "The remote pointer is as large as in the session's own full screen, and clicks where it points.", do = ["Double-click U30; Ctrl+Alt+Enter and back, best on a scaled monitor."] },
+    { see = "\"Reconnecting…\" shows over the tab's picture, and the attempt counts up.", do = ["Turn this computer's network off (the desktop's quick settings)."] },
+    { see = "It goes with the picture back, and no password is asked.", do = ["Turn the network on again within a minute."], then = ["Close the tab and the manager."] },
+]
+require_log = ["session 1: connected", "reconnecting: attempt 1 of 20", "reconnected"]
+allow_errors = ["BIO_read returned", "winpr_log_backtrace_ex", "Unsupported BIO_CTRL", "ERRCONNECT", "transport", "freerdp_tcp"]
