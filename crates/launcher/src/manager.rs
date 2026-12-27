@@ -36,6 +36,8 @@ pub struct Manager {
     right: gtk::Stack,
     /// Sessions shown in tabs.
     tabs: adw::TabView,
+    /// The tab buttons' Save to Directory, shown for a session that no entry has.
+    tab_save: gtk::Button,
     /// The tab buttons' scaling menu, and what the connection it was filled for can do:
     /// it follows the tab shown.
     tab_scaling: gio::Menu,
@@ -122,6 +124,7 @@ impl Manager {
             rows: Default::default(),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
+            tab_save: gtk::Button::builder().icon_name("bookmark-new-symbolic").visible(false).build(),
             tab_scaling: crate::session_window::scaling_menu("win.tab-scaling", hostproto::Capabilities::ALL),
             tab_scaling_for: Cell::new(hostproto::Capabilities::ALL),
             close_answered: Cell::new(false),
@@ -281,6 +284,11 @@ impl Manager {
         self.action("tab-fullscreen", |m| {
             if let Some(v) = m.shown_viewport() {
                 v.detach_fullscreen();
+            }
+        });
+        self.action("tab-save-directory", |m| {
+            if let (Some(l), Some(v)) = (m.launcher(), m.shown_viewport()) {
+                l.save_view(&v);
             }
         });
         self.action("tab-ctrl-alt-del", |m| {
@@ -1230,6 +1238,15 @@ impl Manager {
         }
     }
 
+    /// The session `widget` shows is an entry's now (its name says which): its tab, if it
+    /// has one, is that entry's too.
+    pub fn tab_linked(&self, widget: &gtk::Widget) {
+        if let Some(p) = self.page_of(widget) {
+            p.child().set_widget_name(&widget.widget_name());
+            self.refresh_tab_buttons();
+        }
+    }
+
     /// The session's picture came: its tab stops showing it is loading.
     pub fn tab_loaded(&self, widget: &gtk::Widget) {
         if let Some(p) = self.page_of(widget) {
@@ -1345,6 +1362,11 @@ impl Manager {
             b.add_css_class("flat");
             b
         };
+        // Only for a session that no entry has. First, so that the others stay in place.
+        self.tab_save.set_tooltip_text(Some("Save to Directory"));
+        self.tab_save.set_action_name(Some("win.tab-save-directory"));
+        self.tab_save.add_css_class("flat");
+        row.append(&self.tab_save);
         // In the order the user set.
         row.append(&button("window-new-symbolic", "Move to its own window", "win.tab-to-window"));
         let scaling = gtk::MenuButton::builder()
@@ -1374,6 +1396,11 @@ impl Manager {
         for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
             self.win.action_set_enabled(name, several);
         }
+        let can_save = v.as_ref().zip(self.launcher()).is_some_and(|(v, l)| l.can_save_view(v));
+        if let Some(a) = self.win.lookup_action("tab-save-directory").and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(can_save);
+        }
+        self.tab_save.set_visible(can_save);
         let Some(v) = v else { return };
         // The scaling choices are the shown tab's connection's.
         let caps = v.capabilities();

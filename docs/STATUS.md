@@ -125,6 +125,13 @@ Dependabot's two proposals still open, the ones not taken on 2026-12-24.
 - **Not taken, still:** libloading 0.9. The latest khronos-egl, dlib and clang-sys keep 0.8, so it would only be in the build twice.
 - **Checked:** 1,222 unit tests, clippy, all 23 smoke scripts (1,997 checks; gfx's H4 skipped: no system build here), and the lock file against the RustSec advisories: nothing new. CI passed too, whose GTK is 4.14.
 
+## An open connection saved to the directory (2026-12-27)
+Only the connection dialog had Save to Directory, and it is hidden once its session runs. A session's window has it in its menu now, and a tab has a button for it, first in the tab bar; both show only while no entry has the session.
+- **What is saved:** the settings as they were at connect, with the switches the user typed written over them (`/v:`, `/g:`, `/w:`, `/admin`, `--set=`, `--renderer=` and the like). Not the switches of one run (`--debug`, the log's), and no password.
+- **Trust** is as in the dialog, by the same code: a file rustytsc didn't save is asked about first ("Allow what this file asks for?"), and its entry gets accounts of its own. What was allowed when it connected is asked again here.
+- **From then on** the session is the entry's: the manager marks it connected, and Connect on it shows the open session. It isn't given the entry's saved account if it signs in again; the user is asked, as before. If the save fails, the session stays as it was, and saving it again doesn't add a second entry.
+- **Checked:** `scripts/directory-smoke.sh` (W3), a window and a tab, each with the user's own settings and with someone else's file, with the fake session; 1,230 unit tests, clippy, and the smoke scripts `launcher`, `directory`, `tabs`, `prefs` and `consent`. Not tried against a real computer. `launcher-smoke.sh`'s R16 fails at its end on this machine (the session's window stays when it is told to close), and does on main without this change too.
+
 ## GDI's picture gives its memory back (2026-12-27, from faptaincrunch's #41)
 FreeRDP keeps a picture of the whole desktop for classic updates, which a server using the graphics pipeline never draws on: 14 MB at 2560x1440. At each reset of the pipeline its pages go back to Linux (`release_gdi_picture`, `freerdp/src/gfx.rs`); the buffer stays, and takes memory again where something draws on it. Done under the update lock, which the proposal lacked: the reset comes on the channels' thread, and a resize on the session's frees the buffer.
 - **Measured:** a session 9600x1000 holds 37 MB less (331 to 294), the picture's size. Not measured against Windows.

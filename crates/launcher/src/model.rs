@@ -471,6 +471,77 @@ pub fn save_refusal(f: &RdpFile, path: &std::path::Path) -> Option<String> {
     (!protocol.fits(path)).then(|| format!("A {} connection is saved as .{}, not .rdp", protocol.label(), protocol.extension()))
 }
 
+/// The settings a session started with `f` and these `switches` uses: the switches written
+/// into it where a setting says the same, as the session puts them over the file (each
+/// `--set=` first, then the others; the last of a kind wins). What only that one run was
+/// asked for (its log and debug topics) isn't a setting of the connection, and neither
+/// are the answers to its questions (`--allow=`, `--trust-file`).
+pub fn with_switches(f: &RdpFile, switches: &[String]) -> RdpFile {
+    let mut out = f.clone();
+    for line in switches.iter().filter_map(|a| a.strip_prefix("--set=")) {
+        for e in RdpFile::parse_str(line).entries() {
+            if let Ok(v) = e.value() {
+                out.set(&e.key, v);
+            }
+        }
+    }
+    // mstsc's as "/name", in lower case, and ours as "--name", each with its value.
+    let given: Vec<(String, Option<&str>)> = switches
+        .iter()
+        .filter_map(|a| {
+            let (mark, rest, sep) = match a.strip_prefix("--") {
+                Some(rest) => ("--", rest, '='),
+                None => ("/", a.strip_prefix(['/', '-'])?, ':'),
+            };
+            let (name, value) = rest.split_once(sep).map_or((rest, None), |(n, v)| (n, Some(v)));
+            Some((format!("{mark}{}", name.to_ascii_lowercase()), value))
+        })
+        .collect();
+    let on = |name: &str| given.iter().any(|(n, _)| n == name);
+    let value = |name: &str| given.iter().rev().find(|(n, _)| n == name).and_then(|(_, v)| *v).filter(|v| !v.is_empty());
+    if let Some(v) = value("/v") {
+        // The switch gives the port too.
+        out.remove("server port");
+        set_computer(&mut out, v);
+    }
+    if let Some(g) = value("/g") {
+        out.set_str("gatewayhostname", g);
+        out.set_int("gatewayusagemethod", 1);
+    }
+    let pixels = |name: &str| value(name).and_then(|v| v.parse().ok());
+    if let (Some(w), Some(h)) = (pixels("/w"), pixels("/h")) {
+        set_size(&mut out, Size::Window(w, h));
+    }
+    if on("/f") || on("--fullscreen") {
+        set_size(&mut out, Size::FullScreen);
+    }
+    // The others, each a setting of its own.
+    let protocol = Protocol::of_file(&out);
+    for s in catalog::SETTINGS.iter().filter(|s| s.page != Page::Diagnostics && s.protocols.contains(&protocol)) {
+        if matches!(s.key, "full address" | "gatewayhostname" | "screen mode id" | "desktopwidth" | "desktopheight") {
+            continue;
+        }
+        let Some(name) = s.option.map(str::to_string).or_else(|| s.switch.map(str::to_ascii_lowercase)).filter(|n| on(n)) else { continue };
+        match (s.ty, value(&name)) {
+            // (Each adds one to those the file accepts.)
+            (rdpfile::ValueType::Str, Some(_)) if name == "--cert-fingerprint" => {
+                let before = out.get_str(s.key).filter(|v| !v.trim().is_empty()).map(str::to_string);
+                let all: Vec<String> = before.into_iter().chain(given.iter().filter(|(n, _)| *n == name).filter_map(|(_, v)| v.map(str::to_string))).collect();
+                out.set_str(s.key, all.join(","));
+            }
+            (rdpfile::ValueType::Str, Some(v)) => out.set_str(s.key, v),
+            (rdpfile::ValueType::Int, None) => out.set_int(s.key, 1),
+            (rdpfile::ValueType::Int, Some(v)) => {
+                if let Ok(v) = v.parse() {
+                    out.set_int(s.key, v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Drop a signature: an edited file no longer matches it (mstsc does the same when it
 /// saves an edited signed file).
 pub fn unsign(f: &mut RdpFile) {
@@ -492,6 +563,49 @@ pub fn edit(file: &mut RdpFile, f: impl FnOnce(&mut RdpFile)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switched(file: &str, switches: &[&str]) -> RdpFile {
+        with_switches(&RdpFile::parse_str(file), &switches.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn switches_become_the_settings_they_stand_for() {
+        // No file: `/v:` alone.
+        assert_eq!(switched("", &["/v:pc:3390"]).to_text(), RdpFile::parse_str("full address:s:pc:3390\n").to_text());
+        // Over a file's (Default.rdp's): the computer, its port and its alternate address go.
+        let f = switched("full address:s:old\nserver port:i:4000\nalternate full address:s:alt\naudiomode:i:2\n", &["-V:new", "/g:gw.example", "/ADMIN", "/prompt", "--user=CORP\\bob", "--renderer=shm", "--tcp-only"]);
+        assert_eq!(computer(&f).as_deref(), Some("new"));
+        assert_eq!((f.get_str("gatewayhostname"), f.get_int("gatewayusagemethod")), (Some("gw.example"), Some(1)));
+        for (key, value) in [("administrative session", 1), ("prompt for credentials", 1), ("rustytsc tcp only", 1), ("audiomode", 2)] {
+            assert_eq!(f.get_int(key), Some(value), "{key}");
+        }
+        assert_eq!((f.get_str("username"), f.get_str("rustytsc renderer")), (Some("CORP\\bob"), Some("shm")));
+        // An address that names its protocol makes the connection that protocol's, and only
+        // what that has is set.
+        let f = switched("", &["/v:vnc://wall:5901", "/admin"]);
+        assert_eq!((Protocol::of_file(&f).name(), computer(&f).as_deref()), ("vnc", Some("wall:5901")));
+        assert!(f.get("administrative session").is_none());
+    }
+
+    #[test]
+    fn switches_for_the_size_and_set_go_in_the_sessions_order() {
+        assert_eq!(size(&switched("screen mode id:i:2\n", &["/w:1600", "/h:900"])), Size::Window(1600, 900));
+        assert_eq!(size(&switched("", &["/f", "/w:1600", "/h:900"])), Size::FullScreen);
+        // One without the other is no size (the session refuses it).
+        assert!(switched("", &["/w:1600"]).get("desktopwidth").is_none());
+        // --set goes over the file, the switches over --set, the last of a kind wins.
+        let f = switched("audiomode:i:2\n", &["/v:a", "/v:b", "--set=full address:s:c", "--set=audiomode:i:1", "--title=One", "--title=Two"]);
+        assert_eq!((computer(&f).as_deref(), f.get_int("audiomode"), f.get_str("rustytsc title")), (Some("b"), Some(1), Some("Two")));
+        // Certificates add up, as in the session.
+        let f = switched("rustytsc certificate fingerprints:s:sha256:aa\n", &["--cert-fingerprint=sha256:bb", "--cert-fingerprint=sha256:cc"]);
+        assert_eq!(f.get_str("rustytsc certificate fingerprints"), Some("sha256:aa,sha256:bb,sha256:cc"));
+    }
+
+    #[test]
+    fn switches_of_one_run_are_not_kept() {
+        let of_the_run = ["--debug=host", "--log-file=/tmp/x.log", "--log-level=debug", "--allow=clipboard", "--trust-file", "--host-tab"];
+        assert_eq!(switched("full address:s:pc\n", &of_the_run).to_text(), RdpFile::parse_str("full address:s:pc\n").to_text());
+    }
 
     #[test]
     fn a_huge_window_size_in_the_file_sorts_last_without_overflow() {
