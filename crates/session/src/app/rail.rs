@@ -1010,6 +1010,12 @@ impl Rail {
         self.server_active = None;
     }
 
+    /// Whether the active window is a menu of window `id`: its program has the input then,
+    /// and the server often doesn't say that the window is active.
+    fn menu_active(&self, id: u32) -> bool {
+        !self.let_go && self.server_active.and_then(|a| self.windows.get(&a)).is_some_and(|r| r.owner == id && r.is_popup())
+    }
+
     /// The server is told that window `id` is active.
     fn activates(&mut self, id: u32) {
         self.server_active = Some(id);
@@ -1899,13 +1905,17 @@ impl App {
     }
 
     /// Have the server make window `id` active; input waits until it has, unless the server
-    /// said nothing the last time.
+    /// said nothing the last time, or a menu of the window is active.
     fn rail_activate(&mut self, id: u32) {
         // Held for another window: that one's.
         if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window != id) {
             self.rail_go_on();
         }
         let Some(rail) = self.rail.as_mut() else { return };
+        if rail.menu_active(id) {
+            self.rail_send(RailCommand::Activate { id, active: true });
+            return;
+        }
         if rail.silent.contains(&id) {
             rail.let_go = false;
             rail.server_active = None;
@@ -3142,6 +3152,21 @@ mod tests {
         rail.says_nothing(7);
         rail.forget(7);
         assert!(rail.silent.is_empty(), "its number may be another's");
+    }
+
+    #[test]
+    fn a_window_whose_menu_is_active_isnt_waited_for() {
+        let mut rail = Rail::default();
+        for (id, owner, style) in [(7, 0, 0), (8, 7, WS_POPUP), (9, 7, 0)] {
+            let r = rail.entry(id).unwrap();
+            (r.owner, r.style) = (owner, style);
+        }
+        rail.says_active(Some(8));
+        assert!(rail.menu_active(7) && !rail.menu_active(9));
+        rail.let_go = true;
+        assert!(!rail.menu_active(7), "the focus was elsewhere since");
+        rail.activates(9);
+        assert!(!rail.menu_active(7), "a dialog");
     }
 
     /// Back before the server answered that focus left (or with its word from before
