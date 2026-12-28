@@ -15,11 +15,13 @@
 
 use std::time::{Duration, Instant};
 
-use smithay_client_toolkit::globals::ProvidesBoundGlobal;
+use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::error::GlobalError;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
 use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
-use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgSurface};
+use smithay_client_toolkit::shell::xdg::window::Window;
+use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface};
 use wayland_client::{Connection, QueueHandle};
 
 use super::{offset_to_local, to_local, App, Edges, Local, Rail, Role, SW_MINIMIZE};
@@ -340,14 +342,7 @@ impl App {
 
 /// Ask where `wish` puts a popup of `size` on `window`: the answer is `popup`'s first
 /// configure ([`PopupHandler`]).
-fn ask(
-    wish: &Wish,
-    size: (u32, u32),
-    window: &smithay_client_toolkit::shell::xdg::window::Window,
-    xdg_shell: &smithay_client_toolkit::shell::xdg::XdgShell,
-    compositor: &impl ProvidesBoundGlobal<wayland_client::protocol::wl_compositor::WlCompositor, 6>,
-    qh: &QueueHandle<App>,
-) -> Result<Popup, smithay_client_toolkit::error::GlobalError> {
+fn ask(wish: &Wish, size: (u32, u32), window: &Window, xdg_shell: &XdgShell, compositor: &CompositorState, qh: &QueueHandle<App>) -> Result<Popup, GlobalError> {
     let positioner = XdgPositioner::new(xdg_shell)?;
     let (x, y, w, h) = wish.anchor();
     positioner.set_size(size.0 as i32, size.1 as i32);
