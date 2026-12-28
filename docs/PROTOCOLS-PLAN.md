@@ -1787,9 +1787,13 @@ what builds on what: the measured link first, the figures last):
       RDP session against the NLA test server signs in again with what is held,
       nobody asked; one set held, none after. Live cases V26 and V27
       (`scripts/live-smoke.sh`). The keyring is asked by `tests/smoke/held.py`.
-    - **Not checked:** a keyring other than GNOME Keyring (KWallet, KeePassXC:
-      whether they have the "session" collection; without it the user is asked
-      again), the question in the app's own window during a reconnect (the
+    - **In the Flatpak it was on disk to 1.8.2** (found 2026-12-28): where the desktop
+      has the Secret portal, libsecret's secret_password_* keeps everything in a file
+      of the sandbox's, whatever the collection. The held password goes to the Secret
+      Service itself since (secret_service_*). STATUS.md has the whole of it.
+    - **KWallet** (6.24, tried 2026-12-28) has no "session" collection: it refuses,
+      nothing is written, and the user is asked again.
+    - **Not checked:** KeePassXC (whether it has the collection), the question in the app's own window during a reconnect (the
       terminal's is), a real Windows server and a gateway after this change (live
       cases A15, A24, A30, K13), and a smart card's or a security key's PIN with
       real hardware (unit tests only).

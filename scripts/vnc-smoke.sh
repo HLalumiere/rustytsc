@@ -69,6 +69,10 @@
 #     for its length (in memory there, never on disk), signs it in again, and is gone
 #     from there once the session has ended; a saved one is read again; with /public,
 #     which keeps off the keyring, the password is asked for again;
+#   - in a sandbox where libsecret keeps what it is given in a file (a Flatpak on GNOME or
+#     KDE; here SNAP_NAME and a stand-in Secret portal, tests/smoke/fake-secret-portal.py),
+#     that password is in the keyring's memory all the same, never in the file, and what
+#     versions to 1.8.2 left in the file and its copy is removed;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
 #     in the window's title;
 #   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);
@@ -180,7 +184,7 @@ stop() {
     drop_pointer
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
-    kill ${FILM_PID:-} ${RELAY_PID:-} 2> /dev/null
+    kill ${FILM_PID:-} ${RELAY_PID:-} ${SECRET_PID:-} 2> /dev/null
     kill -CONT ${FILM_PID:-} 2> /dev/null # (if it was held)
     stop_server
     stop_fixed
@@ -1047,7 +1051,7 @@ fi
 # is gone from there when the session has ended.
 # held_now: how many passwords the keyring holds for running sessions (nothing: no
 # Python binding to ask it with).
-held_now() { python3 "$ROOT/tests/smoke/held.py" 2> /dev/null; }
+held_now() { timeout 20 python3 "$ROOT/tests/smoke/held.py" 2> /dev/null; }
 file_with back
 if start_session back "$W/back.rustytsc"; then
     has "a connection that breaks is made again, in up to 20 attempts" && pass "the trace says a broken connection is made again" || fail "no word in the trace on a connection that breaks"
@@ -1123,6 +1127,42 @@ if NO_PIPE=1 start_session saved-back "$W/win.rustytsc"; then
     end_session 0
 fi
 kill -CONT "$XVNC_PID" 2> /dev/null
+# In a sandbox (a Flatpak), with a desktop that has the Secret portal, libsecret keeps what
+# secret_password_* is given in a file of the sandbox's, whatever the collection: sessions
+# to 1.8.2 wrote the password they held to disk there, and its copy (default.keyring~)
+# kept it once they had ended. SNAP_NAME makes libsecret do the same here.
+SANDBOX=$W/sandbox
+# in_sandbox COMMAND...: with libsecret as it is there, and a data folder of its own.
+in_sandbox() { SNAP_NAME=rustytsc-smoke XDG_DATA_HOME="$SANDBOX" "$@"; }
+if [ -z "${RT_HEADLESS_BUS:-}" ]; then
+    fail "a sandbox's keyring: not on the headless environment's private bus: not touching the portal"
+elif [ -z "$(held_now)" ]; then
+    [ -z "${SMOKE_REQUIRE_GI:-}" ] && skip "a sandbox's keyring (gir1.2-secret-1 is missing)" || fail "a sandbox's keyring: gir1.2-secret-1 is missing, where SMOKE_REQUIRE_GI requires it"
+else
+    mkdir -p "$SANDBOX"
+    python3 "$ROOT/tests/smoke/fake-secret-portal.py" > "$W/secret-portal.log" 2>&1 &
+    SECRET_PID=$!
+    smoke_wait "$W/secret-portal.log" "^ready$" 10 || fail "the stand-in portal didn't get the portal's name: $(tail -1 "$W/secret-portal.log")"
+    LEFT=$(in_sandbox timeout 20 python3 "$ROOT/tests/smoke/held.py" leave 2 2> /dev/null)
+    if [ "$LEFT" = 2 ] && [ "$(held_now)" = 0 ] && [ -s "$SANDBOX/keyrings/default.keyring" ] && [ -s "$SANDBOX/keyrings/default.keyring~" ]; then
+        pass "in a sandbox libsecret keeps passwords in a file: two left there as an earlier version did"
+        if in_sandbox start_session sandboxed "$W/back.rustytsc"; then
+            smoke_wait "$LOG" "vnc: the password is held in the keyring" 5 || { fail "sandboxed: no password held"; grep -a "keyring" "$LOG"; }
+            HELD="$(held_now) $(in_sandbox held_now)"
+            [ "$HELD" = "1 0" ] && pass "a session there holds its password in the keyring's memory, and the file has none" || fail "in the keyring and in the sandbox's file: $HELD held, not 1 0"
+            [ "$(grep -ac "keyring: removed a password an earlier version held" "$LOG")" = 2 ] && pass "what the earlier version left in the file is removed, and the log says so" || { fail "what was left in the file"; grep -a "keyring" "$LOG"; }
+            end_session 0
+            HELD="$(held_now) $(in_sandbox held_now)"
+            [ "$HELD" = "0 0" ] && [ ! -e "$SANDBOX/keyrings/default.keyring~" ] && pass "after it neither has any, nor a copy of the file" \
+                || fail "after it, in the keyring and in the file: $HELD held; $(ls "$SANDBOX/keyrings" | tr '\n' ' ')"
+        fi
+    else
+        fail "libsecret didn't keep to a file as in a sandbox ([$LEFT] there, $(held_now) in the keyring; $(ls "$SANDBOX/keyrings" 2> /dev/null | tr '\n' ' ')): nothing checked"
+    fi
+    kill "$SECRET_PID" 2> /dev/null
+    wait "$SECRET_PID" 2> /dev/null
+    SECRET_PID=
+fi
 # A slow connection: a relay that lets 4 Mbit/s through (the RFB crate's example
 # "slow"), and a moving picture for it to carry. The quality, left to the connection,
 # goes down, and the trace says why.

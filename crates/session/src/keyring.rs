@@ -155,7 +155,7 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
         let before = lib.accounts(kind, &host)?;
         // The new one first: were it to fail, what was saved before is still there. It
         // takes the place of the same account's.
-        lib.store(kind, None, &host, &account, &label, &secret)?;
+        lib.store(kind, &host, &account, &label, &secret)?;
         for other in others(before, user) {
             let removed = CString::new(other.as_str()).map_err(|e| e.to_string()).and_then(|other| lib.clear(kind, &host, Some(&other)));
             if let Err(e) = removed {
@@ -167,7 +167,7 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
         let found = lib.password(kind, &host, &account)?.map(zeroize::Zeroizing::new);
         if found.as_ref().is_some_and(|found| found.as_str() != password) {
             lib.clear(kind, &host, None)?;
-            lib.store(kind, None, &host, &account, &label, &secret)?;
+            lib.store(kind, &host, &account, &label, &secret)?;
         }
         Ok(())
     };
@@ -228,7 +228,9 @@ pub fn forget(target: &Target) -> Result<bool, String> {
 /// when its connection broke: not in the session's memory, and not a saved password.
 /// It is in the keyring's "session" collection, which the keyring service keeps in
 /// memory and never writes to disk, under a name of this session's own, so no other
-/// session finds it and no search for a saved password does. Removed when dropped:
+/// session finds it and no search for a saved password does. The Secret Service is asked
+/// itself (libsecret's secret_service_*): in a Flatpak, secret_password_* keeps what it is
+/// given in a file of the sandbox's instead, whatever the collection ([`Lib::unfile`]). Removed when dropped:
 /// when the session has ended. What a session that was killed left there is removed when
 /// the next one holds a password ([`sweep`]), or when the user logs out.
 pub struct Held {
@@ -333,7 +335,7 @@ impl Drop for Held {
 
 #[cfg(not(test))]
 mod held {
-    use super::{lib, CStr, CString, Saved, Target, Zeroize, HELD, IN_MEMORY, SCHEMA};
+    use super::{lib, CStr, CString, Saved, Target, Zeroize};
 
     pub fn put(name: &CStr, place: &Target, user: &str, password: &str) -> Result<(), String> {
         let lib = lib().map_err(Clone::clone)?;
@@ -343,28 +345,27 @@ mod held {
         secret.extend_from_slice(password.as_bytes());
         secret.push(0);
         let label = CString::new(format!("Remote Desktop: a running session to {} (until it ends)", place.host)).unwrap_or_default();
-        let res = lib.store(HELD, Some(IN_MEMORY), name, &account, &label, &secret);
+        let res = lib.hold(name, &account, &label, &secret);
         secret.zeroize();
         res
     }
 
     pub fn get(name: &CStr) -> Option<Saved> {
         let lib = lib().ok()?;
-        let user = lib.list(&SCHEMA, 0, HELD, Some(name), Some(c"user")).ok()?.into_iter().next()?;
-        let account = CString::new(user.as_str()).ok()?;
-        let password = lib.password(HELD, name, &account).ok()??;
+        let user = lib.held(Some(name), c"user").ok()?.into_iter().next()?;
+        let password = lib.held_password(name).ok()??;
         Some(Saved { user, password })
     }
 
     /// The names of all that is held, by any session.
     pub fn names() -> Vec<CString> {
-        let names = lib().ok().and_then(|lib| lib.list(&SCHEMA, 0, HELD, None, Some(c"host")).ok());
+        let names = lib().ok().and_then(|lib| lib.held(None, c"host").ok());
         names.into_iter().flatten().filter_map(|n| CString::new(n).ok()).collect()
     }
 
     pub fn remove(name: &CStr) {
         if let Ok(lib) = lib() {
-            let _ = lib.clear(HELD, name, None);
+            let _ = lib.let_go(name);
         }
     }
 }
@@ -491,6 +492,13 @@ type SearchFn = unsafe extern "C" fn(*const Schema, c_uint, *mut c_void, Err, ..
 type LookupFn = unsafe extern "C" fn(*const Schema, *mut c_void, Err, ...) -> *mut c_char;
 type StoreFn = unsafe extern "C" fn(*const Schema, *const c_char, *const c_char, *const c_char, *mut c_void, Err, ...) -> c_int;
 type ClearFn = unsafe extern "C" fn(*const Schema, *mut c_void, Err, ...) -> c_int;
+type AttributesFn = unsafe extern "C" fn(*const Schema, ...) -> *mut c_void;
+// The Secret Service's own calls: the service (null: the default one), the schema and a
+// table of attributes; a null cancellable before the error.
+type ServiceSearchFn = unsafe extern "C" fn(*mut c_void, *const Schema, *mut c_void, c_uint, *mut c_void, Err) -> *mut GList;
+type ServiceLookupFn = unsafe extern "C" fn(*mut c_void, *const Schema, *mut c_void, *mut c_void, Err) -> *mut c_void;
+type ServiceStoreFn = unsafe extern "C" fn(*mut c_void, *const Schema, *mut c_void, *const c_char, *const c_char, *mut c_void, *mut c_void, Err) -> c_int;
+type ServiceClearFn = unsafe extern "C" fn(*mut c_void, *const Schema, *mut c_void, *mut c_void, Err) -> c_int;
 
 struct Lib {
     _lib: libloading::Library,
@@ -498,6 +506,14 @@ struct Lib {
     lookup: LookupFn,
     store: StoreFn,
     clear: ClearFn,
+    attributes: AttributesFn,
+    service_search: ServiceSearchFn,
+    service_lookup: ServiceLookupFn,
+    service_store: ServiceStoreFn,
+    service_clear: ServiceClearFn,
+    value_new: unsafe extern "C" fn(*const c_char, isize, *const c_char) -> *mut c_void,
+    value_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    value_unref: unsafe extern "C" fn(*mut c_void),
     password_free: unsafe extern "C" fn(*mut c_char),
     get_attributes: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     hash_lookup: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
@@ -518,7 +534,26 @@ fn lib() -> Result<&'static Lib, &'static String> {
 #[cfg(not(test))]
 fn lib() -> Result<&'static Lib, &'static String> {
     static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
-    LIB.get_or_init(load).as_ref()
+    LIB.get_or_init(|| {
+        let lib = load()?;
+        if sandboxed() {
+            lib.unfile();
+        }
+        Ok(lib)
+    })
+    .as_ref()
+}
+
+/// Whether libsecret may keep what it is given in a file of its own here: as it decides
+/// it, but for the Secret portal it asks for as well.
+#[cfg_attr(test, allow(dead_code))]
+fn sandboxed() -> bool {
+    std::path::Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP_NAME").is_some()
+}
+
+/// What `filed` has and `held` doesn't.
+fn only_filed(filed: Vec<String>, held: &[String]) -> Vec<String> {
+    filed.into_iter().filter(|name| !held.contains(name)).collect()
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -538,6 +573,14 @@ fn load() -> Result<Lib, String> {
             lookup: sym!(b"secret_password_lookup_sync\0"),
             store: sym!(b"secret_password_store_sync\0"),
             clear: sym!(b"secret_password_clear_sync\0"),
+            attributes: sym!(b"secret_attributes_build\0"),
+            service_search: sym!(b"secret_service_search_sync\0"),
+            service_lookup: sym!(b"secret_service_lookup_sync\0"),
+            service_store: sym!(b"secret_service_store_sync\0"),
+            service_clear: sym!(b"secret_service_clear_sync\0"),
+            value_new: sym!(b"secret_value_new\0"),
+            value_text: sym!(b"secret_value_get_text\0"),
+            value_unref: sym!(b"secret_value_unref\0"),
             password_free: sym!(b"secret_password_free\0"),
             get_attributes: sym!(b"secret_retrievable_get_attributes\0"),
             hash_lookup: sym!(b"g_hash_table_lookup\0"),
@@ -593,6 +636,12 @@ impl Lib {
         if !err.is_null() {
             return Err(self.take_error(err));
         }
+        Ok(self.read(list, wanted))
+    }
+
+    /// The attribute `wanted` of every entry in `list` (nothing without one), the list
+    /// freed.
+    fn read(&self, list: *mut GList, wanted: Option<&CStr>) -> Vec<String> {
         let mut out = Vec::new();
         let mut node = list;
         // Safety: a GList of SecretRetrievable objects we own (transfer full): each
@@ -617,7 +666,7 @@ impl Lib {
                 (self.list_free)(list);
             }
         }
-        Ok(out)
+        out
     }
 
     /// The password saved for this account, copied out; libsecret's copy is wiped.
@@ -641,12 +690,12 @@ impl Lib {
         }
     }
 
-    /// Save into `collection`, or the default one (`secret` ends with its NUL).
-    fn store(&self, kind: &CStr, collection: Option<&CStr>, host: &CStr, user: &CStr, label: &CStr, secret: &[u8]) -> Result<(), String> {
+    /// Save into the default collection (`secret` ends with its NUL).
+    fn store(&self, kind: &CStr, host: &CStr, user: &CStr, label: &CStr, secret: &[u8]) -> Result<(), String> {
         let mut err: *mut GError = null_mut();
         // Safety: as in `accounts`; `secret` is NUL-terminated.
         let ok = unsafe {
-            (self.store)(&SCHEMA.0, collection.map_or(null(), CStr::as_ptr), label.as_ptr(), secret.as_ptr().cast(), null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>())
+            (self.store)(&SCHEMA.0, null(), label.as_ptr(), secret.as_ptr().cast(), null_mut(), &mut err, c"kind".as_ptr(), kind.as_ptr(), c"host".as_ptr(), host.as_ptr(), c"user".as_ptr(), user.as_ptr(), null::<c_char>())
         };
         if !err.is_null() || ok == 0 {
             return Err(self.take_error(err));
@@ -667,6 +716,119 @@ impl Lib {
             return Err(self.take_error(err));
         }
         Ok(removed != 0)
+    }
+
+    // ---- What is held for running sessions: always in the Secret Service itself.
+
+    /// The attributes of what is held under `name`, or of all that is held. Freed by the
+    /// caller.
+    fn held_as(&self, name: Option<&CStr>, user: Option<&CStr>) -> *mut c_void {
+        let pair = |name: &'static CStr, value: Option<&CStr>| value.map_or((null(), null()), |v| (name.as_ptr(), v.as_ptr()));
+        let ((host, name), (account, user)) = (pair(c"host", name), pair(c"user", user));
+        // Safety: as in `list`: the first name that is NULL ends the pairs.
+        unsafe { (self.attributes)(&SCHEMA.0, c"kind".as_ptr(), HELD.as_ptr(), host, name, account, user, null::<c_char>()) }
+    }
+
+    /// Put `secret` (it ends with its NUL) in the keyring's memory under `name`.
+    #[cfg_attr(test, allow(dead_code))]
+    fn hold(&self, name: &CStr, user: &CStr, label: &CStr, secret: &[u8]) -> Result<(), String> {
+        let mut err: *mut GError = null_mut();
+        // Safety: the types are the headers'; `secret` is NUL-terminated (length -1: up to
+        // it) and copied into the value, which is wiped as it goes.
+        let ok = unsafe {
+            let (place, value) = (self.held_as(Some(name), Some(user)), (self.value_new)(secret.as_ptr().cast(), -1, c"text/plain".as_ptr()));
+            let ok = (self.service_store)(null_mut(), &SCHEMA.0, place, IN_MEMORY.as_ptr(), label.as_ptr(), value, null_mut(), &mut err);
+            (self.value_unref)(value);
+            (self.hash_unref)(place);
+            ok
+        };
+        if !err.is_null() || ok == 0 {
+            return Err(self.take_error(err));
+        }
+        Ok(())
+    }
+
+    /// The attribute `wanted` of what is held under `name`, or of all that is held.
+    fn held(&self, name: Option<&CStr>, wanted: &CStr) -> Result<Vec<String>, String> {
+        let mut err: *mut GError = null_mut();
+        // Safety: as in `hold`; the list is ours.
+        let list = unsafe {
+            let place = self.held_as(name, None);
+            let list = (self.service_search)(null_mut(), &SCHEMA.0, place, SEARCH_ALL, null_mut(), &mut err);
+            (self.hash_unref)(place);
+            list
+        };
+        if !err.is_null() {
+            return Err(self.take_error(err));
+        }
+        Ok(self.read(list, Some(wanted)))
+    }
+
+    /// The password held under `name`, copied out; libsecret's copy is wiped.
+    #[cfg_attr(test, allow(dead_code))]
+    fn held_password(&self, name: &CStr) -> Result<Option<String>, String> {
+        let mut err: *mut GError = null_mut();
+        // Safety: as in `hold`; the value found is ours, and its text lives as long as it.
+        unsafe {
+            let place = self.held_as(Some(name), None);
+            let value = (self.service_lookup)(null_mut(), &SCHEMA.0, place, null_mut(), &mut err);
+            (self.hash_unref)(place);
+            if !err.is_null() {
+                return Err(self.take_error(err));
+            }
+            if value.is_null() {
+                return Ok(None);
+            }
+            let text = (self.value_text)(value);
+            let s = if text.is_null() { None } else { CStr::from_ptr(text).to_str().ok().map(str::to_string) };
+            (self.value_unref)(value);
+            Ok(s)
+        }
+    }
+
+    /// Remove what is held under `name`.
+    #[cfg_attr(test, allow(dead_code))]
+    fn let_go(&self, name: &CStr) -> Result<(), String> {
+        let mut err: *mut GError = null_mut();
+        // Safety: as in `hold`.
+        unsafe {
+            let place = self.held_as(Some(name), None);
+            (self.service_clear)(null_mut(), &SCHEMA.0, place, null_mut(), &mut err);
+            (self.hash_unref)(place);
+        }
+        if !err.is_null() {
+            return Err(self.take_error(err));
+        }
+        Ok(())
+    }
+
+    /// In a sandbox where the desktop has the Secret portal, libsecret keeps what
+    /// secret_password_* is given in an encrypted file of the app's (default.keyring in
+    /// its data folder's "keyrings"). To 1.8.2 that was so for the held passwords too: one
+    /// whose session was killed is still there, and one whose session ended is in the copy
+    /// libsecret makes of the file before each change (default.keyring~), which it never
+    /// reads. Both go.
+    #[cfg_attr(test, allow(dead_code))]
+    fn unfile(&self) {
+        // Where there is no such portal, secret_password_* finds what the Secret Service
+        // holds, for running sessions too: the file's are those the service doesn't have.
+        // (Asked second: what is let go meanwhile is then gone, not taken for the file's.)
+        let filed = self.list(&SCHEMA, 0, HELD, None, Some(c"host")).unwrap_or_default();
+        if !filed.is_empty() {
+            for name in only_filed(filed, &self.held(None, c"host").unwrap_or_default()) {
+                let removed = CString::new(name).map_err(|e| e.to_string()).and_then(|name| self.clear(HELD, &name, None));
+                match removed {
+                    Ok(_) => eprintln!("keyring: removed a password an earlier version held for a session in the sandbox's file"),
+                    Err(e) => eprintln!("keyring: a password an earlier version held in the sandbox's file couldn't be removed: {}", crate::prompt::clean(&e, false)),
+                }
+            }
+        }
+        let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) else { return };
+        let copy = std::path::Path::new(&data).join("keyrings/default.keyring~");
+        match std::fs::remove_file(&copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("keyring: the old copy {} couldn't be removed: {e}", copy.display()),
+            _ => {}
+        }
     }
 }
 
@@ -734,6 +896,15 @@ mod tests {
         assert!(saved.try_recv().is_ok());
         drop(go);
         assert!(super::finish(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn only_what_the_service_does_not_hold_is_the_files() {
+        let names = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // The portal's file: the service holds another session's.
+        assert_eq!(super::only_filed(names(&["a#1", "b#2"]), &names(&["c#3"])), ["a#1", "b#2"]);
+        // No portal: both searches find the running sessions', and none of them goes.
+        assert!(super::only_filed(names(&["a#1"]), &names(&["a#1", "c#3"])).is_empty());
     }
 
     #[test]

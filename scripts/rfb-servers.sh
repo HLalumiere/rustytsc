@@ -131,6 +131,23 @@ x.XSync(d, 0)
 EOF
     sleep 0.3
 }
+# picture_area: a sum of the colours where the picture goes.
+picture_area() {
+    ffmpeg -nostdin -loglevel error -f x11grab -draw_mouse 0 -video_size 400x300 -i ":$display.0+380,20" \
+        -frames:v 1 -pix_fmt rgb24 -f md5 - 2>/dev/null
+}
+# picture_shown BEFORE: wait until the picture is on the screen, 30 seconds at most. The
+# first ffplay on a fresh machine took 1.4 to 4.2 seconds on CI's (0.2 from then on), and
+# the first encoding's picture was taken without it.
+picture_shown() {
+    local now i
+    for ((i = 0; i < 150; i++)); do
+        now="$(picture_area)"
+        [ -n "$now" ] && [ "$now" != "$1" ] && return 0
+        sleep 0.2
+    done
+    bad "ffplay's picture didn't show within 30 seconds"
+}
 # xvnc OPTIONS...: the server anew, with a still screen: a plaid root, a window with
 # text and buttons, and a picture of many colours.
 xvnc() {
@@ -142,8 +159,10 @@ xvnc() {
     DISPLAY=":$display" xsetroot -mod 5 7 -fg '#a03020' -bg '#205080'
     message
     if [ "$picture" = 1 ] && have ffplay && [ -f "$dir/picture.png" ]; then
+        local before; before="$(picture_area)"
         DISPLAY=":$display" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 380 -top 20 "$dir/picture.png" >/dev/null 2>&1 &
         picture_pid=$!; pids+=("$picture_pid")
+        picture_shown "$before"
     fi
     sleep 1.5
 }
