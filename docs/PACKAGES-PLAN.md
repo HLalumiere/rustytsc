@@ -2,7 +2,7 @@
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
 apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
-1.7.0; step 3 is built and not released; step 4 isn't begun.** What is marked *assumed* was
+1.7.0, and step 3 in 1.8.0; step 4 isn't begun.** What is marked *assumed* was
 not tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
