@@ -7,17 +7,24 @@
 #   scripts/aur.sh --here                # dist/aur, for the commit checked out, its sources
 #                                        # beside it: makepkg builds it before a release
 #
+# --archive packs it as well, as dist/rustytsc-VERSION-arch-recipe.tar.gz: each release has
+# it attached (CI's release job), for as long as the AUR takes no new accounts. That job
+# runs before there is a release to download THIRD-PARTY-NOTICES.md from: --notices=FILE is
+# the one it will have.
+#
 # --rel is the recipe's own number: 2 and on for a new one of the same version (after Arch
 # moved to a library that asks for a new build, say).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 url=https://github.com/HLalumiere/rustytsc
-version= here=0 rel=1
+version= here=0 rel=1 archive=0 notices=
 for arg in "$@"; do
     case "$arg" in
         --here) here=1 ;;
         --rel=*) rel="${arg#--rel=}" ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        --archive) archive=1 ;;
+        --notices=*) notices="${arg#--notices=}" ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         [0-9]*|v[0-9]*) version="${arg#v}" ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -52,9 +59,13 @@ if [ "$here" = 1 ]; then
     git -C vendor/FreeRDP archive --format=tar.gz --prefix="FreeRDP-$freerdp/" -o "$out/${names[1]}" "$freerdp"
     cp dist/THIRD-PARTY-NOTICES.md "$out/${names[2]}"
 else
-    curl -fsSLo "$work/${names[0]}" "$url/archive/refs/tags/v$version.tar.gz"
-    curl -fsSLo "$work/${names[1]}" "https://github.com/FreeRDP/FreeRDP/archive/$freerdp.tar.gz"
-    curl -fsSLo "$work/${names[2]}" "$url/releases/download/v$version/THIRD-PARTY-NOTICES.md"
+    curl -fsSL --retry 5 -o "$work/${names[0]}" "$url/archive/refs/tags/v$version.tar.gz"
+    curl -fsSL --retry 5 -o "$work/${names[1]}" "https://github.com/FreeRDP/FreeRDP/archive/$freerdp.tar.gz"
+    if [ -n "$notices" ]; then
+        cp "$notices" "$work/${names[2]}"
+    else
+        curl -fsSL --retry 5 -o "$work/${names[2]}" "$url/releases/download/v$version/THIRD-PARTY-NOTICES.md"
+    fi
     # What was downloaded is what the tag has: the checksums are of that, not of whatever came.
     same() { diff -r --no-dereference "$1" "$2" >/dev/null || { echo "$3's archive isn't what $commit has" >&2; exit 1; }; }
     mkdir "$work/tag"
@@ -95,3 +106,12 @@ cp packaging/aur/{LICENSE,REUSE.toml} "$out/"
     printf '\npkgname = %s\n' "$pkgname"
 ) >"$out/.SRCINFO"
 echo "    $out: rustytsc $version-$rel, FreeRDP ${freerdp:0:10}"
+
+if [ "$archive" = 1 ]; then
+    name="rustytsc-$version-arch-recipe"
+    # The same bytes each time: the commit's date, and nobody's name.
+    tar -C "$out" --sort=name --owner=0 --group=0 --numeric-owner --mode=u=rw,go=r \
+        --mtime="@$(git log -1 --format=%ct "$commit")" --transform="s|^|$name/|" \
+        -cf - .SRCINFO LICENSE PKGBUILD REUSE.toml | gzip -9n >"dist/$name.tar.gz"
+    echo "    dist/$name.tar.gz"
+fi

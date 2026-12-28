@@ -176,6 +176,18 @@ Not a `-bin`: it would break each time Arch moves FFmpeg to a new library versio
   (`scripts/aur-test.sh`). It holds up no merge. Once a week it builds the newest release's
   recipe instead, with that day's Arch: that failing says the recipe in the AUR is broken.
 
+### Until it can be published
+
+The AUR takes no new accounts (seen 2026-12-28), since the malicious packages of June 2026.
+In August its maintainers said that they approve nobody by hand, and no date is known
+([forum](https://bbs.archlinux.org/viewtopic.php?id=314858)). So each release has the recipe
+attached, as `rustytsc-VERSION-arch-recipe.tar.gz` (`scripts/aur.sh --archive`, by the release
+job), and its notes say why and how: `packaging/release-arch.md`, which the job adds as it
+does the AppImage's. 1.8.1 was out already, and a published release takes no more files (they
+are immutable): its notes have the recipe written from its source instead.
+
+Once it is in the AUR, change `packaging/release-arch.md`, the README and the wiki's Installing.
+
 ### Publishing it
 
 1. **From the user:** an AUR account with an SSH key made for it, and the name and address

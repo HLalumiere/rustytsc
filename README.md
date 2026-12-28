@@ -184,7 +184,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.8.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.1)); the first, 1.0.0, came out 2026-12-21.
+Version **1.8.2** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.2)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
 - **An AppImage** (1.8.0): one file for most distributions, nothing to install.
@@ -247,6 +247,8 @@ chmod +x rustytsc-*-x86_64.AppImage
 **It uses your system's FFmpeg for H.264 video**, and has none of its own: `sudo apt install ffmpeg` on Ubuntu and Debian, `ffmpeg-libs` from [RPM Fusion](https://rpmfusion.org/Configuration) on Fedora, `ffmpeg` from [Packman](https://en.opensuse.org/Additional_package_repositories#Packman) on openSUSE, `sudo pacman -S ffmpeg` on Arch (FFmpeg 6 to 9). Everything else works without it, but remote computers then send their picture in other ways, which can take more bandwidth.
 
 "Add to the Applications Menu", in its own menu, gives it an entry, its icon and its file types; keep the file where it is after that, or start it once from its new place. It needs `fusermount3` (the package `fuse3`), which most desktops have; without it, unpack the file once with `--appimage-extract` and start `squashfs-root/AppRun`. It doesn't update itself: download the next release, or use a tool such as AppImageUpdate. The libraries inside get their fixes only with a new rustytsc, so prefer a package above if there is one for your system.
+
+**Arch Linux:** a recipe that builds and installs it with pacman comes with each release (`rustytsc-VERSION-arch-recipe.tar.gz`; the release's notes have the steps). It isn't in the AUR yet, which takes no new accounts at the moment. It doesn't update itself.
 
 The [releases](https://github.com/HLalumiere/rustytsc/releases) have the same packages as files. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
 
