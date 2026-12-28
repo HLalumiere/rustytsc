@@ -204,6 +204,14 @@ impl Manager {
         menu.append(Some("_Lock Directory"), Some("win.lock"));
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
         menu.append(Some("_Preferences…"), Some("win.preferences"));
+        {
+            let me = self.me.clone();
+            crate::appimage::choices(&menu, &self.win, move |text| {
+                if let Some(m) = me.upgrade() {
+                    m.toast(text);
+                }
+            });
+        }
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
         header.pack_end(&menu_button);
 

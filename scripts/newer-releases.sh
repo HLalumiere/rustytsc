@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Whether what the packages bundle has a newer release than the one we build: FreeRDP
-# (vendor/FreeRDP) and the Flatpak's libraries (packaging/*.yml). Reads the tags of their
-# repositories; changes nothing.
+# (vendor/FreeRDP), the Flatpak's libraries (packaging/*.yml) and the AppImage's FFmpeg
+# (scripts/appimage.sh). Reads the tags of their repositories; changes nothing.
 #
 #   scripts/newer-releases.sh       exits 1 if FreeRDP has one, 2 if a repository can't be read
 #
@@ -39,4 +39,20 @@ while read -r url ours; do
     read -r tag _ <<<"$found"
     if [ "$tag" = "$ours" ]; then echo "$url: $ours, the newest"; else say warning "$url: $tag is out; the Flatpak has $ours"; fi
 done <<<"$pins"
+
+# The AppImage's FFmpeg, among the releases with its first number (another is another
+# library, to be moved to by hand). The other packages have their distribution's.
+ours="$(sed -n 's/^FFMPEG=//p' scripts/appimage.sh)"
+[ -n "$ours" ] || { say error "no FFmpeg version in scripts/appimage.sh" >&2; exit 2; }
+found="$(newest https://git.ffmpeg.org/ffmpeg.git "n${ours%%.*}.")"
+read -r tag _ <<<"$found"
+if [ "$tag" = "n$ours" ]; then echo "FFmpeg (AppImage): $ours, the newest of its series"; else say warning "FFmpeg ${tag#n} is out; the AppImage has $ours"; fi
+
+# And the FFmpeg versions the AppImage can use of a system's (scripts/ffmpeg-layouts.sh).
+known="$(sed -n 's/^VERSIONS=.* \([0-9]*\)\.[0-9.]*")$/\1/p' scripts/ffmpeg-layouts.sh)"
+[ -n "$known" ] || { say error "no FFmpeg versions in scripts/ffmpeg-layouts.sh" >&2; exit 2; }
+found="$(newest https://git.ffmpeg.org/ffmpeg.git n)"
+read -r tag _ <<<"$found"
+tag="${tag#n}"
+if [ "${tag%%.*}" = "$known" ]; then echo "FFmpeg (the system's, for the AppImage): $tag, known"; else say warning "FFmpeg $tag is out; the AppImage knows a system's up to $known: add it to scripts/ffmpeg-layouts.sh, or it has no H.264 there"; fi
 exit "$old"

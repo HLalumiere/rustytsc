@@ -196,7 +196,9 @@ ppm() { grim -t ppm "$W/$ID/$1.ppm" 2> /dev/null; }
 PIX="python3 $ROOT/tests/smoke/pix.py"
 # libadwaita's minor version (1.x): its questions are laid out differently since some
 # version after 1.5 (Ubuntu 24.04's, and CI's); the places below were measured in 1.5 and 1.9.
-ADW=$(python3 -c 'import ctypes; print(ctypes.CDLL("libadwaita-1.so.0").adw_get_minor_version())' 2> /dev/null || echo 5)
+# (The program's own, which in the AppImage isn't the system's.)
+ADW=$(python3 -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).adw_get_minor_version())' \
+    "$(ldd "$(readlink -f "$BIN/rustytsc")" | awk '$1 == "libadwaita-1.so.0" { print $3 }')" 2> /dev/null || echo 5)
 check() {
     local what=$1 out
     shift
@@ -1186,11 +1188,6 @@ case_U24() {
 # --- On the server -----------------------------------------------------------------------
 
 # U2: the consent dialog, Clipboard allowed, don't ask again.
-if [ "$ADW" -gt 5 ]; then
-    U2_SWITCH_X=361 U2_CLIPBOARD_Y=292 U2_BOX_X=38 U2_BOX_Y=400
-else
-    U2_SWITCH_X=412 U2_CLIPBOARD_Y=262 U2_BOX_X=42 U2_BOX_Y=370
-fi
 case_U2() {
     case_dirs U2
     rdp "$W/U2/U2.rdp" "full address:s:$SAMPLE_HOST" "desktopheight:i:900" "desktopwidth:i:1600" "redirectclipboard:i:1" \
@@ -1203,6 +1200,12 @@ case_U2() {
     local x y w h
     read -r x y w h <<< "$(app_windows | head -1 | cut -d'|' -f4)"
     echo "  (the consent dialog: $x $y $w $h)"
+    if [ "$ADW" -gt 5 ]; then
+        U2_SWITCH_X=361 U2_CLIPBOARD_Y=292 U2_BOX_X=38 U2_BOX_Y=400
+    else
+        # From the right and the bottom: the text above takes a line more in some fonts.
+        U2_SWITCH_X=$(( w - 67 )) U2_CLIPBOARD_Y=$(( h - 189 )) U2_BOX_X=43 U2_BOX_Y=$(( h - 82 ))
+    fi
     ppm 0-asked
     # Clipboard's switch, then "Don't ask me again…": clicked (the keyboard's way through
     # the dialog depends on where libadwaita puts the first focus). A picture checks them

@@ -405,7 +405,7 @@ impl Launcher {
             Action::Entry(path) => self.connect_entry(path, pass),
             Action::Manager => self.show_manager(),
             // Run in the calling process (main), never handed over.
-            Action::List | Action::Import { .. } | Action::DirectoryPassword | Action::Help | Action::Version => {}
+            Action::List | Action::Import { .. } | Action::DirectoryPassword | Action::Menu(_) | Action::Help | Action::Version => {}
         }
     }
 

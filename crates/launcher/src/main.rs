@@ -23,6 +23,7 @@ macro_rules! eprintln {
 
 mod app;
 mod appearance;
+mod appimage;
 mod clipboard;
 mod cursor;
 mod args;
@@ -59,6 +60,7 @@ use crate::spawn::Launch;
 use crate::store::{SavedFiles, Trust};
 
 fn main() -> ExitCode {
+    bundle::enter(bundle::Program::App);
     // As bytes: a file name needn't be UTF-8 (std::env::args() would panic on one).
     let a = match args::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -86,8 +88,10 @@ fn main() -> ExitCode {
             return dircli::import(&paths, into.as_deref(), &allow);
         }
         Action::DirectoryPassword => return dircli::set_password(),
+        Action::Menu(adds) => return appimage::command(adds),
         _ => {}
     }
+    appimage::keep_up();
     quiet_driver_probing();
     prefer_gl();
     let binary = spawn::session_binary(a.session_binary.as_deref());

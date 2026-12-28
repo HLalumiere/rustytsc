@@ -162,7 +162,7 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
         encoding: encoding(&named),
         // H.264 from a server that has it (Open H.264), decoded as RDP's is.
-        video: Some(video::VIDEO),
+        video: media::available().inspect_err(|why| eprintln!("H.264: off ({why})")).is_ok().then_some(video::VIDEO),
         // Its halved colours guided by the brightness, where the file asks: here when
         // there is no GPU to do it (the renderer has the same word from `main`).
         guided: on(crate::GUIDED_KEY, false),

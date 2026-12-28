@@ -74,12 +74,44 @@ pub fn open_uri(uri: &str, from: &impl IsA<gtk::Widget>) {
     // Found now: a popover's button is still its parent before it closes.
     let toasts = from.ancestor(adw::ToastOverlay::static_type()).and_downcast::<adw::ToastOverlay>();
     let link = uri.to_string();
+    let done = {
+        let link = link.clone();
+        move |r: Result<(), glib::Error>| {
+            if let Err(e) = r {
+                not_opened(&link, &e, toasts.as_ref());
+            }
+        }
+    };
     // GTK asks the desktop's portal, else GIO's default handler for the scheme.
-    gtk::UriLauncher::new(uri).launch(parent.as_ref(), gtk::gio::Cancellable::NONE, move |r| {
-        if let Err(e) = r {
-            not_opened(&link, &e, toasts.as_ref());
+    let gtks = move |link: &str, done| gtk::UriLauncher::new(link).launch(parent.as_ref(), gtk::gio::Cancellable::NONE, done);
+    let Some(context) = own_context(from) else { return gtks(&link, done) };
+    // From the AppImage: that handler would be started by us, with our variables, and GTK's
+    // launcher takes no others. So it is only for the portal here (asked for as GTK does).
+    let (name, path) = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop");
+    gtk::gio::DBusProxy::for_bus(gtk::gio::BusType::Session, gtk::gio::DBusProxyFlags::NONE, None, name, path, "org.freedesktop.portal.OpenURI", gtk::gio::Cancellable::NONE, move |portal| {
+        if portal.is_ok_and(|p| p.name_owner().is_some()) {
+            gtks(&link, done);
+        } else {
+            gtk::gio::AppInfo::launch_default_for_uri_async(&link, Some(&context), gtk::gio::Cancellable::NONE, done);
         }
     });
+}
+
+/// How to start another program when ours has variables set that aren't meant for it (the
+/// AppImage's, crate `bundle`): with the values they had before.
+pub fn own_context(from: &impl IsA<gtk::Widget>) -> Option<gtk::gdk::AppLaunchContext> {
+    let changed = bundle::changed();
+    if changed.is_empty() {
+        return None;
+    }
+    let context = from.display().app_launch_context();
+    for (name, before) in changed {
+        match before {
+            Some(v) => context.setenv(name, v),
+            None => context.unsetenv(name),
+        }
+    }
+    Some(context)
 }
 
 /// `uri` couldn't be opened: say so in the log, and unless the user closed the portal's

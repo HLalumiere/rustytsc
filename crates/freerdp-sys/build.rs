@@ -92,6 +92,14 @@ fn vendored() -> Vec<PathBuf> {
         }
     };
 
+    // H.264, and a camera's MJPEG decoded. (Our own pipeline decodes a desktop's H.264, and
+    // MJPEG goes to the server as it is.) Off, FreeRDP takes no H.264 decoder or encoder
+    // from the FFmpeg it links: the AppImage's has none.
+    if std::env::var_os("CARGO_FEATURE_NO_H264").is_some() {
+        off(&mut cfg, &["WITH_VIDEO_FFMPEG"]);
+    } else {
+        on(&mut cfg, &["WITH_VIDEO_FFMPEG"]);
+    }
     on(
         &mut cfg,
         &[
@@ -109,7 +117,6 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_VERBOSE_WINPR_ASSERT",
             "WITH_SWSCALE",
             "WITH_DSP_FFMPEG",
-            "WITH_VIDEO_FFMPEG",
             "WITH_JPEG",
             "WITH_OPUS",
             // auth / security

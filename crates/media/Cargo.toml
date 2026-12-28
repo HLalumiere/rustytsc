@@ -9,6 +9,15 @@ license.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+# Use the system's FFmpeg, whichever version it is, loaded when the program runs, instead of
+# linking the one it is built with (src/system.rs): for the AppImage.
+system-ffmpeg = ["dep:libc", "dep:libloading"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.8", optional = true }
+
 [build-dependencies]
 bindgen = "0.73"
 pkg-config = "0.3"

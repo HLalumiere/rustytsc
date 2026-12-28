@@ -1450,6 +1450,15 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         if s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX).is_err() {
             return 0;
         }
+        // Nothing here decodes it (the AppImage, on a system without FFmpeg): not offered.
+        if s.get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GfxH264) {
+            if let Err(why) = media::available() {
+                eprintln!("graphics: H.264 is off ({why})");
+                if s.set_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GfxH264, false).is_err() {
+                    return 0;
+                }
+            }
+        }
         // H.264 off means AVC444 off, whichever source of settings came last (issue #32).
         if s.no_avc444_without_h264().is_err() {
             return 0;

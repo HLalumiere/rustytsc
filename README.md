@@ -184,9 +184,10 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.7.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.7.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.8.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **An AppImage** (1.8.0): one file for most distributions, nothing to install.
 - **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
 - **Save an open connection** (1.7.0) to the directory, from its tab or its window.
 - **Your monitor's scale** (1.6.4): the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
@@ -235,6 +236,17 @@ sudo dnf install rustytsc
 ```sh
 flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref
 ```
+
+**Without installing (from 1.8.0):** the AppImage is one file for x86-64 systems with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch, openSUSE Tumbleweed). Download `rustytsc-VERSION-x86_64.AppImage` from the [releases](https://github.com/HLalumiere/rustytsc/releases), then:
+
+```sh
+chmod +x rustytsc-*-x86_64.AppImage
+./rustytsc-*-x86_64.AppImage
+```
+
+**It uses your system's FFmpeg for H.264 video**, and has none of its own: `sudo apt install ffmpeg` on Ubuntu and Debian, `ffmpeg-libs` from [RPM Fusion](https://rpmfusion.org/Configuration) on Fedora, `ffmpeg` from [Packman](https://en.opensuse.org/Additional_package_repositories#Packman) on openSUSE, `sudo pacman -S ffmpeg` on Arch (FFmpeg 6 to 9). Everything else works without it, but remote computers then send their picture in other ways, which can take more bandwidth.
+
+"Add to the Applications Menu", in its own menu, gives it an entry, its icon and its file types; keep the file where it is after that, or start it once from its new place. It needs `fusermount3` (the package `fuse3`), which most desktops have; without it, unpack the file once with `--appimage-extract` and start `squashfs-root/AppRun`. It doesn't update itself: download the next release, or use a tool such as AppImageUpdate. The libraries inside get their fixes only with a new rustytsc, so prefer a package above if there is one for your system.
 
 The [releases](https://github.com/HLalumiere/rustytsc/releases) have the same packages as files. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
 

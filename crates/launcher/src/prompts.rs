@@ -452,10 +452,10 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     d.add_response("ok", "_OK");
     d.set_default_response(Some("ok"));
     d.set_close_response("ok");
-    d.connect_response(None, move |_, resp| {
+    d.connect_response(None, move |d, resp| {
         if let (Some(p), "log") = (&log, resp) {
             let uri = gtk::gio::File::for_path(p).uri();
-            if let Err(e) = gtk::gio::AppInfo::launch_default_for_uri(&uri, None::<&gtk::gio::AppLaunchContext>) {
+            if let Err(e) = gtk::gio::AppInfo::launch_default_for_uri(&uri, crate::share::own_context(d).as_ref()) {
                 eprintln!("rustytsc: couldn't open {}: {e}", p.display());
             }
         }

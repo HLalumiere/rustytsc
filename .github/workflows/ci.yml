@@ -54,6 +54,11 @@ env:
     libpipewire-0.3-dev libpulse-dev libasound2-dev
     libcairo2-dev libpango1.0-dev libgtk-4-dev libadwaita-1-dev libsecret-1-dev
     libcjson-dev libjson-c-dev zlib1g-dev
+  # What scripts/appimage.sh needs besides: its tools, NVDEC's headers and OpenH264 for its
+  # FFmpeg, and the icons and their loader that GTK finds on a desktop.
+  APPIMAGE_PACKAGES: >-
+    curl xz-utils nasm patchelf squashfs-tools zsync file
+    librsvg2-common adwaita-icon-theme libglib2.0-bin
   # What scripts/package-repos.sh makes the package repositories with (Ubuntu 26.04's), and
   # git to publish them.
   REPOS_PACKAGES: ca-certificates git gpg gpg-agent flatpak dpkg-dev createrepo-c rpm python3
@@ -94,6 +99,11 @@ jobs:
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+      # The AppImage's way to H.264: the system's FFmpeg, found when it runs.
+      - name: The decoder with the system's FFmpeg
+        run: |
+          cargo test -p media --features system-ffmpeg --locked
+          cargo clippy --no-deps -p media --features system-ffmpeg --all-targets --locked -- -D warnings
 
   # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
@@ -471,6 +481,88 @@ jobs:
           path: dist/*.rpm
           if-no-files-found: error
 
+  # The AppImage (scripts/appimage.sh), for the distributions without a package. Built on
+  # the oldest release we package for, in a container with nothing but its build
+  # dependencies: what it bundles is that release's.
+  appimage:
+    name: Package (AppImage)
+    needs: notices
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 60
+    steps:
+      - name: Build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates zstd $APT_PACKAGES $APPIMAGE_PACKAGES
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: appimage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - name: Package
+        run: |
+          git config --global --add safe.directory "$PWD"
+          scripts/appimage.sh
+          test -f dist/appimage/AppDir/usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.zsync
+          if-no-files-found: error
+
+  # The AppImage on clean systems of other distributions (scripts/appimage-test.sh),
+  # mounted as on a desktop: hence the container's options. Arch's packages are the day's:
+  # what they break is shown, and holds up nothing.
+  appimage-run:
+    name: Run the AppImage (clean ${{ matrix.name }})
+    needs: appimage
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      options: --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+    continue-on-error: ${{ matrix.rolling || false }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          - name: Debian 13
+            image: debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+          - name: Fedora 45
+            image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+          - name: Arch
+            image: archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+            rolling: true
+    steps:
+      # (No git in the images: the action fetches the files over the API.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage
+      - name: Run
+        run: |
+          chmod +x ./*.AppImage
+          bash scripts/appimage-test.sh ./*.AppImage
+
   # The Flatpak, built with flatpak-builder in the GNOME runtime; the bundle is kept.
   flatpak:
     name: Package (Flatpak)
@@ -679,11 +771,12 @@ jobs:
           github-token: ${{ github.token }}
       # The packages carry Cargo.toml's version (scripts/package.sh), the release the
       # tag's: a tag on a commit whose version wasn't bumped stops here, as does a release
-      # without one of the .debs.
+      # without one of the .debs or the AppImage.
       - name: The tag names the packages' version
         run: |
           version="${TAG#v}"
-          if ! ls dist/rustytsc_"$version"+{ubuntu24.04,ubuntu26.04,debian13}_*.deb dist/rustytsc-"$version"-*.rpm >/dev/null 2>&1; then
+          if ! ls dist/rustytsc_"$version"+{ubuntu24.04,ubuntu26.04,debian13}_*.deb dist/rustytsc-"$version"-*.rpm \
+              dist/rustytsc-"$version"-x86_64.AppImage{,.zsync} >/dev/null 2>&1; then
             echo "::error::The tag $TAG doesn't match the packages' version (Cargo.toml):"
             ls dist
             exit 1
@@ -705,12 +798,18 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
+          # Every release says what its AppImage needs: packaging/release-appimage.md, as it is
+          # at the tag, after the tag's own text (which needn't say it).
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/packaging/release-appimage.md?ref=$TAG" >appimage.md
+          grep -q '^## The AppImage' appimage.md
+          { echo; cat appimage.md; } >>notes.md
           # To check a download against: `sha256sum --ignore-missing -c SHA256SUMS`.
-          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" THIRD-PARTY-NOTICES.md > SHA256SUMS)
+          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" "rustytsc-$version-x86_64.AppImage" THIRD-PARTY-NOTICES.md > SHA256SUMS)
           cat dist/SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file notes.md \
-            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md \
+            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" \
+            "dist/rustytsc-$version-x86_64.AppImage" "dist/rustytsc-$version-x86_64.AppImage.zsync" dist/THIRD-PARTY-NOTICES.md \
             dist/SHA256SUMS
 
       # The package repositories hold one build, the newest release's: publishing an older
