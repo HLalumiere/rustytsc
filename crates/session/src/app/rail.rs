@@ -97,10 +97,12 @@ impl Remote {
         // Office takes its windows' caption, sizing border and WS_VISIBLE off for a moment,
         // again and again, as it draws its own frame, and that is often the last the server
         // tells for seconds. A window that is hidden says so in its show state, and one
-        // shown again comes with WS_VISIBLE: without it, the style of before stays.
+        // shown again comes with WS_VISIBLE. Keep the frame, but always follow WS_DISABLED.
         if let Some((s, ex)) = w.style.filter(|(s, _)| s & WS_VISIBLE != 0 || self.style & WS_VISIBLE == 0) {
             self.style = s;
             self.ex_style = ex;
+        } else if let Some((s, _)) = w.style {
+            self.style = (self.style & !WS_DISABLED) | (s & WS_DISABLED);
         }
         if let Some(s) = w.show {
             self.show = s;
@@ -3248,10 +3250,15 @@ mod tests {
     #[test]
     fn disabled_windows_do_not_send_clicks_to_their_dialogs() {
         let mut rail = Rail::default();
-        rail.entry(1).unwrap().style = WS_DISABLED;
+        let frame = WS_VISIBLE | WS_CAPTION;
+        let owner = rail.entry(1).unwrap();
+        owner.style = frame;
+        owner.merge(&RailWindow { style: Some((WS_DISABLED, 0)), ..Default::default() });
+        assert_eq!(owner.style, frame | WS_DISABLED);
         rail.entry(2).unwrap().owner = 1;
         assert!(rail.ignore_button(Some(1), BTN_LEFT, true));
-        rail.windows.get_mut(&1).unwrap().style = 0;
+        rail.windows.get_mut(&1).unwrap().merge(&RailWindow { style: Some((0, 0)), ..Default::default() });
+        assert_eq!(rail.windows[&1].style, frame);
         assert!(rail.ignore_button(Some(2), BTN_LEFT, false));
         assert!(!rail.ignore_button(Some(2), BTN_LEFT, true));
         rail.windows.get_mut(&1).unwrap().style = WS_DISABLED;
