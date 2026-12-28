@@ -10,7 +10,7 @@
 #        message that names the program and the reason, and a status that isn't 0.
 #   K10  the server's window icons reach the session, big and small.
 #   apps --app-control: another program is asked for in the open session; when it isn't on
-#        the server, the first one stays.
+#        the server, the one asking is told, and the first program stays.
 #   K12  two windows of the program, each in its own window with its own picture; typing goes
 #        to the one with the focus; one closed, the other stays and takes typing.
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
@@ -290,10 +290,12 @@ main_windows() {
 
     # --app-control: a program the test server has not, so that the windows below stay as they are.
     m=$(smark main)
-    asks() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto("\0".join(sys.argv[2:]).encode(), sys.argv[1])' "$W/apps" "$@"; }
-    asks "||another" "a b"
-    expect "apps: another program is asked for in the same session" heard main "$m" 'rail: exec "\|\|another" "a b"' 3
-    expect "apps: one that isn't there leaves the first alone" eval 'said main "another didn.t start" 3 && shows main "Untitled - Notepad"'
+    asks() { python3 -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(""); s.settimeout(3)
+s.sendto("\0".join(sys.argv[2:]).encode(), sys.argv[1]); print(s.recv(4096).decode())' "$W/apps" "$@"; }
+    expect "apps: the one asking is told that it didn't start" eval 'asks "||another" "a b" | grep -q "another didn.t start"'
+    expect "apps: another program is asked for in the same session" heard main "$m" 'rail: exec "\|\|another" "a b"' 1
+    expect "apps: one that isn't there leaves the first alone" shows main "Untitled - Notepad"
 
     # K12, K8
     tell main "rail window 300 200,200 500x300 $PURPLE main Second - Notepad"

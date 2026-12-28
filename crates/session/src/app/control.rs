@@ -4,22 +4,46 @@
 //!
 //! PATH is a Unix datagram socket, made before connecting. A datagram is `PROGRAM`, or
 //! `PROGRAM NUL ARGUMENTS`, as `--app` and `--app-args` take them. Those that come before
-//! the server is ready wait for it.
+//! the server is ready wait for it, and so do those that come during the logoff, which a
+//! window may still hold up.
+//!
+//! A sender whose own socket has an address gets an answer: `ok` once the server started
+//! the program, else why it didn't. No answer by the session's end: it wasn't started.
 
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::{generic::Generic, Interest, Mode, PostAction};
 
 use super::App;
+
+/// How long a program asked for keeps the session from being logged off, with no other
+/// window left, until it shows one.
+const WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// The socket; its file goes with it.
 pub struct Control {
     path: PathBuf,
     /// Until it is listened to.
     socket: Option<UnixDatagram>,
+    /// To answer with.
+    answers: UnixDatagram,
+    /// Oldest first, until each failed or a window came.
+    asked: Vec<Asked>,
+}
+
+/// A program asked for.
+struct Asked {
+    program: String,
+    arguments: String,
+    from: SocketAddr,
+    /// When the server was asked.
+    sent: Option<Instant>,
+    /// The server started it.
+    started: bool,
 }
 
 impl Control {
@@ -38,10 +62,37 @@ impl Control {
             Err(e) => return Err(bad(e)),
         }
         let socket = UnixDatagram::bind(path).map_err(bad)?;
-        let control = Self { path: path.to_path_buf(), socket: Some(socket) };
+        socket.set_nonblocking(true).map_err(bad)?;
+        let answers = socket.try_clone().map_err(bad)?;
+        let control = Self { path: path.to_path_buf(), socket: Some(socket), answers, asked: Vec::new() };
         std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).map_err(bad)?;
-        control.socket.as_ref().expect("just made").set_nonblocking(true).map_err(bad)?;
         Ok(control)
+    }
+
+    /// Whether a program asked for may still show a window: no time to log off.
+    pub(super) fn awaits_window(&self, now: Instant) -> bool {
+        self.asked.iter().any(|a| a.sent.is_none_or(|t| now.saturating_duration_since(t) < WINDOW_WAIT))
+    }
+
+    /// The server's answer to a program's start (`failed`: why it didn't). Whether it was
+    /// one asked for here.
+    pub(super) fn answered(&mut self, program: &str, failed: Option<&str>) -> bool {
+        let Some(i) = self.asked.iter().position(|a| a.sent.is_some() && !a.started && a.program == program) else { return false };
+        // (A sender without an address, or gone, asked for no answer.)
+        let _ = self.answers.send_to_addr(failed.unwrap_or("ok").as_bytes(), &self.asked[i].from);
+        if failed.is_some() {
+            self.asked.remove(i);
+        } else {
+            self.asked[i].started = true;
+        }
+        true
+    }
+
+    /// A window came: the oldest program started has it, as far as can be told.
+    pub(super) fn window_came(&mut self) {
+        if let Some(i) = self.asked.iter().position(|a| a.started) {
+            self.asked.remove(i);
+        }
     }
 }
 
@@ -66,19 +117,37 @@ impl App {
         let added = self.loop_handle.insert_source(Generic::new(socket, Interest::READ, Mode::Level), |_, socket, app: &mut App| {
             // More than Windows takes of a program and its arguments together.
             let mut buf = vec![0u8; 65536];
-            while let Ok(n) = socket.recv(&mut buf) {
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
                 match request(&buf[..n]) {
                     Some((program, arguments)) => {
-                        eprintln!("remoteapp: starting another program: {program}");
-                        app.rail_start_program(program, arguments);
+                        let Some(c) = app.app_control.as_mut() else { break };
+                        c.asked.push(Asked { program, arguments, from, sent: None, started: false });
                     }
                     None => eprintln!("remoteapp: --app-control: a request that names no program, or holds control characters"),
                 }
             }
+            app.control_start();
             Ok(PostAction::Continue)
         });
         if let Err(e) = added {
             eprintln!("remoteapp: --app-control: {e}");
+        }
+    }
+
+    /// Start the programs asked for and not started yet, unless the session is logging off.
+    pub(super) fn control_start(&mut self) {
+        if self.rail_logging_off() {
+            return;
+        }
+        let Some(c) = self.app_control.as_mut() else { return };
+        let now = Instant::now();
+        let new: Vec<_> = c.asked.iter_mut().filter(|a| a.sent.is_none()).map(|a| {
+            a.sent = Some(now);
+            (a.program.clone(), a.arguments.clone())
+        }).collect();
+        for (program, arguments) in new {
+            eprintln!("remoteapp: starting another program: {program}");
+            self.rail_start_program(program, arguments);
         }
     }
 }
@@ -95,6 +164,40 @@ mod tests {
         for bad in [&b""[..], b"\0x", b"a\nb", b"a\0b\0c", b"\xff"] {
             assert_eq!(request(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_program_asked_for_is_answered_and_holds_the_logoff_until_its_window() {
+        let dir = std::env::temp_dir().join(format!("rustytsc-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = Control::bind(&dir.join("socket")).unwrap();
+        let sender = UnixDatagram::bind(dir.join("sender")).unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let answer = || {
+            let mut b = [0; 64];
+            sender.recv(&mut b).ok().map(|n| String::from_utf8_lossy(&b[..n]).into_owned())
+        };
+        let now = Instant::now();
+        let ask = |program: &str, sent| Asked { program: program.into(), arguments: String::new(), from: sender.local_addr().unwrap(), sent, started: false };
+        assert!(!c.awaits_window(now));
+        c.asked.push(ask("a", None));
+        assert!(c.awaits_window(now + WINDOW_WAIT * 9), "held back: not the server's turn yet");
+        assert!(!c.answered("a", None), "an answer to someone else's");
+        c.asked[0].sent = Some(now);
+        assert!(c.awaits_window(now) && !c.awaits_window(now + WINDOW_WAIT));
+        assert!(!c.answered("b", None));
+        c.window_came();
+        assert!(c.awaits_window(now), "another program's window");
+        assert!(c.answered("a", None));
+        assert_eq!(answer().as_deref(), Some("ok"));
+        assert!(c.awaits_window(now), "its window is still to come");
+        c.window_came();
+        assert!(!c.awaits_window(now));
+        c.asked.push(ask("a", Some(now)));
+        assert!(c.answered("a", Some("not found")));
+        assert_eq!(answer().as_deref(), Some("not found"));
+        assert!(!c.awaits_window(now), "none will come");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

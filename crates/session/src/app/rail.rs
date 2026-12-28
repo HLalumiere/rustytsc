@@ -1108,7 +1108,7 @@ fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
         if rail.hidden_round != round || rail.logging_off || rail.backgrounded || app.session.is_none() {
             return TimeoutAction::Drop;
         }
-        if rail.first_frame_awaited() {
+        if rail.first_frame_awaited() || app.app_control.as_ref().is_some_and(|c| c.awaits_window(std::time::Instant::now())) {
             return TimeoutAction::ToDuration(LOGOFF_AFTER);
         }
         if !rail.all_hidden() {
@@ -1341,7 +1341,10 @@ impl App {
                 }
             }
             RailEvent::ExecResult { code, raw, program } => {
-                if rail.start_failed(&program, code, raw) {
+                let failed = (code != 0).then(|| crate::bridge::not_started(&program, code, raw));
+                if self.app_control.as_mut().is_some_and(|c| c.answered(&program, failed.as_deref())) {
+                    // One more program (`--app-control`): the session doesn't stand on it.
+                } else if rail.start_failed(&program, code, raw) {
                     self.rail_end_unstarted();
                 }
             }
@@ -1838,6 +1841,11 @@ impl App {
         self.rail_send(RailCommand::Activate { id, active: true });
     }
 
+    /// Whether the session is being logged off.
+    pub(super) fn rail_logging_off(&self) -> bool {
+        self.rail.as_ref().is_some_and(|r| r.logging_off)
+    }
+
     /// Start another program in this session (`--app-control`).
     pub(super) fn rail_start_program(&self, program: String, arguments: String) {
         self.rail_send(RailCommand::Execute { program, arguments });
@@ -2062,11 +2070,16 @@ impl App {
             }
             // Shown (again): its popups still up come back on it.
             if made_toplevel {
+                if let Some(c) = self.app_control.as_mut() {
+                    c.window_came();
+                }
                 rail.windows.iter().filter(|(k, w)| **k != id && w.owner == id && w.local.is_none() && w.is_popup()).map(|(k, _)| *k).collect()
             } else {
                 Vec::new()
             }
         };
+        // Asked for during a logoff that this window holds up.
+        self.control_start();
         self.rail_place(id);
         for p in resync {
             self.rail_sync(p, qh);
@@ -2629,8 +2642,9 @@ impl App {
             if rail.toplevels() > 0 || rail.logging_off || rail.starting_again || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
-            // The connection is being made again, and the program perhaps started again.
-            if rail.unsettled() {
+            // The connection is being made again, and the program perhaps started again; or
+            // another was asked for, whose window is still to come.
+            if rail.unsettled() || app.app_control.as_ref().is_some_and(|c| c.awaits_window(std::time::Instant::now())) {
                 return TimeoutAction::ToDuration(LOGOFF_AFTER);
             }
             if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
