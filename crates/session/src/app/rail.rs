@@ -31,6 +31,7 @@ use crate::render::Target;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 /// `SW_HIDE`; `SW_MINIMIZE` is 2 (shown, but minimized).
 const SW_HIDE: u32 = 0;
 const SW_MINIMIZE: u32 = 2;
@@ -81,7 +82,11 @@ impl Remote {
         if let Some(o) = w.owner {
             self.owner = o;
         }
-        if let Some((s, ex)) = w.style {
+        // Office takes its windows' caption, sizing border and WS_VISIBLE off for a moment,
+        // again and again, as it draws its own frame, and that is often the last the server
+        // tells for seconds. A window that is hidden says so in its show state, and one
+        // shown again comes with WS_VISIBLE: without it, the style of before stays.
+        if let Some((s, ex)) = w.style.filter(|(s, _)| s & WS_VISIBLE != 0 || self.style & WS_VISIBLE == 0) {
             self.style = s;
             self.ex_style = ex;
         }
@@ -3289,6 +3294,22 @@ mod tests {
         assert!(answers(max(true), false, false, true));
         // Nothing waited for.
         assert!(answers(None, false, true, false) && !answers(None, false, false, true));
+    }
+
+    /// Office's windows drop their frame's styles for a moment, over and over.
+    #[test]
+    fn a_passing_style_leaves_the_window_its_frame() {
+        let style = |s, ex| RailWindow { style: Some((s, ex)), ..RailWindow::default() };
+        let mut r = Remote::default();
+        r.merge(&style(0x06CF_0000, 0x100));
+        assert_eq!(r.style, 0x06CF_0000, "not shown yet: as told");
+        r.merge(&style(0x16CF_0000, 0x110));
+        r.merge(&style(0x000B_0000, 0));
+        assert_eq!((r.style, r.ex_style), (0x16CF_0000, 0x110));
+        assert!(r.sized_by_desktop(true) && r.resizable());
+        // A real change comes with WS_VISIBLE.
+        r.merge(&style(0x16CA_0000, 0x110));
+        assert!(!r.sized_by_desktop(true));
     }
 
     /// GNOME may size a window that can be resized and maximized remotely, no other.
