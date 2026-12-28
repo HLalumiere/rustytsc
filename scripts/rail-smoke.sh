@@ -19,6 +19,9 @@
 #        own, and goes.
 #   K4, K5  in part: a size given here reaches the server, and a size, a maximize and a
 #        restore by the server reach the window: its picture is whole at each.
+#   office  what Office's windows do (#49, #51, #52): its shadow's strips aren't shown; a
+#        size given here is taken while its style has lost the frame for a moment; one
+#        restored in two orders isn't sent to its place at the size of a minimized one.
 #   K13  a maximized window after a reconnect: still maximized, in the same window here, its
 #        picture whole; and restore works.
 #   K17  the session on another screen (locked, say): a desktop notification after about 5 s,
@@ -160,10 +163,10 @@ heard() {
 }
 times() { tail -n +"$(( $2 + 1 ))" "$W/$1/rt-server.log" | grep -acE -- "$3"; }
 lmark() { wc -l < "$W/$1.log"; }
-# said NAME RE [SECONDS] [MARK]: the session's log.
+# said NAME RE [SECONDS] [MARK]: the session's log (0 seconds: as it is now).
 said() {
     local i
-    for i in $(seq $(( ${3:-5} * 10 ))); do tail -n +"$(( ${4:-0} + 1 ))" "$W/$1.log" | grep -aqE -- "$2" && return 0; sleep 0.1; done
+    for i in $(seq $(( ${3:-5} * 10 + 1 ))); do tail -n +"$(( ${4:-0} + 1 ))" "$W/$1.log" | grep -aqE -- "$2" && return 0; sleep 0.1; done
     return 1
 }
 expect() {
@@ -341,6 +344,27 @@ main_windows() {
     tell main "rail rect 100 0,0 520x360"
     expect "K4: a size the program takes is the window's here, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
 
+    # Office's windows, as the server tells of them.
+    l=$(lmark main)
+    tell main "rail window 210 60,50 200x8 $GREEN shadow"
+    sleep 1
+    expect "office: a strip of a window's shadow isn't shown" eval 'strip_hidden && not said main "popup 210 " 1 "$l"'
+    tell main "rail delete 210"
+    m=$(smark main)
+    tell main "rail style 100 passing"
+    wm main "Untitled - Notepad" "resize set 600 420"
+    expect "office: a size given here is taken while the style has no frame" heard main "$m" "rail: move 100 0,0,600,420" 3
+    tell main "rail style 100 own"
+    tell main "rail rect 100 0,0 520x360"
+    settled 3 sized main "Untitled - Notepad" "520 360"
+    m=$(smark main)
+    tell main "rail show 100 minimized"
+    tell main "rail restoring 100"
+    sleep 1
+    expect "office: restored, with no place told yet, it is sent nowhere" [ "$(times main "$m" 'rail: move 100 ')" = 0 ]
+    tell main "rail rect 100 0,0 520x360"
+    expect "office: its place told, it has its size of before, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
+
     # K5, K13
     id=$(window main "Untitled - Notepad" | cut -d' ' -f1)
     tell main "rail show 100 maximized"
@@ -366,6 +390,12 @@ menu_shows() {
     grim -t ppm "$W/shot.ppm"
     near $GREEN $((x + 70)) $((y + 60)) && near $GREEN $((x + 249)) $((y + 139)) && near 106010 $((x + 64)) $((y + 100)) \
         && near 106010 $((x + 255)) $((y + 100)) && near $BLUE $((x + 50)) $((y + 100)) && near $BLUE $((x + 270)) $((y + 100))
+}
+# (Where the strip would be; `whole` takes the picture.)
+strip_hidden() {
+    local x y
+    read -r _ x y _ <<< "$(window main "Untitled - Notepad")"
+    whole main "Untitled - Notepad" $BLUE && near $BLUE $((x + 160)) $((y + 54))
 }
 whole_there() {
     local x y

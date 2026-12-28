@@ -31,6 +31,7 @@ use crate::render::Target;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 /// `SW_HIDE`; `SW_MINIMIZE` is 2 (shown, but minimized).
 const SW_HIDE: u32 = 0;
 const SW_MINIMIZE: u32 = 2;
@@ -43,6 +44,15 @@ const SC_MAXIMIZE: u16 = 0xF030;
 /// `SW_MAXIMIZE`.
 const SW_MAXIMIZE: u32 = 3;
 
+/// Where Windows puts minimized windows.
+const PARKED: (i32, i32) = (-32000, -32000);
+
+/// Whether a window told of at `offset` is parked: there, or off by its invisible borders.
+fn is_parked(offset: (i32, i32)) -> bool {
+    const BORDERS: u32 = 100;
+    offset.0.abs_diff(PARKED.0) <= BORDERS && offset.1.abs_diff(PARKED.1) <= BORDERS
+}
+
 /// What we know of one remote window: its fields merged over every order so far.
 #[derive(Default)]
 pub(crate) struct Remote {
@@ -52,6 +62,8 @@ pub(crate) struct Remote {
     show: u32,
     title: String,
     offset: (i32, i32),
+    /// Minimized, and not told of as back in a place of its own since.
+    parked: bool,
     size: (u32, u32),
     /// The smallest and largest size it can be resized to (from the server's MinMax).
     min_max: Option<((u32, u32), (u32, u32))>,
@@ -81,13 +93,19 @@ impl Remote {
         if let Some(o) = w.owner {
             self.owner = o;
         }
-        if let Some((s, ex)) = w.style {
+        // Office takes its windows' caption, sizing border and WS_VISIBLE off for a moment,
+        // again and again, as it draws its own frame, and that is often the last the server
+        // tells for seconds. A window that is hidden says so in its show state, and one
+        // shown again comes with WS_VISIBLE: without it, the style of before stays.
+        if let Some((s, ex)) = w.style.filter(|(s, _)| s & WS_VISIBLE != 0 || self.style & WS_VISIBLE == 0) {
             self.style = s;
             self.ex_style = ex;
         }
         if let Some(s) = w.show {
             self.show = s;
             self.asked_back = None;
+            // Never parked before it was shown again: it isn't waited for later.
+            self.parked = s == SW_MINIMIZE || (self.parked && is_parked(self.offset));
         }
         if let Some(t) = &w.title {
             self.title = crate::prompt::title(t);
@@ -97,6 +115,8 @@ impl Remote {
         let max = layout::MAX_DESKTOP_DIM;
         if let Some((x, y)) = w.offset {
             self.offset = (x.clamp(-max, max), y.clamp(-max, max));
+            // (Minimized and parked may be told in two orders too.)
+            self.parked = is_parked(self.offset) && (self.parked || self.show == SW_MINIMIZE);
         }
         if let Some((width, height)) = w.size {
             self.size = (width.min(max as u32), height.min(max as u32));
@@ -116,9 +136,33 @@ impl Remote {
 
     /// Whether it should be on screen: shown, not cloaked, of some size, not a child
     /// control. (A minimized toplevel stays: its Wayland window is minimized, keeping
-    /// its taskbar entry.)
-    fn visible(&self, screen: (u32, u32)) -> bool {
-        self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+    /// its taskbar entry.) `scale`: the remote desktop's.
+    fn visible(&self, screen: (u32, u32), scale: f64) -> bool {
+        self.show != SW_HIDE && !self.cloaked && !self.is_shadow(scale) && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+    }
+
+    /// Whether it is one of the four strips Office lays round its windows as their
+    /// shadow: 8 pixels thick (seen at 100 %; taken to grow with `scale`), a layered tool
+    /// window with no owner that isn't topmost (menus and tooltips are). RemoteApp loses their
+    /// transparency, so they'd show as black bands. The shortest seen is a minimized
+    /// window's, 8x44.
+    fn is_shadow(&self, scale: f64) -> bool {
+        const THICK: f64 = 8.0;
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+        const WS_EX_LAYERED: u32 = 0x0008_0000;
+        const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+        let kind = self.ex_style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE) == WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        let (thin, long) = (self.size.0.min(self.size.1), self.size.0.max(self.size.1));
+        self.owner == 0 && self.is_popup() && kind && f64::from(thin) <= (THICK * scale.max(1.0)).ceil() && long >= thin.saturating_mul(4)
+    }
+
+    /// Its show state, as far as its place goes with it. Restored, a window is told of as
+    /// shown and then, in an order of its own at times, as being back in its place: until
+    /// then its size is the small one Windows parks minimized windows at, and it counts as
+    /// minimized, or it would be sent to its place at that size.
+    fn show_state(&self) -> u32 {
+        if self.show != SW_HIDE && !self.is_popup() && self.parked && is_parked(self.offset) { SW_MINIMIZE } else { self.show }
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
@@ -1046,7 +1090,7 @@ impl Rail {
 
     /// Whether the server has a window to see, drawn yet or not.
     fn any_visible(&self) -> bool {
-        self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX)))
+        self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX), self.scale()))
     }
 
     /// Whether it isn't settled yet if the program is to be started again: no window on
@@ -1856,7 +1900,8 @@ impl App {
             let Some(r) = rail.windows.get(&id) else { return };
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let free = r.sized_by_desktop(super::caps::is_gnome());
-            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
+            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen, scale), r.is_popup(), r.size, r.offset, r.owner, r.show_state());
+            let minimized = r.show == SW_MINIMIZE;
             // The local window's limits and viewport, kept about the remote desktop.
             let held = cap_size(size, rail.extent(desk));
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
@@ -2018,7 +2063,9 @@ impl App {
                         l.maximizing = !l.maximized;
                         l.anchor = (false, false);
                     }
-                    SW_MINIMIZE => w.set_minimized(),
+                    // Not one that only waits for its place (see `show_state`): shown
+                    // from hidden, it would stay minimized here.
+                    SW_MINIMIZE if minimized => w.set_minimized(),
                     _ => {}
                 }
                 w.commit();
@@ -2250,7 +2297,7 @@ impl App {
                     l.dirty = false;
                     drew = true;
                     // Minimizing an unmapped window does nothing: again once it shows.
-                    if !l.mapped && l.show == SW_MINIMIZE {
+                    if !l.mapped && l.show == SW_MINIMIZE && r.show == SW_MINIMIZE {
                         if let Role::Toplevel(w) = &l.role {
                             w.set_minimized();
                         }
@@ -2813,6 +2860,47 @@ impl App {
 mod tests {
     use super::*;
 
+    /// A restore told in two orders: the state, then the place and size.
+    #[test]
+    fn a_restored_window_waits_for_its_place() {
+        let mut r = Remote { show: 5, size: (1368, 843), style: WS_CAPTION, ..Default::default() };
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some((-32000, -32000)), size: Some((160, 28)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE, "still at the parked size");
+        r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+        r.merge(&RailWindow { show: Some(SW_HIDE), offset: Some((-32000, -32000)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_HIDE);
+
+        // Minimized with its old place, and parked in an order after that.
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), offset: Some((0, 0)), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some(PARKED), size: Some((160, 28)), ..RailWindow::default() });
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
+        r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+
+        // Shown again before it was parked: at that place later, it is no minimized one.
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+        r.merge(&RailWindow { offset: Some(PARKED), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+
+        // One with invisible borders (Explorer), which aren't part of its place.
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some((-31993, -32000)), size: Some((146, 21)), ..RailWindow::default() });
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
+
+        // A program that puts its window there itself: it is to be brought back.
+        let mut r = Remote { style: WS_CAPTION, ..Default::default() };
+        r.merge(&RailWindow { show: Some(5), offset: Some(PARKED), size: Some((640, 400)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+    }
+
     /// A second copy in the same session is worse than none: only a session that is
     /// clearly a new one gets the program again at once.
     #[test]
@@ -3114,12 +3202,12 @@ mod tests {
     #[test]
     fn cloaked_windows_are_hidden() {
         let mut r = Remote { show: 5, size: (800, 600), style: WS_CAPTION, ..Default::default() };
-        assert!(r.visible((1920, 1080)));
+        assert!(r.visible((1920, 1080), 1.0));
         r.cloaked = true;
-        assert!(!r.visible((1920, 1080)));
+        assert!(!r.visible((1920, 1080), 1.0));
         r.cloaked = false;
         r.show = SW_MINIMIZE;
-        assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
+        assert!(r.visible((1920, 1080), 1.0), "a minimized toplevel stays");
     }
 
     #[test]
@@ -3166,6 +3254,22 @@ mod tests {
     }
 
     #[test]
+    fn office_shadows_are_hidden() {
+        let strip = |ex_style, size| Remote { show: 5, style: WS_POPUP, ex_style, size, ..Default::default() };
+        let screen = (1920, 1080);
+        assert!(!strip(0x0008_0080, (1492, 8)).visible(screen, 1.0));
+        assert!(!strip(0x0008_0080, (8, 844)).visible(screen, 1.0));
+        assert!(strip(0x0008_0080, (300, 200)).visible(screen, 1.0), "a layered popup of some size");
+        assert!(strip(0x0008_0080, (8, 8)).visible(screen, 1.0), "a small one that is no strip");
+        assert!(strip(0x0808_0008, (629, 10)).visible(screen, 1.0), "Office's other thin windows");
+        assert!(strip(0x0008_0088, (300, 8)).visible(screen, 1.0), "topmost");
+        assert!(!strip(0x0008_0080, (8, 44)).visible(screen, 1.0), "a minimized window's");
+        assert!(Remote { owner: 7, ..strip(0x0008_0080, (300, 8)) }.visible(screen, 1.0), "another window's own");
+        assert!(strip(0x0008_0080, (1480, 16)).visible(screen, 1.0));
+        assert!(!strip(0x0008_0080, (1480, 16)).visible(screen, 2.0), "on a screen at 200 %");
+    }
+
+    #[test]
     fn only_a_frame_is_taken_for_borders() {
         for m in [(7, 0, 7, 7), (5, 0, 5, 5), (8, 8, 8, 8), (11, 0, 10, 11)] {
             assert!(are_borders(m), "{m:?}");
@@ -3204,12 +3308,12 @@ mod tests {
         let layered = |offset, size| Remote { show: 5, style: WS_POPUP, ex_style: 0x0008_0000, offset, size, ..Default::default() };
         // A 1200 px wide layered drop-down on the big monitor shows.
         let menu = layered((100, 100), (1200, 400));
-        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest)));
+        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest), 1.0));
         // Snap Layouts' overlay, as wide as its monitor, doesn't.
         let snap = layered((0, 0), (2560, 200));
-        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest), 1.0));
         let snap = layered((2560, 0), (1080, 200));
-        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest), 1.0));
         // Off every monitor: against the smallest.
         assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
     }
@@ -3289,6 +3393,22 @@ mod tests {
         assert!(answers(max(true), false, false, true));
         // Nothing waited for.
         assert!(answers(None, false, true, false) && !answers(None, false, false, true));
+    }
+
+    /// Office's windows drop their frame's styles for a moment, over and over.
+    #[test]
+    fn a_passing_style_leaves_the_window_its_frame() {
+        let style = |s, ex| RailWindow { style: Some((s, ex)), ..RailWindow::default() };
+        let mut r = Remote::default();
+        r.merge(&style(0x06CF_0000, 0x100));
+        assert_eq!(r.style, 0x06CF_0000, "not shown yet: as told");
+        r.merge(&style(0x16CF_0000, 0x110));
+        r.merge(&style(0x000B_0000, 0));
+        assert_eq!((r.style, r.ex_style), (0x16CF_0000, 0x110));
+        assert!(r.sized_by_desktop(true) && r.resizable());
+        // A real change comes with WS_VISIBLE.
+        r.merge(&style(0x16CA_0000, 0x110));
+        assert!(!r.sized_by_desktop(true));
     }
 
     /// GNOME may size a window that can be resized and maximized remotely, no other.

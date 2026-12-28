@@ -35,9 +35,14 @@
  * ..." once sent, or why not:
  *   rail window ID X,Y WxH RRGGBB [KIND] [owner=ID] [TITLE]   a new window; KIND is
  *                                 main (the default), dialog (a caption, no sizing), popup
- *                                 (a menu: no caption, a tool window)
+ *                                 (a menu: no caption, a tool window), shadow (a strip of
+ *                                 the shadow Office lays round its windows)
  *   rail rect ID X,Y WxH          moved and sized by the program
  *   rail show ID normal|minimized|maximized|hidden
+ *   rail restoring ID             out of minimized, told as Windows does at times: its
+ *                                 state only; its place and size follow with a "rail rect"
+ *   rail style ID passing|own     its style without caption, sizing border and WS_VISIBLE,
+ *                                 as Office tells it again and again, and its own again
  *   rail title ID TITLE
  *   rail delete ID                it closed (what it owns too)
  *   rail icon ID                  its big (32x32) and small (16x16) icons, in its colour
@@ -868,6 +873,12 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 		ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 		p += 5;
 	}
+	else if (strncmp(p, "shadow", 6) == 0)
+	{
+		style = WS_VISIBLE | WS_POPUP;
+		ex_style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+		p += 6;
+	}
 	else if (strncmp(p, "dialog", 6) == 0)
 	{
 		style = WS_VISIBLE | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPSIBLINGS;
@@ -949,6 +960,27 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 		if (i == 4)
 			return FALSE;
 		ok = show_window(c, id, states[i]);
+	}
+	else if (strcmp(what, "restoring") == 0)
+	{
+		EnterCriticalSection(&desk.lock);
+		rtWindow* win = find_window(id);
+		win->show = WINDOW_SHOW;
+		win->style &= ~(UINT32)WS_MINIMIZE;
+		LeaveCriticalSection(&desk.lock);
+		ok = tell_window(c, id, FALSE, WINDOW_ORDER_FIELD_STYLE | WINDOW_ORDER_FIELD_SHOW);
+	}
+	else if (strcmp(what, "style") == 0 && (strcmp(rest, "passing") == 0 || strcmp(rest, "own") == 0))
+	{
+		EnterCriticalSection(&desk.lock);
+		rtWindow told = *find_window(id);
+		if (strcmp(rest, "passing") == 0)
+		{
+			told.style = 0x000B0000;
+			told.ex_style = 0;
+		}
+		ok = begin(c) && send_window(c, &told, FALSE, WINDOW_ORDER_FIELD_STYLE) && end(c);
+		LeaveCriticalSection(&desk.lock);
 	}
 	else if (strcmp(what, "title") == 0)
 	{
