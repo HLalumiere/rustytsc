@@ -138,25 +138,25 @@ impl Remote {
 
     /// Whether it should be on screen: shown, not cloaked, of some size, not a child
     /// control. (A minimized toplevel stays: its Wayland window is minimized, keeping
-    /// its taskbar entry.) `scale`: the remote desktop's.
-    fn visible(&self, screen: (u32, u32), scale: f64) -> bool {
-        self.show != SW_HIDE && !self.cloaked && !self.is_shadow(scale) && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+    /// its taskbar entry.)
+    fn visible(&self, screen: (u32, u32)) -> bool {
+        self.show != SW_HIDE && !self.cloaked && !self.is_shadow() && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
     /// Whether it is one of the four strips Office lays round its windows as their
-    /// shadow: 8 pixels thick (seen at 100 %; taken to grow with `scale`), a layered tool
+    /// shadow: 8 pixels thick (at 100 % and at 150 %), a layered tool
     /// window with no owner that isn't topmost (menus and tooltips are). RemoteApp loses their
     /// transparency, so they'd show as black bands. The shortest seen is a minimized
     /// window's, 8x44.
-    fn is_shadow(&self, scale: f64) -> bool {
-        const THICK: f64 = 8.0;
+    fn is_shadow(&self) -> bool {
+        const THICK: u32 = 8;
         const WS_EX_TOPMOST: u32 = 0x0000_0008;
         const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
         const WS_EX_LAYERED: u32 = 0x0008_0000;
         const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
         let kind = self.ex_style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE) == WS_EX_TOOLWINDOW | WS_EX_LAYERED;
         let (thin, long) = (self.size.0.min(self.size.1), self.size.0.max(self.size.1));
-        self.owner == 0 && self.is_popup() && kind && f64::from(thin) <= (THICK * scale.max(1.0)).ceil() && long >= thin.saturating_mul(4)
+        self.owner == 0 && self.is_popup() && kind && thin <= THICK && long >= thin.saturating_mul(4)
     }
 
     /// Its show state, as far as its place goes with it. Restored, a window is told of as
@@ -1103,7 +1103,7 @@ impl Rail {
 
     /// Whether the server has a window to see, drawn yet or not.
     fn any_visible(&self) -> bool {
-        self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX), self.scale()))
+        self.windows.values().any(|r| r.visible((u32::MAX, u32::MAX)))
     }
 
     /// Whether it isn't settled yet if the program is to be started again: no window on
@@ -1921,7 +1921,7 @@ impl App {
             let Some(r) = rail.windows.get(&id) else { return };
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let free = r.sized_by_desktop(super::caps::is_gnome());
-            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen, scale), r.is_popup(), r.size, r.offset, r.owner, r.show_state());
+            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show_state());
             let minimized = r.show == SW_MINIMIZE;
             // The local window's limits and viewport, kept about the remote desktop.
             let held = cap_size(size, rail.extent(desk));
@@ -3233,12 +3233,12 @@ mod tests {
     #[test]
     fn cloaked_windows_are_hidden() {
         let mut r = Remote { show: 5, size: (800, 600), style: WS_CAPTION, ..Default::default() };
-        assert!(r.visible((1920, 1080), 1.0));
+        assert!(r.visible((1920, 1080)));
         r.cloaked = true;
-        assert!(!r.visible((1920, 1080), 1.0));
+        assert!(!r.visible((1920, 1080)));
         r.cloaked = false;
         r.show = SW_MINIMIZE;
-        assert!(r.visible((1920, 1080), 1.0), "a minimized toplevel stays");
+        assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
     }
 
     #[test]
@@ -3288,16 +3288,15 @@ mod tests {
     fn office_shadows_are_hidden() {
         let strip = |ex_style, size| Remote { show: 5, style: WS_POPUP, ex_style, size, ..Default::default() };
         let screen = (1920, 1080);
-        assert!(!strip(0x0008_0080, (1492, 8)).visible(screen, 1.0));
-        assert!(!strip(0x0008_0080, (8, 844)).visible(screen, 1.0));
-        assert!(strip(0x0008_0080, (300, 200)).visible(screen, 1.0), "a layered popup of some size");
-        assert!(strip(0x0008_0080, (8, 8)).visible(screen, 1.0), "a small one that is no strip");
-        assert!(strip(0x0808_0008, (629, 10)).visible(screen, 1.0), "Office's other thin windows");
-        assert!(strip(0x0008_0088, (300, 8)).visible(screen, 1.0), "topmost");
-        assert!(!strip(0x0008_0080, (8, 44)).visible(screen, 1.0), "a minimized window's");
-        assert!(Remote { owner: 7, ..strip(0x0008_0080, (300, 8)) }.visible(screen, 1.0), "another window's own");
-        assert!(strip(0x0008_0080, (1480, 16)).visible(screen, 1.0));
-        assert!(!strip(0x0008_0080, (1480, 16)).visible(screen, 2.0), "on a screen at 200 %");
+        assert!(!strip(0x0008_0080, (1492, 8)).visible(screen));
+        assert!(!strip(0x0008_0080, (8, 844)).visible(screen));
+        assert!(strip(0x0008_0080, (300, 200)).visible(screen), "a layered popup of some size");
+        assert!(strip(0x0008_0080, (8, 8)).visible(screen), "a small one that is no strip");
+        assert!(strip(0x0808_0008, (629, 10)).visible(screen), "Office's other thin windows");
+        assert!(strip(0x0008_0088, (300, 8)).visible(screen), "topmost");
+        assert!(!strip(0x0008_0080, (8, 44)).visible(screen), "a minimized window's");
+        assert!(Remote { owner: 7, ..strip(0x0008_0080, (300, 8)) }.visible(screen), "another window's own");
+        assert!(strip(0x0008_0080, (1480, 9)).visible(screen), "a thicker one");
     }
 
     #[test]
@@ -3339,12 +3338,12 @@ mod tests {
         let layered = |offset, size| Remote { show: 5, style: WS_POPUP, ex_style: 0x0008_0000, offset, size, ..Default::default() };
         // A 1200 px wide layered drop-down on the big monitor shows.
         let menu = layered((100, 100), (1200, 400));
-        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest), 1.0));
+        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest)));
         // Snap Layouts' overlay, as wide as its monitor, doesn't.
         let snap = layered((0, 0), (2560, 200));
-        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest), 1.0));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
         let snap = layered((2560, 0), (1080, 200));
-        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest), 1.0));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
         // Off every monitor: against the smallest.
         assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
     }
