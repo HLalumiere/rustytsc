@@ -43,6 +43,9 @@ const SC_MAXIMIZE: u16 = 0xF030;
 /// `SW_MAXIMIZE`.
 const SW_MAXIMIZE: u32 = 3;
 
+/// Where Windows puts minimized windows.
+const PARKED: (i32, i32) = (-32000, -32000);
+
 /// What we know of one remote window: its fields merged over every order so far.
 #[derive(Default)]
 pub(crate) struct Remote {
@@ -52,6 +55,8 @@ pub(crate) struct Remote {
     show: u32,
     title: String,
     offset: (i32, i32),
+    /// Minimized, and not told of as back in a place of its own since.
+    parked: bool,
     size: (u32, u32),
     /// The smallest and largest size it can be resized to (from the server's MinMax).
     min_max: Option<((u32, u32), (u32, u32))>,
@@ -88,6 +93,7 @@ impl Remote {
         if let Some(s) = w.show {
             self.show = s;
             self.asked_back = None;
+            self.parked |= s == SW_MINIMIZE;
         }
         if let Some(t) = &w.title {
             self.title = crate::prompt::title(t);
@@ -97,6 +103,7 @@ impl Remote {
         let max = layout::MAX_DESKTOP_DIM;
         if let Some((x, y)) = w.offset {
             self.offset = (x.clamp(-max, max), y.clamp(-max, max));
+            self.parked &= self.offset == PARKED;
         }
         if let Some((width, height)) = w.size {
             self.size = (width.min(max as u32), height.min(max as u32));
@@ -126,8 +133,7 @@ impl Remote {
     /// then its size is the small one Windows parks minimized windows at, and it counts as
     /// minimized, or it would be sent to its place at that size.
     fn show_state(&self) -> u32 {
-        const PARKED: i32 = -32000;
-        if self.show != SW_HIDE && !self.is_popup() && self.offset == (PARKED, PARKED) { SW_MINIMIZE } else { self.show }
+        if self.show != SW_HIDE && !self.is_popup() && self.parked && self.offset == PARKED { SW_MINIMIZE } else { self.show }
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
@@ -2822,6 +2828,26 @@ impl App {
 mod tests {
     use super::*;
 
+    /// A restore told in two orders: the state, then the place and size.
+    #[test]
+    fn a_restored_window_waits_for_its_place() {
+        let mut r = Remote { show: 5, size: (1368, 843), style: WS_CAPTION, ..Default::default() };
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some((-32000, -32000)), size: Some((160, 28)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE, "still at the parked size");
+        r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+        r.merge(&RailWindow { show: Some(SW_HIDE), offset: Some((-32000, -32000)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_HIDE);
+
+        // A program that puts its window there itself: it is to be brought back.
+        let mut r = Remote { style: WS_CAPTION, ..Default::default() };
+        r.merge(&RailWindow { show: Some(5), offset: Some(PARKED), size: Some((640, 400)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+    }
+
     /// A second copy in the same session is worse than none: only a session that is
     /// clearly a new one gets the program again at once.
     #[test]
@@ -3298,21 +3324,6 @@ mod tests {
         assert!(answers(max(true), false, false, true));
         // Nothing waited for.
         assert!(answers(None, false, true, false) && !answers(None, false, false, true));
-    }
-
-    /// A restore told in two orders: the state, then the place and size.
-    #[test]
-    fn a_restored_window_waits_for_its_place() {
-        let mut r = Remote { show: 5, size: (1368, 843), style: WS_CAPTION, ..Default::default() };
-        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
-        r.merge(&RailWindow { offset: Some((-32000, -32000)), size: Some((160, 28)), ..RailWindow::default() });
-        assert_eq!(r.show_state(), SW_MINIMIZE);
-        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
-        assert_eq!(r.show_state(), SW_MINIMIZE, "still at the parked size");
-        r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
-        assert_eq!(r.show_state(), 5);
-        r.merge(&RailWindow { show: Some(SW_HIDE), offset: Some((-32000, -32000)), ..RailWindow::default() });
-        assert_eq!(r.show_state(), SW_HIDE);
     }
 
     /// GNOME may size a window that can be resized and maximized remotely, no other.
