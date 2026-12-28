@@ -185,6 +185,10 @@ session, for the first program and for one that joined.
    place of the guess by order: a second document's window is then its own program's too. The
    path is matched to the installed desktop entries, as #50's author does with success on
    GNOME, also for Word's Font dialog and for an Excel window that opened with no title.
+   Windows answers for a dialog's own window as well (#50's author, three openings of Font: the
+   full path of `WINWORD.EXE`, in 16 and 25 ms where it was timed). So each window is asked for
+   by itself, dialogs too; until the answer is there, a window with an owner has its owner's
+   `app_id` (2.9), and it keeps that if none comes.
 
 ### 4. A longer wait before logging off
 A session logs off 2 s after its last window. Closing Word and opening Excel 5 s later
