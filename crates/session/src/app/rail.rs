@@ -1374,7 +1374,13 @@ impl App {
                     w.commit();
                 }
             }
-            RailEvent::Reconnected => rail.reconnected(),
+            RailEvent::Reconnected => {
+                rail.reconnected();
+                // (Sent on to another server, the connection didn't break first.)
+                if let Some(c) = self.app_control.as_mut() {
+                    c.lost();
+                }
+            }
             RailEvent::Rehooked { session } => {
                 let again = rail.hooked(session);
                 // Asked for while the connection was down, the logoff never got there.
@@ -1391,6 +1397,10 @@ impl App {
                     }
                 }
                 self.rail_relearn_work_areas();
+                if let Some(c) = self.app_control.as_mut() {
+                    c.back();
+                }
+                self.control_start();
             }
             _ => {}
         }
@@ -1420,6 +1430,9 @@ impl App {
     /// The connection broke: what was asked of the server just before may have been done
     /// without our hearing of it.
     pub(super) fn rail_broke(&mut self) {
+        if let Some(c) = self.app_control.as_mut() {
+            c.lost();
+        }
         if let Some(rail) = self.rail.as_mut() {
             rail.broke.get_or_insert_with(std::time::Instant::now);
         }
@@ -2070,7 +2083,9 @@ impl App {
             }
             // Shown (again): its popups still up come back on it.
             if made_toplevel {
-                if let Some(c) = self.app_control.as_mut() {
+                // Not another window's dialog, nor one shown again: a program's own.
+                let new = rail.windows.get(&id).is_some_and(|r| r.owner == 0 && !r.was_shown);
+                if let Some(c) = self.app_control.as_mut().filter(|_| new) {
                     c.window_came();
                 }
                 rail.windows.iter().filter(|(k, w)| **k != id && w.owner == id && w.local.is_none() && w.is_popup()).map(|(k, _)| *k).collect()
@@ -2135,6 +2150,8 @@ impl App {
         let mut recommit = Vec::new();
         // Toplevels drawn (committed) here: their placed popups can draw now.
         let mut committed = Vec::new();
+        // The logoff ended here: what was asked for during it starts below.
+        let mut stays = false;
         // Popups that drew their first frame here (WSLg: see NUDGE_AFTER).
         let mut first_frames = Vec::new();
         // Bottom up, menus after their window (see `draw_order`).
@@ -2288,6 +2305,7 @@ impl App {
                         // during it (see `rail_sync`).
                         if first && std::mem::take(&mut rail.logging_off) {
                             eprintln!("remoteapp: a window showed during the logoff; waiting for it");
+                            stays = true;
                         }
                         committed.push(*id);
                         r.was_shown = true;
@@ -2341,6 +2359,9 @@ impl App {
                     TimeoutAction::Drop
                 });
             }
+        }
+        if stays {
+            self.control_start();
         }
         if again {
             self.rail_present(qh);

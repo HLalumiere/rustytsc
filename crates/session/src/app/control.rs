@@ -4,11 +4,12 @@
 //!
 //! PATH is a Unix datagram socket, made before connecting. A datagram is `PROGRAM`, or
 //! `PROGRAM NUL ARGUMENTS`, as `--app` and `--app-args` take them. Those that come before
-//! the server is ready wait for it, and so do those that come during the logoff, which a
-//! window may still hold up.
+//! the server is ready wait for it, and so do those that come while the connection is
+//! down, or during the logoff, which a window may still hold up.
 //!
 //! A sender whose own socket has an address gets an answer: `ok` once the server started
-//! the program, else why it didn't. No answer by the session's end: it wasn't started.
+//! the program, else why it didn't, or that the connection broke before the server said.
+//! No answer by the session's end: it wasn't started.
 
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -24,6 +25,11 @@ use super::App;
 /// window left, until it shows one.
 const WINDOW_WAIT: Duration = Duration::from_secs(30);
 
+/// What FreeRDP sends of a program and of its arguments, in UTF-16 units: more is an error
+/// there, and the server would never answer.
+const PROGRAM_MAX: usize = 260;
+const ARGUMENTS_MAX: usize = 8000;
+
 /// The socket; its file goes with it.
 pub struct Control {
     path: PathBuf,
@@ -33,6 +39,8 @@ pub struct Control {
     answers: UnixDatagram,
     /// Oldest first, until each failed or a window came.
     asked: Vec<Asked>,
+    /// The connection is down: what is asked for waits.
+    away: bool,
 }
 
 /// A program asked for.
@@ -64,7 +72,7 @@ impl Control {
         let socket = UnixDatagram::bind(path).map_err(bad)?;
         socket.set_nonblocking(true).map_err(bad)?;
         let answers = socket.try_clone().map_err(bad)?;
-        let control = Self { path: path.to_path_buf(), socket: Some(socket), answers, asked: Vec::new() };
+        let control = Self { path: path.to_path_buf(), socket: Some(socket), answers, asked: Vec::new(), away: false };
         std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).map_err(bad)?;
         Ok(control)
     }
@@ -88,6 +96,33 @@ impl Control {
         true
     }
 
+    /// The connection broke: what the server was asked for and hasn't answered it may never
+    /// have heard of, and it won't say. Those that come now wait for [`Control::back`].
+    pub(super) fn lost(&mut self) {
+        self.away = true;
+        for a in self.asked.extract_if(.., |a| a.sent.is_some() && !a.started) {
+            let _ = self.answers.send_to_addr(b"the connection broke before the server answered", &a.from);
+        }
+    }
+
+    /// The server takes programs again.
+    pub(super) fn back(&mut self) {
+        self.away = false;
+    }
+
+    /// The programs to ask the server for now. One started that showed no window in time
+    /// is forgotten.
+    fn due(&mut self, now: Instant) -> Vec<(String, String)> {
+        if self.away {
+            return Vec::new();
+        }
+        self.asked.retain(|a| !a.started || a.sent.is_none_or(|t| now.saturating_duration_since(t) < WINDOW_WAIT));
+        self.asked.iter_mut().filter(|a| a.sent.is_none()).map(|a| {
+            a.sent = Some(now);
+            (a.program.clone(), a.arguments.clone())
+        }).collect()
+    }
+
     /// A window came: the oldest program started has it, as far as can be told.
     pub(super) fn window_came(&mut self) {
         if let Some(i) = self.asked.iter().position(|a| a.started) {
@@ -102,11 +137,21 @@ impl Drop for Control {
     }
 }
 
-/// A datagram's program and arguments. Control characters are refused, as in `--app`.
-fn request(data: &[u8]) -> Option<(String, String)> {
-    let text = std::str::from_utf8(data).ok()?;
+/// A datagram's program and arguments, or why it is refused. Control characters are, as in
+/// `--app`.
+fn request(data: &[u8]) -> Result<(String, String), &'static str> {
+    let text = std::str::from_utf8(data).map_err(|_| "the request isn't UTF-8")?;
     let (program, arguments) = text.split_once('\0').unwrap_or((text, ""));
-    (!program.is_empty() && !program.chars().chain(arguments.chars()).any(char::is_control)).then(|| (program.to_string(), arguments.to_string()))
+    let longer = |s: &str, max| s.encode_utf16().count() > max;
+    if program.is_empty() {
+        Err("the request names no program")
+    } else if program.chars().chain(arguments.chars()).any(char::is_control) {
+        Err("the request holds control characters")
+    } else if longer(program, PROGRAM_MAX) || longer(arguments, ARGUMENTS_MAX) {
+        Err("the request is too long")
+    } else {
+        Ok((program.to_string(), arguments.to_string()))
+    }
 }
 
 impl App {
@@ -118,12 +163,15 @@ impl App {
             // More than Windows takes of a program and its arguments together.
             let mut buf = vec![0u8; 65536];
             while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                let Some(c) = app.app_control.as_mut() else { break };
                 match request(&buf[..n]) {
-                    Some((program, arguments)) => {
-                        let Some(c) = app.app_control.as_mut() else { break };
+                    Ok((program, arguments)) => {
                         c.asked.push(Asked { program, arguments, from, sent: None, started: false });
                     }
-                    None => eprintln!("remoteapp: --app-control: a request that names no program, or holds control characters"),
+                    Err(why) => {
+                        eprintln!("remoteapp: --app-control: {why}");
+                        let _ = c.answers.send_to_addr(why.as_bytes(), &from);
+                    }
                 }
             }
             app.control_start();
@@ -134,18 +182,14 @@ impl App {
         }
     }
 
-    /// Start the programs asked for and not started yet, unless the session is logging off.
+    /// Start the programs asked for and not started yet, unless the connection is down or
+    /// the session is logging off.
     pub(super) fn control_start(&mut self) {
         if self.rail_logging_off() {
             return;
         }
         let Some(c) = self.app_control.as_mut() else { return };
-        let now = Instant::now();
-        let new: Vec<_> = c.asked.iter_mut().filter(|a| a.sent.is_none()).map(|a| {
-            a.sent = Some(now);
-            (a.program.clone(), a.arguments.clone())
-        }).collect();
-        for (program, arguments) in new {
+        for (program, arguments) in c.due(Instant::now()) {
             eprintln!("remoteapp: starting another program: {program}");
             self.rail_start_program(program, arguments);
         }
@@ -158,12 +202,15 @@ mod tests {
 
     #[test]
     fn requests_name_a_program_and_its_arguments() {
-        let some = |p: &str, a: &str| Some((p.to_string(), a.to_string()));
+        let some = |p: &str, a: &str| Ok((p.to_string(), a.to_string()));
         assert_eq!(request(b"||excel"), some("||excel", ""));
         assert_eq!(request(b"C:\\a b.exe\0\"x y\""), some("C:\\a b.exe", "\"x y\""));
         for bad in [&b""[..], b"\0x", b"a\nb", b"a\0b\0c", b"\xff"] {
-            assert_eq!(request(bad), None, "{bad:?}");
+            assert!(request(bad).is_err(), "{bad:?}");
         }
+        assert!(request("é".repeat(PROGRAM_MAX).as_bytes()).is_ok());
+        assert!(request("é".repeat(PROGRAM_MAX + 1).as_bytes()).is_err());
+        assert!(request(format!("a\0{}", "b".repeat(ARGUMENTS_MAX + 1)).as_bytes()).is_err());
     }
 
     #[test]
@@ -197,6 +244,23 @@ mod tests {
         assert!(c.answered("a", Some("not found")));
         assert_eq!(answer().as_deref(), Some("not found"));
         assert!(!c.awaits_window(now), "none will come");
+
+        // The connection breaks: one asked for is told, the others stay.
+        c.asked.push(ask("a", Some(now)));
+        c.asked.push(ask("b", Some(now)));
+        assert!(c.answered("b", None));
+        assert_eq!(answer().as_deref(), Some("ok"));
+        c.lost();
+        assert!(answer().is_some_and(|a| a.contains("connection")));
+        assert!(!c.answered("a", None), "it isn't mistaken for a later one");
+        c.asked.push(ask("a", None));
+        assert!(c.due(now).is_empty(), "nothing is asked for while it is down");
+        c.back();
+        assert_eq!(c.due(now), [("a".to_string(), String::new())]);
+        assert!(c.due(now).is_empty(), "once");
+        assert!(c.answered("a", None));
+        assert_eq!(answer().as_deref(), Some("ok"));
+        assert!(c.due(now + WINDOW_WAIT).is_empty() && c.asked.is_empty(), "started, and no window came");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

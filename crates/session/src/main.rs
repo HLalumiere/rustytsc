@@ -479,6 +479,9 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     }
     app.always_lock = protocol == Protocol::Vnc;
     app.stats_at_start = opts.stats;
+    if opts.app_control.is_some() && !remote_app {
+        return Err("--app-control needs a RemoteApp session (--app)".into());
+    }
     app.app_control = opts.app_control.as_deref().map(app::Control::bind).transpose()?;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
