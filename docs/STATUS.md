@@ -5,31 +5,14 @@
 ## Where it stands
 Main is at 1.8.5, a pre-release as 1.8.4 was, to be tried with Office first (below); 1.8.3 is the latest release and the twelfth, after 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
-## Before 1.8.5 is merged (2026-12-28; this section goes with the merge)
-Branch `remoteapp-menus`, not merged and not tagged. It is to be a pre-release, once the tests with Office below are good and CI is green (both asked for by the user). The user tried the build of 7a2a3b7 ([CI run 52379252603](https://github.com/HLalumiere/rustytsc/actions/runs/52379252603)) with Word on KDE; what that showed is fixed on the branch since (the two sections below), which needs a CI run of its own.
+## To try with 1.8.5 (a pre-release, 2026-12-28)
+It becomes a normal release once these are good. Start a program with `--app=winword --debug=rail`; the log can hold names of hosts, users and documents: it isn't to be published.
+1. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. (Several clicks can open Help: that is #56, not in this.) Also on WSLg, whose compositor differs from the others.
+2. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late.
+3. **Scale:** a screen at 150 % and at 200 % (125 % is good): no black bands along the windows' edges, and the windows sharp and at the right size.
+4. **A window sent maximized to another screen** fills it.
 
-**The build to try,** from that run (`HOST`: the Windows computer; no other session of that account open there):
-```bash
-gh run download 52379252603 -R HLalumiere/rustytsc -n appimage -D ~/rustytsc-1.8.5
-cd ~/rustytsc-1.8.5 && chmod +x *.AppImage && ./*.AppImage --appimage-extract > /dev/null
-~/rustytsc-1.8.5/squashfs-root/usr/bin/rustytsc-session /v:HOST --app=winword --debug=rail 2>&1 | tee ~/rustytsc-1.8.5/word.log
-```
-If Word doesn't start, give its full path on the host after `--app=`. The log can hold names of hosts, users and documents: it isn't to be published.
-
-1. **Menus:** the window low on the screen, a right-click near its bottom. The menu shows whole, above the taskbar, and a click on an item does what the item says.
-2. **Floating toolbar:** select text so that it shows, then move the pointer straight out of the window. It goes away.
-3. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. (Several clicks can open Help: that is #56, not in this.) (No result yet.)
-4. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late. (No result yet.)
-5. **Shadow strips:** no black bands along the windows' edges, also after minimizing and restoring.
-6. **Scale:** step 5 with the screen at 200 % (125 % is done).
-
-**Then:**
-1. Take this section out, and write what the tests showed below.
-2. Merge into main with `--no-ff` (no other CI run on main going), which closes #53 and #55 as merged. Push the wiki's change with it. (Its option pages too: `scripts/wiki-options.sh`.)
-3. When main's CI is green, tag `v1.8.5` with "pre-release" in the first line of the tag's message.
-4. Ask for tests on #53 and #55, delete the branch.
-
-**Open beside it:** #56 has a new version (89634bf2) that isn't reviewed yet; a dialog above its window isn't tried on WSLg.
+#56 (clicks and the keyboard stay with a dialog that has to be answered first) has the two changes asked for (89634bf2, read 2026-12-28, not run here); it is for the next version, together with a look on WSLg.
 
 ## RemoteApp's menus at the screen's edge, and the pointer leaving (2026-12-28, 1.8.5)
 Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old as RemoteApp here:
@@ -41,7 +24,7 @@ Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old
 - **On GNOME, not tested:** the pointer leaving, and a click beside a moved menu (no simulated mouse reached the window there). A dialog that closes with its tooltip's question still open ends a session under Mutter by its source, so the question is dropped first; GNOME answers within 2 ms, and 40 dialogs closed right after their tooltip opened never met that moment.
 
 ## What Word showed on KDE (2026-12-28, 1.8.5)
-The user's round with the first builds, on four screens. Fixed, and tried again with Word, all but the last line's move:
+The user's round with the first builds, on four screens. Menus at the screen's bottom and the floating toolbar (above) were right. Fixed, and tried again with Word, all but the last line's move:
 - **The Font and Save dialogs were drawn inside Word's window,** and a fast drag lost them: the server first tells of them without a caption, and they were taken for menus. A window with a system menu (`WS_SYSMENU`) is one of its own now, which the desktop moves.
 - **The first maximize was missed:** KDE refuses one that comes before the window's fixed size is lifted. It is asked again after the next frame, three times at most.
 - **A flash of a wrongly scaled window on restore:** the last picture stays until the desktop has confirmed the size and the server has drawn, a quarter of a second at most.
