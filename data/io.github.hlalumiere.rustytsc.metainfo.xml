@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.hlalumiere.rustytsc</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT OR Apache-2.0</project_license>
+  <project_license>(MIT OR Apache-2.0) AND LGPL-3.0-or-later</project_license>
   <name>rustytsc Remote Desktop</name>
   <summary>Connect to other computers over RDP and VNC</summary>
   <developer id="io.github.hlalumiere">
@@ -70,12 +70,15 @@
   <releases>
     <release version="1.8.5" date="2026-12-28" type="stable">
       <description>
-        <p>Menus, dialogs and clicks of RemoteApp programs.</p>
+        <p>Menus, dialogs, clicks and sharper windows of RemoteApp programs.</p>
         <ul>
           <li>Menus stay whole on the screen when the program's window is near its bottom or right edge.</li>
           <li>Word's floating toolbar and tooltips go away when the pointer leaves the window.</li>
           <li>A click that brings another program's window up no longer lands on the one before.</li>
           <li>Dialogs stay above the window they belong to.</li>
+          <li>On a screen with a larger scale than the others, windows fill it when maximized, and are drawn sharp at its own pixels.</li>
+          <li>New on the RemoteApp page: how windows are enlarged there (Crisp, Smooth, or RAVU as an experiment), and how much they are sharpened.</li>
+          <li>No flash when a maximized window is restored.</li>
         </ul>
       </description>
     </release>

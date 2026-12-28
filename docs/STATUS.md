@@ -6,7 +6,7 @@
 Main is at 1.8.5, a pre-release as 1.8.4 was, to be tried with Office first (below); 1.8.3 is the latest release and the twelfth, after 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Before 1.8.5 is merged (2026-12-28; this section goes with the merge)
-Branch `remoteapp-menus`, not merged and not tagged. It is to be a pre-release, once the tests with Office below are good and CI is green (both asked for by the user). Its CI run is [52379252603](https://github.com/HLalumiere/rustytsc/actions/runs/52379252603), of 7a2a3b7; only this section came after it.
+Branch `remoteapp-menus`, not merged and not tagged. It is to be a pre-release, once the tests with Office below are good and CI is green (both asked for by the user). The user tried the build of 7a2a3b7 ([CI run 52379252603](https://github.com/HLalumiere/rustytsc/actions/runs/52379252603)) with Word on KDE; what that showed is fixed on the branch since (the two sections below), which needs a CI run of its own.
 
 **The build to try,** from that run (`HOST`: the Windows computer; no other session of that account open there):
 ```bash
@@ -18,14 +18,14 @@ If Word doesn't start, give its full path on the host after `--app=`. The log ca
 
 1. **Menus:** the window low on the screen, a right-click near its bottom. The menu shows whole, above the taskbar, and a click on an item does what the item says.
 2. **Floating toolbar:** select text so that it shows, then move the pointer straight out of the window. It goes away.
-3. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. (Several clicks can open Help: that is #56, not in this.)
-4. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late.
+3. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. (Several clicks can open Help: that is #56, not in this.) (No result yet.)
+4. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late. (No result yet.)
 5. **Shadow strips:** no black bands along the windows' edges, also after minimizing and restoring.
-6. **Scale:** step 5 with the screen at 125 % and at 200 % (nobody has tried these).
+6. **Scale:** step 5 with the screen at 200 % (125 % is done).
 
 **Then:**
 1. Take this section out, and write what the tests showed below.
-2. Merge into main with `--no-ff` (no other CI run on main going), which closes #53 and #55 as merged. Push the wiki's change with it.
+2. Merge into main with `--no-ff` (no other CI run on main going), which closes #53 and #55 as merged. Push the wiki's change with it. (Its option pages too: `scripts/wiki-options.sh`.)
 3. When main's CI is green, tag `v1.8.5` with "pre-release" in the first line of the tag's message.
 4. Ask for tests on #53 and #55, delete the branch.
 
@@ -39,6 +39,23 @@ Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old
 - **Not on WSLg:** its compositor doesn't look at the screen's edges for an `xdg_popup` (Weston's source has it as a TODO), so asking would only delay the menus.
 - **Checks:** unit tests, `rail-smoke.sh` (K2 and "pointer") on sway, and once on GNOME Shell 50 with a bar along the bottom. K2 has two steps for it. No Office here.
 - **On GNOME, not tested:** the pointer leaving, and a click beside a moved menu (no simulated mouse reached the window there). A dialog that closes with its tooltip's question still open ends a session under Mutter by its source, so the question is dropped first; GNOME answers within 2 ms, and 40 dialogs closed right after their tooltip opened never met that moment.
+
+## What Word showed on KDE (2026-12-28, 1.8.5)
+The user's round with the first builds, on four screens. Fixed, and tried again with Word, all but the last line's move:
+- **The Font and Save dialogs were drawn inside Word's window,** and a fast drag lost them: the server first tells of them without a caption, and they were taken for menus. A window with a system menu (`WS_SYSMENU`) is one of its own now, which the desktop moves.
+- **The first maximize was missed:** KDE refuses one that comes before the window's fixed size is lifted. It is asked again after the next frame, three times at most.
+- **A flash of a wrongly scaled window on restore:** the last picture stays until the desktop has confirmed the size and the server has drawn, a quarter of a second at most.
+- **A black bar past the window while dragging:** Windows' Snap Layouts bar, hidden now from half the monitor's width up.
+- **Too large a picture when maximized on the screen at 125 %:** a screen with another scale wasn't matched to its own monitor in Windows. A window sent maximized to another screen is restored, moved and maximized again there (only tried against the test server).
+
+## RemoteApp windows on a screen with a larger scale (2026-12-28, 1.8.5)
+Found and tried by the user with Word, on a screen at 125 % beside larger ones at 100 %:
+- **One scale for all monitors:** Windows is told the scale of the largest monitor for each of them, and draws the program at that one. On a screen with a larger scale its windows are enlarged here, to the screen's own pixels, not by the compositor.
+- **Ways to enlarge** (`rustytsc enlarge filter`, `--enlarge-filter`, on the RemoteApp page): *Crisp*, the default, keeps each pixel one of the remote ones where it can; *Smooth* is Lanczos-2 both ways, kept between the pixels about each one (no halos), without ClearType's coloured fringes; *RAVU*, marked experimental, is ravu-zoom-ar-r3-rgb, a filter trained on pictures, which gives the firmest text and keeps the fringes. **Sharpening** is an option of its own, for all of them (`rustytsc sharpen`, `--sharpen`, 0 to 100 %, default 0). The user liked Smooth with 18 % with Word, then RAVU with 18 % best of all, on sample pictures and with Word; the default stays Crisp with nothing added, as not everyone may like it.
+- **Not used:** FSR 1 (a Lanczos-like filter for enlarging games, with a sharpening pass: what Smooth does already, without knowing of ClearType), and FSR 2 and later and DLSS, which need motion vectors from the program that draws the picture.
+- **Checks:** unit tests, and `rail-smoke.sh`'s case `scale`, for each filter; RAVU's picture is the one of the samples, on llvmpipe and on NVIDIA. A full 1920x1080 picture takes 0.2 to 0.4 ms on an RTX 4070 Ti (Smooth 0.14), 5 ms on llvmpipe. Not tried on Intel or AMD graphics. With the default the picture is the earlier build's, byte for byte. Tried at 125 % only, not at 150 % or 200 %.
+- **RAVU's licence** is the LGPL, version 3 or later (`crates/session/src/render/ravu/`, 1.3 MB of tables in the program), beside our MIT or Apache: the notice and both licence texts are in `THIRD-PARTY-NOTICES.md` (`scripts/notices.sh`), which every package has, and the packages' licence fields name it. Whoever wants another RAVU builds from the sources.
+- **With the merge:** `scripts/wiki-options.sh` on a clone of the wiki, for the two new options, and RAVU on its Credits page.
 
 ## Clicks between RemoteApp windows, and dialogs over theirs (2026-12-28, 1.8.5; Scarpy19's #53 and #55)
 - **A click that brought a window up could land on the one in front of it** (#53): the activation and the click go to Windows by different ways, and the click could come first. Clicks and keys now wait until the server says that the window is active, 400 ms at most. A window the server said nothing of isn't waited for again until it names another active one, nor is one whose menu is open.
@@ -216,6 +233,10 @@ On this machine:
 - **Live checks left from the three reviews** (the run of 2026-12-21, below, passed the others): RemoteApp with cloaked windows; a RemoteApp program that hides its last window (needs one on the test server); a tab whose GPU fails; the drives note in the consent prompt; the frame rate over several monitors; a share link with no browser to open it (#24); a WSLg session window at an odd width on the shm path (#28); printers from a file without the key. The gateway checks need a gateway.
 - **A Windows round** with the new live catalogue.
 - **Packages:** 1.0.0 brings the Flatpak the option pages' fix and pasting files, checked in the installed Flatpak (below). Flathub is out for now: its requirements (read 2026-12-18) forbid AI-written manifests and submission pull requests, take new apps only with a stable release, and generally refuse short histories; the self-hosted Flatpak repository stands in for it. More packages are planned, in this order (the user, 2026-12-27): `.deb`s for Ubuntu 26.04 and Debian 13, apt and dnf repositories, an AppImage, Arch's AUR: `docs/PACKAGES-PLAN.md`. The first two are in 1.7.0. The three `.deb`s (24.04's too): each is built and installed in containers of its own release, named after it (`1.7.0+ubuntu26.04`), and a release needs all three. CI passed whole on the branch (run 52159820737). The 26.04 package's programs, unpacked, passed session, gfx (less H4), clip and vnc of the smoke tests here (2026-12-27, 499 checks); installed on a real desktop (GNOME, NVIDIA) it ran a session with a Windows computer the same day, full screen and in a tab, and ended cleanly. The apt and dnf repositories: `scripts/package-repos.sh` makes them beside the Flatpak's, signed with the same key, and `scripts/repos-test.sh` tries them in CI (an upgrade, and what isn't ours refused). To check once 1.7.0 is out: the published ones, signed with the real key. Crates stay `publish = false` until a naming pass.
+
+RemoteApp, after 1.8.5:
+- **Windows drawing each window at its screen's own scale** (asked for by the user, 2026-12-28), so that nothing is enlarged here and text is as sharp as a local program's. Windows is told one scale for all monitors now (`Layout::at_one_scale`), and `Rail::scale()` is one for all windows: it would be one for each window. The hard part is a window that moves between screens of different scales: Windows draws it anew at another size on the way, while the desktop is moving it. The filters stay for where it can't be done.
+- **Drags in menus and drop-downs that end early:** the pointer slipping from one of a window's surfaces onto another counts as leaving, which lets go of the button (`PointerEventKind::Leave` in `app.rs`): a scrollbar in Word's font list, for one.
 
 Needing a setup we don't have here:
 - A Windows computer whose policy allows location (G6: whether Windows uses the position sent).
