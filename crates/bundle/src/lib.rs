@@ -85,7 +85,7 @@ fn variables(program: Program, share: &Path, var: &dyn Fn(&str) -> Option<OsStri
             set.push(("XDG_DATA_DIRS", dirs));
         }
         Program::Session => {
-            let modules = share.join("../../lib/rustytsc/ossl-modules");
+            let modules = share.join("../../lib/rustytsc/session/ossl-modules");
             set.push(("OPENSSL_MODULES", modules.into()));
             // The certificates OpenSSL trusts: ours looks where Ubuntu has them.
             let named = var("SSL_CERT_FILE").is_some() || var("SSL_CERT_DIR").is_some();
@@ -127,24 +127,11 @@ pub fn restore(command: &mut Command) {
     }
 }
 
-/// `rustytsc-session`'s command, with the environment for it. On a system without libva,
-/// which FFmpeg needs to start at all, it gets ours: elsewhere the system's is the one its
-/// video driver is made for, and may be newer than ours.
+/// `rustytsc-session`'s command, with the environment for it: the one this program was
+/// started with.
 pub fn session(program: &Path) -> Command {
     let mut command = Command::new(program);
     restore(&mut command);
-    if let Some(share) = share() {
-        // SAFETY: libva's initialisers do nothing but set themselves up.
-        let there = ["libva.so.2", "libva-drm.so.2"].iter().all(|l| unsafe { libloading::Library::new(l) }.is_ok());
-        if !there {
-            let mut path = share.join("../../lib/rustytsc/fallback").into_os_string();
-            if let Some(before) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
-                path.push(":");
-                path.push(before);
-            }
-            command.env("LD_LIBRARY_PATH", path);
-        }
-    }
     command
 }
 

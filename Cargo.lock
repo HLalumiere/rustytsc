@@ -1008,6 +1008,8 @@ name = "media"
 version = "1.8.0"
 dependencies = [
  "bindgen",
+ "libc",
+ "libloading",
  "pkg-config",
 ]
 

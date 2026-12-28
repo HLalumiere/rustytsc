@@ -6,6 +6,7 @@
 #   scripts/package.sh --deb            # and dist/rustytsc_VERSION+DISTRO_ARCH.deb (needs dpkg-deb)
 #   scripts/package.sh --rpm            # and dist/rustytsc-VERSION-1.ARCH.rpm (needs rpmbuild)
 #   scripts/package.sh --out=DIR        # somewhere other than dist/
+#   scripts/package.sh --features=LIST  # with these of cargo's (scripts/appimage.sh)
 #
 # The vendored FreeRDP goes in /usr/lib/rustytsc, private to us (beside a distro's own
 # FreeRDP, never instead of it); rustytsc-session finds it through its RUNPATH
@@ -21,12 +22,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$here/dist"
 deb=0
 rpm=0
+features=()
 for arg in "$@"; do
     case "$arg" in
         --deb) deb=1 ;;
         --rpm) rpm=1 ;;
         --out=*) out="${arg#--out=}" ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        --features=*) features=("$arg") ;;
+        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -45,7 +48,7 @@ echo "==> Building rustytsc $version (release)"
 export RUSTYTSC_FREERDP_RPATH='$ORIGIN/../lib/rustytsc'
 json="$(mktemp)"
 trap 'rm -f "$json"' EXIT
-cargo build --release --locked -p rustytsc -p rustytsc-session --message-format=json-render-diagnostics >"$json"
+cargo build --release --locked -p rustytsc -p rustytsc-session "${features[@]}" --message-format=json-render-diagnostics >"$json"
 target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release"
 # Where the build script put FreeRDP (the latest run of freerdp-sys's build script).
 freerdp="$(grep '"reason":"build-script-executed"' "$json" | grep '"package_id":"[^"]*freerdp-sys' | sed -n 's/.*"out_dir":"\([^"]*\)".*/\1/p' | tail -1)/lib"

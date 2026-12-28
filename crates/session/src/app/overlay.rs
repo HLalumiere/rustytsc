@@ -289,7 +289,10 @@ impl App {
         let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
         let decode = match self.h264_way() {
             Some(way) => way,
-            None if pipeline => "GPU graphics pipeline (no H.264 yet)".into(),
+            None if pipeline => match media::available() {
+                Ok(()) => "GPU graphics pipeline (no H.264 yet)".into(),
+                Err(why) => format!("GPU graphics pipeline, without H.264: {}", crate::prompt::clean(&why, false)),
+            },
             None => "FreeRDP on the CPU (GDI)".into(),
         };
         let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };

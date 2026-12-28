@@ -16,6 +16,8 @@ default = ["vendored"]
 vendored = ["dep:cmake"]
 # Link against the system FreeRDP 3 found through pkg-config instead.
 system = []
+# The vendored one without H.264, decoder or encoder: for the AppImage, whose FFmpeg has none.
+no-h264 = []
 
 [build-dependencies]
 bindgen = "0.73"

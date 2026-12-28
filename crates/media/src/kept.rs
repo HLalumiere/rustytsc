@@ -153,14 +153,14 @@ impl H264Decoder {
         // SAFETY: our own frame and context; a hardware frame's context is an
         // `AVHWFramesContext`, alive while the frame is.
         unsafe {
-            match (*self.frame).hw_frames_ctx.as_ref() {
+            match at!(frame, self.frame, hw_frames_ctx).as_ref() {
                 Some(b) => {
-                    let room = &*b.data.cast::<sys::AVHWFramesContext>();
-                    (side(room.width), side(room.height))
+                    let room = b.data.cast::<sys::AVHWFramesContext>();
+                    (side(at!(frames, room, width)), side(at!(frames, room, height)))
                 }
                 None => {
-                    let c = &*self.ctx;
-                    coded_of(size, (side(c.width), side(c.height)), (side(c.coded_width), side(c.coded_height)))
+                    let c = self.ctx;
+                    coded_of(size, (side(at!(ctx, c, width)), side(at!(ctx, c, height))), (side(at!(ctx, c, coded_width)), side(at!(ctx, c, coded_height))))
                 }
             }
         }
@@ -198,7 +198,7 @@ fn coded_of(size: (u32, u32), shows: (u32, u32), coded: (u32, u32)) -> (u32, u32
 /// The memory of VA-API's picture `f` as descriptors, once it is decoded (this waits).
 unsafe fn share(f: *const sys::AVFrame) -> Result<Frame, String> {
     let shared = Frame::empty()?;
-    (*shared.0).format = P::AV_PIX_FMT_DRM_PRIME.0;
+    (*shared.0).format = sys::drm_prime();
     match sys::av_hwframe_map(shared.0, f, MAP_READ) {
         rc if rc < 0 => Err(format!("the decoder's memory can't be shared: {}", error(rc))),
         _ => Ok(shared),
@@ -259,14 +259,16 @@ impl Kept {
             None => self.in_memory(f),
             Some(Backend::Vaapi) => self.descriptors(),
             Some(_) => {
-                if f.data[0].is_null() || f.data[1].is_null() || f.linesize[0] < f.width || f.linesize[1] < f.width || f.hw_frames_ctx.is_null() {
+                // SAFETY: our own frame.
+                let room = unsafe { at!(frame, self.frame.0, hw_frames_ctx) };
+                if f.data[0].is_null() || f.data[1].is_null() || f.linesize[0] < f.width || f.linesize[1] < f.width || room.is_null() {
                     return Err("bad picture layout".into());
                 }
                 // SAFETY: a CUDA frame's context is `AVHWFramesContext`, its device's
                 // `hwctx` an `AVCUDADeviceContext`, both alive while the frame is.
                 let device = unsafe {
-                    let frames = &*(*f.hw_frames_ctx).data.cast::<sys::AVHWFramesContext>();
-                    &*(*frames.device_ctx).hwctx.cast::<CudaDevice>()
+                    let frames = (*room).data.cast::<sys::AVHWFramesContext>();
+                    &*at!(device, at!(frames, frames, device_ctx), hwctx).cast::<CudaDevice>()
                 };
                 let plane = |i: usize| (f.data[i] as u64, f.linesize[i] as usize);
                 Ok(Memory::Cuda { context: device.context, stream: device.stream, planes: [plane(0), plane(1)] })
@@ -390,7 +392,7 @@ mod tests {
                     let Some(k) = d.decode_kept(u).unwrap() else { continue };
                     let coded = if k.size() == (320, 180) { (320, 192) } else { (640, 368) };
                     assert_eq!((k.coded(), k.bytes()), (coded, (coded.0 * coded.1 * 3 / 2) as usize), "{}", b.name());
-                    let now = unsafe { ((*d.ctx).coded_width, (*d.ctx).coded_height) };
+                    let now = unsafe { (at!(ctx, d.ctx, coded_width), at!(ctx, d.ctx, coded_height)) };
                     late += usize::from(now != (coded.0 as i32, coded.1 as i32));
                     in_place += usize::from(k.on().is_some());
                     large += usize::from(k.size() == (640, 360));

@@ -47,4 +47,12 @@ ours="$(sed -n 's/^FFMPEG=//p' scripts/appimage.sh)"
 found="$(newest https://git.ffmpeg.org/ffmpeg.git "n${ours%%.*}.")"
 read -r tag _ <<<"$found"
 if [ "$tag" = "n$ours" ]; then echo "FFmpeg (AppImage): $ours, the newest of its series"; else say warning "FFmpeg ${tag#n} is out; the AppImage has $ours"; fi
+
+# And the FFmpeg versions the AppImage can use of a system's (scripts/ffmpeg-layouts.sh).
+known="$(sed -n 's/^VERSIONS=.* \([0-9]*\)\.[0-9.]*")$/\1/p' scripts/ffmpeg-layouts.sh)"
+[ -n "$known" ] || { say error "no FFmpeg versions in scripts/ffmpeg-layouts.sh" >&2; exit 2; }
+found="$(newest https://git.ffmpeg.org/ffmpeg.git n)"
+read -r tag _ <<<"$found"
+tag="${tag#n}"
+if [ "${tag%%.*}" = "$known" ]; then echo "FFmpeg (the system's, for the AppImage): $tag, known"; else say warning "FFmpeg $tag is out; the AppImage knows a system's up to $known: add it to scripts/ffmpeg-layouts.sh, or it has no H.264 there"; fi
 exit "$old"

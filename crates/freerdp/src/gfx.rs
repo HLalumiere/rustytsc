@@ -700,8 +700,35 @@ type AdvertiseFn = unsafe extern "C" fn(*mut sys::RdpgfxClientContext, *const sy
 /// rdpgfx's own, which [`caps_advertise`] stands in front of (the same for every channel).
 static ADVERTISE: Mutex<Option<AdvertiseFn>> = Mutex::new(None);
 
+/// Say in `sets` that H.264 is taken: what rdpgfx leaves out where FreeRDP was built with no
+/// decoder of its own (the AppImage), though ours, which is the one used, is there. It has
+/// left the 10.x sets out itself where only AVC420 is wanted (`no_avc444_without_h264`).
+fn offer_h264(sets: &mut [sys::RDPGFX_CAPSET]) {
+    use sys::RDPGFX_CAPVERSION as V;
+    for s in sets {
+        match s.version {
+            V::RDPGFX_CAPVERSION_81 => s.flags |= sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC420_ENABLED,
+            // (10.1 has no flags.)
+            v if v >= V::RDPGFX_CAPVERSION_10 && v != V::RDPGFX_CAPVERSION_101 => s.flags &= !sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC_DISABLED,
+            _ => {}
+        }
+    }
+}
+
 /// Our capabilities go out: keep them for a [`restart`].
 unsafe extern "C" fn caps_advertise(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CAPS_ADVERTISE_PDU) -> u32 {
+    let mut ours = None;
+    if let (Some(p), Some(ctx)) = (pdu.as_ref().filter(|p| !p.capsSets.is_null()), context(gfx)) {
+        let wanted = sys::freerdp_settings_get_bool((*ctx).settings, sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GfxH264) != 0;
+        if wanted && sys::freerdp_codec_supported(ctx, sys::FreeRDP_CodecFlags::FREERDP_CODEC_AVC420, 0) == 0 {
+            let mut sets = std::slice::from_raw_parts(p.capsSets, p.capsSetCount as usize).to_vec();
+            offer_h264(&mut sets);
+            ours = Some(sets);
+        }
+    }
+    // (rdpgfx only reads them.)
+    let with = ours.as_mut().map(|sets| sys::RDPGFX_CAPS_ADVERTISE_PDU { capsSetCount: sets.len() as u16, capsSets: sets.as_mut_ptr() });
+    let pdu = with.as_ref().map_or(pdu, |p| p);
     if !pdu.is_null() && !(*pdu).capsSets.is_null() {
         let bytes = caps_pdu(std::slice::from_raw_parts((*pdu).capsSets, (*pdu).capsSetCount as usize));
         with_pipeline(gfx, |p| {
@@ -2172,6 +2199,16 @@ mod tests {
         ]
         .concat();
         assert_eq!(pdu, expected);
+    }
+
+    /// Offered where rdpgfx says there is none; its other flags stay.
+    #[test]
+    fn h264_is_offered_in_the_sets_that_can_say_so() {
+        let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
+        let (small, off) = (sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_SMALL_CACHE, sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC_DISABLED);
+        let mut sets = [set(0x0008_0004, small), set(0x0008_0105, small), set(0x000A_0002, small | off), set(0x000A_0100, 0), set(0x000A_0701, off)];
+        offer_h264(&mut sets);
+        assert_eq!(sets.map(|s| s.flags), [small, small | sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC420_ENABLED, small, 0, 0]);
     }
 
     /// H.264 decoders count against their own budget, given back with their surface.

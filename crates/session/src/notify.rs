@@ -215,6 +215,36 @@ pub fn program_hidden() {
     show(0, true, summary, body, None);
 }
 
+/// What the AppImage's user is told where there is no FFmpeg it can use: its summary and body.
+#[cfg(feature = "system-ffmpeg")]
+const WITHOUT_H264: (&str, &str) = (
+    "Install FFmpeg for smoother video",
+    "rustytsc decodes H.264 video with your distribution's FFmpeg, and found none it can use. Everything works without it, but remote computers send their picture in other ways, which can take more bandwidth. The package is usually called ffmpeg.",
+);
+
+/// Look for the system's FFmpeg, on a thread of its own, and say if there is none: once,
+/// for good (a file in the state folder remembers it). The statistics overlay always says.
+#[cfg(feature = "system-ffmpeg")]
+pub fn without_h264() {
+    let look = || {
+        if media::available().is_ok() {
+            return;
+        }
+        let Some(folder) = rdpfile::folders::xdg("XDG_STATE_HOME", ".local/state").map(|p| p.join("rustytsc")) else { return };
+        let told = folder.join("told-of-ffmpeg");
+        if told.exists() {
+            return;
+        }
+        let (summary, body) = WITHOUT_H264;
+        if show(0, true, summary, body, None).is_some() {
+            if let Err(e) = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&told, "")) {
+                eprintln!("notify: {}: {e}", told.display());
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("ffmpeg".into()).spawn(look);
+}
+
 /// A notice shown until this is dropped, by a thread of its own: a notification server
 /// that doesn't answer holds up nothing else.
 pub struct Notice {

@@ -54,7 +54,7 @@
       <description>
         <p>rustytsc comes as an AppImage too: one file that runs on most distributions without being installed.</p>
         <ul>
-          <li>An AppImage for x86-64 systems with glibc 2.39 or newer.</li>
+          <li>An AppImage for x86-64 systems with glibc 2.39 or newer. It uses the system's FFmpeg for H.264 video.</li>
           <li>Its menu adds it to the applications menu, with its icon and file types, and takes it out again.</li>
         </ul>
       </description>

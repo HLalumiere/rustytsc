@@ -465,6 +465,8 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     let shown = prompt::clean(&host, false);
     eprintln!("connecting to {shown} ({}x{}{})", size.0, size.1, if fullscreen { ", fullscreen" } else { "" });
     launcher::status(promptproto::Status::Connecting { host: shown.clone() });
+    #[cfg(feature = "system-ffmpeg")]
+    notify::without_h264();
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
     app.title = window_title(&opts, &shown);

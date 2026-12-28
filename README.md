@@ -243,6 +243,8 @@ chmod +x rustytsc-*-x86_64.AppImage
 ./rustytsc-*-x86_64.AppImage
 ```
 
+**It uses your system's FFmpeg for H.264 video**, and has none of its own: `sudo apt install ffmpeg` on Ubuntu and Debian, `ffmpeg-libs` from [RPM Fusion](https://rpmfusion.org/Configuration) on Fedora, `ffmpeg` from [Packman](https://en.opensuse.org/Additional_package_repositories#Packman) on openSUSE, `sudo pacman -S ffmpeg` on Arch (FFmpeg 6 to 9). Everything else works without it, but remote computers then send their picture in other ways, which can take more bandwidth.
+
 "Add to the Applications Menu", in its own menu, gives it an entry, its icon and its file types; keep the file where it is after that, or start it once from its new place. It needs `fusermount3` (the package `fuse3`), which most desktops have; without it, unpack the file once with `--appimage-extract` and start `squashfs-root/AppRun`. It doesn't update itself: download the next release, or use a tool such as AppImageUpdate. The libraries inside get their fixes only with a new rustytsc, so prefer a package above if there is one for your system.
 
 The [releases](https://github.com/HLalumiere/rustytsc/releases) have the same packages as files. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.

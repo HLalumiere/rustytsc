@@ -87,18 +87,33 @@ release.
 1. **Sessions outlive the app** as they are. The AppImage stays mounted while any program
    holds the pipe its runtime gave it, and a session inherits it: with the app gone the
    session keeps its files, and the mount goes with the last session.
-2. **FFmpeg.** Ubuntu's is GPL and brings about 97 libraries, so `scripts/appimage.sh`
-   builds FFmpeg 8.1.4 as LGPL 2.1, with only the codecs used. Cameras are encoded with
-   OpenH264 (BSD, Ubuntu's build).
-3. **VA-API** works with the system's libva, tried with NVIDIA's driver for it (not on AMD
-   or Intel). Ours is only for a system that has none: a driver asks for a libva as new as
-   the one it was built with, and Ubuntu 24.04's is older than many.
+2. **FFmpeg, ours, is for sound alone.** Ubuntu's is GPL and brings about 97 libraries, so
+   `scripts/appimage.sh` builds FFmpeg 8.1.4 as LGPL 2.1, with only the codecs used.
+3. **H.264 is the system's** (the user's decision, 2026-12-27): its patents are licensed by
+   the copy, so there is no decoder or encoder in the file. The session loads the system's
+   libavcodec when it runs, 60 to 63 (FFmpeg 6 to 9), with NVDEC and VA-API as that has them
+   (`crates/media/src/system.rs`). FFmpeg moves its fields between versions: where they are
+   is in `layouts.rs`, which `scripts/ffmpeg-layouts.sh` writes from FFmpeg's own headers.
+   Without one, H.264 isn't offered to the server, the rest works, and rustytsc says once
+   what to install. A camera's pictures go as it gives them (MJPEG or raw), never made
+   into H.264: not tried with a camera. All behind the feature `system-ffmpeg`, which only `scripts/appimage.sh` turns on: the .deb, the .rpm and the
+   Flatpak link the distribution's or the runtime's, as before.
+4. **Two FFmpegs in one process.** The system's brings cairo, pango, OpenSSL and more, of
+   which ours may be older with the same names; on openSUSE the loader took our libavcodec
+   for its own. So the session's libraries have names of their own (`rustytsc-…`), in a
+   folder of their own, and the system's FFmpeg is loaded to look in itself first
+   (`RTLD_DEEPBIND`). The app's keep the usual names, as system modules loaded into it share
+   them. ICU's data, 30 MB, is there once for both.
+5. **Fedora's and openSUSE's own FFmpeg** decode H.264 by OpenH264: in software only, and
+   VNC's H.264 without the stream's own word on its colours. Three of crates/media's tests
+   fail with it, on what is the usual decoder's alone (its padding, and a replay after a
+   GPU's failure, which can't happen there). RPM Fusion's passes them all.
 
 ### What it is
 
-`scripts/appimage.sh` makes one file of about 41 MB, for glibc 2.39 or newer.
+`scripts/appimage.sh` makes one file of about 49 MB, for glibc 2.39 or newer.
 
-- **Bundled:** GTK 4, libadwaita, OpenSSL, FFmpeg, libsecret and the rest, with GTK's
+- **Bundled:** GTK 4, libadwaita, OpenSSL, FFmpeg for sound, libsecret and the rest, with GTK's
   settings, icons and picture loaders. Each library finds the others beside itself
   (`$ORIGIN`), so there is no `LD_LIBRARY_PATH`.
 - **Left to the system:** glibc, the C++ runtime, the graphics drivers with EGL and GBM,
@@ -112,9 +127,11 @@ release.
   (`crates/launcher/src/appimage.rs`). An entry whose file is gone is put right by the next
   start.
 - **CI:** the `appimage` job builds it; `appimage-run` starts it in clean containers of
-  Ubuntu 24.04, Debian 13, Fedora 45 and Arch (`scripts/appimage-test.sh`), Arch without
-  holding up a merge. FFmpeg and the AppImage runtime are pinned by checksum, and
+  Ubuntu 24.04, Debian 13, Fedora 45 and Arch (`scripts/appimage-test.sh`), first without
+  FFmpeg, then decoding a picture with theirs; Arch's holds up no merge. FFmpeg and the AppImage runtime are pinned by checksum, and
   `scripts/newer-releases.sh` says when FFmpeg has a newer one.
+- **What it needs** is said in every release's notes, from
+  `packaging/release-appimage.md` (the release job adds it to the tag's text).
 - **Release:** the file and its `.zsync` (for update tools) are among the assets, the file in
   `SHA256SUMS`, and the bundled libraries, their licences and sources are listed inside, in
   `usr/share/doc/rustytsc`.
@@ -125,13 +142,10 @@ release.
 
 ### Left
 
-1. **For the user, before a release:** H.264's patents. The AppImage would be the first
-   package of ours to carry an H.264 decoder and encoder; the others use the
-   distribution's.
-2. **Live:** a session each on GNOME and KDE, with NVDEC and VA-API, sound, a saved
-   password, and closing the app while the session runs.
-3. **A signature** in the file. Nothing checks one when it starts; `SHA256SUMS` is there.
-4. The wiki's Installing page, with the release.
+1. **Live:** a session each on GNOME and KDE, with NVDEC and VA-API, sound, a saved
+   password, and closing the app while the session runs. A camera.
+2. **A signature** in the file. Nothing checks one when it starts; `SHA256SUMS` is there.
+3. The wiki's Installing page, with the release.
 
 ## 4. Arch (AUR)
 

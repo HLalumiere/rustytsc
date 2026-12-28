@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
+    // (src/system.rs has its own.)
+    if std::env::var_os("CARGO_FEATURE_SYSTEM_FFMPEG").is_some() {
+        return;
+    }
     let mut includes = Vec::new();
     for lib in ["libavcodec", "libavutil"] {
         let l = pkg_config::Config::new()
@@ -18,7 +22,7 @@ fn main() {
         .allowlist_function("avcodec_(find_decoder|alloc_context3|open2|free_context|send_packet|receive_frame|flush_buffers)")
         .allowlist_function("av_(packet_alloc|packet_free|frame_alloc|frame_clone|frame_free|frame_unref|strerror|buffer_ref|buffer_unref|hwdevice_ctx_create|hwframe_transfer_data|hwframe_map|log_set_level)")
         .allowlist_type("AVFrame|AVPacket|AVCodecContext|AVCodec|AVBufferRef|AVHWDeviceType|AVHWDeviceContext|AVHWFramesContext|AVDRMFrameDescriptor")
-        .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG2_FAST|AV_LOG_FATAL")
+        .allowlist_var("AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG2_FAST|AV_LOG_FATAL|LIBAV(CODEC|UTIL)_VERSION_MAJOR")
         // Not Rust enums: a newer library of the same soname may hand over a value these
         // headers don't have.
         .newtype_enum("AVCodecID|AVPixelFormat|AVHWDeviceType")

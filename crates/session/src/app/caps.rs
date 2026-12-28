@@ -40,6 +40,10 @@ impl App {
             Some(g) => ("gpu", true, format!("EGL/GLES on {}", crate::prompt::clean(&g.renderer_name(), false))),
             None => ("gpu", false, "no EGL/GLES (or --renderer=shm)".into()),
         });
+        out.push(match media::available() {
+            Ok(()) => ("h264", true, "FFmpeg has a decoder".into()),
+            Err(e) => ("h264", false, crate::prompt::clean(&e, false)),
+        });
         for (name, b) in [("decode-cuda", media::Backend::Cuda), ("decode-vaapi", media::Backend::Vaapi)] {
             out.push(match media::H264Decoder::open(b) {
                 Ok(_) => (name, true, b.name().into()),

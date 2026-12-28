@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tries the AppImage on a clean system of another distribution: with only a compositor and
 # the graphics drivers installed, both programs start, the app draws its window, a session
-# outlives the app that started it, and the menu entry comes and goes.
+# outlives the app that started it, and the menu entry comes and goes. It says that H.264 is
+# off while the system has no FFmpeg, and decodes a picture with the one installed then.
 #
 #   scripts/appimage-test.sh FILE.AppImage
 #
@@ -103,6 +104,22 @@ kill "$session"
 unmounted() { [ ! -d "$at" ]; }
 until_ 10 unmounted || fail "$at is still mounted after the last session"
 ok "the session outlived the app, and the mount went with the session"
+
+# H.264, which the AppImage has none of (scripts/appimage.sh).
+h264() { "$W/squashfs-root/usr/bin/rustytsc-session" --capabilities 2>>"$W/app.log" | grep '^capability h264:'; }
+if ! ldconfig -p | grep -q 'libavcodec\.so'; then
+    [[ "$(h264)" == *": no "* ]] || fail "without FFmpeg: $(h264)"
+    ok "without FFmpeg: $(h264)"
+fi
+case "$ID" in
+    ubuntu|debian) apt-get install -y -q --no-install-recommends ffmpeg >/dev/null ;;
+    # (Fedora's own decodes by OpenH264, from Cisco's repository, which Fedora has on.)
+    fedora) dnf install -y -q --setopt=install_weak_deps=False libavcodec-free openh264 >/dev/null ;;
+    arch) pacman -S --noconfirm --needed ffmpeg >/dev/null ;;
+    opensuse*) zypper -n -q install --no-recommends 'libavcodec.so.62()(64bit)' libopenh264-8 >/dev/null ;;
+esac
+[[ "$(h264)" == *": yes "* ]] || fail "with the system's FFmpeg: $(h264)"
+ok "with $(ldconfig -p | sed -n 's/^\s*\(libavcodec\.so\.[0-9]*\) .*/\1/p' | sort -u | paste -sd' '): $(h264)"
 
 "$file" --add-to-menu
 entry="$XDG_DATA_HOME/applications/io.github.hlalumiere.rustytsc.desktop"

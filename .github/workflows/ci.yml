@@ -58,7 +58,7 @@ env:
   # FFmpeg, and the icons and their loader that GTK finds on a desktop.
   APPIMAGE_PACKAGES: >-
     curl xz-utils nasm patchelf squashfs-tools zsync file
-    libffmpeg-nvenc-dev libopenh264-dev librsvg2-common adwaita-icon-theme libglib2.0-bin
+    librsvg2-common adwaita-icon-theme libglib2.0-bin
   # What scripts/package-repos.sh makes the package repositories with (Ubuntu 26.04's), and
   # git to publish them.
   REPOS_PACKAGES: ca-certificates git gpg gpg-agent flatpak dpkg-dev createrepo-c rpm python3
@@ -99,6 +99,11 @@ jobs:
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+      # The AppImage's way to H.264: the system's FFmpeg, found when it runs.
+      - name: The decoder with the system's FFmpeg
+        run: |
+          cargo test -p media --features system-ffmpeg --locked
+          cargo clippy --no-deps -p media --features system-ffmpeg --all-targets --locked -- -D warnings
 
   # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
@@ -793,6 +798,11 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
+          # Every release says what its AppImage needs: packaging/release-appimage.md, as it is
+          # at the tag, after the tag's own text (which needn't say it).
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/packaging/release-appimage.md?ref=$TAG" >appimage.md
+          grep -q '^## The AppImage' appimage.md
+          { echo; cat appimage.md; } >>notes.md
           # To check a download against: `sha256sum --ignore-missing -c SHA256SUMS`.
           (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" "rustytsc-$version-x86_64.AppImage" THIRD-PARTY-NOTICES.md > SHA256SUMS)
           cat dist/SHA256SUMS
