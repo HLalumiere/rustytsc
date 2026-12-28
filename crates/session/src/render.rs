@@ -53,8 +53,8 @@ void main() {
 /// mean of the two by the area each has under the pixel. Both ways at once, that is the
 /// mean of up to four. [`sharp_at`] is the same sum, for the tests.
 ///
-/// `shown` is what is there. A RemoteApp window on a screen it wasn't drawn for is read in a
-/// `way` of its own ([`EnlargeFilter`]; 0: as above), each sharpened by `sharpen` folded into
+/// `shown` is what is there ([`plain`]). A RemoteApp window on a screen it wasn't drawn for is
+/// read by [`FILTERS`] in a `way` of its own ([`EnlargeFilter`]; 0: as above), each sharpened by `sharpen` folded into
 /// the weights of the texels about it (a texel more each way), and kept between the darkest
 /// and the lightest of those next to it: no halos. `bounds` are the first and last texels of
 /// the picture.
@@ -77,7 +77,25 @@ vec2 sharp(vec2 uv) {
     vec2 edge = floor(p + 0.5);
     return (edge + clamp((p - edge) / per, -0.5, 0.5)) / texels;
 }
-uniform int way;
+"
+    };
+}
+#[cfg(doc)]
+const SHARP: &str = sharp!();
+
+/// `shown` with none of the filters: the shaders have this one to begin with.
+macro_rules! plain {
+    () => {
+        "vec4 shown(vec2 uv) { return texture(tex, sharp(uv)); }
+"
+    };
+}
+
+/// `shown` with the filters, for RemoteApp windows on a screen they weren't drawn for. It
+/// takes the place of [`plain`]'s in programs of their own, made when the first such window is
+/// drawn ([`Gpu::filtered`]): compiled into the ones that draw everything, it held up every
+/// session's first frame, by a second or more where the processor draws.
+const FILTERS: &str = "uniform int way;
 uniform sampler2D enlarged;
 uniform float sharpen;
 uniform vec4 bounds;
@@ -170,11 +188,12 @@ vec4 shown(vec2 uv) {
     float keep = smoothstep(0.5, 0.9, strength(sum) / all);
     return vec4(mix(clamp(c.rgb - tint(c.rgb) + sum / 5.0, 0.0, 1.0), c.rgb, keep), c.a);
 }
-"
-    };
+";
+
+/// `fragment` with [`FILTERS`].
+fn with_filters(fragment: &str) -> String {
+    fragment.replacen(plain!(), FILTERS, 1)
 }
-#[cfg(doc)]
-const SHARP: &str = sharp!();
 
 // The texture holds BGRA bytes uploaded as RGBA, so swap red and blue here.
 // Every fragment shader samples at highp: a driver may run mediump as 16-bit floats,
@@ -186,6 +205,7 @@ in vec2 uv;
 uniform sampler2D tex;
 ",
     sharp!(),
+    plain!(),
     "out vec4 color;
 void main() {
     color = vec4(shown(uv).bgr, 1.0);
@@ -195,6 +215,9 @@ void main() {
 /// Where the uniforms of [`SHARP`] are in a program.
 type SharpLocs = [Option<glow::UniformLocation>; 6];
 const SHARP_UNIFORMS: [&str; 6] = ["texels", "per", "way", "sharpen", "bounds", "enlarged"];
+
+/// The uniforms of [`FRAGMENT_KEY`]; the other shaders have the first.
+const KEY_UNIFORMS: [&str; 5] = ["src", "tex_size", "win", "band", "border"];
 
 /// How a RemoteApp window is drawn on a screen whose scale is larger than the one Windows
 /// drew it for (`--enlarge-filter`; see [`SHARP`]).
@@ -208,6 +231,17 @@ pub enum EnlargeFilter {
     /// RAVU R3, a filter trained on pictures: the firmest text, its fringes as they were.
     /// An experiment.
     Ravu,
+}
+
+impl EnlargeFilter {
+    /// Its `way` in [`FILTERS`], sharpened by `by`; 0 where the sampler does it all.
+    fn way(self, by: f32) -> i32 {
+        match self {
+            Self::Crisp => i32::from(by > 0.0),
+            Self::Smooth => 2,
+            Self::Ravu => 3,
+        }
+    }
 }
 
 /// How strongly enlarged RemoteApp windows are sharpened, in percent, unless `--sharpen`
@@ -242,13 +276,8 @@ fn sharp_at(p: f32, per: f32) -> f32 {
 /// `size`) to `place` (pixels). `window`, for a RemoteApp window on a screen it wasn't drawn
 /// for: its filter, how strongly it is sharpened (1: fully), and where its picture is.
 unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src: (u32, u32), place: (i32, i32), window: Option<(EnlargeFilter, f32, Rect)>) {
-    let (way, steeper) = match window {
-        None => (0, 1.0),
-        // Not sharpened, the sampler does it all.
-        Some((EnlargeFilter::Crisp, by, _)) => (i32::from(by > 0.0), ROWS_STEEPER),
-        Some((EnlargeFilter::Smooth, ..)) => (2, 1.0),
-        Some((EnlargeFilter::Ravu, ..)) => (3, 1.0),
-    };
+    let way = window.map_or(0, |(filter, by, _)| filter.way(by));
+    let steeper = if window.is_some_and(|(filter, ..)| filter == EnlargeFilter::Crisp) { ROWS_STEEPER } else { 1.0 };
     gl.uniform_1_i32(locs[2].as_ref(), way);
     gl.uniform_1_i32(locs[5].as_ref(), 1);
     if let Some((_, by, r)) = window {
@@ -273,6 +302,7 @@ in vec2 uv;
 uniform sampler2D tex;
 ",
     sharp!(),
+    plain!(),
     "out vec4 color;
 void main() {
     vec4 c = shown(uv);
@@ -294,6 +324,7 @@ in vec2 uv;
 uniform sampler2D tex;
 ",
     sharp!(),
+    plain!(),
     "uniform vec2 tex_size;
 uniform vec2 win;
 uniform float band;
@@ -390,6 +421,8 @@ pub struct Gpu {
     sharpen: f32,
     /// Made when a window is first drawn with [`EnlargeFilter::Ravu`].
     ravu: Option<ravu::Ravu>,
+    /// `program`, `with_alpha` and `keyed` with [`FILTERS`], each made when first needed.
+    filtered: [Option<Filtered>; 3],
     /// Uploads since mipmaps were last built.
     mips_stale: bool,
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
@@ -452,6 +485,26 @@ struct DrawKey {
     outline: Option<[f32; 3]>,
     scale: f64,
     alpha: bool,
+}
+
+/// A program with [`FILTERS`]: its uniforms as in [`Gpu`]'s `key_locs` (src first), and
+/// those of [`SHARP`].
+struct Filtered {
+    program: glow::Program,
+    locs: [Option<glow::UniformLocation>; 5],
+    sharp: SharpLocs,
+}
+
+impl Filtered {
+    unsafe fn new(gl: &glow::Context, fragment: &str) -> Result<Self, String> {
+        let program = program(gl, VERTEX, &with_filters(fragment))?;
+        gl.use_program(Some(program));
+        if let Some(loc) = gl.get_uniform_location(program, "tex") {
+            gl.uniform_1_i32(Some(&loc), 0);
+        }
+        let locs = KEY_UNIFORMS.map(|n| gl.get_uniform_location(program, n));
+        Ok(Self { program, locs, sharp: SHARP_UNIFORMS.map(|n| gl.get_uniform_location(program, n)) })
+    }
 }
 
 /// What [`Gpu::start_read`] draws with: a program keeping the texture's byte order, and
@@ -624,6 +677,21 @@ impl Gpu {
         }
     }
 
+    /// Have the program with the filters for `kind` (as in `filtered`). Where it can't be made,
+    /// windows are drawn as [`EnlargeFilter::Crisp`], not sharpened, from then on.
+    fn make_filtered(&mut self, kind: usize) {
+        if self.filtered[kind].is_some() {
+            return;
+        }
+        match unsafe { Filtered::new(&self.gl, [FRAGMENT, FRAGMENT_ALPHA, FRAGMENT_KEY][kind]) } {
+            Ok(f) => self.filtered[kind] = Some(f),
+            Err(e) => {
+                eprintln!("enlarge filters can't be used here ({e}); using crisp");
+                (self.enlarge_filter, self.sharpen) = (EnlargeFilter::Crisp, 0.0);
+            }
+        }
+    }
+
     /// [`Gpu::new`] once its context exists: make it current, then set up GL.
     fn with_context(egl: Rc<Egl>, display: egl::Display, config: egl::Config, context: egl::Context) -> Result<Self, String> {
         egl.make_current(display, NO_SURFACE, NO_SURFACE, Some(context))
@@ -660,7 +728,7 @@ impl Gpu {
             if let Some(loc) = gl.get_uniform_location(keyed, "tex") {
                 gl.uniform_1_i32(Some(&loc), 0);
             }
-            ["src", "tex_size", "win", "band", "border"].map(|n| gl.get_uniform_location(keyed, n))
+            KEY_UNIFORMS.map(|n| gl.get_uniform_location(keyed, n))
         };
         let (alpha_sharp, key_sharp, blend_sharp) = (sharp_in(with_alpha), sharp_in(keyed), sharp_in(blend));
         Ok(Self {
@@ -678,6 +746,7 @@ impl Gpu {
             max_texture,
             enlarge_filter: EnlargeFilter::default(),
             sharpen: SHARPEN as f32 / 100.0,
+            filtered: [None, None, None],
             ravu: None,
             mips_stale: true,
             compositor: None,
@@ -1017,6 +1086,13 @@ impl Gpu {
         if target.enlarged.is_some() && self.enlarge_filter == EnlargeFilter::Ravu && sharp((w, h), (place.2, place.3)).is_some() {
             self.draw_ravu(texture, (dw, dh), src, (place.2, place.3));
         }
+        let keyed = target.keyed && !alpha && window.is_some();
+        let kind = if alpha { 1 } else if keyed { 2 } else { 0 };
+        let filters = |g: &Self| target.enlarged.is_some() && g.enlarge_filter.way(g.sharpen) != 0 && sharp((w, h), (place.2, place.3)).is_some();
+        if filters(self) {
+            self.make_filtered(kind);
+        }
+        let filtered = self.filtered[kind].as_ref().filter(|_| filters(self));
         let gl = &self.gl;
         unsafe {
             if let Some(r) = &self.ravu {
@@ -1043,22 +1119,20 @@ impl Gpu {
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
             gl.viewport(place.0, place.1, place.2, place.3);
-            let keyed = target.keyed && !alpha && window.is_some();
-            let (program, src_loc) = if alpha {
-                (self.with_alpha, &self.alpha_src)
-            } else if keyed {
-                (self.keyed, &self.key_locs[0])
-            } else {
-                (self.program, &self.src_loc)
+            let (program, src_loc, sharp_locs) = match (filtered, kind) {
+                (Some(f), _) => (f.program, &f.locs[0], &f.sharp),
+                (None, 1) => (self.with_alpha, &self.alpha_src, &self.alpha_sharp),
+                (None, 2) => (self.keyed, &self.key_locs[0], &self.key_sharp),
+                (None, _) => (self.program, &self.src_loc, &self.sharp_locs),
             };
             gl.use_program(Some(program));
-            let sharp_locs = if alpha { &self.alpha_sharp } else if keyed { &self.key_sharp } else { &self.sharp_locs };
             set_sharp(gl, sharp_locs, (dw, dh), (w, h), (place.2, place.3), target.enlarged.map(|_| (self.enlarge_filter, self.sharpen, src)));
             if keyed {
-                gl.uniform_2_f32(self.key_locs[1].as_ref(), dw as f32, dh as f32);
-                gl.uniform_2_f32(self.key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
-                gl.uniform_1_f32(self.key_locs[3].as_ref(), KEY_BAND * target.scale as f32);
-                gl.uniform_1_f32(self.key_locs[4].as_ref(), MENU_BORDER * target.scale.round().max(1.0) as f32);
+                let key_locs = filtered.map_or(&self.key_locs, |f| &f.locs);
+                gl.uniform_2_f32(key_locs[1].as_ref(), dw as f32, dh as f32);
+                gl.uniform_2_f32(key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
+                gl.uniform_1_f32(key_locs[3].as_ref(), KEY_BAND * target.scale as f32);
+                gl.uniform_1_f32(key_locs[4].as_ref(), MENU_BORDER * target.scale.round().max(1.0) as f32);
             }
             gl.uniform_4_f32(
                 src_loc.as_ref(),
@@ -1559,6 +1633,9 @@ impl Drop for Gpu {
             }
             self.gl.delete_texture(self.texture);
             self.gl.delete_vertex_array(self.vao);
+            for f in self.filtered.iter_mut().filter_map(Option::take) {
+                self.gl.delete_program(f.program);
+            }
             self.gl.delete_program(self.program);
         }
         let _ = self.egl.make_current(self.display, None, None, None);
@@ -1710,6 +1787,20 @@ pub fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What draws every window stays short: the filters are only in programs of their own.
+    #[test]
+    fn only_filtered_programs_have_the_filters() {
+        for f in [FRAGMENT, FRAGMENT_ALPHA, FRAGMENT_KEY] {
+            assert!(!f.contains("lanczos") && f.matches("vec4 shown(").count() == 1);
+            let with = with_filters(f);
+            assert!(with.contains("lanczos") && with.matches("vec4 shown(").count() == 1);
+        }
+        for f in [FRAGMENT_BLEND, FRAGMENT_RAW] {
+            assert!(!f.contains("shown("));
+        }
+        assert_eq!((EnlargeFilter::Crisp.way(0.0), EnlargeFilter::Crisp.way(0.18)), (0, 1), "the default needs none");
+    }
 
     #[test]
     fn an_enlarged_picture_is_read_as_the_mean_by_area_of_the_texels_under_each_pixel() {

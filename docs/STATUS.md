@@ -39,6 +39,7 @@ Found and tried by the user with Word, on a screen at 125 % beside larger ones a
 - **Checks:** unit tests, and `rail-smoke.sh`'s case `scale`, for each filter; RAVU's picture is the one of the samples, on llvmpipe and on NVIDIA. A full 1920x1080 picture takes 0.2 to 0.4 ms on an RTX 4070 Ti (Smooth 0.14), 5 ms on llvmpipe. Not tried on Intel or AMD graphics. With the default the picture is the earlier build's, byte for byte. Tried at 125 % only, not at 150 % or 200 %.
 - **RAVU's licence** is the LGPL, version 3 or later (`crates/session/src/render/ravu/`, 1.3 MB of tables in the program), beside our MIT or Apache: the notice and both licence texts are in `THIRD-PARTY-NOTICES.md` (`scripts/notices.sh`), which every package has, and the packages' licence fields name it. Whoever wants another RAVU builds from the sources.
 - **With the merge:** `scripts/wiki-options.sh` on a clone of the wiki, for the two new options, and RAVU on its Credits page.
+- **The filters are in programs of their own,** made when the first enlarged window is drawn. In the shaders that draw everything (e5b3e30, never released) they held up every session's first frame where the processor draws, and main's CI failed on it: the size loop under "Left to do" went from rare to 8 runs in 8 on slowed processors, and is back to 0 in 8.
 
 ## Clicks between RemoteApp windows, and dialogs over theirs (2026-12-28, 1.8.5; Scarpy19's #53 and #55)
 - **A click that brought a window up could land on the one in front of it** (#53): the activation and the click go to Windows by different ways, and the click could come first. Clicks and keys now wait until the server says that the window is active, 400 ms at most. A window the server said nothing of isn't waited for again until it names another active one, nor is one whose menu is open.
@@ -220,6 +221,8 @@ On this machine:
 RemoteApp, after 1.8.5:
 - **Windows drawing each window at its screen's own scale** (asked for by the user, 2026-12-28), so that nothing is enlarged here and text is as sharp as a local program's. Windows is told one scale for all monitors now (`Layout::at_one_scale`), and `Rail::scale()` is one for all windows: it would be one for each window. The hard part is a window that moves between screens of different scales: Windows draws it anew at another size on the way, while the desktop is moving it. The filters stay for where it can't be done.
 - **Drags in menus and drop-downs that end early:** the pointer slipping from one of a window's surfaces onto another counts as leaving, which lets go of the button (`PointerEventKind::Leave` in `app.rs`): a scrollbar in Word's font list, for one.
+
+**A window's size going back and forth on sway:** two sizes given in quick succession, while our first frame is slow to come, can set off a loop: sway takes our late answer to the first as a wish for that size and sends it again, and so on for as long as the window is open. The pointer is then off by the difference. 1.8.4 has it as well (1 run of 4 of `CASES=E3 scripts/input-smoke.sh`, four of them sharing one processor; 0 of 8 on two processors for each pair). To try: act on the newest of the sizes that wait only, in `configure_main`.
 
 Needing a setup we don't have here:
 - A Windows computer whose policy allows location (G6: whether Windows uses the position sent).

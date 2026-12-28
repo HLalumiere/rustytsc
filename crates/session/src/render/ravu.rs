@@ -1,7 +1,7 @@
 //! RAVU (`ravu/`, under a licence of its own): a filter whose weights were trained on
 //! pictures, chosen for each pixel by the direction and the strength of the edges about it.
 //! It draws a RemoteApp window at the size it is enlarged to into a picture of its own,
-//! which the window's program then sharpens and shows ([`super::SHARP`], way 3).
+//! which the window's program then sharpens and shows ([`super::FILTERS`], way 3).
 
 use glow::HasContext;
 
