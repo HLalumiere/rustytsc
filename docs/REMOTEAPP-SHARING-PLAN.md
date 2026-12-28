@@ -15,8 +15,8 @@ disturbs the other.
   first process is cut off with ERRINFO 0x5. FreeRDP doesn't reconnect after that code, so the
   two don't fight over the session, but the user gets a "Connection failed" message, while the
   first program's windows come back under the second process.
-- Where Windows allows several sessions, each program gets one: a second sign-in, a second
-  profile load, and no shared clipboard or files between the programs.
+- Where Windows allows several sessions, each program gets one: a second sign-in and a
+  second Windows session, with its own load on the server.
 
 ## The design
 **The new process asks the app before it connects.** Starting a program begins as it does now,
@@ -141,7 +141,7 @@ search summary only). Started by the app, a session waits 20 s; from a terminal 
 |---|---|
 | Unit | the key: each setting that must split does, each left-out one doesn't, case and default values; the app's choice for each state; both protocols' new messages, cut short and oversized; two starts answered out of order; no logoff while a start is open |
 | `rail-smoke.sh` | the session's half with a stand-in app on both sockets: join, refusal while logging off, a program that isn't there beside one that runs, a new session starting both again |
-| `launcher-smoke.sh` | the whole way: two entries, one connection in the server's log, two windows; both started at once, one password question; one redirection apart, two connections; the first cancelled, the second connects |
+| `launcher-smoke.sh`, given `rt-server --gfx --rail` (it has no RemoteApp now) | the whole way: two entries, one connection in the server's log, two windows; both started at once, one password question; one redirection apart, two connections; the first cancelled, the second connects |
 | Live | two new cases beside K16: two programs, one session (copy from one to the other, close one, the other stays, close it, logged off); and `disableconnectionsharing` |
 
 Controls that must fail: the app always answering Connect, and always answering Joined.
