@@ -441,6 +441,8 @@ pub struct App {
     pub always_lock: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
+    /// Input held until the server has a RemoteApp window active.
+    rail_waits: std::cell::RefCell<Option<rail::Waits>>,
     notice: Option<notice::Notice>,
     /// From a broken connection until the new one draws: graphics frames run but the
     /// screen keeps the last picture (the server deletes and recreates every surface,
@@ -614,6 +616,7 @@ impl App {
             view_only: false,
             always_lock: false,
             reconnecting: None,
+            rail_waits: Default::default(),
             notice: None,
             hold: Hold::START,
             hold_timer: None,
@@ -1560,6 +1563,11 @@ impl App {
 
     /// Queue input for the session (dropped if it has ended).
     fn send(&self, ev: InputEvent) {
+        // For a RemoteApp window the server hasn't made active yet: in its turn.
+        if let Some(w) = self.rail_waits.borrow_mut().as_mut() {
+            w.input.push(ev);
+            return;
+        }
         if let Some(s) = &self.session {
             s.send(ev);
         }
