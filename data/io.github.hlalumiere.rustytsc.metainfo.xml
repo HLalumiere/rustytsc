@@ -50,6 +50,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.8.1" date="2026-12-28" type="stable">
+      <description>
+        <p>Made ready for Arch Linux, and safer when built from source.</p>
+        <ul>
+          <li>rustytsc no longer looks for libraries to load in the folder it was built in. The packages released before were not affected.</li>
+          <li>Tested with Arch's newer FFmpeg, OpenSSL and GTK.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.0" date="2026-12-27" type="stable">
       <description>
         <p>rustytsc comes as an AppImage too: one file that runs on most distributions without being installed.</p>

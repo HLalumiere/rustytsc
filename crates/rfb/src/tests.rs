@@ -1035,7 +1035,10 @@ fn tls_without_a_certificate_that_goes_wrong_ends_before_any_password() {
     let server = |fault| Server { security: vec![19], vencrypt: vec![258], password: Some(b"sesame12".to_vec()), fault: Some(fault), ..Server::default() };
     // A key exchange weaker than we take, a server that can't start TLS, and one that
     // says it starts and sends something else.
-    for (fault, why) in [(Fault::TlsSmallKey, "1024 bits"), (Fault::TlsRefused, "couldn't start it"), (Fault::TlsGarbage, "")] {
+    // (OpenSSL 4's server won't send the first to a client that names better groups, as ours
+    // does: it ends TLS itself.)
+    let small = if openssl::version::number() >= 0x4000_0000 { "handshake failure" } else { "1024 bits" };
+    for (fault, why) in [(Fault::TlsSmallKey, small), (Fault::TlsRefused, "couldn't start it"), (Fault::TlsGarbage, "")] {
         let mut u = User { password: Some("sesame12"), ..User::default() };
         let (result, report) = one_frame(server(fault), &Options::default(), &mut u);
         match result {

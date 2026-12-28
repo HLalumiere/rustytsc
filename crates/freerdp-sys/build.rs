@@ -180,6 +180,12 @@ fn vendored() -> Vec<PathBuf> {
             "CHANNEL_RDPECI_CLIENT",
             "CHANNEL_RDACCESS",
             "CHANNEL_RDACCESS_CLIENT",
+            // On by themselves where the libraries are installed (Arch), so that a build
+            // would depend on what else a computer has: sound and a camera another way than
+            // ours, and logging to the journal.
+            "WITH_SNDIO",
+            "WITH_SYSTEMD",
+            "WITH_RDPECAM_GSTREAMER",
             // Not a client's.
             "WITH_RDPEUDP_SERVER",
             "WITH_SDL_AUDIO",
@@ -191,6 +197,14 @@ fn vendored() -> Vec<PathBuf> {
     harden(&mut cfg);
     // Keep our install self-contained.
     cfg.define("CMAKE_INSTALL_LIBDIR", "lib");
+    // Where the installed libraries look for add-ins to load, for settings and for tables.
+    // Said here because CMake's default is this build's own folder: gone from a user's
+    // computer or never there, and where it was under /tmp (a package built at home, the
+    // AUR's), anyone with an account could make it again and put a library in it.
+    // (There is nothing in these: the channels and the tables are compiled in.)
+    cfg.define("FREERDP_INSTALL_PREFIX", "/usr/lib/rustytsc");
+    cfg.define("CMAKE_INSTALL_SYSCONFDIR", "/etc/rustytsc");
+    cfg.define("CMAKE_INSTALL_DATAROOTDIR", "/usr/lib/rustytsc/share");
 
     let dst = cfg.build();
     let libdir = dst.join("lib");

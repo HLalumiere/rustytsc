@@ -184,7 +184,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.8.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.8.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.1)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
 - **An AppImage** (1.8.0): one file for most distributions, nothing to install.

@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.8.0, the latest release and the ninth, after 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.8.1, the latest release and the tenth, after 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## On bare metal (since 2026-12-25, merged 2026-12-26 as 1.6.0 and 1.6.1)
 The first runs on Ubuntu 26.04 with GNOME 50, an NVIDIA GPU and four monitors:
@@ -143,6 +143,10 @@ One file for distributions without a package (`scripts/appimage.sh`, `crates/bun
 - **First live session from it** (KDE Plasma, 2026-12-27, CI's file, still with H.264 of its own): signed in to Windows with the saved credentials, UDP and the graphics pipeline up, drawn with EGL on NVIDIA, from full screen into the app and closed cleanly, in 8 seconds. Its log doesn't say which decoder drew it (`--debug=stats` does), nor whether sound was heard; the app wasn't closed under it.
 - **Live with the system's FFmpeg** (KDE Plasma, Ubuntu 26.04's FFmpeg 8, 2026-12-27): signed in to Windows, H.264 decoded by NVDEC (the statistics' Decode line, read by the user), AAC sound opened through PipeWire, full screen and in the app, closed cleanly.
 - **Not checked:** on GNOME; whether the sound was heard; closing the app under a live session; a desktop's menu with the entry in it, AMD and Intel graphics; a camera; OpenH264's speed; the notice about FFmpeg on a real desktop.
+
+## Arch's package (2026-12-27, not in the AUR)
+Built, installed and run on Arch from `packaging/aur` (`scripts/aur.sh`, `scripts/aur-test.sh`); what is in it and how it is published: [PACKAGES-PLAN.md](PACKAGES-PLAN.md), step 4. It starts with 1.8.1: 1.8.0's sources fail a test with OpenSSL 4.
+Thirteen smoke scripts were run there against the installed package (GTK 4.24, libadwaita 1.10, headless sway, no GPU): rt-server, session, gfx, clip, devices, reconnect, gateway, classic, prefs, consent, directory and launcher pass, the last two after fixes to the tests (a label GTK 4.24 names without its underscore; where a click went in Arch's font). In vnc all but RA2's sign-in passes: Arch's own Xvnc (1.16.2, nettle 4) can't load its RSA key, and TigerVNC's viewer gets the same.
 
 ## Left to do
 On this machine:

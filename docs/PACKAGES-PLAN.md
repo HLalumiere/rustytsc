@@ -2,7 +2,7 @@
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
 apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
-1.7.0, and step 3 in 1.8.0; step 4 isn't begun.** What is marked *assumed* was
+1.7.0, and step 3 in 1.8.0; step 4 is ready in 1.8.1, and not in the AUR yet.** What is marked *assumed* was
 not tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
@@ -63,9 +63,9 @@ release was downloaded by hand.
    locally (`scripts/repos-test.sh`), in a clean container of each release: a changed index,
    one signed by someone else and a changed package are refused, and `apt upgrade` or `dnf
    upgrade` takes an older version to this one.
-6. **Tried, published** (2026-12-27): this machine runs 1.7.0 from the apt repository; dnf
-   and Flatpak took it in clean containers. **Left:** an update from one published release to
-   the next, once there is a second.
+6. **Tried, published** (2026-12-27): 1.7.0 and 1.8.0 from the apt repository on this
+   machine; dnf and Flatpak took 1.7.0 in clean containers. The update from 1.7.0 to 1.8.0
+   came through on Ubuntu 26.04 (this machine), 24.04, Debian 13 and Fedora 45 (sandboxes).
 
 After an upgrade of the distribution, Ubuntu's upgrader turns other people's repositories
 off, and each release has a suite of its own: the `.sources` file is fetched again (the page
@@ -149,19 +149,42 @@ release.
 
 ## 4. Arch (AUR)
 
-1. **A trial build in an Arch container.** Arch has FFmpeg 9.1 (2026-12-27), newer than any
-   in the table above: our FreeRDP and `crates/media` may need changes for it (*assumed*).
-2. **The recipe.** `rustytsc`, built from source (the name was free on 2026-12-27). Not a
-   `-bin`: it would break each time Arch moves FFmpeg to a new library version. With our own
-   FreeRDP in `/usr/lib/rustytsc`, as the other packages: it is a git submodule, which
-   GitHub's source archives leave out, so the recipe names it as a second source, at its
-   exact commit.
-3. **CI.** Built and installed in an Arch container once a week and by hand before a
-   release. Arch changes all the time, so its failure doesn't hold up a merge.
-4. **Updating.** A script writes the version, the checksums and `.SRCINFO`; the user pushes
-   them to the AUR. By CI later, if wanted, with a key of its own.
+`rustytsc`, built from source on each user's computer (the name was free on 2026-12-27).
+Not a `-bin`: it would break each time Arch moves FFmpeg to a new library version.
 
-**From the user:** an AUR account with an SSH key, and first a look at the AUR's rules of the
-day on AI-written recipes (Flathub's ruled it out: docs/STATUS.md, "Packages").
+### What it is (2026-12-27)
 
-**Done when** it builds in a clean Arch container, and the smoke tests that can run there pass.
+- **The recipe** is made from `packaging/aur` by `scripts/aur.sh`: it fills in the version,
+  the sources' checksums and FreeRDP's commit, and writes `.SRCINFO`. FreeRDP is a submodule,
+  which GitHub's archives leave out, so it is a second source. The script compares both
+  archives with the tag before it takes their checksums. The package is laid out as the
+  others (`scripts/package.sh`), our FreeRDP in `/usr/lib/rustytsc`.
+- **Arch's versions** (FFmpeg 9.1, OpenSSL 4.1, Rust 1.101) needed no change in rustytsc.
+  Three things came out of it, all in **1.8.1**, so the AUR starts there:
+  - FreeRDP turned sndio, GStreamer and systemd's journal on where they are installed, so
+    the package would have needed whatever the computer that built it had. Off now, as they
+    were in every other package.
+  - FreeRDP looked for add-ins to load and for settings under the folder it was built in.
+    Where that was in `/tmp`, as many build AUR packages, another user of the computer could
+    make the folder again and put a library there. The paths are fixed ones now, only root's
+    (`crates/freerdp-sys/build.rs`), and `scripts/package.sh` refuses a build that names its
+    folder. (In the packages released so far the folder is `/__w/…`, CI's, which only root
+    can make.)
+  - A test of VNC's TLS failed: OpenSSL 4's server won't send the weak key the test server
+    is to be refused for. rustytsc's own check was right; the test knows OpenSSL 4 now.
+- **CI:** the `aur` job builds, installs and runs it in an Arch container
+  (`scripts/aur-test.sh`). It holds up no merge. Once a week it builds the newest release's
+  recipe instead, with that day's Arch: that failing says the recipe in the AUR is broken.
+
+### Publishing it
+
+1. **From the user:** an AUR account with an SSH key made for it, and the name and address
+   to put on the `Maintainer` line and the commits, which are public for good.
+2. After a release: `scripts/aur.sh`, then `dist/aur`'s files are committed to
+   `ssh://aur@aur.archlinux.org/rustytsc.git` and pushed, by the user.
+3. When Arch moves FFmpeg, OpenSSL or ICU to a new library version, the package has to be
+   built again: `scripts/aur.sh --rel=2`, and so on, tells its users.
+
+**AI-written recipes:** the AUR's submission rules and Arch's package guidelines don't
+mention them (read 2026-12-27). A forum administrator wrote in June 2026 that there is no
+policy for the whole project, and that some work on one.

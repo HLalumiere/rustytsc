@@ -1,0 +1,108 @@
+# Maintainer: HLalumiere <https://github.com/HLalumiere>
+#
+# Made from packaging/aur in rustytsc's repository, by scripts/aur.sh: changes go there.
+
+pkgname=rustytsc
+pkgver=@VERSION@
+pkgrel=@RELEASE@
+pkgdesc="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
+arch=('x86_64')
+url="https://github.com/HLalumiere/rustytsc"
+license=('MIT OR Apache-2.0' 'Apache-2.0')
+depends=(
+  'cairo'
+  'ffmpeg'
+  'fuse3'
+  'glib2'
+  'glibc'
+  'graphene'
+  'gtk4'
+  'hicolor-icon-theme'
+  'icu'
+  'jansson'
+  'krb5'
+  'libadwaita'
+  'libcbor'
+  'libcups'
+  'libfido2'
+  'libgcc'
+  'libpulse'
+  'libsecret'
+  'libusb'
+  'libxkbcommon'
+  'openssl'
+  'pango'
+  'uriparser'
+  'wayland'
+  'zlib'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'cmake'
+  'libdrm'
+  'libglvnd'
+  'libpipewire'
+  'libva'
+  'ninja'
+  'opus'
+  'pcsclite'
+  'v4l-utils'
+  'wayland-protocols'
+)
+optdepends=(
+  'gnome-keyring: saved passwords and the connection directory (or KWallet)'
+  'kwallet: saved passwords and the connection directory (or GNOME Keyring)'
+  'libpipewire: sound with less delay than through PulseAudio'
+  'libva-mesa-driver: H.264 decoded on AMD graphics'
+  'intel-media-driver: H.264 decoded on Intel graphics'
+  'pcsclite: smart cards'
+)
+# (!lto: the C in some crates doesn't link with it. !debug: scripts/package.sh strips.)
+options=('!lto' '!debug')
+# FreeRDP is a submodule, which GitHub's archives leave out: this is its commit there. It is
+# built with rustytsc's own options, and installed in /usr/lib/rustytsc for it alone, beside
+# the freerdp package and never instead of it.
+_freerdp=@FREERDP@
+source=(
+  "$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+  "FreeRDP-$_freerdp.tar.gz::https://github.com/FreeRDP/FreeRDP/archive/$_freerdp.tar.gz"
+  "$pkgname-$pkgver-THIRD-PARTY-NOTICES.md::$url/releases/download/v$pkgver/THIRD-PARTY-NOTICES.md"
+)
+sha256sums=(
+  '@SUM0@'
+  '@SUM1@'
+  '@SUM2@'
+)
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  rm -rf vendor/FreeRDP
+  cp -a "../FreeRDP-$_freerdp" vendor/FreeRDP
+  install -Dm644 "../$pkgname-$pkgver-THIRD-PARTY-NOTICES.md" dist/THIRD-PARTY-NOTICES.md
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target CARGO_NET_OFFLINE=true
+  # Messages name source files: without the folders of the computer that built them.
+  local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTFLAGS+=" --remap-path-prefix=$srcdir=/usr/src --remap-path-prefix=$cargo_home=/usr/src/cargo"
+  scripts/package.sh
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target CARGO_NET_OFFLINE=true
+  # What reads files and what a server sends.
+  cargo test --release --locked -p rdpfile -p directory -p media -p remote -p rfb
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  cp -dr --preserve=mode,timestamps dist/stage/usr "$pkgdir/"
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  mv "$pkgdir/usr/share/doc/$pkgname"/LICENSE-* "$pkgdir/usr/share/licenses/$pkgname/"
+}
