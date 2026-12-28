@@ -17,7 +17,7 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_shell, delegate_xdg_window,
+    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     subcompositor::SubcompositorState,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
@@ -441,6 +441,8 @@ pub struct App {
     pub always_lock: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
+    /// Input held until the server has a RemoteApp window active.
+    rail_waits: std::cell::RefCell<Option<rail::Waits>>,
     notice: Option<notice::Notice>,
     /// From a broken connection until the new one draws: graphics frames run but the
     /// screen keeps the last picture (the server deletes and recreates every surface,
@@ -495,8 +497,10 @@ fn gpu(conn: &Connection) -> Option<Gpu> {
         return None;
     }
     match Gpu::new(conn) {
-        Ok(g) => {
+        Ok(mut g) => {
             eprintln!("rendering with EGL/GLES on {}", g.renderer_name());
+            let (filter, sharpen) = crate::flags::enlarging();
+            g.set_enlarging(filter, sharpen);
             Some(g)
         }
         Err(e) => {
@@ -614,6 +618,7 @@ impl App {
             view_only: false,
             always_lock: false,
             reconnecting: None,
+            rail_waits: Default::default(),
             notice: None,
             hold: Hold::START,
             hold_timer: None,
@@ -1560,6 +1565,11 @@ impl App {
 
     /// Queue input for the session (dropped if it has ended).
     fn send(&self, ev: InputEvent) {
+        // For a RemoteApp window the server hasn't made active yet: in its turn.
+        if let Some(w) = self.rail_waits.borrow_mut().as_mut() {
+            w.input.push(ev);
+            return;
+        }
         if let Some(s) = &self.session {
             s.send(ev);
         }
@@ -2316,6 +2326,7 @@ impl PointerHandler for App {
                     self.release_buttons();
                     self.pointer_serial = None;
                     self.rel.focus = None;
+                    self.rail_pointer_left(&e.surface);
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked() => {}
                 PointerEventKind::Motion { .. } => {
@@ -2335,6 +2346,9 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
+                    if down && self.buttons_down.is_empty() {
+                        self.rail_pressed(&e.surface, e.position);
+                    }
                     note_button(&mut self.buttons_down, button, down, self.rel.locked());
                     if self.rel.locked() {
                         self.relative_button(button, down);
@@ -2455,6 +2469,8 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
             // each whose have changed.
             if ours {
                 app.present(qh);
+            } else {
+                app.rail_surface_scale(surface, scale.max(1) as f64 / 120.0, qh);
             }
         }
     }
@@ -2469,6 +2485,7 @@ delegate_keyboard!(App);
 delegate_pointer!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
+delegate_xdg_popup!(App);
 delegate_registry!(App);
 delegate_simple!(App, WpViewporter, 1);
 delegate_simple!(App, WpFractionalScaleManagerV1, 1);

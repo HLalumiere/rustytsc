@@ -8,7 +8,7 @@ pkgrel=@RELEASE@
 pkgdesc="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
 arch=('x86_64')
 url="https://github.com/HLalumiere/rustytsc"
-license=('MIT OR Apache-2.0' 'Apache-2.0')
+license=('MIT OR Apache-2.0' 'Apache-2.0' 'LGPL-3.0-or-later')
 depends=(
   'cairo'
   'ffmpeg'

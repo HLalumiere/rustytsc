@@ -13,15 +13,26 @@
 #        to the one with the focus; one closed, the other stays and takes typing.
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
 #        window, and back in it the first key typed already goes there.
+#   silent  a server that doesn't say which window is active (#53): a click waits for that
+#        once for each window, not every time.
 #   K6   in part: a dialog has a window of its own, over its owner; it goes, and typing goes
 #        to the owner again.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
-#        own, and goes.
+#        own, and goes; one that would run past the screen's bottom edge shows whole over
+#        it, and a click in it, or a press outside it that is let go in it, is the server's
+#        at the point under the pointer.
+#   pointer  off the program's windows, the server has it over none of them; not when it only
+#        goes from a window to its menu.
 #   K4, K5  in part: a size given here reaches the server, and a size, a maximize and a
 #        restore by the server reach the window: its picture is whole at each.
 #   office  what Office's windows do (#49, #51, #52): its shadow's strips aren't shown; a
 #        size given here is taken while its style has lost the frame for a moment; one
-#        restored in two orders isn't sent to its place at the size of a minimized one.
+#        restored in two orders isn't sent to its place at the size of a minimized one; a
+#        dialog told of without its caption has a window of its own.
+#   scale  on a screen at 125 % beside a larger one at 100 %, a window is drawn at the
+#        screen's pixels, not left to the compositor to enlarge: with the crisp filter as it
+#        was sent, with the smooth one without ClearType's coloured fringes, with RAVU as it
+#        draws them.
 #   K13  a maximized window after a reconnect: still maximized, in the same window here, its
 #        picture whole; and restore works.
 #   K17  the session on another screen (locked, say): a desktop notification after about 5 s,
@@ -42,7 +53,7 @@
 # the icons (sway can't); a real lock screen; a farm with a broker.
 #
 #   bash scripts/rail-smoke.sh [--keep]     # --keep leaves the servers, sway and the windows
-#   CASES="K16 main restart farm"           # some of them (main: every other K, one session)
+#   CASES="K16 main restart farm scale"     # some of them (main: every other K, one session)
 # Controls, each of which must FAIL (none is part of a normal run):
 #   RAIL_BREAK=deaf       the server follows no message (sizes, closes): K12, K4 and K1
 #   RAIL_BREAK=icons      it sends no icon: K10
@@ -72,14 +83,15 @@ source "$ROOT/tests/smoke/headless-sway.sh"
 RT_PORT=${RT_PORT:-33930}
 source "$ROOT/tests/smoke/rt-server.sh"
 source "$ROOT/tests/smoke/input.sh"
+source "$ROOT/tests/smoke/outputs.sh"
 PIX="python3 $ROOT/tests/smoke/pix.py"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
-CASES=${CASES:-K16 main restart farm}
+CASES=${CASES:-K16 main restart farm scale}
 for c in $CASES; do
-    case $c in K16 | main | restart | farm) ;; *) echo "CASES: no case $c here (these are: K16 main restart farm)"; exit 2 ;; esac
+    case $c in K16 | main | restart | farm | scale) ;; *) echo "CASES: no case $c here (these are: K16 main restart farm scale)"; exit 2 ;; esac
 done
 want() { [[ " $CASES " == *" $1 "* ]]; }
 case "$BREAK" in "" | deaf | icons | screen | drop) ;; *) echo "RAIL_BREAK is deaf, icons, screen or drop"; exit 2 ;; esac
@@ -136,7 +148,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 # connections, so two sessions can't share one.
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
-    [app]=127.0.0.8 [app2]=127.0.0.9)
+    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [ravu]=127.0.0.12)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -300,6 +312,7 @@ main_windows() {
     expect "K12: a key typed in the second goes to it" settled 2 goes_to main 30 300
     wm main "Untitled - Notepad" focus
     expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
+    [ "$BREAK" = deaf ] || silent
     m=$(smark main)
     swaymsg workspace 2 > /dev/null
     expect "K8: the focus elsewhere here, the server is told" heard main "$m" "rail: activate 100 off" 3
@@ -322,6 +335,7 @@ main_windows() {
     tell main "rail window 400 60,60 300x200 $RED dialog owner=100 Save As"
     settled 5 shows main "Save As"
     expect "K6: the dialog has a window of its own, its picture whole" settled 3 whole main "Save As" $RED
+    expect "K6: the desktop is told whose it is" said main "window 400 belongs to window 100" 1
     wm main "Save As" focus
     expect "K6: typing goes to the dialog" settled 2 goes_to main 33 400
     tell main "rail delete 400"
@@ -329,12 +343,26 @@ main_windows() {
     wm main "Untitled - Notepad" focus
     expect "K6: and typing goes to its owner again" settled 2 goes_to main 34 100
 
+    tell main "rail window 410 60,60 300x200 $RED bare owner=100 Font"
+    settled 5 shows main "Font"
+    expect "office: a dialog told of without its caption has a window of its own, whole" settled 3 whole main "Font" $RED
+    expect "office: the desktop is told whose it is" said main "window 410 belongs to window 100" 1
+    tell main "rail delete 410"
+    expect "office: it closes, its owner stays" eval 'settled 3 gone main "Font" && shows main "Untitled - Notepad"'
+    wm main "Untitled - Notepad" focus
+
     # K2
     tell main "rail window 200 60,50 200x100 $GREEN popup owner=100"
     expect "K2: the menu shows over its window, at its place, whole" settled 3 menu_shows
     expect "K2: it is no window of its own" count_is main 1
     tell main "rail delete 200"
     expect "K2: it goes, and what was under it is back" settled 3 whole_there main
+    # As on a wide monitor: over half the width of the screen, and not all of it.
+    tell main "rail window 420 40,60 900x100 $GREEN snapbar"
+    expect "Snap Layouts: Windows' bar over a dragged window doesn't show" eval 'sleep 0.5; whole_there main && ! menu_shows'
+    tell main "rail delete 420"
+
+    pointer_and_edge
 
     # K4, K5
     m=$(smark main)
@@ -371,6 +399,9 @@ main_windows() {
     # What a desktop does with a window that asks to be maximized (sway does nothing).
     wm main "Untitled - Notepad" "resize set $SWAY_W $SWAY_H, move position 0 0"
     expect "K5: maximized, the picture fills the screen, whole" eval 'settled 3 sized main "Untitled - Notepad" "$SWAY_W $SWAY_H" && settled 3 whole main "Untitled - Notepad" $BLUE'
+    # (KWin may refuse one at first, and does it when asked again: rail.rs, maximize_again.)
+    expect "K5: a desktop that maximizes nothing is asked again, 3 times at most" \
+        eval 'said main "a maximize the desktop didn.t follow is asked again" 2 && sleep 0.5 && [ "$(grep -ac "is asked again" "$W/main.log")" -le 3 ]'
     l=$(lmark main); m=$(smark main)
     tell main drop drop
     expect "K13: the connection cut, the session reconnects" said main "^reconnected" 15 "$l"
@@ -383,6 +414,101 @@ main_windows() {
     expect "K13: restored, it has its size of before, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
     wm main "Untitled - Notepad" focus
     expect "K13: and it takes typing" settled 2 goes_to main 35 100
+}
+# The window (640x400) at 100,100, the server's screen as large as this one.
+pointer_and_edge() {
+    local m l
+    # vp W H STEP...: a pointer that stays when it ends (keep_pointer's).
+    p() { timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" "$@"; }
+    at_server() { heard main "$m" "mouse event \\(flags:$1 pos:$2\\)" "${3:-3}"; }
+    keep_pointer
+    tell main "cursor watch" "cursor watch on"
+    m=$(smark main)
+    p @300,300 s300
+    expect "pointer: over the window, the server has it there" at_server 0x0800 200,200
+    tell main "rail window 200 60,50 200x100 $GREEN popup owner=100"
+    settled 3 menu_shows
+    m=$(smark main)
+    p @300,300 s50 @200,200 s400
+    expect "pointer: from the window to its menu, it never left" eval 'at_server 0x0800 100,100 && sleep 0.5 && [ "$(times main "$m" "pos:1599,999")" = 0 ]'
+    tell main "rail delete 200"
+    m=$(smark main)
+    p @300,300 s50 @1200,800 s300
+    expect "pointer: off the windows, the server has it over none" at_server 0x0800 1599,999
+
+    # Low on the screen: 300 of the window's 400 rows are on it.
+    wm main "Untitled - Notepad" "move position 100 700"
+    l=$(lmark main)
+    tell main "rail window 200 60,250 200x150 $GREEN popup owner=100"
+    expect "K2: a menu past the screen's bottom edge shows whole, at the edge" settled 3 menu_at 160 850
+    # (Unless sway took longer to say than a menu waits: a busy machine.)
+    expect "K2: it never showed elsewhere" eval 'tail -n +"$(( l + 1 ))" "$W/main.log" | awk "
+        /popup 200 .*does it fit/ { asked = \$1 } /popup 200 shows \\(0, -100\\)/ { fits = \$1 }
+        /popup 200 drawn/ && !drawn { drawn = 1; ok = fits || \$1 - asked > 0.09 } END { exit !ok }"'
+    m=$(smark main)
+    p @260,900 s50 c272 s200
+    expect "K2: a click in it is the server's at the point under the pointer" eval 'at_server 0x9000 160,300 && at_server 0x1000 160,300'
+    tell main "rail delete 200"
+    # At the pointer: over it, not under it.
+    p @260,940 s200
+    tell main "rail window 201 160,260 200x150 $GREEN popup owner=100"
+    expect "K2: one opened at the pointer goes above it" settled 3 menu_at 260 770
+    m=$(smark main)
+    p @300,980 s50 c272 s200
+    expect "K2: a click beside it, where the server has it, is beside it there too" \
+        eval 'at_server 0x9000 200,257 && at_server 0x1000 200,257 && [ "$(times main "$m" "pos:200,280")" = 0 ]'
+    tell main "rail delete 201"
+    p @260,940 s200
+    m=$(smark main)
+    p @260,940 d272 s1500 @270,800 s300 u272 s200 &
+    heard main "$m" "flags:0x9000 pos:160,240" 5
+    tell main "rail window 202 160,260 200x150 $GREEN popup owner=100"
+    wait $!
+    expect "K2: opened by a press, let go in it: the server's at the point under the pointer" at_server 0x1000 170,290
+    tell main "rail delete 202"
+    p @1200,200 s300
+    drop_pointer
+    wm main "Untitled - Notepad" "move position 100 100"
+    settled 3 whole main "Untitled - Notepad" $BLUE
+}
+# menu_at X Y: a menu of 200x150 there on the screen, whole: green in a darker border.
+menu_at() {
+    grim -t ppm "$W/shot.ppm" || return 1
+    near $GREEN $(($1 + 10)) $(($2 + 10)) && near $GREEN $(($1 + 189)) $(($2 + 139)) \
+        && near 106010 $(($1 + 100)) $(($2 + 4)) && near 106010 $(($1 + 100)) $(($2 + 145)) \
+        && near 106010 $(($1 + 4)) $(($2 + 75)) && near 106010 $(($1 + 195)) $(($2 + 75)) \
+        && near $BLUE $(($1 + 100)) $(($2 - 10))
+}
+# A server that doesn't say which window is active: the first click on each window waits
+# for that in vain, and goes; those after aren't held.
+silent() {
+    local m l unheard="the server didn't say that it is active"
+    clicks() { times main "$m" 'Client sent a mouse event \(flags:0x9000 '; }
+    unsaid() { tail -n +"$(( l + 1 ))" "$W/main.log" | grep -ac -- "$unheard"; }
+    click() {
+        local x y
+        read -r _ x y _ <<< "$(window main "$1")"
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(( x + 150 )) $(( y + 150 )) 272 1
+        # Longer than one is held.
+        sleep 0.7
+    }
+    tell main "cursor watch" "cursor"
+    tell main "rail deaf on"
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: a click on each window waits, and goes" eval '[ "$(clicks)" = 2 ] && [ "$(unsaid)" = 2 ]'
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: those after aren't held" eval '[ "$(clicks)" = 3 ] && [ "$(unsaid)" = 0 ]'
+    expect "silent: each window is still asked for before its click" heard main "$m" "rail: activate 300 on" 1
+    tell main "rail deaf off"
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: and once it answers, all is as before" eval '[ "$(clicks)" = 2 ] && [ "$(unsaid)" = 0 ] && state_is main "100=[^;]* active"'
 }
 menu_shows() {
     local x y
@@ -554,9 +680,68 @@ farm_app() {
     expect "farm, a program: no panic" no_panic app
 }
 
+# --- A smaller screen at 125 % beside one at 100 % -------------------------------------------
+# across Y: both of the window's inner edges on row Y of the 125 % screen fall between two of
+# its pixels, none a mixture: 8 remote pixels of border are 10 there, from 50 to 849.
+across() {
+    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
+    near 183060 59 "$1" && near $BLUE 60 "$1" && near $BLUE 839 "$1" && near 183060 840 "$1"
+}
+# plain Y: on row Y of that screen the stroke drawn by "rail letters" is there (dark in the
+# middle, from 200 to 203) and has next to no colour, and the red line at 250 has its own.
+plain() {
+    local x
+    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
+    for x in $(seq 197 206); do [ "$(tint $x "$1")" -le 50 ] || return 1; done
+    [ "$($PIX "$W/shot.ppm" at 202 "$1" | cut -d' ' -f2)" -lt 90 ] && near E00000 250 "$1"
+}
+# tint X Y: how far apart the pixel's channels are.
+tint() { $PIX "$W/shot.ppm" at "$1" "$2" | tr ' ' '\n' | sort -n | sed -n '1p;$p' | paste -sd' ' | awk '{ print $2 - $1 }'; }
+# as_sent Y: there it has the colours sent, each pixel the mean by area of those under it.
+as_sent() {
+    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
+    near FF8000 200 "$1" && near 402000 201 "$1" && near 004080 202 "$1" && near 40A0FF 203 "$1" && near E00000 250 "$1"
+}
+# trained Y: there it is as RAVU draws it with 18 % of sharpening.
+trained() {
+    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
+    near FF9800 200 "$1" && near 3E0500 201 "$1" && near 00118F 202 "$1" && near 40C2FF 203 "$1" && near DF0000 250 "$1"
+}
+# enlarged NAME [OPTION...]: a session's window on the screen at 125 %, at 40,40.
+enlarged() {
+    session "$@" --app=notepad --debug=rail
+    said "$1" "rail: window 100 drawn" 20 && settled 5 shows "$1" "Untitled - Notepad" || { fail "$1: the program's window doesn't show"; dump "$1"; return 1; }
+    wm "$1" "Untitled - Notepad" "move container to output $OUT2"
+    wm "$1" "Untitled - Notepad" "move position 40 40"
+}
+scaled() {
+    OUT2=
+    smoke_outputs MAIN:1600x1000@0,0 OUT2:1200x800@1600,0*1.25 || { fail "scale: no second screen"; return 1; }
+    enlarged scale || return
+    expect "scale: the server is told one scale for both screens, the larger one's" \
+        eval 'heard scale 0 "rail: monitor 0,0 1600x1000 scale 100" 2 && heard scale 0 "rail: monitor 1600,0 1200x800 scale 100" 2'
+    expect "scale: on the screen at 125 % the window is drawn at its pixels, its edges sharp" settled 5 across 300
+    tell scale "rail letters 100"
+    expect "scale: a stroke keeps the colours it was sent with, the filter being crisp and nothing sharpened" settled 3 as_sent 200
+    expect "scale: no panic" no_panic scale
+    kill "${PID[scale]}"; ended scale 6
+    # The same with the other filter, as a connection file asks for it.
+    enlarged smooth --set "rustytsc enlarge filter:s:smooth" --set "rustytsc sharpen:i:18" || return
+    expect "scale, smooth: the window's edges are sharp there too" settled 5 across 300
+    tell smooth "rail letters 100"
+    expect "scale, smooth: a stroke's ClearType fringes don't show, and a red line stays red" settled 3 plain 200
+    expect "scale, smooth: no panic" no_panic smooth
+    kill "${PID[smooth]}"; ended smooth 6
+    enlarged ravu --enlarge-filter=ravu --sharpen=18 || return
+    tell ravu "rail letters 100"
+    expect "scale, ravu: a stroke is dark, with its colours, and a red line stays red" settled 3 trained 200
+    expect "scale, ravu: the filter can be used here" eval '! grep -q "ravu can.t be used" "$W/ravu.log"'
+    expect "scale, ravu: no panic" no_panic ravu
+}
+
 # --- The run -----------------------------------------------------------------------------------
 GPU=1
-if want K16 || want main || want restart; then
+if want K16 || want main || want restart || want scale; then
     "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
     if ! grep -aq "^capability gpu: yes" "$W/capabilities.txt"; then
         GPU=
@@ -592,6 +777,7 @@ for p in ${PARTS[@]+"${PARTS[@]}"}; do
 done
 # Alone, at the end: it changes the screen.
 if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
+if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve ravu --gfx --rail; echo "--- scale"; scaled; fi
 echo "--- $(( SECONDS - T0 )) s"
 if [ $FAILED = 0 ]; then echo "PASS (the logs: $W)"; else echo "FAIL (the logs: $W)"; fi
 if [ "$KEEP" = --keep ]; then

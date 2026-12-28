@@ -134,6 +134,19 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The same monitors, all at the scale of the largest one: for RemoteApp, whose windows
+    /// are drawn here at one scale. Windows would draw a window anew at the scale of each
+    /// monitor it is on.
+    pub fn at_one_scale(mut self) -> Self {
+        let big = self.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
+        if let Some((desktop, device)) = big.map(|m| (m.desktop_scale_factor, m.device_scale_factor)) {
+            for m in &mut self.monitors {
+                (m.desktop_scale_factor, m.device_scale_factor) = (desktop, device);
+            }
+        }
+        self
+    }
+
     /// Convert desktop coordinates (primary monitor at (0,0), others possibly negative, as
     /// in [`Monitor`] and [`OutputPlacement`]) to framebuffer coordinates, where (0,0) is
     /// the top-left of the desktop bounding box. Remote frames and input use framebuffer
@@ -862,6 +875,10 @@ mod tests {
         assert_eq!(l.monitors[0].device_scale_factor, 140);
         assert_eq!(l.monitors[1].desktop_scale_factor, 100);
         assert_no_overlap(&l);
+        // RemoteApp: the same places, at the largest one's scale.
+        let one = l.clone().at_one_scale();
+        assert_eq!(rects(&one), rects(&l));
+        assert!(one.monitors.iter().all(|m| (m.desktop_scale_factor, m.device_scale_factor) == (150, 140)));
     }
 
     #[test]

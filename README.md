@@ -292,4 +292,4 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-FreeRDP (`vendor/FreeRDP`) is a separate project under the Apache License 2.0.
+FreeRDP (`vendor/FreeRDP`) is a separate project under the Apache License 2.0. RAVU ([`crates/session/src/render/ravu`](crates/session/src/render/ravu)), one of the filters for enlarged RemoteApp windows, is by Bin Jin and under the GNU LGPL, version 3 or later.

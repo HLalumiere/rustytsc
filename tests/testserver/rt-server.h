@@ -129,6 +129,9 @@ BOOL rt_gfx_draw(rtPeerContext* c);
  * colour; or deleted. Surface numbers from 2 up are the caller's. */
 BOOL rt_gfx_window(rtPeerContext* c, UINT16 surface, UINT32 window, UINT32 w, UINT32 h,
                    const BYTE rgb[3], UINT32 border);
+/* Draws on it, in 100,100 to 199,199, what ClearType makes of an upright stroke: orange, black
+ * and blue columns at 120 to 122, on white; and a red line one column wide at 160. */
+BOOL rt_gfx_window_letters(rtPeerContext* c, UINT16 surface);
 BOOL rt_gfx_window_gone(rtPeerContext* c, UINT16 surface);
 
 #endif

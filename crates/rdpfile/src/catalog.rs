@@ -523,6 +523,7 @@ const TLS_VERSION: &[(i64, &str)] = &[(0x0301, "TLS 1.0"), (0x0302, "TLS 1.1"), 
 const TLS_MAX: &[(i64, &str)] = &[(0, "The newest both sides have"), (0x0302, "TLS 1.1"), (0x0303, "TLS 1.2"), (0x0304, "TLS 1.3")];
 const KEYBOARD_TYPE: &[(i64, &str)] = &[(4, "IBM enhanced (101/102 keys)"), (7, "Japanese"), (8, "Korean")];
 const RENDERER: &[(&str, &str)] = &[("gpu", "GPU (EGL/GLES), CPU if that fails"), ("shm", "CPU (shared memory)")];
+const ENLARGE: &[(&str, &str)] = &[("crisp", "Crisp"), ("smooth", "Smooth"), ("ravu", "RAVU (experimental)")];
 const DECODER: &[(&str, &str)] = &[("auto", "Automatic: NVDEC, VA-API, then software"), ("cuda", "NVDEC (NVIDIA)"), ("vaapi", "VA-API"), ("software", "Software")];
 const AUDIO_BACKEND: &[(&str, &str)] = &[("native", "rustytsc's player"), ("freerdp", "FreeRDP's PulseAudio output")];
 // 10 is "no key": a file's `i` value can't be negative, and 0 to 9 are levels.
@@ -682,6 +683,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "disableremoteappcapscheck", page: Page::RemoteApp, section: "Program", label: "Skip the RemoteApp capability check", help: "Start the program even if the computer doesn't report RemoteApp support", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "remoteappmousemoveinject", page: Page::RemoteApp, section: "Program", label: "Inject mouse moves", help: "Send pointer moves to RemoteApp windows as input", applies: Applies::Ignored("not in FreeRDP"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "workspace id", page: Page::RemoteApp, section: "Program", label: "Workspace", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
+    Setting { key: "rustytsc enlarge filter", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Enlarge with", help: "How a window looks on a screen whose scale is larger than your largest monitor's", default: Default::Str("crisp"), widget: Widget::Words(ENLARGE), option: Some("--enlarge-filter"), applies: Applies::Rustytsc, needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "rustytsc sharpen", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Sharpen", help: "How much a window enlarged there is sharpened; 0 for not at all", widget: Widget::Number { min: 0, max: 100, unit: "%" }, option: Some("--sharpen"), applies: Applies::Rustytsc, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     // Security.
     Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
     Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Writes dist/THIRD-PARTY-NOTICES.md: the license of every Rust crate built in (through
-# cargo-about, packaging/about.toml) and FreeRDP's, which the packages bundle.
+# cargo-about, packaging/about.toml), FreeRDP's, which the packages bundle, and RAVU's,
+# which the session has built in.
 # scripts/package.sh puts it in the packages' documentation.
 #
 #   scripts/notices.sh [--out=FILE]
@@ -39,5 +40,22 @@ fi
     echo '```text'
     cat vendor/FreeRDP/LICENSE
     echo '```'
+    ravu=crates/session/src/render/ravu
+    echo
+    echo "## RAVU (ravu-zoom-ar-r3-rgb)"
+    echo
+    echo "rustytsc-session uses RAVU, by Bin Jin, for its enlarge filter of that name. RAVU and"
+    echo "its use are covered by the GNU Lesser General Public License, version 3 or later, below"
+    echo "with the GNU General Public License it adds to. It comes from"
+    echo "https://github.com/bjin/mpv-prescalers (commit $(sed -n 's/.*(commit \([0-9a-f]\{40\}\)).*/\1/p' "$ravu/README.md")),"
+    echo "its shader unchanged and its tables as 16-bit numbers. Its files are in rustytsc's"
+    echo "sources, $ravu, at https://github.com/HLalumiere/rustytsc:"
+    echo "with them changed, rustytsc can be built again."
+    for text in COPYING.LESSER COPYING; do
+        echo
+        echo '```text'
+        cat "$ravu/$text"
+        echo '```'
+    done
 } >>"$out"
 echo "$out"

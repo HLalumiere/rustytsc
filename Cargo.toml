@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/remote", "crates/rfb", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto", "crates/bundle"]
 
 [workspace.package]
-version = "1.8.4"
+version = "1.8.5"
 edition = "2021"
 # The Rust of the newest Ubuntu LTS (26.04), and raised with the next one.
 rust-version = "1.93"

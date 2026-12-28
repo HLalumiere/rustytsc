@@ -15,6 +15,7 @@
  *
  * Every client message is logged:
  *   connection N: rail: client status 0xFLAGS
+ *   connection N: rail: monitor X,Y WxH scale S     (each, before the windows are told)
  *   connection N: rail: work area L,T,R,B            (a system parameter; others: "system
  *                                                    parameters 0xMASK")
  *   connection N: rail: exec "PROGRAM" "ARGUMENTS"
@@ -25,8 +26,9 @@
  * and followed in the simple way: exec of a program it knows (notepad) makes a window,
  * the first at 100,80, 640x400; logoff.exe logs the session off; any other is answered as
  * "file not found". Activate raises the window; close deletes it and those it owns;
- * maximize gives it the work area (the desktop until the client sends one), minimize and
- * restore change its state, and a move its rectangle.
+ * maximize gives it its monitor (the whole desktop where the client named none), or the
+ * work area once the client sent one there, which windows already maximized there follow;
+ * minimize and restore change its state, and a move its rectangle.
  *
  * A window's picture is its colour within a border of BORDER pixels in half that colour,
  * exactly (SolidFills), so that pixels tell which window shows and whether it is whole.
@@ -34,9 +36,12 @@
  * Its commands (the FIFO's "rail ..."), each answered with a line "connection N: rail:
  * ..." once sent, or why not:
  *   rail window ID X,Y WxH RRGGBB [KIND] [owner=ID] [TITLE]   a new window; KIND is
- *                                 main (the default), dialog (a caption, no sizing), popup
+ *                                 main (the default), dialog (a caption, no sizing), bare
+ *                                 (a dialog as Office's are told of: without its caption
+ *                                 and WS_VISIBLE, and never with them), popup
  *                                 (a menu: no caption, a tool window), shadow (a strip of
- *                                 the shadow Office lays round its windows)
+ *                                 the shadow Office lays round its windows), snapbar
+ *                                 (Windows 11's Snap Layouts bar, over a dragged window)
  *   rail rect ID X,Y WxH          moved and sized by the program
  *   rail show ID normal|minimized|maximized|hidden
  *   rail restoring ID             out of minimized, told as Windows does at times: its
@@ -45,6 +50,8 @@
  *                                 as Office tells it again and again, and its own again
  *   rail title ID TITLE
  *   rail delete ID                it closed (what it owns too)
+ *   rail letters ID               a stroke as ClearType draws it, and a red line, on its
+ *                                 picture (see rt_gfx_window_letters), until it is drawn anew
  *   rail icon ID                  its big (32x32) and small (16x16) icons, in its colour
  *   rail minmax ID WxH WxH        the smallest and largest size it takes
  *   rail cloak ID on|off
@@ -390,6 +397,14 @@ static BOOL send_desktop(rtPeerContext* c, UINT32 flags)
 static BOOL hook(rtPeerContext* c)
 {
 	rtRail* r = c->m[RT_RAIL];
+	const rdpSettings* s = c->_p.settings;
+	for (UINT32 i = 0; i < freerdp_settings_get_uint32(s, FreeRDP_MonitorCount); i++)
+	{
+		const rdpMonitor* m = freerdp_settings_get_pointer_array(s, FreeRDP_MonitorDefArray, i);
+		if (m)
+			rt_say("connection %u: rail: monitor %d,%d %dx%d scale %" PRIu32, c->id, m->x, m->y,
+			       m->width, m->height, m->attributes.desktopScaleFactor);
+	}
 	BOOL ok = begin(c);
 	EnterCriticalSection(&desk.lock);
 	if (desk.other_screen)
@@ -471,6 +486,66 @@ static BOOL delete_window(rtPeerContext* c, UINT32 id)
 	return end(c) && ok && tell_desktop(c);
 }
 
+/* The monitor under the middle of `w`, else the whole desktop. */
+static RECTANGLE_16 monitor_of(const rdpSettings* s, const rtWindow* w)
+{
+	const INT32 x = w->x + (INT32)(w->w / 2), y = w->y + (INT32)(w->h / 2);
+	const UINT32 n = freerdp_settings_get_uint32(s, FreeRDP_MonitorCount);
+	for (UINT32 i = 0; i < n; i++)
+	{
+		const rdpMonitor* m = freerdp_settings_get_pointer_array(s, FreeRDP_MonitorDefArray, i);
+		if (m && x >= m->x && x < m->x + m->width && y >= m->y && y < m->y + m->height)
+			return (RECTANGLE_16){ (UINT16)m->x, (UINT16)m->y, (UINT16)(m->x + m->width),
+				                   (UINT16)(m->y + m->height) };
+	}
+	return (RECTANGLE_16){ 0, 0, (UINT16)freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
+		                   (UINT16)freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight) };
+}
+
+/* Over its monitor, or the work area if that is on it. */
+static void fill_monitor(const rdpSettings* s, rtWindow* w)
+{
+	RECTANGLE_16 r = monitor_of(s, w);
+	const RECTANGLE_16* a = &desk.work_area;
+	if (desk.work_area_set && (INT16)a->left >= (INT16)r.left && (INT16)a->left < (INT16)r.right &&
+	    (INT16)a->top >= (INT16)r.top && (INT16)a->top < (INT16)r.bottom)
+	{
+		/* Windows cuts it to the monitor. */
+		r.left = a->left;
+		r.top = a->top;
+		r.right = (UINT16)MIN((INT16)r.right, (INT16)a->right);
+		r.bottom = (UINT16)MIN((INT16)r.bottom, (INT16)a->bottom);
+	}
+	w->x = (INT16)r.left;
+	w->y = (INT16)r.top;
+	w->w = (UINT32)((INT16)r.right - (INT16)r.left);
+	w->h = (UINT32)((INT16)r.bottom - (INT16)r.top);
+}
+
+/* The work area changed: the windows maximized on its monitor follow it, as on Windows. */
+static BOOL refill(rtPeerContext* c)
+{
+	const rdpSettings* s = c->_p.settings;
+	UINT32 ids[MAX_WINDOWS];
+	size_t n = 0;
+	EnterCriticalSection(&desk.lock);
+	for (size_t i = 0; i < desk.count; i++)
+	{
+		rtWindow* w = &desk.w[i];
+		const rtWindow was = *w;
+		if (w->show != WINDOW_SHOW_MAXIMIZED)
+			continue;
+		fill_monitor(s, w);
+		if (w->x != was.x || w->y != was.y || w->w != was.w || w->h != was.h)
+			ids[n++] = w->id;
+	}
+	LeaveCriticalSection(&desk.lock);
+	BOOL ok = TRUE;
+	for (size_t i = 0; i < n; i++)
+		ok = tell_window(c, ids[i], FALSE, RECT_FIELDS) && ok;
+	return ok;
+}
+
 /* Shown in state `show`: maximized over the work area, or back to its own rectangle. */
 static BOOL show_window(rtPeerContext* c, UINT32 id, UINT32 show)
 {
@@ -491,14 +566,7 @@ static BOOL show_window(rtPeerContext* c, UINT32 id, UINT32 show)
 		if (show == WINDOW_SHOW_MAXIMIZED)
 		{
 			w->style |= WS_MAXIMIZE;
-			w->x = desk.work_area_set ? (INT16)desk.work_area.left : 0;
-			w->y = desk.work_area_set ? (INT16)desk.work_area.top : 0;
-			w->w = desk.work_area_set
-			           ? (UINT32)((INT16)desk.work_area.right - (INT16)desk.work_area.left)
-			           : freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth);
-			w->h = desk.work_area_set
-			           ? (UINT32)((INT16)desk.work_area.bottom - (INT16)desk.work_area.top)
-			           : freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight);
+			fill_monitor(s, w);
 		}
 		else if (show == WINDOW_SHOW_MINIMIZED)
 		{
@@ -706,7 +774,7 @@ static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 			desk.work_area = ev->rect;
 			desk.work_area_set = TRUE;
 			LeaveCriticalSection(&desk.lock);
-			return TRUE;
+			return refill(c);
 		default:
 			break;
 	}
@@ -885,6 +953,17 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 		ex_style = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 		p += 6;
 	}
+	else if (strncmp(p, "bare", 4) == 0)
+	{
+		style = WS_POPUP | WS_SYSMENU;
+		p += 4;
+	}
+	else if (strncmp(p, "snapbar", 7) == 0)
+	{
+		style = WS_POPUP;
+		ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
+		p += 7;
+	}
 	else if (strncmp(p, "main", 4) == 0)
 		p += 4;
 	p += strspn(p, " ");
@@ -992,6 +1071,13 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 	}
 	else if (strcmp(what, "delete") == 0)
 		ok = delete_window(c, id);
+	else if (strcmp(what, "letters") == 0)
+	{
+		ok = FALSE;
+		for (size_t i = 0; i < MAX_WINDOWS; i++)
+			if (r->pictures[i].window == id)
+				ok = rt_gfx_window_letters(c, r->pictures[i].surface);
+	}
 	else if (strcmp(what, "icon") == 0)
 	{
 		EnterCriticalSection(&desk.lock);

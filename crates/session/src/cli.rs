@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use rdpfile::trust::Redirection;
+use crate::render::EnlargeFilter;
 
 /// `--debug` topics.
 pub const DEBUG_TOPICS: [&str; 9] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor", "vnc"];
@@ -113,6 +114,11 @@ pub struct Options {
     pub audio_delay: Option<u32>,
     pub audio_backend: AudioBackend,
     pub renderer: Renderer,
+    /// `--enlarge-filter`: how a RemoteApp window is drawn on a screen with a larger scale
+    /// than the one Windows draws it at.
+    pub enlarge_filter: EnlargeFilter,
+    /// `--sharpen=<percent>`: how strongly such a window is sharpened (0..=100).
+    pub sharpen: Option<u32>,
     /// `--decoder`: `None` tries NVDEC, VA-API, then software.
     pub decoder: Option<media::Backend>,
     /// `--copy-video`: the hardware decoder's pictures aren't drawn from where they are
@@ -229,6 +235,12 @@ Connection, sound and picture:
                            H.264 decoder (auto: NVDEC, then VA-API, then software)
   --copy-video             copy what the GPU decodes through memory, instead of drawing
                            it from the decoder's own
+  --enlarge-filter=crisp|smooth|ravu
+                           a RemoteApp window on a screen with a larger scale than the
+                           one Windows draws at: hard edges (default), even strokes
+                           without coloured fringes, or a trained filter with the
+                           firmest text (experimental)
+  --sharpen=PERCENT        how much such a window is sharpened, 0 to 100 (default 0)
 
 Window:
   --title=TEXT             the window title
@@ -256,6 +268,7 @@ fn takes_value(name: &str) -> Option<bool> {
         "trust-file" | "from-elsewhere" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "test-decoder-fail" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
+        | "enlarge-filter" | "sharpen"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
         _ => return None,
@@ -548,6 +561,21 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
                 _ => return Err(bad("gpu or shm")),
             }
         }
+        "enlarge-filter" => {
+            o.enlarge_filter = match v {
+                "crisp" => EnlargeFilter::Crisp,
+                "smooth" => EnlargeFilter::Smooth,
+                "ravu" => EnlargeFilter::Ravu,
+                _ => return Err(bad("crisp, smooth or ravu")),
+            }
+        }
+        "sharpen" => {
+            let percent: u32 = v.parse().map_err(|_| bad("not a number"))?;
+            if percent > 100 {
+                return Err(bad("must be between 0 and 100"));
+            }
+            o.sharpen = Some(percent);
+        }
         "decoder" => {
             o.decoder = match v {
                 "auto" => None,
@@ -772,6 +800,13 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert_eq!(p("/v:h --audio-delay=350").unwrap().audio_delay, Some(350));
         assert!(p("/v:h --audio-delay=1001").is_err());
         assert!(p("/v:h --renderer=vulkan").is_err());
+        let o = p("/v:h --enlarge-filter=smooth --sharpen=0").unwrap();
+        assert_eq!((o.enlarge_filter, o.sharpen), (EnlargeFilter::Smooth, Some(0)));
+        let o = p("/v:h").unwrap();
+        assert_eq!((o.enlarge_filter, o.sharpen), (EnlargeFilter::Crisp, None));
+        assert!(p("/v:h --sharpen=100").is_ok() && p("/v:h --sharpen=101").is_err() && p("/v:h --sharpen=-1").is_err());
+        assert_eq!(p("/v:h --enlarge-filter=ravu").unwrap().enlarge_filter, EnlargeFilter::Ravu);
+        assert!(p("/v:h --enlarge-filter=lanczos").is_err());
         assert_eq!(p("/v:h --decoder=auto").unwrap().decoder, None);
         assert_eq!(p("/v:h --audio-backend=freerdp").unwrap().audio_backend, AudioBackend::Freerdp);
     }

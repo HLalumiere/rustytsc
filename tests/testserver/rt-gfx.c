@@ -763,6 +763,25 @@ BOOL rt_gfx_window(rtPeerContext* c, UINT16 surface, UINT32 window, UINT32 w, UI
 	       end_frame(g);
 }
 
+BOOL rt_gfx_window_letters(rtPeerContext* c, UINT16 surface)
+{
+	/* X, width, colour (BGR): paper, a stroke of three columns, and a red line. */
+	static const struct
+	{
+		UINT16 x, w;
+		BYTE bgr[3];
+	} part[] = { { 100, 100, { 255, 255, 255 } }, { 120, 1, { 0, 128, 255 } },
+		         { 121, 1, { 0, 0, 0 } }, { 122, 1, { 255, 128, 0 } }, { 160, 1, { 0, 0, 224 } } };
+	rtGfx* g = of(c);
+	BOOL ok = rt_gfx_active(c) && start_frame(g);
+	for (size_t i = 0; i < sizeof(part) / sizeof(part[0]) && ok; i++)
+	{
+		const RECTANGLE_16 r = { part[i].x, 100, (UINT16)(part[i].x + part[i].w), 200 };
+		ok = fill_surface(g, surface, r, part[i].bgr);
+	}
+	return ok && end_frame(g);
+}
+
 BOOL rt_gfx_window_gone(rtPeerContext* c, UINT16 surface)
 {
 	rtGfx* g = of(c);
