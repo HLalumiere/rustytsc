@@ -458,38 +458,6 @@ const ACTIVE_WITHIN: Duration = Duration::from_millis(400);
 /// focus away again (seen with Office: 2 to 20 ms later, to no window or the one before).
 const SETTLES_AFTER: Duration = Duration::from_millis(50);
 
-/// For how long a window made active is made so again if it loses that, and how often.
-const KEPT_FOR: Duration = Duration::from_millis(600);
-const KEPT_TIMES: u8 = 2;
-
-/// The window the server was last asked to make active, because the user came to it.
-struct Asserted {
-    window: u32,
-    /// The active window before.
-    before: Option<u32>,
-    at: std::time::Instant,
-    /// The server said that it is active.
-    confirmed: bool,
-    again: u8,
-}
-
-impl Asserted {
-    /// The server has `active` active now: whether the window just lost that for nothing,
-    /// or to the one before. (Another is a new one, such as a dialog.)
-    fn lost(&mut self, active: Option<u32>, now: std::time::Instant) -> bool {
-        if active == Some(self.window) {
-            self.confirmed = true;
-            return false;
-        }
-        let lost = self.confirmed && (active.is_none() || active == self.before) && self.again < KEPT_TIMES && now.saturating_duration_since(self.at) < KEPT_FOR;
-        if lost {
-            self.again += 1;
-            self.confirmed = false;
-        }
-        lost
-    }
-}
-
 /// Input held until the server says that its window is active. Windows does that apart from
 /// input: a click sent along with the activation may be there first, and lands on the
 /// window that was on top.
@@ -497,6 +465,8 @@ pub(super) struct Waits {
     window: u32,
     /// The active window before.
     before: Option<u32>,
+    /// The wait is over but for [`SETTLES_AFTER`].
+    settles: bool,
     pub(super) input: Vec<remote::InputEvent>,
 }
 
@@ -828,7 +798,6 @@ pub(crate) struct Rail {
     z_order: Vec<u32>,
     /// Counts the waits for a window to be active (see [`Waits`]).
     waits_round: u32,
-    asserted: Option<Asserted>,
     /// The window edge band under the pointer: window and resize kind.
     edge: Option<(u32, u16)>,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
@@ -1379,18 +1348,14 @@ impl App {
                     rail.server_active = (a != u32::MAX).then_some(a);
                 }
                 let now = active.and(rail.server_active);
-                // Lost again, with the user still in it here.
-                let lost = active.is_some() && rail.asserted.as_mut().is_some_and(|a| a.lost(now, std::time::Instant::now()));
-                let again = rail.asserted.as_ref().filter(|a| lost && rail.focused == Some(a.window)).map(|a| a.window);
                 if let Some(z) = z_order {
                     rail.z_order = z;
                 }
-                if let Some(id) = again {
-                    rail_log!("window {id} is active no more, {now:?} is: activated again");
-                    self.rail_make_active(id);
-                } else if self.rail_waits.borrow().as_ref().is_some_and(|w| w.over(now)) {
-                    let round = rail.waits_round;
-                    self.rail_go_on_after(SETTLES_AFTER, round, |_| {});
+                let mut waits = self.rail_waits.borrow_mut();
+                if let Some(w) = waits.as_mut().filter(|w| !w.settles && w.over(now)) {
+                    w.settles = true;
+                    drop(waits);
+                    self.rail_go_on_after(SETTLES_AFTER, |_| {});
                 }
             }
             RailEvent::MinMax { id, min, max } => {
@@ -1908,16 +1873,8 @@ impl App {
         self.rail_activate(id);
     }
 
-    /// The user came to window `id`: have the server make it active, and see that it stays
-    /// so at first.
-    fn rail_activate(&mut self, id: u32) {
-        let Some(rail) = self.rail.as_mut() else { return };
-        rail.asserted = Some(Asserted { window: id, before: rail.server_active, at: std::time::Instant::now(), confirmed: false, again: 0 });
-        self.rail_make_active(id);
-    }
-
     /// Have the server make window `id` active; input waits until it has.
-    fn rail_make_active(&mut self, id: u32) {
+    fn rail_activate(&mut self, id: u32) {
         // Held for another window: that one's.
         if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window != id) {
             self.rail_go_on();
@@ -1925,22 +1882,23 @@ impl App {
         let Some(rail) = self.rail.as_mut() else { return };
         let before = rail.server_active;
         rail.activates(id);
-        rail.waits_round = rail.waits_round.wrapping_add(1);
-        let round = rail.waits_round;
-        self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, input: Vec::new() });
+        self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, settles: false, input: Vec::new() }).settles = false;
         self.rail_send(RailCommand::Activate { id, active: true });
-        self.rail_go_on_after(ACTIVE_WITHIN, round, move |app| {
+        self.rail_go_on_after(ACTIVE_WITHIN, move |app| {
+            rail_log!("window {id}: the server didn't say that it is active");
             // Asked again at the next click.
-            if let Some(rail) = app.rail.as_mut().filter(|r| r.asserted.as_ref().is_some_and(|a| a.window == id && !a.confirmed)) {
-                rail_log!("window {id}: the server didn't say that it is active");
+            if let Some(rail) = app.rail.as_mut() {
                 rail.server_active = None;
             }
         });
     }
 
-    /// Let waiting input go `after` a while, and do `then`, unless it did, or waits for
-    /// another activation (`round`) by then.
-    fn rail_go_on_after(&self, after: Duration, round: u32, then: impl Fn(&mut App) + 'static) {
+    /// Let waiting input go `after` a while, and do `then`, unless it is told to go at
+    /// another time by then.
+    fn rail_go_on_after(&mut self, after: Duration, then: impl Fn(&mut App) + 'static) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        rail.waits_round = rail.waits_round.wrapping_add(1);
+        let round = rail.waits_round;
         let _ = self.loop_handle.insert_source(Timer::from_duration(after), move |_, _, app: &mut App| {
             if app.rail_waits.borrow().is_some() && app.rail.as_ref().is_some_and(|r| r.waits_round == round) {
                 app.rail_go_on();
@@ -3153,27 +3111,11 @@ mod tests {
     /// Input for a window waits for the server to have it active, or something newer.
     #[test]
     fn input_waits_for_its_window_to_be_active() {
-        let w = Waits { window: 7, before: Some(5), input: Vec::new() };
+        let w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
         assert!(w.over(Some(7)));
         assert!(!w.over(Some(5)), "word from before");
         assert!(!w.over(None), "none is, for a moment");
         assert!(w.over(Some(9)), "its dialog");
-    }
-
-    /// Windows may take the focus off a window right after giving it.
-    #[test]
-    fn a_window_that_loses_the_focus_at_once_gets_it_back() {
-        let at = std::time::Instant::now();
-        let new = || Asserted { window: 7, before: Some(5), at, confirmed: false, again: 0 };
-        let mut a = new();
-        assert!(!a.lost(None, at) && !a.lost(Some(5), at), "not active yet");
-        assert!(!a.lost(Some(7), at));
-        assert!(!a.lost(Some(9), at), "its dialog");
-        assert!(a.lost(Some(5), at) && !a.lost(None, at), "asked for once");
-        assert!(!a.lost(Some(7), at) && a.lost(None, at));
-        assert!(!a.lost(Some(7), at) && !a.lost(None, at), "not for ever");
-        let mut a = new();
-        assert!(!a.lost(Some(7), at) && !a.lost(None, at + KEPT_FOR), "later, it is meant");
     }
 
     /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
