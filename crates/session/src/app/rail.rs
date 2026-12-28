@@ -1004,10 +1004,10 @@ impl Rail {
     }
 
     /// Asked to make window `id` active, the server didn't say that it is: asked again at
-    /// the next click, which isn't held.
+    /// the next click, which isn't held. (It may have said that another still is.)
     fn says_nothing(&mut self, id: u32) {
         self.silent.insert(id);
-        self.server_active = None;
+        self.server_active.take_if(|a| *a == id);
     }
 
     /// Whether the active window is a menu of window `id`: its program has the input then,
@@ -1492,6 +1492,10 @@ impl App {
     /// Window `id` is gone: its Wayland window and popups go, and with the last
     /// toplevel, the session.
     fn rail_window_deleted(&mut self, id: u32) {
+        // It won't be active any more, and its number may come again.
+        if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window == id) {
+            self.rail_go_on();
+        }
         let Some(rail) = self.rail.as_mut() else { return };
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
@@ -1918,7 +1922,7 @@ impl App {
         }
         if rail.silent.contains(&id) {
             rail.let_go = false;
-            rail.server_active = None;
+            rail.server_active.take_if(|a| *a == id);
             self.rail_send(RailCommand::Activate { id, active: true });
             return;
         }
@@ -3144,6 +3148,9 @@ mod tests {
         rail.says_nothing(9);
         assert!(rail.silent.contains(&7) && rail.silent.contains(&9));
         assert!(!rail.has_active(7) && !rail.has_active(9), "asked again");
+        rail.says_active(Some(9));
+        rail.says_nothing(7);
+        assert!(rail.has_active(9), "it said that the dialog is");
         rail.says_active(None);
         rail.says_active(Some(9));
         assert!(rail.silent.contains(&7), "still the dialog");
