@@ -46,6 +46,12 @@ const SW_MAXIMIZE: u32 = 3;
 /// Where Windows puts minimized windows.
 const PARKED: (i32, i32) = (-32000, -32000);
 
+/// Whether a window told of at `offset` is parked: there, or off by its invisible borders.
+fn is_parked(offset: (i32, i32)) -> bool {
+    const BORDERS: u32 = 100;
+    offset.0.abs_diff(PARKED.0) <= BORDERS && offset.1.abs_diff(PARKED.1) <= BORDERS
+}
+
 /// What we know of one remote window: its fields merged over every order so far.
 #[derive(Default)]
 pub(crate) struct Remote {
@@ -103,7 +109,7 @@ impl Remote {
         let max = layout::MAX_DESKTOP_DIM;
         if let Some((x, y)) = w.offset {
             self.offset = (x.clamp(-max, max), y.clamp(-max, max));
-            self.parked &= self.offset == PARKED;
+            self.parked &= is_parked(self.offset);
         }
         if let Some((width, height)) = w.size {
             self.size = (width.min(max as u32), height.min(max as u32));
@@ -133,7 +139,7 @@ impl Remote {
     /// then its size is the small one Windows parks minimized windows at, and it counts as
     /// minimized, or it would be sent to its place at that size.
     fn show_state(&self) -> u32 {
-        if self.show != SW_HIDE && !self.is_popup() && self.parked && self.offset == PARKED { SW_MINIMIZE } else { self.show }
+        if self.show != SW_HIDE && !self.is_popup() && self.parked && is_parked(self.offset) { SW_MINIMIZE } else { self.show }
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
@@ -2841,6 +2847,12 @@ mod tests {
         assert_eq!(r.show_state(), 5);
         r.merge(&RailWindow { show: Some(SW_HIDE), offset: Some((-32000, -32000)), ..RailWindow::default() });
         assert_eq!(r.show_state(), SW_HIDE);
+
+        // One with invisible borders (Explorer), which aren't part of its place.
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some((-31993, -32000)), size: Some((146, 21)), ..RailWindow::default() });
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
 
         // A program that puts its window there itself: it is to be brought back.
         let mut r = Remote { style: WS_CAPTION, ..Default::default() };
