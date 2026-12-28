@@ -184,9 +184,10 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.7.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.7.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.8.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **An AppImage** (1.8.0): one file for most distributions, nothing to install.
 - **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
 - **Save an open connection** (1.7.0) to the directory, from its tab or its window.
 - **Your monitor's scale** (1.6.4): the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
