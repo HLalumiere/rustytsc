@@ -497,8 +497,10 @@ fn gpu(conn: &Connection) -> Option<Gpu> {
         return None;
     }
     match Gpu::new(conn) {
-        Ok(g) => {
+        Ok(mut g) => {
             eprintln!("rendering with EGL/GLES on {}", g.renderer_name());
+            let (filter, sharpen) = crate::flags::enlarging();
+            g.set_enlarging(filter, sharpen);
             Some(g)
         }
         Err(e) => {
@@ -2467,6 +2469,8 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
             // each whose have changed.
             if ours {
                 app.present(qh);
+            } else {
+                app.rail_surface_scale(surface, scale.max(1) as f64 / 120.0, qh);
             }
         }
     }

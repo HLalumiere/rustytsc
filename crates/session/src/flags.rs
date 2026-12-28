@@ -1,12 +1,14 @@
-//! Choices from the command line that code far from `main` needs: the renderer and the
-//! `--debug` topics. Set once by `main`, before anything reads them.
+//! Choices from the command line that code far from `main` needs: the renderer, how
+//! enlarged RemoteApp windows are drawn, and the `--debug` topics. Set once by `main`, before anything reads them.
 
 use std::sync::OnceLock;
 
 use crate::cli::{Options, Renderer};
+use crate::render::{EnlargeFilter, SHARPEN};
 
 struct Flags {
     shm: bool,
+    enlarging: (EnlargeFilter, u32),
     debug: Vec<String>,
 }
 
@@ -21,7 +23,7 @@ pub fn set(o: &Options) {
     if !added.is_empty() {
         eprintln!("RUSTYTSC_DEBUG adds the debug topics {}", added.join(", "));
     }
-    let _ = FLAGS.set(Flags { shm: o.renderer == Renderer::Shm, debug });
+    let _ = FLAGS.set(Flags { shm: o.renderer == Renderer::Shm, enlarging: enlarging_of(o), debug });
     elapsed(); // timestamps count from here
 }
 
@@ -53,6 +55,15 @@ fn env_topics(v: &str) -> Vec<String> {
         })
         .map(String::from)
         .collect()
+}
+
+/// `--enlarge-filter` and `--sharpen` (percent), or their defaults.
+pub fn enlarging() -> (EnlargeFilter, u32) {
+    FLAGS.get().map_or((EnlargeFilter::default(), SHARPEN), |f| f.enlarging)
+}
+
+fn enlarging_of(o: &Options) -> (EnlargeFilter, u32) {
+    (o.enlarge_filter, o.sharpen.unwrap_or(SHARPEN))
 }
 
 /// `--renderer=shm`: draw on the CPU.

@@ -26,6 +26,7 @@ use crate::desktop::Desktop;
 
 mod compositor;
 mod dmabuf;
+mod ravu;
 mod video;
 
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
@@ -51,6 +52,21 @@ void main() {
 /// far towards the second as it reaches into it: the sampler's linear blend is then the
 /// mean of the two by the area each has under the pixel. Both ways at once, that is the
 /// mean of up to four. [`sharp_at`] is the same sum, for the tests.
+///
+/// `shown` is what is there. A RemoteApp window on a screen it wasn't drawn for is read in a
+/// `way` of its own ([`EnlargeFilter`]; 0: as above), each sharpened by `sharpen` folded into
+/// the weights of the texels about it (a texel more each way), and kept between the darkest
+/// and the lightest of those next to it: no halos. `bounds` are the first and last texels of
+/// the picture.
+/// - 1, crisp: read as above.
+/// - 2, smooth: read with a Lanczos-2 filter, which keeps small shapes even, and without the
+///   colour fringes of ClearType. They stand for thirds of a pixel of the screen the text was
+///   drawn for, and mean nothing once it is enlarged. They come in opposite colours, on the
+///   two sides of a stroke, that make up for each other within a few texels: where that is
+///   so, a pixel takes the mean colour of the five about it. Where they are of a kind (a
+///   link, a red line one texel wide), it keeps its own.
+/// - 3, RAVU: read from `enlarged`, the picture at this size already ([`ravu`]), upside
+///   down; sharpened alike, with places a texel apart in it.
 macro_rules! sharp {
     () => {
         "uniform vec2 texels;
@@ -60,6 +76,99 @@ vec2 sharp(vec2 uv) {
     vec2 p = uv * texels;
     vec2 edge = floor(p + 0.5);
     return (edge + clamp((p - edge) / per, -0.5, 0.5)) / texels;
+}
+uniform int way;
+uniform sampler2D enlarged;
+uniform float sharpen;
+uniform vec4 bounds;
+vec3 tint(vec3 c) { return c - (c.r + c.g + c.b) / 3.0; }
+float strength(vec3 t) { return max(abs(t.r), max(abs(t.g), abs(t.b))); }
+float lanczos(float x) {
+    x = abs(x) * 3.14159265;
+    if (x < 0.001) { return 1.0; }
+    return x < 6.2831853 ? 2.0 * sin(x) * sin(x * 0.5) / (x * x) : 0.0;
+}
+// The weights of the six texels from two before to three after, f past the third.
+void weigh(float f, out float w[6]) {
+    vec4 l = vec4(0.0, 1.0 - f, f, 0.0);
+    if (way == 2) {
+        l = vec4(lanczos(f + 1.0), lanczos(f), lanczos(f - 1.0), lanczos(f - 2.0));
+        l /= l.x + l.y + l.z + l.w;
+    }
+    float a = sharpen * 0.5;
+    w[0] = -a * l.x;
+    w[1] = l.x - a * (l.y - 2.0 * l.x);
+    w[2] = l.y - a * (l.x + l.z - 2.0 * l.y);
+    w[3] = l.z - a * (l.y + l.w - 2.0 * l.z);
+    w[4] = l.w - a * (l.z - 2.0 * l.w);
+    w[5] = -a * l.w;
+}
+vec4 trained(vec2 uv, float a) {
+    vec2 part = bounds.zw - bounds.xy + 1.0;
+    vec2 at = (uv * texels - bounds.xy) / part;
+    at.y = 1.0 - at.y;
+    ivec2 last = textureSize(enlarged, 0) - 1;
+    ivec2 pixel = clamp(ivec2(floor(at * vec2(last + 1))), ivec2(0), last);
+    vec3 c = texelFetch(enlarged, pixel, 0).rgb;
+    if (sharpen > 0.0) {
+        vec3 low = c;
+        vec3 high = c;
+        vec3 sum = vec3(0.0);
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                vec3 next = texelFetch(enlarged, clamp(pixel + ivec2(x, y), ivec2(0), last), 0).rgb;
+                low = min(low, next);
+                high = max(high, next);
+                float w = (x == 0 ? 1.0 + sharpen : -0.5 * sharpen) * (y == 0 ? 1.0 + sharpen : -0.5 * sharpen);
+                sum += w * texture(enlarged, at + vec2(x, y) / part).rgb;
+            }
+        }
+        c = clamp(sum, low, high);
+    }
+    return vec4(c, a);
+}
+vec4 shown(vec2 uv) {
+    vec2 at = sharp(uv);
+    if (way == 0 || texels.x == 0.0) { return texture(tex, at); }
+    if (way == 3) { return trained(uv, texture(tex, at).a); }
+    vec2 p = (way == 2 ? uv : at) * texels - 0.5;
+    vec2 first = floor(p);
+    // The texels it is kept between, counted from two before: smooth, the four about it;
+    // crisp, the nearest and those next to it (most pixels show one texel alone).
+    ivec2 near = way == 2 ? ivec2(2) : ivec2(floor(p + 0.5) - first) + 1;
+    ivec2 far = way == 2 ? ivec2(3) : near + 2;
+    float wx[6];
+    float wy[6];
+    weigh(p.x - first.x, wx);
+    weigh(p.y - first.y, wy);
+    ivec4 b = ivec4(bounds);
+    vec4 c = vec4(0.0);
+    vec4 low = vec4(1.0);
+    vec4 high = vec4(0.0);
+    for (int y = 0; y < 6; y++) {
+        for (int x = 0; x < 6; x++) {
+            vec4 t = texelFetch(tex, clamp(ivec2(first) + ivec2(x - 2, y - 2), b.xy, b.zw), 0);
+            c += t * wx[x] * wy[y];
+            if (x >= near.x && x <= far.x && y >= near.y && y <= far.y) {
+                low = min(low, t);
+                high = max(high, t);
+            }
+        }
+    }
+    c = clamp(c, low, high);
+    if (way == 1) { return c; }
+    vec3 sum = tint(texture(tex, at).rgb);
+    float all = strength(sum);
+    for (int i = 1; i <= 2; i++) {
+        vec2 off = vec2(float(i) / texels.x, 0.0);
+        vec3 l = tint(texture(tex, at - off).rgb);
+        vec3 r = tint(texture(tex, at + off).rgb);
+        sum += l + r;
+        all += strength(l) + strength(r);
+    }
+    if (all < 0.02) { return c; }
+    float keep = smoothstep(0.5, 0.9, strength(sum) / all);
+    return vec4(mix(clamp(c.rgb - tint(c.rgb) + sum / 5.0, 0.0, 1.0), c.rgb, keep), c.a);
 }
 "
     };
@@ -79,12 +188,37 @@ uniform sampler2D tex;
     sharp!(),
     "out vec4 color;
 void main() {
-    color = vec4(texture(tex, sharp(uv)).bgr, 1.0);
+    color = vec4(shown(uv).bgr, 1.0);
 }"
 );
 
-/// Where the uniforms of [`SHARP`] are in a program: `texels`, `per`.
-type SharpLocs = [Option<glow::UniformLocation>; 2];
+/// Where the uniforms of [`SHARP`] are in a program.
+type SharpLocs = [Option<glow::UniformLocation>; 6];
+const SHARP_UNIFORMS: [&str; 6] = ["texels", "per", "way", "sharpen", "bounds", "enlarged"];
+
+/// How a RemoteApp window is drawn on a screen whose scale is larger than the one Windows
+/// drew it for (`--enlarge-filter`; see [`SHARP`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnlargeFilter {
+    /// Each pixel is one texel's where it can be: hard edges, and strokes not all alike.
+    #[default]
+    Crisp,
+    /// Lanczos-2, without ClearType's colour fringes: even strokes, softer edges.
+    Smooth,
+    /// RAVU R3, a filter trained on pictures: the firmest text, its fringes as they were.
+    /// An experiment.
+    Ravu,
+}
+
+/// How strongly enlarged RemoteApp windows are sharpened, in percent, unless `--sharpen`
+/// says otherwise.
+pub const SHARPEN: u32 = 0;
+
+/// How much narrower than by area rows are blended by [`EnlargeFilter::Crisp`]. Windows
+/// smooths its letters mostly sideways, and their level strokes are one hard row: by area
+/// three rows in five are a mixture at 125 %, which shows them soft; half as wide, one in
+/// five. (Not columns: upright strokes would come out unevenly wide.)
+const ROWS_STEEPER: f32 = 2.0;
 
 /// How a `src` part of a picture drawn `place` large is read: the texels one pixel
 /// spans each way, where the picture is enlarged at least one way and shrunk neither
@@ -105,12 +239,26 @@ fn sharp_at(p: f32, per: f32) -> f32 {
 }
 
 /// Set a program's uniforms of [`SHARP`] for a draw of `src` (texels, of a texture of
-/// `size`) to `place` (pixels).
-unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src: (u32, u32), place: (i32, i32)) {
+/// `size`) to `place` (pixels). `window`, for a RemoteApp window on a screen it wasn't drawn
+/// for: its filter, how strongly it is sharpened (1: fully), and where its picture is.
+unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src: (u32, u32), place: (i32, i32), window: Option<(EnlargeFilter, f32, Rect)>) {
+    let (way, steeper) = match window {
+        None => (0, 1.0),
+        // Not sharpened, the sampler does it all.
+        Some((EnlargeFilter::Crisp, by, _)) => (i32::from(by > 0.0), ROWS_STEEPER),
+        Some((EnlargeFilter::Smooth, ..)) => (2, 1.0),
+        Some((EnlargeFilter::Ravu, ..)) => (3, 1.0),
+    };
+    gl.uniform_1_i32(locs[2].as_ref(), way);
+    gl.uniform_1_i32(locs[5].as_ref(), 1);
+    if let Some((_, by, r)) = window {
+        gl.uniform_1_f32(locs[3].as_ref(), by);
+        gl.uniform_4_f32(locs[4].as_ref(), r.x as f32, r.y as f32, (r.x + r.width - 1) as f32, (r.y + r.height - 1) as f32);
+    }
     match sharp(src, place) {
         Some((x, y)) => {
             gl.uniform_2_f32(locs[0].as_ref(), size.0 as f32, size.1 as f32);
-            gl.uniform_2_f32(locs[1].as_ref(), x, y);
+            gl.uniform_2_f32(locs[1].as_ref(), x, y / steeper);
         }
         None => gl.uniform_2_f32(locs[0].as_ref(), 0.0, 0.0),
     }
@@ -118,15 +266,19 @@ unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src:
 
 // As FRAGMENT, keeping the texture's (straight) alpha, premultiplied as Wayland wants:
 // RemoteApp windows with an alpha channel.
-const FRAGMENT_ALPHA: &str = "#version 300 es
+const FRAGMENT_ALPHA: &str = concat!(
+    "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
-out vec4 color;
+",
+    sharp!(),
+    "out vec4 color;
 void main() {
-    vec4 c = texture(tex, uv);
+    vec4 c = shown(uv);
     color = vec4(c.bgr * c.a, c.a);
-}";
+}"
+);
 
 // As FRAGMENT, with pure black near the window's edges made transparent: RemoteApp
 // popups such as Windows 11's menus, whose rounded corners and shadow come without
@@ -135,18 +287,21 @@ void main() {
 // its rounded corners: the black pixels that touch it. `win` is the window's size in
 // texture pixels (from the texture's corner); `band` how far in from its edges black
 // counts.
-const FRAGMENT_KEY: &str = "#version 300 es
+const FRAGMENT_KEY: &str = concat!(
+    "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
-uniform vec2 tex_size;
+",
+    sharp!(),
+    "uniform vec2 tex_size;
 uniform vec2 win;
 uniform float band;
 uniform float border;
 out vec4 color;
 bool black(vec4 c) { return max(c.r, max(c.g, c.b)) < 0.04; }
 void main() {
-    vec4 c = texture(tex, uv);
+    vec4 c = shown(uv);
     vec2 p = uv * tex_size;
     float edge = min(min(p.x, p.y), min(win.x - p.x, win.y - p.y));
     if (edge < band && black(c)) {
@@ -167,7 +322,8 @@ void main() {
     } else {
         color = vec4(c.bgr, 1.0);
     }
-}";
+}"
+);
 
 /// How far in from a keyed window's edges black turns transparent, in pixels (Windows
 /// 11 menu shadows reach 24 px below and a few px to the sides), at 100 % remote scaling;
@@ -179,14 +335,18 @@ const KEY_BAND: f32 = 32.0;
 const MENU_BORDER: f32 = 1.0;
 
 // Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
-const FRAGMENT_BLEND: &str = "#version 300 es
+const FRAGMENT_BLEND: &str = concat!(
+    "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
-out vec4 color;
+",
+    sharp!(),
+    "out vec4 color;
 void main() {
-    color = texture(tex, uv).bgra;
-}";
+    color = texture(tex, sharp(uv)).bgra;
+}"
+);
 
 /// Keep Mesa's driver probing quiet. While choosing a driver Mesa logs every attempt
 /// that doesn't apply ("failed to get driver name for fd -1" when the compositor gives
@@ -224,6 +384,12 @@ pub struct Gpu {
     size: (u32, u32),
     /// The largest texture the GPU takes (GL_MAX_TEXTURE_SIZE), each way.
     max_texture: u32,
+    /// How enlarged RemoteApp windows are drawn, and how strongly they are sharpened (0 to
+    /// 1): see [`Gpu::set_enlarging`].
+    enlarge_filter: EnlargeFilter,
+    sharpen: f32,
+    /// Made when a window is first drawn with [`EnlargeFilter::Ravu`].
+    ravu: Option<ravu::Ravu>,
     /// Uploads since mipmaps were last built.
     mips_stale: bool,
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
@@ -239,9 +405,12 @@ pub struct Gpu {
     /// As `program`, keeping the texture's alpha (premultiplied).
     with_alpha: glow::Program,
     alpha_src: Option<glow::UniformLocation>,
+    alpha_sharp: SharpLocs,
     /// As `program`, black near the edges transparent: src, tex_size, win, band.
     keyed: glow::Program,
     key_locs: [Option<glow::UniformLocation>; 5],
+    key_sharp: SharpLocs,
+    blend_sharp: SharpLocs,
     blend_src: Option<glow::UniformLocation>,
     /// RemoteApp title-bar label: its text, texture and size.
     label: Option<(String, glow::Texture, (u32, u32))>,
@@ -362,6 +531,8 @@ pub struct Target {
     keyed: bool,
     /// Remote pixels per logical pixel (see [`Target::set_scale`]).
     scale: f64,
+    /// The size its frames are enlarged to, and by how much (see [`Target::set_enlarged`]).
+    enlarged: Option<((u32, u32), f64)>,
     /// The opaque region last given its surface (see [`Target::set_opaque`]).
     opaque: Option<(u32, u32)>,
     /// What changed in the picture since the last frame (see [`Target::set_damage`]).
@@ -425,6 +596,34 @@ impl Gpu {
         Ok(gpu)
     }
 
+    /// How RemoteApp windows are drawn on screens with a larger scale than their own:
+    /// `filter`, sharpened by `sharpen` percent.
+    pub fn set_enlarging(&mut self, filter: EnlargeFilter, sharpen: u32) {
+        self.enlarge_filter = filter;
+        self.sharpen = sharpen.min(100) as f32 / 100.0;
+    }
+
+    /// Have the `src` part of `texture` (of `size` texels) enlarged to `to` pixels by RAVU,
+    /// for the draw after this. Where that fails, windows are drawn with
+    /// [`EnlargeFilter::Smooth`] from then on.
+    fn draw_ravu(&mut self, texture: glow::Texture, size: (u32, u32), src: Rect, to: (i32, i32)) {
+        let made = match self.ravu.take() {
+            Some(r) => Ok(r),
+            None => unsafe { ravu::Ravu::new(&self.gl) },
+        };
+        let drawn = made.and_then(|mut r| {
+            unsafe { r.draw(&self.gl, self.vao, texture, size, src, to)? };
+            Ok(r)
+        });
+        match drawn {
+            Ok(r) => self.ravu = Some(r),
+            Err(e) => {
+                eprintln!("the enlarge filter ravu can't be used here ({e}); using smooth");
+                self.enlarge_filter = EnlargeFilter::Smooth;
+            }
+        }
+    }
+
     /// [`Gpu::new`] once its context exists: make it current, then set up GL.
     fn with_context(egl: Rc<Egl>, display: egl::Display, config: egl::Config, context: egl::Context) -> Result<Self, String> {
         egl.make_current(display, NO_SURFACE, NO_SURFACE, Some(context))
@@ -436,7 +635,8 @@ impl Gpu {
         };
         let (program, vao, texture) = unsafe { setup_gl(&gl)? };
         let src_loc = unsafe { gl.get_uniform_location(program, "src") };
-        let sharp_locs = unsafe { ["texels", "per"].map(|n| gl.get_uniform_location(program, n)) };
+        let sharp_in = |program| unsafe { SHARP_UNIFORMS.map(|n| gl.get_uniform_location(program, n)) };
+        let sharp_locs = sharp_in(program);
         let blend = unsafe { self::program(&gl, VERTEX, FRAGMENT_BLEND)? };
         let blend_src = unsafe {
             gl.use_program(Some(blend));
@@ -462,6 +662,7 @@ impl Gpu {
             }
             ["src", "tex_size", "win", "band", "border"].map(|n| gl.get_uniform_location(keyed, n))
         };
+        let (alpha_sharp, key_sharp, blend_sharp) = (sharp_in(with_alpha), sharp_in(keyed), sharp_in(blend));
         Ok(Self {
             egl,
             display,
@@ -475,6 +676,9 @@ impl Gpu {
             texture,
             size: (0, 0),
             max_texture,
+            enlarge_filter: EnlargeFilter::default(),
+            sharpen: SHARPEN as f32 / 100.0,
+            ravu: None,
             mips_stale: true,
             compositor: None,
             classic_said: false,
@@ -483,8 +687,11 @@ impl Gpu {
             blend_src,
             with_alpha,
             alpha_src,
+            alpha_sharp,
             keyed,
             key_locs,
+            key_sharp,
+            blend_sharp,
             label: None,
             label_scale: 1.0,
             label_made: 0,
@@ -541,6 +748,7 @@ impl Gpu {
             labelled: false,
             keyed: false,
             scale: 1.0,
+            enlarged: None,
             opaque: None,
             damage: None,
             last: None,
@@ -681,7 +889,7 @@ impl Gpu {
     }
 
     pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
-        let out = (out.0.max(1), out.1.max(1));
+        let out = target.enlarged.map_or((out.0.max(1), out.1.max(1)), |(size, _)| size);
         target.resize(out);
         self.make_target_current(target)?;
         unsafe {
@@ -744,9 +952,11 @@ impl Gpu {
         let gl = &self.gl;
         let (w, h) = (target.out.0 as i32, target.out.1 as i32);
         // Windows draws the frame at the remote scale.
-        let px = |v: i32| (f64::from(v) * target.scale).round() as i32;
+        let px = |v: i32| (f64::from(v) * target.pixels()).round() as i32;
         if let (true, Some((_, tex, (lw, lh)))) = (target.labelled, &self.label) {
-            let (lw, lh) = (*lw as i32, *lh as i32);
+            let made = (*lw, *lh);
+            let grown = |v: u32| target.enlarged.map_or(v as i32, |(_, by)| (f64::from(v) * by).round() as i32);
+            let (lw, lh) = (grown(*lw), grown(*lh));
             // Right-aligned against the caption buttons, centred on their height, in
             // the title bar's empty stretch; left out when the window is too narrow
             // to have one.
@@ -757,6 +967,7 @@ impl Gpu {
                 gl.use_program(Some(self.blend));
                 gl.uniform_4_f32(self.blend_src.as_ref(), 0.0, 0.0, 1.0, 1.0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                set_sharp(gl, &self.blend_sharp, made, made, (lw, lh), None);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
                 gl.bind_vertex_array(Some(self.vao));
@@ -789,17 +1000,30 @@ impl Gpu {
             return Ok(());
         }
         let src = clip_rect(src, dw, dh);
-        let out = (out.0.max(1), out.1.max(1));
+        let size = (out.0.max(1), out.1.max(1));
+        let out = target.enlarged.map_or(size, |(size, _)| size);
         target.resize(out);
         self.make_target_current(target)?;
-        // Unscaled: the part of the picture that fits, at one texel per pixel.
+        // Unscaled: the part of the picture that fits, at one texel per pixel (or as much
+        // larger as the target is enlarged).
         let (src, place) = match unscaled {
-            Some(anchor) => unscaled_part(src, out, anchor),
+            Some(anchor) => {
+                let (src, place) = unscaled_part(src, size, anchor);
+                (src, enlarge(place, size, out))
+            }
             None => (src, (0, 0, out.0 as i32, out.1 as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
+        if target.enlarged.is_some() && self.enlarge_filter == EnlargeFilter::Ravu && sharp((w, h), (place.2, place.3)).is_some() {
+            self.draw_ravu(texture, (dw, dh), src, (place.2, place.3));
+        }
         let gl = &self.gl;
         unsafe {
+            if let Some(r) = &self.ravu {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(r.picture));
+                gl.active_texture(glow::TEXTURE0);
+            }
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             // Shrinking samples from mipmaps (trilinear), or fine detail such as text
             // aliases; they are rebuilt when the desktop changed since. (Not for a
@@ -828,9 +1052,8 @@ impl Gpu {
                 (self.program, &self.src_loc)
             };
             gl.use_program(Some(program));
-            if program == self.program {
-                set_sharp(gl, &self.sharp_locs, (dw, dh), (w, h), (place.2, place.3));
-            }
+            let sharp_locs = if alpha { &self.alpha_sharp } else if keyed { &self.key_sharp } else { &self.sharp_locs };
+            set_sharp(gl, sharp_locs, (dw, dh), (w, h), (place.2, place.3), target.enlarged.map(|_| (self.enlarge_filter, self.sharpen, src)));
             if keyed {
                 gl.uniform_2_f32(self.key_locs[1].as_ref(), dw as f32, dh as f32);
                 gl.uniform_2_f32(self.key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
@@ -855,7 +1078,15 @@ impl Gpu {
         let label = target.labelled.then_some(self.label_made);
         let key = DrawKey { window, texture, label, src, out, place, outline: target.outline, scale: target.scale, alpha };
         let base = target.last.replace(key) == Some(key) && !target.keyed;
-        let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|d| swap_rects(&d, src, place, out));
+        let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|mut d| {
+            // A pixel is read from up to three texels away, or five where a filter's picture
+            // is sharpened after it (see `SHARP`).
+            if target.enlarged.is_some() {
+                let by = if self.enlarge_filter == EnlargeFilter::Ravu { 5 } else { 3 };
+                d.iter_mut().for_each(|r| *r = Rect { x: r.x - by, y: r.y - by, width: r.width + 2 * by, height: r.height + 2 * by });
+            }
+            swap_rects(&d, src, place, out)
+        });
         self.swap(target, damage.as_deref())
     }
 }
@@ -885,6 +1116,18 @@ impl Target {
     /// Remote pixels per logical pixel: the outline and label grow with it.
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
+    }
+
+    /// Draw every picture from now on into `size` pixels, `by` times as large as it is
+    /// asked for, with the sharp filter (`None`: as asked for). For a window on a screen of
+    /// a larger scale than its picture's: left to the compositor, that one would blur it.
+    pub fn set_enlarged(&mut self, to: Option<((u32, u32), f64)>) {
+        self.enlarged = to.map(|((w, h), by)| ((w.max(1), h.max(1)), by));
+    }
+
+    /// Its own pixels per logical pixel of the remote computer's scale.
+    fn pixels(&self) -> f64 {
+        self.scale * self.enlarged.map_or(1.0, |(_, by)| by)
     }
 
     /// The picture's pixels that changed (`damage`, in the picture drawn from: the
@@ -1013,7 +1256,7 @@ impl Gpu {
             // colours the texture's format says.
             let (program, src_loc, sharp_locs) = if shared.is_some() { (self.program, &self.src_loc, &self.sharp_locs) } else { (h.program, &h.src_loc, &h.sharp_locs) };
             gl.use_program(Some(program));
-            set_sharp(gl, sharp_locs, (dw, dh), (w, hgt), (place.width, place.height));
+            set_sharp(gl, sharp_locs, (dw, dh), (w, hgt), (place.width, place.height), None);
             let (sx, sy, sw, sh) = (src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
             if shared.is_some() {
                 gl.uniform_4_f32(src_loc.as_ref(), sx, sy + sh, sw, -sh);
@@ -1223,7 +1466,7 @@ unsafe fn make_host(gl: &glow::Context) -> Result<HostDraw, String> {
         gl.uniform_1_i32(Some(&loc), 0);
     }
     let src_loc = gl.get_uniform_location(program, "src");
-    let sharp_locs = ["texels", "per"].map(|n| gl.get_uniform_location(program, n));
+    let sharp_locs = SHARP_UNIFORMS.map(|n| gl.get_uniform_location(program, n));
     let fbo = gl.create_framebuffer()?;
     let texture = gl.create_texture()?;
     let mut pbos = Vec::new();
@@ -1251,7 +1494,7 @@ const OUTLINE_WIDTH: i32 = 2;
 unsafe fn paint_outline(gl: &glow::Context, target: &Target) {
     let Some([r, g, b]) = target.outline else { return };
     let (w, h) = (target.out.0 as i32, target.out.1 as i32);
-    let t = ((f64::from(OUTLINE_WIDTH) * target.scale).round() as i32).max(1).min(w).min(h);
+    let t = ((f64::from(OUTLINE_WIDTH) * target.pixels()).round() as i32).max(1).min(w).min(h);
     gl.viewport(0, 0, w, h);
     gl.enable(glow::SCISSOR_TEST);
     gl.clear_color(r, g, b, 1.0);
@@ -1310,6 +1553,9 @@ impl Drop for Gpu {
         unsafe {
             if let Some(mut c) = self.compositor.take() {
                 c.destroy(&self.gl);
+            }
+            if let Some(r) = self.ravu.take() {
+                r.destroy(&self.gl);
             }
             self.gl.delete_texture(self.texture);
             self.gl.delete_vertex_array(self.vao);
@@ -1447,6 +1693,13 @@ fn unscaled_part(src: Rect, out: (u32, u32), (right, bottom): (bool, bool)) -> (
     (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
 }
 
+/// Where `place` (GL's viewport) of a `from` surface is in the same one at size `to`.
+fn enlarge((x, y, w, h): (i32, i32, i32, i32), from: (u32, u32), to: (u32, u32)) -> (i32, i32, i32, i32) {
+    let at = |v: i32, from: u32, to: u32| (f64::from(v) * f64::from(to) / f64::from(from.max(1))).round() as i32;
+    let (x0, y0) = (at(x, from.0, to.0), at(y, from.1, to.1));
+    (x0, y0, at(x + w, from.0, to.0) - x0, at(y + h, from.1, to.1) - y0)
+}
+
 /// `r` clipped to a `w`×`h` desktop (empty rectangles stay empty, at the origin).
 pub fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
     let (x0, y0) = (r.x.clamp(0, w as i32), r.y.clamp(0, h as i32));
@@ -1491,6 +1744,16 @@ mod tests {
         for p in [0.5_f32, 1.25, 7.9] {
             assert!((sharp_at(p, 1.0) - p).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn a_crisp_enlarged_windows_rows_are_mostly_one_texels() {
+        // At 125 % five rows show four texels; a row read at a texel's middle is its alone.
+        let mixed = |steeper: f32| (0..5).filter(|&row| {
+            let at = sharp_at((row as f32 + 0.5) * 0.8, 0.8 / steeper);
+            ((at - 0.5) - (at - 0.5).round()).abs() > 0.01
+        }).count();
+        assert_eq!((mixed(1.0), mixed(ROWS_STEEPER)), (3, 1));
     }
 
     #[test]
@@ -1554,5 +1817,8 @@ mod tests {
         assert_eq!(unscaled_part(r(0, 1080, 1920, 1080), (1920, 1079), (false, true)), (r(0, 1081, 1920, 1079), (0, 0, 1920, 1079)));
         // A RemoteApp window, from its surface's corner, against the right edge.
         assert_eq!(unscaled_part(r(0, 0, 800, 600), (700, 650), (true, false)), (r(100, 0, 700, 600), (0, 50, 700, 600)));
+        // The same on a surface at 125 %, and one that isn't enlarged.
+        assert_eq!(enlarge((0, 50, 700, 600), (700, 650), (875, 813)), (0, 63, 875, 750));
+        assert_eq!(enlarge((0, 50, 700, 600), (700, 650), (700, 650)), (0, 50, 700, 600));
     }
 }

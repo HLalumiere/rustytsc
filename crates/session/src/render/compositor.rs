@@ -524,6 +524,13 @@ impl Gpu {
         Some((s.tex, s.size, s.alpha))
     }
 
+    /// RemoteApp: whether the picture of window `window` is about `size` at most (a surface may
+    /// be a little larger than its window), not one from when it was larger.
+    pub fn window_within(&self, window: u64, size: (u32, u32)) -> bool {
+        const SPARE: u32 = 64;
+        self.window_texture(window).is_some_and(|(_, (w, h), _)| w <= size.0.saturating_add(SPARE) && h <= size.1.saturating_add(SPARE))
+    }
+
     /// The number of graphics frames run so far (for [`painted_since`](Self::painted_since)).
     pub fn frames_run(&self) -> u64 {
         self.compositor.as_ref().map_or(0, |c| c.frames)

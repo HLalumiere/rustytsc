@@ -22,6 +22,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use wayland_client::protocol::{wl_output::WlOutput, wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::QueueHandle;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use super::App;
@@ -170,10 +171,16 @@ impl Remote {
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
     /// see [`overlay_screen`]): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
     /// a window is dragged. Menus and tooltips are never that big. Without alpha they
-    /// would show black or white, so they aren't shown.
+    /// would show black or white, so they aren't shown. On a monitor wider than 2560 the
+    /// bar is only that wide: a topmost layer of no window's, over half the screen's width,
+    /// is one too.
     fn is_overlay(&self, screen: (u32, u32)) -> bool {
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
         const WS_EX_LAYERED: u32 = 0x0008_0000;
-        self.is_popup() && self.ex_style & WS_EX_LAYERED != 0 && (self.size.0 >= screen.0 || self.size.1 >= screen.1)
+        const BAR: u32 = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        let bar = self.owner == 0 && self.ex_style & BAR == BAR && self.size.0 >= screen.0.div_ceil(2);
+        self.is_popup() && self.ex_style & WS_EX_LAYERED != 0 && (bar || self.size.0 >= screen.0 || self.size.1 >= screen.1)
     }
 
     /// Whether it has a sizing border (`WS_THICKFRAME`) and isn't maximized.
@@ -195,7 +202,9 @@ impl Remote {
     /// window; everything else (main windows, dialogs) is a toplevel. A captionless
     /// window with a sizing border that can take focus draws its own frame: a main
     /// window (Chromium, Electron) or a dialog (the common Save As, owned and untitled).
-    /// So is an unowned one marked as an app window.
+    /// So is an unowned one marked as an app window, and one with a system menu: Office's
+    /// dialogs (Word's Font) come without their caption and WS_VISIBLE at first (see
+    /// `merge`), and the server may never tell the rest.
     fn is_popup(&self) -> bool {
         is_popup_style(self.style, self.ex_style, self.owner)
     }
@@ -203,12 +212,13 @@ impl Remote {
 
 fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
     const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_EX_APPWINDOW: u32 = 0x0004_0000;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-    let sizable = style & WS_THICKFRAME != 0;
+    let framed = style & (WS_THICKFRAME | WS_SYSMENU) != 0;
     let main = owner == 0 && ex_style & WS_EX_APPWINDOW != 0;
-    let dialog = sizable && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0;
+    let dialog = framed && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0;
     style & WS_POPUP != 0 && style & WS_CAPTION != WS_CAPTION && !main && !dialog
 }
 
@@ -274,6 +284,75 @@ fn leaves_maximized(from: u32, to: u32) -> bool {
 /// server within one compositor round trip, it would stay maximized otherwise).
 fn unmaximize_now(from: u32, to: u32, maximized: bool, maximizing: bool) -> bool {
     leaves_maximized(from, to) && (maximized || maximizing)
+}
+
+/// How long a window that is restored keeps its last picture: until the desktop confirms,
+/// and then until the server has drawn it at its new size.
+const RESTORE_CONFIRMED: Duration = Duration::from_millis(250);
+const RESTORE_PAINTED: Duration = Duration::from_millis(150);
+
+/// Whether a window told to be restored `since` a while still keeps its last picture. Drawn
+/// before the desktop confirms (`unmaximizing`), it would be small in the corner of the
+/// large window, and KDE's animation would show just that, shrinking.
+fn keeps_picture(unmaximizing: bool, painted: bool, since: Duration) -> bool {
+    if unmaximizing { since < RESTORE_CONFIRMED } else { !painted && since < RESTORE_PAINTED }
+}
+
+/// How a window of `logical` size, its picture at `scale` remote pixels to a logical one, is
+/// drawn on a screen at `screen` pixels to one: the size in that screen's pixels, and how
+/// many times the picture's own. `None`: as it is, where the screen's scale isn't larger.
+fn enlarged(logical: (u32, u32), scale: f64, screen: f64) -> Option<((u32, u32), f64)> {
+    let by = screen / scale;
+    let to = |v: u32| (f64::from(v) * screen).round() as u32;
+    (by.is_finite() && by > 1.001).then(|| ((to(logical.0), to(logical.1)), by))
+}
+
+/// What the server's word on a window it moves, maximized, to another monitor means
+/// (`App::rail_moving_over`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveOver {
+    /// On its way: nothing of it shows.
+    Wait,
+    /// Restored: now to be moved and maximized again.
+    Again,
+    /// It is there, or something else happened: shown as the server has it.
+    Over,
+}
+
+/// See [`MoveOver`]. `here`: it still is maximized here, on a screen with a monitor of its
+/// own; `show`: its show state on the server, told just now or not (`shown`); `there`: it is
+/// on that monitor; `again`: it was told to maximize again already.
+fn move_over_step(here: bool, show: u32, shown: bool, there: bool, again: bool) -> MoveOver {
+    match show {
+        _ if !here => MoveOver::Over,
+        SW_MINIMIZE | SW_HIDE => MoveOver::Over,
+        SW_MAXIMIZE if there || (shown && again) => MoveOver::Over,
+        SW_MAXIMIZE => MoveOver::Wait,
+        // Restored a second time: by the user.
+        _ if shown && again => MoveOver::Over,
+        _ if shown => MoveOver::Again,
+        _ => MoveOver::Wait,
+    }
+}
+
+/// Whether a local screen of `logical` size has room on its own remote `monitor` for a window
+/// that fills it, at `scale` remote pixels to a logical one. (Not where the screen's scale
+/// is below the windows'; a pixel or two are rounding.)
+fn has_room(monitor: Edges, logical: (i32, i32), scale: f64) -> bool {
+    let need = to_remote((logical.0.max(0) as u32, logical.1.max(0) as u32), scale);
+    i64::from(need.0) <= i64::from(monitor.2 - monitor.0) + 2 && i64::from(need.1) <= i64::from(monitor.3 - monitor.1) + 2
+}
+
+/// How often a maximize the desktop didn't follow is asked again (`refused`).
+const MAXIMIZE_AGAIN: u8 = 3;
+
+/// Whether to ask the desktop again to maximize a toplevel with show state `show`, now that
+/// a frame of it was shown: it answered with a size and no maximize (`refused`). KWin
+/// refuses one held to a single size, and may still have it so: the request counts at once,
+/// the commit before it that takes the limits off only once the frame before is ready. A
+/// frame shown is after them all. Not without end: some desktops maximize nothing (sway).
+fn maximize_again(show: u32, maximizing: bool, refused: bool, left: u8) -> bool {
+    show == SW_MAXIMIZE && maximizing && refused && left > 0
 }
 
 /// How far a window's buffer may reach past the remote desktop, in remote pixels:
@@ -378,6 +457,9 @@ pub(crate) struct Local {
     /// Its EGL surface; dropped before the role's surface.
     gl: Option<Target>,
     viewport: Option<WpViewport>,
+    /// Tells a toplevel its screen's scale, and what it told last (`None`: nothing yet).
+    fractional: Option<WpFractionalScaleV1>,
+    screen_scale: Option<f64>,
     role: Role,
     /// Shown size in logical pixels (the remote size at scale 1).
     size: (u32, u32),
@@ -411,6 +493,17 @@ pub(crate) struct Local {
     unmaximizing: bool,
     /// Asked to maximize, and the compositor hasn't confirmed.
     maximizing: bool,
+    /// It answered without: asked again after the next frame, so many times yet
+    /// (`maximize_again`).
+    refused: bool,
+    maximize_left: u8,
+    /// Being restored: since when, and the graphics frame it was then (`keeps_picture`).
+    restoring: Option<(std::time::Instant, u64)>,
+    /// The server moves it, maximized, to its screen's monitor (`rail_move_over`): since when,
+    /// and whether it was restored for that and told to maximize again; and how often it was
+    /// asked to since it came to that screen.
+    moving_over: Option<(std::time::Instant, bool)>,
+    moved_over: u8,
     /// It has drawn once (its Wayland window is mapped).
     mapped: bool,
     /// Toplevels: the surface of the one it was tied to (see [`Rail::tie`]).
@@ -493,6 +586,9 @@ impl Drop for Local {
         self.gl = None;
         if let Some(v) = self.viewport.take() {
             v.destroy();
+        }
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
         }
         if let Role::Popup { surface, sub, .. } = &self.role {
             sub.destroy();
@@ -1399,7 +1495,10 @@ impl App {
         }
         let ids = selected.now(&outs);
         let plan = match super::multi::build_plan(outs, false, &ids) {
-            Ok(p) => p,
+            Ok(mut p) => {
+                p.layout = p.layout.at_one_scale();
+                p
+            }
             Err(e) => {
                 eprintln!("monitors changed: {e}; keeping the old layout");
                 return;
@@ -1452,6 +1551,11 @@ impl App {
                     }
                 }
                 let (sized, placed, shown) = (window.size.is_some(), window.offset.is_some(), window.show.is_some());
+                if self.rail_moving_over(id, shown) {
+                    return;
+                }
+                let Some(rail) = self.rail.as_mut() else { return };
+                let Some(r) = rail.windows.get_mut(&id) else { return };
                 let waits = r.local.as_ref().filter(|l| l.awaiting()).map(|l| {
                     if l.show == SW_MAXIMIZE { Awaited::Maximize { done: r.show == SW_MAXIMIZE } } else { Awaited::Size { done: l.size == r.size } }
                 });
@@ -1476,6 +1580,10 @@ impl App {
                     self.rail_resize_catch_up(id);
                 }
                 self.rail_sync(id, qh);
+                // Maximized on a monitor it wasn't on before: that one's work area.
+                if sized || placed || shown {
+                    self.rail_learn_work_area(id);
+                }
             }
             RailEvent::WindowDeleted(id) => self.rail_window_deleted(id),
             RailEvent::Resync { begin: true } => rail.resync = Some(HashSet::new()),
@@ -2096,7 +2204,7 @@ impl App {
         let resync: Vec<u32> = {
             let desk = { let d = self.shared.desktop(); (d.width, d.height) };
             let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
-            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
+            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, fractional, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
             let scale = rail.scale();
             let Some(r) = rail.windows.get(&id) else { return };
@@ -2212,6 +2320,10 @@ impl App {
                         v.set_destination(local.0 as i32, local.1 as i32);
                         v
                     });
+                    let fractional = match &role {
+                        Role::Toplevel(w) => fractional.as_ref().and_then(|f| f.get().ok()).map(|f| f.get_fractional_scale(w.wl_surface(), qh, w.wl_surface().clone())),
+                        Role::Popup { .. } => None,
+                    };
                     let configured = matches!(role, Role::Popup { .. });
                     let placed = configured;
                     // Before the timer, which must find the time over.
@@ -2225,7 +2337,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, fractional, screen_scale: None, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, refused: false, maximize_left: 0, restoring: None, moving_over: None, moved_over: 0, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -2239,7 +2351,8 @@ impl App {
             }
             let Some(l) = entry.local.as_mut() else { return };
             // The local size leads while the compositor resizes it.
-            if l.resize.is_some() || l.awaiting() {
+            // On its way to its screen's monitor, it stays maximized here (`rail_moving_over`).
+            if l.resize.is_some() || l.awaiting() || l.moving_over.is_some() {
                 return self.rail_present(qh);
             }
             if let (Role::Toplevel(w), true) = (&l.role, show != l.show) {
@@ -2251,6 +2364,13 @@ impl App {
                 if unmaximize_now(l.show, show, l.maximized, l.maximizing) {
                     w.unset_maximized();
                     l.unmaximizing = true;
+                    l.restoring = Some((std::time::Instant::now(), frames_run));
+                    for after in [RESTORE_PAINTED, RESTORE_CONFIRMED] {
+                        let _ = loop_handle.insert_source(Timer::from_duration(after), |_, _, app: &mut App| {
+                            app.rail_present(&app.qh.clone());
+                            TimeoutAction::Drop
+                        });
+                    }
                 }
                 l.maximizing = false;
                 match show {
@@ -2264,6 +2384,7 @@ impl App {
                         w.commit();
                         w.set_maximized();
                         l.maximizing = !l.maximized;
+                        (l.refused, l.maximize_left) = (false, MAXIMIZE_AGAIN);
                         l.anchor = (false, false);
                     }
                     // Not one that only waits for its place (see `show_state`): shown
@@ -2370,6 +2491,8 @@ impl App {
         let mut committed = Vec::new();
         // Popups that drew their first frame here (WSLg: see NUDGE_AFTER).
         let mut first_frames = Vec::new();
+        // The scale of the screen each toplevel is on.
+        let on_scale: HashMap<u32, f64> = rail.windows.iter().filter_map(|(&k, r)| Some((k, r.local.as_ref()?.screen_scale?))).collect();
         // Bottom up, menus after their window (see `draw_order`).
         for id in rail.draw_order() {
             let id = &id;
@@ -2392,6 +2515,18 @@ impl App {
             let has_picture = g.has_window(u64::from(*id));
             let blank = !has_picture && !l.mapped && r.show == SW_MINIMIZE && matches!(l.role, Role::Toplevel(_));
             if !l.configured || l.frame_pending || !l.dirty || !(has_picture || blank) {
+                continue;
+            }
+            if let Some((at, frame)) = l.restoring.filter(|_| l.mapped) {
+                let painted = g.painted_since(u64::from(*id), frame) || g.window_within(u64::from(*id), r.size);
+                if keeps_picture(l.unmaximizing, painted, at.elapsed()) {
+                    continue;
+                }
+                if !l.unmaximizing {
+                    l.restoring = None;
+                }
+            }
+            if l.mapped && l.moving_over.is_some() {
                 continue;
             }
             // One opening waits to hear where it fits on the screen.
@@ -2486,7 +2621,10 @@ impl App {
                 l.shown_crop = l.crop;
             }
             let surface = l.surface().clone();
+            let top = if let Role::Popup { parent, .. } = &l.role { parent } else { id };
+            let screen = on_scale.get(top).copied().filter(|_| l.viewport.is_some());
             let Some(t) = l.gl.as_mut() else { continue };
+            t.set_enlarged(screen.and_then(|s| enlarged(to_local(out, scale), scale, s)));
             // A toplevel without alpha draws opaque all over (menus are keyed: not).
             let opaque = matches!(l.role, Role::Toplevel(_)) && (blank || !g.window_alpha(u64::from(*id)));
             let logical = if l.viewport.is_some() { to_local(out, scale) } else { out };
@@ -2646,6 +2784,14 @@ impl App {
                 if crate::flags::debug("rail") && matches!(l.role, Role::Popup { .. }) {
                     rail_log!("popup frame done");
                 }
+                if let (Role::Toplevel(w), true) = (&l.role, maximize_again(l.show, l.maximizing, l.refused, l.maximize_left)) {
+                    w.set_maximized();
+                    l.refused = false;
+                    l.maximize_left -= 1;
+                    if crate::flags::debug("rail") {
+                        rail_log!("a maximize the desktop didn't follow is asked again");
+                    }
+                }
                 return true;
             }
         }
@@ -2679,6 +2825,7 @@ impl App {
         if l.maximized {
             l.maximizing = false;
         }
+        l.refused = l.maximizing;
         if l.unmaximizing && !l.maximized {
             l.unmaximizing = false;
             unmaximized = true;
@@ -2756,12 +2903,23 @@ impl App {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
         if unmaximized {
+            // Sent to its place already, its size is as the server told it all the same.
+            if let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) {
+                let size = r.size;
+                if let Some(l) = r.local.as_mut() {
+                    (l.size, l.moved_over, l.dirty) = (size, 0, true);
+                }
+            }
             // Held at the remote window's size again. rail_sync does that only for a new
             // size, and a maximize taken back before it was confirmed changed none.
+            // They go with the picture at that size, drawn at once or a moment from now
+            // (`keeps_picture`): in a commit before it, the large one would show there.
             if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
-                if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
+                if let Some(Local { role: Role::Toplevel(w), mapped, .. }) = &r.local {
                     hold(w, r.sized_by_desktop(super::caps::is_gnome()), held_local(r.size, extent, scale));
-                    w.commit();
+                    if !mapped {
+                        w.commit();
+                    }
                 }
             }
             // Back to the remote window's size (rail_sync draws).
@@ -2794,6 +2952,7 @@ impl App {
             if crate::flags::debug("rail") {
                 rail_log!("window {id}: maximized on another screen than its monitor {monitor:?}; work area not taken");
             }
+            self.rail_move_over(id);
             return;
         }
         if rail.work_areas.insert(monitor, area) != Some(area) {
@@ -2801,17 +2960,72 @@ impl App {
         }
     }
 
+    /// Toplevel `id` is maximized here on another screen than on the server, whose picture
+    /// has that one's size: the server restores it, and once it has, moves it to its
+    /// screen's monitor and maximizes it again (`rail_moving_over`). Here it stays as it is.
+    fn rail_move_over(&mut self, id: u32) {
+        const MAX_TRIES: u8 = 2;
+        if self.rail_monitor(id).is_none() {
+            return;
+        }
+        let Some(rail) = self.rail.as_mut().filter(|r| r.held.is_none()) else { return };
+        let Some(r) = rail.windows.get_mut(&id).filter(|r| r.show == SW_MAXIMIZE) else { return };
+        let Some(l) = r.local.as_mut().filter(|l| l.maximized && l.moving_over.is_none() && l.moved_over < MAX_TRIES) else { return };
+        let at = std::time::Instant::now();
+        l.moving_over = Some((at, false));
+        l.moved_over += 1;
+        if crate::flags::debug("rail") {
+            rail_log!("window {id} goes to its screen's monitor, maximized");
+        }
+        self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
+        let _ = self.loop_handle.insert_source(Timer::from_duration(AWAIT_SIZE_MAX), move |_, _, app: &mut App| {
+            let l = app.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.local.as_mut());
+            if let Some(l) = l.filter(|l| l.moving_over.is_some_and(|(since, _)| since == at)) {
+                l.moving_over = None;
+                let qh = app.qh();
+                app.rail_sync(id, &qh);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// The server told something of window `id`, its show state with it or not (`shown`). True
+    /// while it is on its way to its screen's monitor: nothing of that shows here.
+    fn rail_moving_over(&mut self, id: u32, shown: bool) -> bool {
+        let on = self.rail_monitor(id);
+        let Some(rail) = self.rail.as_mut() else { return false };
+        let monitors = rail.monitors.clone();
+        let Some(r) = rail.windows.get_mut(&id) else { return false };
+        let (show, size, offset, margins) = (r.show, r.size, r.offset, r.margins);
+        let Some((l, (since, again))) = r.local.as_mut().and_then(|l| l.moving_over.map(|m| (l, m))) else { return false };
+        let there = on.is_some() && monitor_at(&monitors, offset, size) == on;
+        let step = move_over_step(l.maximized && on.is_some(), show, shown, there, again);
+        let (MoveOver::Again, Some(m)) = (step, on) else {
+            if step == MoveOver::Over {
+                l.moving_over = None;
+                l.dirty = true;
+            }
+            return step != MoveOver::Over;
+        };
+        l.moving_over = Some((since, true));
+        let rect = placed((m.0, m.1), margins, size, m);
+        self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
+        self.rail_send(RailCommand::SysCommand { id, command: SC_MAXIMIZE });
+        true
+    }
+
     /// The remote monitor (left, top, right, bottom) of the local screen toplevel `id`
-    /// is on, when the remote desktop covers the local screens and that screen is at
-    /// the windows' scale (Windows draws them all at one DPI, `Rail::scale`); `None`
-    /// otherwise, or before it is on one.
+    /// is on, when the remote desktop covers the local screens and that monitor has room for
+    /// a window as large as the screen (`has_room`; Windows draws them all at one DPI,
+    /// `Rail::scale`); `None` otherwise, or before it is on one.
     fn rail_monitor(&self, id: u32) -> Option<Edges> {
         let rail = self.rail.as_ref()?;
         let (layout, _) = rail.layout.as_ref()?;
         let output = rail.windows.get(&id)?.local.as_ref()?.screen.as_ref()?;
-        let oid = self.outputs().into_iter().find(|o| &o.wl == output)?.info.id;
-        let m = layout.monitors.iter().find(|m| m.output_id == oid)?;
-        (f64::from(m.desktop_scale_factor) / 100.0 == rail.scale()).then_some((m.left, m.top, m.right, m.bottom))
+        let o = self.outputs().into_iter().find(|o| &o.wl == output)?.info;
+        let m = layout.monitors.iter().find(|m| m.output_id == o.id)?;
+        let m = (m.left, m.top, m.right, m.bottom);
+        has_room(m, (o.logical_width, o.logical_height), rail.scale()).then_some(m)
     }
 
     /// A RemoteApp toplevel's `surface` entered (`entered`) or left local screen
@@ -2823,13 +3037,33 @@ impl App {
         let found = rail.windows.iter_mut().find_map(|(k, r)| r.local.as_mut().filter(|l| matches!(l.role, Role::Toplevel(_)) && l.surface() == surface).map(|l| (*k, l)));
         let Some((id, l)) = found else { return };
         if on_screens(&mut l.outputs, &mut l.screen, output, entered) {
-            l.place_tries = 0;
+            (l.place_tries, l.moved_over) = (0, 0);
             if crate::flags::debug("rail") {
                 rail_log!("window {id} moved to another screen, of monitor {:?}", self.rail_monitor(id));
             }
             self.rail_place(id);
         }
         self.rail_learn_work_area(id);
+    }
+
+    /// The screen toplevel `surface` is on is at `scale` now: it and its menus are drawn at
+    /// that screen's pixels.
+    pub(super) fn rail_surface_scale(&mut self, surface: &WlSurface, scale: f64, qh: &QueueHandle<Self>) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let found = rail.windows.iter_mut().find_map(|(k, r)| r.local.as_mut().filter(|l| matches!(l.role, Role::Toplevel(_)) && l.surface() == surface).map(|l| (*k, l)));
+        let Some((id, l)) = found else { return };
+        if l.screen_scale.replace(scale) == Some(scale) {
+            return;
+        }
+        if crate::flags::debug("rail") {
+            rail_log!("window {id} is on a screen at scale {scale}");
+        }
+        for (k, r) in rail.windows.iter_mut() {
+            if let Some(l) = r.local.as_mut().filter(|l| *k == id || matches!(l.role, Role::Popup { parent, .. } if parent == id)) {
+                l.dirty = true;
+            }
+        }
+        self.rail_present(qh);
     }
 
     /// Send window `id`'s local size to the server: from where it is, right and bottom
@@ -3437,6 +3671,10 @@ mod tests {
         // A resizable drop-down that never takes focus stays a popup.
         assert!(is_popup_style(popup | sizable, 0x0800_0000, 7));
         assert!(is_popup_style(popup | sizable, 0x80, 7));
+        // Word's Font dialog, as the server first and last told of it.
+        assert!(!is_popup_style(popup | sysmenu, 0, 7));
+        // The shell's own tool windows have a system menu too.
+        assert!(is_popup_style(popup | sysmenu | 0x0003_0000, 0x0800_0088, 0));
         // A self-drawn main window.
         assert!(!is_popup_style(popup, 0x0004_0000, 0));
     }
@@ -3568,6 +3806,63 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_window_keeps_its_picture_a_moment() {
+        let ms = Duration::from_millis;
+        // Until the desktop confirms, whatever the server drew; then until it drew.
+        assert!(keeps_picture(true, true, ms(100)) && keeps_picture(false, false, ms(100)));
+        assert!(!keeps_picture(false, true, ms(1)));
+        // Never for long.
+        assert!(!keeps_picture(true, false, RESTORE_CONFIRMED) && !keeps_picture(false, false, RESTORE_PAINTED));
+    }
+
+    #[test]
+    fn a_window_is_drawn_at_its_screens_pixels_where_those_are_more() {
+        assert_eq!(enlarged((1536, 864), 1.0, 1.25), Some(((1920, 1080), 1.25)));
+        assert_eq!(enlarged((641, 401), 1.0, 1.25), Some(((801, 501), 1.25)));
+        assert_eq!(enlarged((640, 400), 1.25, 2.0), Some(((1280, 800), 1.6)));
+        // The screen's scale is the picture's, or smaller: one to one, as before.
+        assert_eq!(enlarged((641, 401), 1.25, 1.25), None);
+        assert_eq!(enlarged((640, 400), 2.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_maximized_window_moves_to_another_monitor() {
+        let normal = 5;
+        // Something about it before the server restored it; restored; moved; maximized there.
+        assert_eq!(move_over_step(true, SW_MAXIMIZE, false, false, false), MoveOver::Wait);
+        assert_eq!(move_over_step(true, normal, true, false, false), MoveOver::Again);
+        assert_eq!(move_over_step(true, normal, false, true, true), MoveOver::Wait);
+        assert_eq!(move_over_step(true, SW_MAXIMIZE, true, true, true), MoveOver::Over);
+        // Maximized where it was, all the same: not asked for ever.
+        assert_eq!(move_over_step(true, SW_MAXIMIZE, true, false, true), MoveOver::Over);
+        // Restored or minimized by the user meanwhile, there or here.
+        assert_eq!(move_over_step(true, normal, true, false, true), MoveOver::Over);
+        assert_eq!(move_over_step(true, SW_MINIMIZE, true, false, false), MoveOver::Over);
+        assert_eq!(move_over_step(false, normal, true, false, false), MoveOver::Over);
+    }
+
+    #[test]
+    fn a_scaled_screen_has_room_on_its_monitor() {
+        let monitor = (2560, 151, 4480, 1231);
+        // 1920x1080 at 125 %, the windows at 100 %, and both at one scale.
+        assert!(has_room(monitor, (1536, 864), 1.0) && has_room(monitor, (1920, 1080), 1.0));
+        assert!(has_room(monitor, (1097, 617), 1.75), "rounded");
+        // At 100 %, the windows at 200 %.
+        assert!(!has_room(monitor, (1920, 1080), 2.0));
+    }
+
+    #[test]
+    fn a_refused_maximize_is_asked_again_a_few_times() {
+        assert!(maximize_again(SW_MAXIMIZE, true, true, MAXIMIZE_AGAIN));
+        // No answer yet, followed after all, or refused each time.
+        assert!(!maximize_again(SW_MAXIMIZE, true, false, MAXIMIZE_AGAIN));
+        assert!(!maximize_again(SW_MAXIMIZE, false, true, MAXIMIZE_AGAIN));
+        assert!(!maximize_again(SW_MAXIMIZE, true, true, 0));
+        // Restored or minimized by the server meanwhile.
+        assert!(!maximize_again(5, true, true, 1) && !maximize_again(SW_MINIMIZE, true, true, 1));
+    }
+
+    #[test]
     fn overlays_are_measured_against_their_own_monitor() {
         // 2560x1440 beside a portrait 1080x1920: the smallest sides are 1080 and 1440.
         let mons = [(0, 0, 2560, 1440), (2560, 0, 3640, 1920)];
@@ -3583,6 +3878,12 @@ mod tests {
         assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
         // Off every monitor: against the smallest.
         assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
+        // The snap bar on a monitor wider than it, and what is only like it.
+        let bar = |ex_style, size| Remote { show: 5, style: WS_POPUP, ex_style, size, ..Default::default() };
+        assert!(!bar(0x0008_0088, (2560, 360)).visible((3840, 2160)));
+        assert!(bar(0x0008_0088, (397, 67)).visible((3840, 2160)), "Word's floating toolbar");
+        assert!(bar(0x0000_0088, (2560, 360)).visible((3840, 2160)), "not see-through");
+        assert!(Remote { owner: 7, ..bar(0x0008_0088, (2560, 360)) }.visible((3840, 2160)), "a window's own");
     }
 
     #[test]
