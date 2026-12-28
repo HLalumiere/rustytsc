@@ -2713,6 +2713,10 @@ impl App {
         let mut rounds = 0;
         let _ = self.loop_handle.insert_source(Timer::immediate(), move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_ref().filter(|r| r.not_started.is_some()) else { return TimeoutAction::Drop };
+            // Another program was asked for: its window may still come.
+            if app.app_control.as_ref().is_some_and(|c| c.awaits_window(std::time::Instant::now())) {
+                return TimeoutAction::ToDuration(LOGOFF_AFTER);
+            }
             if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
                 rounds += 1;
                 return TimeoutAction::ToDuration(LOGOFF_AFTER);

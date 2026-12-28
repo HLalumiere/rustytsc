@@ -158,6 +158,10 @@ impl App {
     /// The server takes programs from now on: start those asked for. (It says so again in
     /// a new session after a reconnect; the socket is listened to once.)
     pub(super) fn control_listen(&mut self) {
+        // A connection that broke before this one has nothing more to say.
+        if let Some(c) = self.app_control.as_mut() {
+            c.back();
+        }
         let Some(socket) = self.app_control.as_mut().and_then(|c| c.socket.take()) else { return };
         let added = self.loop_handle.insert_source(Generic::new(socket, Interest::READ, Mode::Level), |_, socket, app: &mut App| {
             // More than Windows takes of a program and its arguments together.
