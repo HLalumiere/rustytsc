@@ -30,6 +30,7 @@ use crate::render::Target;
 /// Win32 window styles that decide how a window is shown.
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
+const WS_DISABLED: u32 = 0x0800_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 /// `SW_HIDE`; `SW_MINIMIZE` is 2 (shown, but minimized).
@@ -825,6 +826,9 @@ pub(crate) struct Rail {
     /// The server's move or resize loop the compositor is doing locally: it ends with a
     /// button release when the local one is over.
     held: Option<Held>,
+    /// Presses on disabled windows: swallow the matching releases too, even if a
+    /// dialog closed or the pointer moved in the meantime.
+    ignored_buttons: HashSet<u32>,
     /// The smallest remote monitor's size, when the desktop covers several.
     screen: Option<(u32, u32)>,
     /// The monitor layout sent, when the remote desktop covers the local screens, and
@@ -919,6 +923,18 @@ struct Held {
 }
 
 impl Rail {
+    fn ignore_button(&mut self, id: Option<u32>, button: u32, down: bool) -> bool {
+        let ignored = self.ignored_buttons.remove(&button);
+        if !down {
+            return ignored;
+        }
+        if id.and_then(|id| self.windows.get(&id)).is_some_and(|r| r.style & WS_DISABLED != 0) {
+            self.ignored_buttons.insert(button);
+            return true;
+        }
+        false
+    }
+
     /// Where a remote window is placed, and the area (left, top, right, bottom) it may
     /// grow into: the top-left corner of the remote monitor `on` (that of the local screen
     /// its window is on), else of the largest, and that monitor with the neighbours lined
@@ -1712,6 +1728,18 @@ impl App {
             Some(l @ Local { role: Role::Toplevel(_), .. }) if l.surface() == &e.surface => Some((id, r.resizable(), to_local(l.size, scale), l.resize.is_some())),
             _ => None,
         });
+        // A disabled window may overlap its modal dialog on the remote desktop.
+        // A click sent there can press a button in the dialog instead.
+        if let PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } = e.kind {
+            let down = matches!(e.kind, PointerEventKind::Press { .. });
+            let id = hit.map(|h| h.0);
+            if rail.ignore_button(id, button, down) {
+                if crate::flags::debug("rail") && down {
+                    rail_log!("ignored button {button} on disabled window {id:?}");
+                }
+                return true;
+            }
+        }
         let kind = match (&e.kind, hit) {
             (PointerEventKind::Leave { .. }, _) | (_, None) => None,
             (_, Some((_, resizable, size, busy))) => (resizable && !busy).then(|| edge_at(e.position, size)).flatten(),
@@ -3215,6 +3243,19 @@ mod tests {
         assert_eq!(r.title.len(), crate::prompt::MAX_TITLE);
         r.merge(&RailWindow { size: Some((640, 480)), offset: Some((-8, 20)), ..Default::default() });
         assert_eq!((r.size, r.offset), ((640, 480), (-8, 20)));
+    }
+
+    #[test]
+    fn disabled_windows_do_not_send_clicks_to_their_dialogs() {
+        let mut rail = Rail::default();
+        rail.entry(1).unwrap().style = WS_DISABLED;
+        rail.entry(2).unwrap().owner = 1;
+        assert!(rail.ignore_button(Some(1), BTN_LEFT, true));
+        rail.windows.get_mut(&1).unwrap().style = 0;
+        assert!(rail.ignore_button(Some(2), BTN_LEFT, false));
+        assert!(!rail.ignore_button(Some(2), BTN_LEFT, true));
+        rail.windows.get_mut(&1).unwrap().style = WS_DISABLED;
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, false));
     }
 
     #[test]
