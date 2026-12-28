@@ -860,11 +860,11 @@ jobs:
 
   # A GitHub release with that run's packages. Its notes are the annotated tag's message,
   # less its first line: make the tag with `git tag -a --cleanup=verbatim`, or git drops
-  # its `## ` headings. A first line that ends in "(pre-release)" makes it a pre-release:
+  # its `## ` headings. A first line that says "pre-release" makes it one:
   # not the latest one, and not in the package repositories. Tried and found good, it
   # becomes a release with the same packages: `gh release edit vX.Y.Z --prerelease=false
   # --latest --title "rustytsc X.Y.Z"`, then this workflow by hand with release_tag, for
-  # the repositories.
+  # the repositories (while main's run still has its packages, and with no open alert).
   release:
     name: Release
     needs: tested
@@ -921,7 +921,8 @@ jobs:
           tail -n +3 message.md >notes.md
           test -s notes.md
           kind=()
-          if head -n 1 message.md | grep -q '(pre-release)$'; then
+          # (However it is written: a slip must not make it everyone's update.)
+          if head -n 1 message.md | grep -qiE 'pre[- ]?release'; then
             kind=(--prerelease)
             title="$title (pre-release)"
           fi
@@ -950,7 +951,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" != false ]; then
+          # On a line of its own, so that not knowing stops the job.
+          pre="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
+          if [ "$pre" != false ]; then
             echo "::notice::$TAG is a pre-release: the package repositories stay as they are."
             exit 0
           fi
