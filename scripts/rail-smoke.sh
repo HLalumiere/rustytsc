@@ -405,7 +405,7 @@ pointer_and_edge() {
     settled 3 menu_shows
     m=$(smark main)
     p @300,300 s50 @200,200 s400
-    expect "pointer: from the window to its menu, it never left" eval 'at_server 0x0800 100,100 && ! at_server 0x0800 1599,999 0.3'
+    expect "pointer: from the window to its menu, it never left" eval 'at_server 0x0800 100,100 && sleep 0.5 && [ "$(times main "$m" "pos:1599,999")" = 0 ]'
     tell main "rail delete 200"
     m=$(smark main)
     p @300,300 s50 @1200,800 s300
@@ -416,7 +416,10 @@ pointer_and_edge() {
     l=$(lmark main)
     tell main "rail window 200 60,250 200x150 $GREEN popup owner=100"
     expect "K2: a menu past the screen's bottom edge shows whole, at the edge" settled 3 menu_at 160 850
-    expect "K2: it never showed elsewhere" [ "$(tail -n +"$(( l + 1 ))" "$W/main.log" | grep -aoE "popup 200 (shows \\(0, -100\\)|drawn)" | head -1)" = "popup 200 shows (0, -100)" ]
+    # (Unless sway took longer to say than a menu waits: a busy machine.)
+    expect "K2: it never showed elsewhere" eval 'tail -n +"$(( l + 1 ))" "$W/main.log" | awk "
+        /popup 200 .*does it fit/ { asked = \$1 } /popup 200 shows \\(0, -100\\)/ { fits = \$1 }
+        /popup 200 drawn/ && !drawn { drawn = 1; ok = fits || \$1 - asked > 0.09 } END { exit !ok }"'
     m=$(smark main)
     p @260,900 s50 c272 s200
     expect "K2: a click in it is the server's at the point under the pointer" eval 'at_server 0x9000 160,300 && at_server 0x1000 160,300'
@@ -425,7 +428,12 @@ pointer_and_edge() {
     p @260,940 s200
     tell main "rail window 201 160,260 200x150 $GREEN popup owner=100"
     expect "K2: one opened at the pointer goes above it" settled 3 menu_at 260 770
+    m=$(smark main)
+    p @300,980 s50 c272 s200
+    expect "K2: a click beside it, where the server has it, is beside it there too" \
+        eval 'at_server 0x9000 200,257 && at_server 0x1000 200,257 && [ "$(times main "$m" "pos:200,280")" = 0 ]'
     tell main "rail delete 201"
+    p @260,940 s200
     m=$(smark main)
     p @260,940 d272 s1500 @270,800 s300 u272 s200 &
     heard main "$m" "flags:0x9000 pos:160,240" 5

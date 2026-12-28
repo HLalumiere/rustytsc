@@ -788,7 +788,8 @@ fn draws_soon(frame_pending: bool, drawn_at: Option<std::time::Instant>, now: st
     !frame_pending || drawn_at.is_some_and(|t| now.saturating_duration_since(t) < super::ACK_AFTER)
 }
 
-/// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
+/// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners, 10 and
+/// 11 a move and a size by the keyboard).
 const RAIL_WMSZ_MOVE: u16 = 9;
 
 /// The session's RemoteApp windows.
@@ -821,6 +822,10 @@ pub(crate) struct Rail {
     edge: Option<(u32, u16)>,
     /// When the pointer left our surfaces, until the server is told or it is back.
     left_at: Option<std::time::Instant>,
+    /// The mouse buttons went down, and where the server was told so (while one is down).
+    pressed: Option<fit::Pressed>,
+    /// The server moves or sizes a window by the keyboard (Alt+Space, then Move).
+    key_loop: bool,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
     /// monitors; else it is the desktop's size from 0,0.
     bounds: Option<(i32, i32, i32, i32)>,
@@ -1036,6 +1041,7 @@ impl Rail {
     /// it leads to, perhaps another.
     fn reconnected(&mut self) {
         self.resync = None;
+        self.key_loop = false;
         let broke = self.broke.take().unwrap_or_else(std::time::Instant::now);
         // Closed as the connection broke, or while it was broken: nothing told us.
         let asked = |r: &Remote| r.asked_to_close.is_some_and(|t| broke.saturating_duration_since(t) <= CLOSED_UNHEARD);
@@ -1393,7 +1399,11 @@ impl App {
                     self.rail_end_unstarted();
                 }
             }
-            RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
+            RailEvent::MoveSize { id, start: true, kind, x, y } => {
+                rail.key_loop = kind > RAIL_WMSZ_MOVE;
+                self.rail_local_move(id, kind, (x, y));
+            }
+            RailEvent::MoveSize { start: false, .. } => rail.key_loop = false,
             RailEvent::Cloak { id, cloaked } => {
                 if crate::flags::debug("rail") {
                     rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
@@ -1476,6 +1486,7 @@ impl App {
         let Some(rail) = self.rail.as_mut() else { return };
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
+        rail.drop_questions(id);
         let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             rail.last_closed = !rail.starting_again;
@@ -1951,8 +1962,9 @@ impl App {
             }
             let popup = is_popup && parent.is_some() && subcompositor.is_some();
             let parent_at = parent.as_ref().map(|(k, o, ..)| (*k, *o));
-            let entry = rail.windows.get_mut(&id).expect("present");
-            if !visible || entry.local.as_ref().is_some_and(|l| l.style_popup != is_popup) {
+            if !visible || rail.windows[&id].local.as_ref().is_some_and(|l| l.style_popup != is_popup) {
+                rail.drop_questions(id);
+                let entry = rail.windows.get_mut(&id).expect("present");
                 // Hidden, or changed kind (a popup becoming a dialog): starts over. Its
                 // popups go with its surface, as when it is deleted; they come back on
                 // it when it shows again.
@@ -2770,10 +2782,9 @@ impl App {
         let rail = self.rail.as_ref()?;
         let (&id, r) = rail.windows.iter().find(|(_, r)| r.local.as_ref().is_some_and(|l| l.surface() == surface))?;
         let l = r.local.as_ref()?;
-        // With a button down, over a menu it opened: the point of the menu, which may show
-        // away from its place (a popup's own points count from its corner, wherever it is).
-        let shift = if self.buttons_down.is_empty() || !matches!(l.role, Role::Toplevel(_)) { (0, 0) } else { rail.shift_at(id, pos) };
-        let pos = (pos.0 - f64::from(shift.0), pos.1 - f64::from(shift.1));
+        // Menus may show away from where the server has them (a popup's own points count from
+        // its corner, wherever it is).
+        let by = rail.bend(id, pos, rail.pressed.filter(|_| !self.buttons_down.is_empty()));
         // Shown unscaled while the sizes differ (a resize not yet applied remotely).
         let dx = if l.anchor.0 { r.size.0 as f64 - l.size.0 as f64 } else { 0.0 };
         let dy = if l.anchor.1 { r.size.1 as f64 - l.size.1 as f64 } else { 0.0 };
@@ -2781,7 +2792,7 @@ impl App {
         let (dx, dy) = (dx + f64::from(l.crop.0), dy + f64::from(l.crop.1));
         let (ox, oy) = rail.origin();
         let s = rail.scale();
-        Some((r.offset.0 + (pos.0 * s + dx).floor() as i32 - ox, r.offset.1 + (pos.1 * s + dy).floor() as i32 - oy))
+        Some((r.offset.0 + (pos.0 * s + dx).floor() as i32 - ox + by.0, r.offset.1 + (pos.1 * s + dy).floor() as i32 - oy + by.1))
     }
 
     /// `--debug=rail`: trace a pointer event on a RemoteApp window. Enter and leave are

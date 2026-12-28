@@ -10,8 +10,8 @@
 //! where the answer says. What is drawn, and how, stays as it is: menus as `xdg_popup`s
 //! themselves would need a grab the server's own menus don't fit.
 //!
-//! Only the place here changes. The server is still told the points of the menu where it
-//! has it (`App::rail_point` counts from the menu's own corner).
+//! Only the place here changes: the server still has the menu where it put it, and is told
+//! the points of it there ([`Rail::bend`]).
 
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positi
 use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface};
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Proxy, QueueHandle};
 
 use super::{offset_to_local, to_local, App, Edges, Local, Rail, Role, SW_MINIMIZE};
 
@@ -46,8 +47,29 @@ pub(super) struct Fit {
     /// The place last asked about, and what was asked for it.
     asked: Option<Place>,
     wish: Option<Wish>,
+    /// Its size then (remote pixels), with what is cut off it.
+    asked_size: (u32, u32),
     /// The question the compositor hasn't answered yet.
     asking: Option<Asking>,
+}
+
+/// The mouse buttons went down, and one still is.
+#[derive(Clone, Copy)]
+pub(super) struct Pressed {
+    at: Instant,
+    /// How far from the pointer the server was told of it (remote pixels).
+    by: (i32, i32),
+}
+
+/// A popup on the screen.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// Its place as Windows has it, and how far from there it shows.
+    place: Place,
+    shift: (i32, i32),
+    since: Instant,
+    /// The pointer doesn't go through it.
+    solid: bool,
 }
 
 /// A popup's place asked about.
@@ -104,9 +126,10 @@ fn wish((at, size): Place, pointer: Option<(i32, i32)>, open: &[(Place, (i32, i3
     /// How far a submenu may lie over its menu, and how far from it.
     const OVER: i32 = 24;
     const GAP: i32 = 8;
-    /// How far from the pointer a popup it opened may be.
+    /// How far from the pointer a popup it opened may be, to either side, and below
+    /// (Office's tooltips are below the ribbon, whatever the pointer is on in it).
     const NEAR: i32 = 64;
-    let edges = |((x, y), (w, h)): Place| -> Edges { (x, y, x + w as i32, y + h as i32) };
+    const BELOW: i32 = 200;
     let me = edges((at, size));
     // Its menu, if it is a submenu, and whether it goes to that one's right.
     let menu = open.iter().find_map(|&(place, shift)| {
@@ -126,7 +149,7 @@ fn wish((at, size): Place, pointer: Option<(i32, i32)>, open: &[(Place, (i32, i3
     } else if let Some(p) = pointer {
         // As far from the pointer on that side as on this one.
         let (dx, dy) = (me.0 - p.0, me.1 - p.1);
-        if (0..=NEAR).contains(&dy) && (me.0 - NEAR..=me.2 + NEAR).contains(&p.0) {
+        if (0..=BELOW).contains(&dy) && (me.0 - NEAR..=me.2 + NEAR).contains(&p.0) {
             bottom = Some(p.1 - dy);
         }
         // Beside the pointer, not below it.
@@ -156,63 +179,128 @@ impl Wish {
     }
 }
 
+/// A place as a rectangle.
+fn edges(((x, y), (w, h)): Place) -> Edges {
+    (x, y, x + w as i32, y + h as i32)
+}
+
+/// The rectangle `e` grown by `by` on every side.
+fn grown(e: Edges, by: i32) -> Edges {
+    (e.0 - by, e.1 - by, e.2 + by, e.3 + by)
+}
+
 /// Whether the rectangle `e` has the point `p` in it.
 fn holds(e: Edges, p: (i32, i32)) -> bool {
     (e.0..e.2).contains(&p.0) && (e.1..e.3).contains(&p.1)
 }
 
-/// The point of the remote `monitors` farthest from `from` that none of `windows` covers:
-/// where the pointer is, for the server, once it is off them all here. `None` where they
-/// cover everything.
-fn clear_point(monitors: &[Edges], windows: &[Edges], from: (i32, i32)) -> Option<(i32, i32)> {
-    /// Windows' invisible resize borders, about: they aren't in a window's rectangle.
-    const BORDERS: i32 = 16;
-    /// Every point beside a window's edges is tried, for this many windows at most.
+/// The point of `areas` that none of `taken` covers nearest to `from`, or farthest from it.
+/// `None` where they cover everything.
+fn free_point(areas: &[Edges], taken: &[Edges], from: (i32, i32), nearest: bool) -> Option<(i32, i32)> {
+    /// Every point beside a rectangle's edges is tried, for this many of them at most.
     const TRIED: usize = 32;
     let far = |p: (i32, i32)| {
         let (dx, dy) = (i64::from(p.0) - i64::from(from.0), i64::from(p.1) - i64::from(from.1));
         dx * dx + dy * dy
     };
+    let tried = &taken[..taken.len().min(TRIED)];
+    areas
+        .iter()
+        .flat_map(|&a| {
+            let xs = [a.0, a.2 - 1, from.0].into_iter().chain(tried.iter().flat_map(|t| [t.0 - 1, t.2])).filter(move |x| (a.0..a.2).contains(x));
+            let ys = move || [a.1, a.3 - 1, from.1].into_iter().chain(tried.iter().flat_map(|t| [t.1 - 1, t.3])).filter(move |y| (a.1..a.3).contains(y));
+            xs.flat_map(move |x| ys().map(move |y| (x, y)))
+        })
+        .filter(|&p| !taken.iter().any(|&t| holds(t, p)))
+        .min_by_key(|&p| if nearest { far(p) } else { -far(p) })
+}
+
+/// Where the pointer is for the server once it is off all the program's `windows` here: the
+/// point of the remote `monitors` farthest from `from` that none of them covers.
+fn clear_point(monitors: &[Edges], windows: &[Edges], from: (i32, i32)) -> Option<(i32, i32)> {
+    /// Windows' invisible resize borders, about: they aren't in a window's rectangle.
+    const BORDERS: i32 = 16;
     // Off the borders too, if there is such a place.
     [BORDERS, 0].into_iter().find_map(|by| {
-        let taken: Vec<Edges> = windows.iter().map(|w| (w.0 - by, w.1 - by, w.2 + by, w.3 + by)).collect();
-        let tried = &taken[..taken.len().min(TRIED)];
-        monitors
-            .iter()
-            .flat_map(|&m| {
-                let xs = [m.0, m.2 - 1].into_iter().chain(tried.iter().flat_map(|w| [w.0 - 1, w.2])).filter(move |x| (m.0..m.2).contains(x));
-                let ys = move || [m.1, m.3 - 1].into_iter().chain(tried.iter().flat_map(|w| [w.1 - 1, w.3])).filter(move |y| (m.1..m.3).contains(y));
-                xs.flat_map(move |x| ys().map(move |y| (x, y)))
-            })
-            .filter(|&p| !taken.iter().any(|&w| holds(w, p)))
-            .max_by_key(|&p| far(p))
+        let taken: Vec<Edges> = windows.iter().map(|&w| grown(w, by)).collect();
+        free_point(monitors, &taken, from, false)
     })
 }
 
+/// How far from the point `p` of a window of `size` the server is to have the pointer, with
+/// the window's `popups` on it, top first (logical pixels):
+/// - on a popup, as far as that one is from its place;
+/// - on the window itself, where the server has a popup that shows elsewhere here: at the
+///   nearest point none covers. A click beside a menu closes it, and must not be one in it.
+fn bend(p: (i32, i32), size: (u32, u32), popups: &[Shown]) -> (i32, i32) {
+    /// What a place may be off by, from a cut to whole logical pixels.
+    const ROUNDED: i32 = 2;
+    if let Some(shift) = shift_at(p, popups) {
+        return (-shift.0, -shift.1);
+    }
+    let taken: Vec<Edges> = popups.iter().map(|s| grown(edges(s.place), ROUNDED)).collect();
+    if !popups.iter().zip(&taken).any(|(s, &t)| s.shift != (0, 0) && holds(t, p)) {
+        return (0, 0);
+    }
+    free_point(&[edges(((0, 0), size))], &taken, p, true).map_or((0, 0), |to| (to.0 - p.0, to.1 - p.1))
+}
+
+/// How far from its place the popup that shows at `p` is, if one does.
+fn shift_at(p: (i32, i32), popups: &[Shown]) -> Option<(i32, i32)> {
+    popups.iter().find(|s| holds(edges(((s.place.0 .0 + s.shift.0, s.place.0 .1 + s.shift.1), s.place.1)), p)).map(|s| s.shift)
+}
+
 impl Rail {
-    /// The popups shown on toplevel `parent` but for `but`, top first: id, place as Windows
-    /// has it, and shift.
-    fn popups_on(&self, parent: u32, but: Option<u32>) -> Vec<(u32, Place, (i32, i32))> {
+    /// The popups shown on toplevel `parent` but for `but`, top first.
+    fn popups_on(&self, parent: u32, but: Option<u32>) -> Vec<Shown> {
         let scale = self.scale();
         let on = |id: u32| {
-            let l = self.windows.get(&id)?.local.as_ref().filter(|l| l.mapped)?;
+            let r = self.windows.get(&id)?;
+            let l = r.local.as_ref().filter(|l| l.mapped)?;
             let (p, place) = l.popup_place(scale)?;
-            (p == parent && Some(id) != but).then_some((id, place, l.fit.shift))
+            (p == parent && Some(id) != but).then_some(Shown { place, shift: l.fit.shift, since: l.opened_at, solid: r.ex_style & WS_EX_TRANSPARENT == 0 })
         };
         self.draw_order().into_iter().rev().filter_map(on).collect()
     }
 
-    /// How far the popup that shows at `pos` of toplevel `parent` is from where Windows has
-    /// it. A menu opened by a press gets its pointer motion through the window the press was
-    /// in, until the button is up.
-    pub(super) fn shift_at(&self, parent: u32, pos: (f64, f64)) -> (i32, i32) {
+    /// How far (remote pixels) the pointer is to be, for the server, from the point of window
+    /// `id` it is at, `pos`: menus may show away from where the server has them. `pressed`:
+    /// since a button went down, all its motion comes through the window it went down in.
+    pub(super) fn bend(&self, id: u32, pos: (f64, f64), pressed: Option<Pressed>) -> (i32, i32) {
+        // Mostly there is nothing to it.
+        if pressed.is_none_or(|p| p.by == (0, 0)) && !self.windows.values().any(|r| r.local.as_ref().is_some_and(|l| l.fit.shift != (0, 0))) {
+            return (0, 0);
+        }
+        let Some(l) = self.windows.get(&id).and_then(|r| r.local.as_ref()) else { return (0, 0) };
+        let scale = self.scale();
+        let far = |by: (i32, i32)| ((f64::from(by.0) * scale).round() as i32, (f64::from(by.1) * scale).round() as i32);
         let p = (pos.0.floor() as i32, pos.1.floor() as i32);
-        let clicked = |id: &u32| self.windows.get(id).is_some_and(|r| r.ex_style & WS_EX_TRANSPARENT == 0);
-        self.popups_on(parent, None)
-            .into_iter()
-            .filter(|(id, ..)| clicked(id))
-            .find(|&(_, ((x, y), (w, h)), (dx, dy))| holds((x + dx, y + dy, x + dx + w as i32, y + dy + h as i32), p))
-            .map_or((0, 0), |(_, _, shift)| shift)
+        let solid = |parent: u32, but: Option<u32>| self.popups_on(parent, but).into_iter().filter(|s| s.solid);
+        match (l.popup_place(scale), pressed) {
+            (None, None) => far(bend(p, to_local(l.size, scale), &solid(id, None).collect::<Vec<_>>())),
+            // In a menu the press opened: that one's point. Else as the press was: a
+            // selection or a slider dragged over some toolbar mustn't jump.
+            (None, Some(press)) => {
+                let since: Vec<Shown> = solid(id, None).filter(|s| s.since >= press.at).collect();
+                shift_at(p, &since).map_or(press.by, |shift| far((-shift.0, -shift.1)))
+            }
+            // Dragged out of a menu into its submenu, say, which may be off by another way.
+            (Some((parent, (at, size))), Some(_)) if !holds(edges(((0, 0), size)), p) => {
+                let here = l.fit.shifted((at.0 + p.0, at.1 + p.1));
+                shift_at(here, &solid(parent, Some(id)).collect::<Vec<_>>()).map_or((0, 0), |to| far((l.fit.shift.0 - to.0, l.fit.shift.1 - to.1)))
+            }
+            (Some(_), _) => (0, 0),
+        }
+    }
+
+    /// Window `id` is about to go. A question asked for one of its popups goes first: GNOME
+    /// ends the connection over an `xdg_popup` that is still there when its window isn't.
+    pub(super) fn drop_questions(&mut self, id: u32) {
+        for l in self.windows.values_mut().filter_map(|r| r.local.as_mut()) {
+            if matches!(l.role, Role::Popup { parent, .. } if parent == id) {
+                l.fit.asking = None;
+            }
+        }
     }
 }
 
@@ -237,7 +325,7 @@ impl App {
         }
         // Dragged, by the server's own move loop, which follows the pointer's place in it:
         // moved under the pointer here, it would run away from it.
-        if pressed && l.fit.asked.is_some_and(|(_, size)| size == place.1) {
+        if pressed && l.fit.asked.is_some() && l.fit.asked_size == l.size {
             return;
         }
         let Some(p) = rail.windows.get(&parent).filter(|p| p.show != SW_MINIMIZE) else { return };
@@ -245,13 +333,13 @@ impl App {
         // The pointer, in the window as Windows has it.
         let (ox, oy) = rail.origin();
         let pointer = pointer.map(|(x, y)| offset_to_local((x + ox - p.offset.0, y + oy - p.offset.1), scale));
-        let open: Vec<(Place, (i32, i32))> = rail.popups_on(parent, Some(id)).into_iter().map(|(_, place, shift)| (place, shift)).collect();
+        let open: Vec<(Place, (i32, i32))> = rail.popups_on(parent, Some(id)).into_iter().map(|s| (s.place, s.shift)).collect();
         // One that only takes another size (a menu may, right after it opens) stays on the
         // side it is on, wherever the pointer went since.
         let wish = l.fit.wish.filter(|_| l.fit.asked.is_some_and(|(at, _)| at == place.0)).unwrap_or_else(|| wish(place, pointer, &open));
         let asked = ask(&wish, place.1, window, xdg_shell, compositor, qh);
         let Some(l) = rail.windows.get_mut(&id).and_then(|r| r.local.as_mut()) else { return };
-        (l.fit.asked, l.fit.wish) = (Some(place), Some(wish));
+        (l.fit.asked, l.fit.wish, l.fit.asked_size) = (Some(place), Some(wish), l.size);
         match asked {
             Ok(popup) => {
                 l.fit.asking = Some(Asking { popup, at: place.0, since: Instant::now() });
@@ -293,31 +381,44 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// The pointer left one of our surfaces: if it comes to no other, the server is told a
+    /// A button went down at `pos` of `surface`, the first one: what the pointer does until
+    /// it is up goes by where that was.
+    pub(in crate::app) fn rail_pressed(&mut self, surface: &WlSurface, pos: (f64, f64)) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let id = rail.windows.iter().find(|(_, r)| r.local.as_ref().is_some_and(|l| l.surface() == surface)).map(|(&id, _)| id);
+        rail.pressed = id.map(|id| Pressed { at: Instant::now(), by: rail.bend(id, pos, None) });
+    }
+
+    /// The pointer left `surface`, one of ours: if it comes to no other, the server is told a
     /// moment later that it is over none of the program's windows. Else what goes when the
     /// pointer does (Word's floating toolbar, a tooltip, a button lit up) would stay.
-    pub(in crate::app) fn rail_pointer_left(&mut self) {
+    pub(in crate::app) fn rail_pointer_left(&mut self, surface: &WlSurface) {
         let Some(rail) = self.rail.as_mut() else { return };
+        // It didn't move: a menu closed under it. sway says nothing of the window that is
+        // under it now until it does.
+        let closed = !surface.is_alive();
         let at = Instant::now();
         rail.left_at = Some(at);
         let _ = self.loop_handle.insert_source(Timer::from_duration(LEFT_AFTER), move |_, _, app: &mut App| {
             if app.rail.as_mut().is_some_and(|r| r.left_at.take_if(|t| *t == at).is_some()) {
-                app.rail_pointer_away();
+                app.rail_pointer_away(closed);
             }
             TimeoutAction::Drop
         });
     }
 
-    /// Put the server's pointer over none of the program's windows.
-    fn rail_pointer_away(&mut self) {
+    /// Put the server's pointer over none of the program's windows. `closed`: it left a menu
+    /// that closed, so it may be over the window still.
+    fn rail_pointer_away(&mut self, closed: bool) {
         // The pointer is a program's own, or in the middle of something.
-        if self.rel.locked() || !self.buttons_down.is_empty() || self.pointer_serial.is_some() {
+        if self.rel.active() || !self.buttons_down.is_empty() || self.pointer_serial.is_some() {
             return;
         }
         let desk = { let d = self.shared.desktop(); (0, 0, d.width as i32, d.height as i32) };
         let Some(rail) = self.rail.as_ref() else { return };
-        // The compositor moves or sizes a window, for a loop of the server's or ours.
-        if rail.held.is_some() || rail.windows.values().any(|r| r.local.as_ref().is_some_and(|l| l.resize.is_some())) {
+        // The compositor moves or sizes a window, for a loop of the server's or ours, or the
+        // server does, by the keyboard: the window would follow the pointer.
+        if rail.held.is_some() || rail.key_loop || rail.windows.values().any(|r| r.local.as_ref().is_some_and(|l| l.resize.is_some())) {
             return;
         }
         let windows: Vec<Edges> = rail
@@ -329,6 +430,9 @@ impl App {
         let monitors = if rail.monitors.is_empty() { vec![desk] } else { rail.monitors.clone() };
         let (ox, oy) = rail.origin();
         let (x, y) = self.pointer_at;
+        if closed && windows.iter().any(|&w| holds(w, (x + ox, y + oy))) {
+            return;
+        }
         let to = clear_point(&monitors, &windows, (x + ox, y + oy));
         if crate::flags::debug("rail") {
             rail_log!("the pointer is off the windows: {to:?} for the server");
@@ -451,6 +555,35 @@ mod tests {
         let toolbar = ((60, 200), (300, 80));
         let w = wish(((60, 300), (200, 150)), Some((60, 300)), &[(toolbar, (0, -7))]);
         assert_eq!(w, Wish { at: (60, 300), right: Some(60), bottom: Some(300) });
+    }
+
+    #[test]
+    fn a_tooltip_below_a_ribbon_goes_above_the_pointer() {
+        let size = (200, 60);
+        let w = wish(((60, 320), size), Some((70, 220)), &[]);
+        assert_eq!(answer(&w, size, SCREEN), (60, 60));
+    }
+
+    #[test]
+    fn the_pointer_is_where_the_server_has_the_menu() {
+        let now = Instant::now();
+        let shown = |place, shift| Shown { place, shift, since: now, solid: true };
+        let menu = shown(((160, 260), (200, 150)), (0, -190));
+        let window = (640, 400);
+        let at = |p: (i32, i32), popups: &[Shown]| {
+            let by = bend(p, window, popups);
+            (p.0 + by.0, p.1 + by.1)
+        };
+        // On the menu here; beside it; where the server has it, a click is beside it there too.
+        assert_eq!(at((170, 100), &[menu]), (170, 290));
+        assert_eq!(at((20, 20), &[menu]), (20, 20));
+        assert_eq!(at((200, 280), &[menu]), (200, 257));
+        assert_eq!(at((340, 390), &[menu]), (362, 390));
+        // Not in another one there either.
+        let above = shown(((160, 200), (200, 60)), (0, 0));
+        assert_eq!(at((200, 280), &[menu, above]), (157, 280));
+        // One that shows in its place changes nothing.
+        assert_eq!(at((200, 220), &[shown(((160, 200), (200, 150)), (0, 0))]), (200, 220));
     }
 
     #[test]

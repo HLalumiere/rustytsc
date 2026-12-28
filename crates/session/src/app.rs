@@ -2316,7 +2316,7 @@ impl PointerHandler for App {
                     self.release_buttons();
                     self.pointer_serial = None;
                     self.rel.focus = None;
-                    self.rail_pointer_left();
+                    self.rail_pointer_left(&e.surface);
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked() => {}
                 PointerEventKind::Motion { .. } => {
@@ -2336,6 +2336,9 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
+                    if down && self.buttons_down.is_empty() {
+                        self.rail_pressed(&e.surface, e.position);
+                    }
                     note_button(&mut self.buttons_down, button, down, self.rel.locked());
                     if self.rel.locked() {
                         self.relative_button(button, down);
