@@ -24,6 +24,24 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.github.hlalumiere.rustytsc.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A remote desktop in a window</caption>
+      <image>https://raw.githubusercontent.com/HLalumiere/rustytsc/main/docs/images/window.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The connection manager, with connections in groups</caption>
+      <image>https://raw.githubusercontent.com/HLalumiere/rustytsc/main/docs/images/manager-details.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The connection dialog, with its display options</caption>
+      <image>https://raw.githubusercontent.com/HLalumiere/rustytsc/main/docs/images/dialog-display.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A remote program in windows of its own</caption>
+      <image>https://raw.githubusercontent.com/HLalumiere/rustytsc/main/docs/images/remoteapp.png</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://github.com/HLalumiere/rustytsc</url>
   <url type="bugtracker">https://github.com/HLalumiere/rustytsc/issues</url>
   <url type="vcs-browser">https://github.com/HLalumiere/rustytsc</url>
