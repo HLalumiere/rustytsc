@@ -104,7 +104,8 @@ impl Remote {
         if let Some(s) = w.show {
             self.show = s;
             self.asked_back = None;
-            self.parked |= s == SW_MINIMIZE;
+            // Never parked before it was shown again: it isn't waited for later.
+            self.parked = s == SW_MINIMIZE || (self.parked && is_parked(self.offset));
         }
         if let Some(t) = &w.title {
             self.title = crate::prompt::title(t);
@@ -1900,6 +1901,7 @@ impl App {
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let free = r.sized_by_desktop(super::caps::is_gnome());
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen, scale), r.is_popup(), r.size, r.offset, r.owner, r.show_state());
+            let minimized = r.show == SW_MINIMIZE;
             // The local window's limits and viewport, kept about the remote desktop.
             let held = cap_size(size, rail.extent(desk));
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
@@ -2061,7 +2063,9 @@ impl App {
                         l.maximizing = !l.maximized;
                         l.anchor = (false, false);
                     }
-                    SW_MINIMIZE => w.set_minimized(),
+                    // Not one that only waits for its place (see `show_state`): shown
+                    // from hidden, it would stay minimized here.
+                    SW_MINIMIZE if minimized => w.set_minimized(),
                     _ => {}
                 }
                 w.commit();
@@ -2293,7 +2297,7 @@ impl App {
                     l.dirty = false;
                     drew = true;
                     // Minimizing an unmapped window does nothing: again once it shows.
-                    if !l.mapped && l.show == SW_MINIMIZE {
+                    if !l.mapped && l.show == SW_MINIMIZE && r.show == SW_MINIMIZE {
                         if let Role::Toplevel(w) = &l.role {
                             w.set_minimized();
                         }
@@ -2878,6 +2882,13 @@ mod tests {
         r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
         assert_eq!(r.show_state(), 5);
 
+        // Shown again before it was parked: at that place later, it is no minimized one.
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+        r.merge(&RailWindow { offset: Some(PARKED), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+
         // One with invisible borders (Explorer), which aren't part of its place.
         r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
         r.merge(&RailWindow { offset: Some((-31993, -32000)), size: Some((146, 21)), ..RailWindow::default() });
@@ -3254,8 +3265,8 @@ mod tests {
         assert!(strip(0x0008_0088, (300, 8)).visible(screen, 1.0), "topmost");
         assert!(!strip(0x0008_0080, (8, 44)).visible(screen, 1.0), "a minimized window's");
         assert!(Remote { owner: 7, ..strip(0x0008_0080, (300, 8)) }.visible(screen, 1.0), "another window's own");
-        assert!(strip(0x0008_0080, (2968, 16)).visible(screen, 1.0));
-        assert!(!strip(0x0008_0080, (2968, 16)).visible(screen, 2.0), "on a screen at 200 %");
+        assert!(strip(0x0008_0080, (1480, 16)).visible(screen, 1.0));
+        assert!(!strip(0x0008_0080, (1480, 16)).visible(screen, 2.0), "on a screen at 200 %");
     }
 
     #[test]
