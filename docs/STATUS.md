@@ -1,9 +1,9 @@
-# Status (2026-12-27)
+# Status (2026-12-28)
 - Plan: [PLAN.md](PLAN.md); after 1.0, VNC and SPICE: [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md). Live tests: [LIVE-TESTS.md](LIVE-TESTS.md), results in [live-results](live-results).
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.8.4, a pre-release to be tried with Office first (below); 1.8.3 is the latest release and the twelfth, after 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.8.5, a pre-release as 1.8.4 was, to be tried with Office first (below); 1.8.3 is the latest release and the twelfth, after 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## RemoteApp's menus at the screen's edge, and the pointer leaving (2026-12-28, 1.8.5)
 Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old as RemoteApp here:
@@ -12,6 +12,13 @@ Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old
 - **The earlier menu fixes** (black first frames, the last picture at another size, the wait for the window's commit, the cut left and above, WSLg's hidden menus) are untouched: only the place given to the subsurface changes, and a menu waits for the answer 100 ms at most. While a button is down a popup keeps its shift, so that one dragged by Windows' own move loop doesn't run from the pointer.
 - **Not on WSLg:** its compositor doesn't look at the screen's edges for an `xdg_popup` (Weston's source has it as a TODO), so asking would only delay the menus.
 - **Checks:** unit tests, `rail-smoke.sh` (K2 and "pointer") on sway, and once on GNOME Shell 50 with a bar along the bottom. K2 has two steps for it. No Office here.
+- **On GNOME, not tested:** the pointer leaving, and a click beside a moved menu (no simulated mouse reached the window there). A dialog that closes with its tooltip's question still open ends a session under Mutter by its source, so the question is dropped first; GNOME answers within 2 ms, and 40 dialogs closed right after their tooltip opened never met that moment.
+
+## Clicks between RemoteApp windows, and dialogs over theirs (2026-12-28, 1.8.5; Scarpy19's #53 and #55)
+- **A click that brought a window up could land on the one in front of it** (#53): the activation and the click go to Windows by different ways, and the click could come first. Clicks and keys now wait until the server says that the window is active, 400 ms at most. A window the server said nothing of isn't waited for again until it names another active one, nor is one whose menu is open.
+- **A dialog could end up below the window it belongs to** (#55), which then takes no typing: the desktop is now told whose each dialog is (`xdg_toplevel.set_parent`), by the owner the server names, or that one's owner where it isn't shown.
+- **Not in it:** #56 (clicks on a window whose dialog blocks it are ignored, and the dialog keeps the focus): it would leave a window dead to clicks if the server's word that it is enabled again were missed. One change is asked for.
+- **Checks:** unit tests, `rail-smoke.sh` ("silent", and K6's "the desktop is told whose it is"). With Office by their author, on GNOME 50 and Windows 10. Whether a dialog stays above on WSLg isn't tried.
 
 ## Office as RemoteApp (2026-12-28, 1.8.4, a pre-release first; from Scarpy19's #49, #51 and #52)
 Three faults seen with Word and Excel, by someone who runs them through rustytsc (GNOME 50, Windows 10):
@@ -20,7 +27,7 @@ Three faults seen with Word and Excel, by someone who runs them through rustytsc
 - **A restored window at its smallest size** (#52): Windows may tell the state first and the place after, and we sent the window to its place in between, at the size of a minimized one. It counts as minimized until its place comes.
 - **Checks:** a unit test for each, and `rail-smoke.sh`'s "office" checks, for which the test server has learnt the strips, the passing style and a restore in two orders. No Office here: the three PRs were tried live by their author, one by one; the build of 1.8.4 is theirs to try before it becomes a release.
 - **On the way:** `rail-smoke.sh`'s checks that the session's log does *not* say something never looked (a wait of 0 seconds read nothing). They look now.
-- **Not in it:** #53 (a click that brings a window up may land on another; its wait can repeat at every click where the server doesn't answer) and #50 (`--app-control`, more programs in one session; the plan for that has the app find the open session by itself).
+- **Not in it:** #53 (in 1.8.5, below) and #50 (`--app-control`, more programs in one session; the plan for that has the app find the open session by itself).
 
 ## The held password in the Flatpak (2026-12-28, merged as 1.8.3; branch `flatpak-held-password`, deleted)
 A running session's held password (1.2.8: in the keyring's memory, never on disk) was written to disk by the Flatpak, up to 1.8.2:

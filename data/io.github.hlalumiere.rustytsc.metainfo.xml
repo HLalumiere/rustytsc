@@ -70,10 +70,12 @@
   <releases>
     <release version="1.8.5" date="2026-12-28" type="stable">
       <description>
-        <p>Menus and floating toolbars of RemoteApp programs.</p>
+        <p>Menus, dialogs and clicks of RemoteApp programs.</p>
         <ul>
           <li>Menus stay whole on the screen when the program's window is near its bottom or right edge.</li>
           <li>Word's floating toolbar and tooltips go away when the pointer leaves the window.</li>
+          <li>A click that brings another program's window up no longer lands on the one before.</li>
+          <li>Dialogs stay above the window they belong to.</li>
         </ul>
       </description>
     </release>
