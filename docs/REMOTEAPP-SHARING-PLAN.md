@@ -176,12 +176,15 @@ session, for the first program and for one that joined.
    first. A window doesn't say which program it is of, so one the user had closed would come
    back too. Better, if the server answers: ask for each window's application (Get Application
    ID, whose extended answer has the process and its file), and drop a program from the list
-   with its last window. *Assumed:* Windows answers; the live run of step 2 logs it.
+   with its last window. Windows answers: #50's author asked for each window with Word, Excel,
+   Paint and Explorer in one session (Windows 10), and got the program's path.
 2. **The manager** lists the programs under one session in "Active sessions"; Disconnect ends
    them all. An entry that joined has its green dot as long as the session runs, or as long as
    its program does, if the server told.
 3. **The windows' `app_id`** (2.9) follows the application the server names, where it does, in
-   place of the guess by order: a second document's window is then its own program's too.
+   place of the guess by order: a second document's window is then its own program's too. The
+   path is matched to the installed desktop entries, as #50's author does with success on
+   GNOME, also for Word's Font dialog and for an Excel window that opened with no title.
 
 ### 4. A longer wait before logging off
 A session logs off 2 s after its last window. Closing Word and opening Excel 5 s later
