@@ -499,6 +499,34 @@ impl Drop for Local {
     }
 }
 
+/// How long input waits for the server to make its window active. Mostly it takes some
+/// 10 ms; the slowest seen, with several Office programs open, was 375.
+const ACTIVE_WITHIN: Duration = Duration::from_millis(400);
+
+/// How long input waits after that. A click that comes as Windows is still at it takes the
+/// focus away again (seen with Office: 2 to 20 ms later, to no window or the one before).
+const SETTLES_AFTER: Duration = Duration::from_millis(50);
+
+/// Input held until the server says that its window is active. Windows does that apart from
+/// input: a click sent along with the activation may be there first, and lands on the
+/// window that was on top.
+pub(super) struct Waits {
+    window: u32,
+    /// The active window before.
+    before: Option<u32>,
+    /// The wait is over but for [`SETTLES_AFTER`].
+    settles: bool,
+    pub(super) input: Vec<remote::InputEvent>,
+}
+
+impl Waits {
+    /// Whether the wait is over with `active`: the window, or another that came instead
+    /// (a dialog of its program's, which it can't be active before).
+    fn over(&self, active: Option<u32>) -> bool {
+        active.is_some() && (active == Some(self.window) || active != self.before)
+    }
+}
+
 /// How long keyboard focus must stay away from our windows before the server hears.
 const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 
@@ -800,6 +828,12 @@ pub(crate) struct Rail {
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
+    /// The last window it named active, which it may have since left for none of ours.
+    named: Option<u32>,
+    /// Windows it didn't say are active when asked, until it names another than `named`.
+    /// Windows says nothing of one that is active already, nor of one that a dialog keeps
+    /// from it: input isn't held for them again.
+    silent: HashSet<u32>,
     /// The server was told that focus left, and of no window active since: what it last
     /// said is active may be from before that.
     let_go: bool,
@@ -818,6 +852,8 @@ pub(crate) struct Rail {
     hidden_round: u32,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
+    /// Counts the waits for a window to be active (see [`Waits`]).
+    waits_round: u32,
     /// The window edge band under the pointer: window and resize kind.
     edge: Option<(u32, u16)>,
     /// When the pointer left our surfaces, until the server is told or it is back.
@@ -1005,12 +1041,37 @@ impl Rail {
         if let Some(seen) = self.resync.as_mut() {
             seen.remove(&id);
         }
+        self.silent.remove(&id);
+        self.server_active.take_if(|a| *a == id);
+        self.named.take_if(|a| *a == id);
         self.windows.remove(&id)
     }
 
     /// Whether the server has window `id` active, as far as we know.
     fn has_active(&self, id: u32) -> bool {
         self.server_active == Some(id) && !self.let_go
+    }
+
+    /// The server says that window `active` is, or none of ours.
+    fn says_active(&mut self, active: Option<u32>) {
+        self.server_active = active;
+        if active.is_some() && active != self.named {
+            self.named = active;
+            self.silent.clear();
+        }
+    }
+
+    /// Asked to make window `id` active, the server didn't say that it is: asked again at
+    /// the next click, which isn't held. (It may have said that another still is.)
+    fn says_nothing(&mut self, id: u32) {
+        self.silent.insert(id);
+        self.server_active.take_if(|a| *a == id);
+    }
+
+    /// Whether the active window is a menu of window `id`: its program has the input then,
+    /// and the server often doesn't say that the window is active.
+    fn menu_active(&self, id: u32) -> bool {
+        !self.let_go && self.server_active.and_then(|a| self.windows.get(&a)).is_some_and(|r| r.owner == id && r.is_popup() && r.show != SW_HIDE && !r.cloaked)
     }
 
     /// The server is told that window `id` is active.
@@ -1042,6 +1103,8 @@ impl Rail {
     fn reconnected(&mut self) {
         self.resync = None;
         self.key_loop = false;
+        self.named = None;
+        self.silent.clear();
         let broke = self.broke.take().unwrap_or_else(std::time::Instant::now);
         // Closed as the connection broke, or while it was broken: nothing told us.
         let asked = |r: &Remote| r.asked_to_close.is_some_and(|t| broke.saturating_duration_since(t) <= CLOSED_UNHEARD);
@@ -1372,10 +1435,17 @@ impl App {
             }
             RailEvent::Desktop { active, z_order } => {
                 if let Some(a) = active {
-                    rail.server_active = (a != u32::MAX).then_some(a);
+                    rail.says_active((a != u32::MAX).then_some(a));
                 }
+                let now = active.and(rail.server_active);
                 if let Some(z) = z_order {
                     rail.z_order = z;
+                }
+                let mut waits = self.rail_waits.borrow_mut();
+                if let Some(w) = waits.as_mut().filter(|w| !w.settles && w.over(now)) {
+                    w.settles = true;
+                    drop(waits);
+                    self.rail_go_on_after(SETTLES_AFTER, |_| {});
                 }
             }
             RailEvent::MinMax { id, min, max } => {
@@ -1478,11 +1548,17 @@ impl App {
         if let Some(rail) = self.rail.as_mut() {
             rail.broke.get_or_insert_with(std::time::Instant::now);
         }
+        // As all input of the old connection: not for the new one.
+        self.rail_waits.take();
     }
 
     /// Window `id` is gone: its Wayland window and popups go, and with the last
     /// toplevel, the session.
     fn rail_window_deleted(&mut self, id: u32) {
+        // It won't be active any more, and its number may come again.
+        if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window == id) {
+            self.rail_go_on();
+        }
         let Some(rail) = self.rail.as_mut() else { return };
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
@@ -1893,11 +1969,62 @@ impl App {
         if rail.has_active(id) && !back {
             return;
         }
-        rail.activates(id);
         if back {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
+        self.rail_activate(id);
+    }
+
+    /// Have the server make window `id` active; input waits until it has, unless the server
+    /// said nothing the last time, or a menu of the window is active.
+    fn rail_activate(&mut self, id: u32) {
+        // Held for another window: that one's.
+        if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window != id) {
+            self.rail_go_on();
+        }
+        let Some(rail) = self.rail.as_mut() else { return };
+        if rail.menu_active(id) {
+            self.rail_send(RailCommand::Activate { id, active: true });
+            return;
+        }
+        if rail.silent.contains(&id) {
+            rail.let_go = false;
+            // A new request may change the active window without a reply.
+            rail.server_active = None;
+            self.rail_send(RailCommand::Activate { id, active: true });
+            return;
+        }
+        let before = rail.server_active;
+        rail.activates(id);
+        self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, settles: false, input: Vec::new() }).settles = false;
         self.rail_send(RailCommand::Activate { id, active: true });
+        self.rail_go_on_after(ACTIVE_WITHIN, move |app| {
+            rail_log!("window {id}: the server didn't say that it is active");
+            if let Some(rail) = app.rail.as_mut() {
+                rail.says_nothing(id);
+            }
+        });
+    }
+
+    /// Let waiting input go `after` a while, and do `then`, unless it is told to go at
+    /// another time by then.
+    fn rail_go_on_after(&mut self, after: Duration, then: impl Fn(&mut App) + 'static) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        rail.waits_round = rail.waits_round.wrapping_add(1);
+        let round = rail.waits_round;
+        let _ = self.loop_handle.insert_source(Timer::from_duration(after), move |_, _, app: &mut App| {
+            if app.rail_waits.borrow().is_some() && app.rail.as_ref().is_some_and(|r| r.waits_round == round) {
+                app.rail_go_on();
+                then(app);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Input that waited for a window to be active goes to the server.
+    fn rail_go_on(&self) {
+        let waited = self.rail_waits.borrow_mut().take();
+        waited.into_iter().flat_map(|w| w.input).for_each(|ev| self.send(ev));
     }
 
     /// Send a RemoteApp command (logged with `--debug=rail`).
@@ -2861,13 +2988,12 @@ impl App {
             // them.
             (_, Some(n)) if rail.has_active(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
             (_, Some(n)) => {
-                rail.activates(n);
                 // Brought back from the taskbar: restored remotely too.
                 let back = rail.windows.get_mut(&n).is_some_and(|r| r.ask_back(std::time::Instant::now()));
                 if back {
                     self.rail_send(RailCommand::SysCommand { id: n, command: SC_RESTORE });
                 }
-                self.rail_send(RailCommand::Activate { id: n, active: true });
+                self.rail_activate(n);
             }
             // Focus left: the server is told a moment later, and only if it didn't come
             // to another of our windows meanwhile (Wayland sends leave before enter). A
@@ -3134,6 +3260,49 @@ mod tests {
         assert!(!rail.start_failed("conhost.exe", 3, 5) && rail.not_started.is_none());
     }
 
+    /// A program's window and its dialog, clicked in turn: Windows leaves the dialog active
+    /// and says nothing. Each is waited for once, until another window is active.
+    #[test]
+    fn a_window_the_server_says_nothing_of_is_waited_for_once() {
+        let mut rail = Rail::default();
+        rail.says_active(Some(9));
+        rail.says_nothing(7);
+        rail.says_nothing(9);
+        assert!(rail.silent.contains(&7) && rail.silent.contains(&9));
+        assert!(!rail.has_active(7) && !rail.has_active(9), "asked again");
+        rail.says_active(Some(9));
+        rail.says_nothing(7);
+        assert!(rail.has_active(9), "it said that the dialog is");
+        rail.says_active(None);
+        rail.says_active(Some(9));
+        assert!(rail.silent.contains(&7), "still the dialog");
+        rail.says_active(Some(7));
+        assert!(rail.silent.is_empty(), "the dialog closed");
+        rail.says_nothing(7);
+        rail.forget(7);
+        assert!(rail.silent.is_empty(), "its number may be another's");
+    }
+
+    #[test]
+    fn a_window_whose_menu_is_active_isnt_waited_for() {
+        let mut rail = Rail::default();
+        for (id, owner, style) in [(7, 0, 0), (8, 7, WS_POPUP), (9, 7, 0)] {
+            let r = rail.entry(id).unwrap();
+            (r.owner, r.style) = (owner, style);
+        }
+        rail.says_active(Some(8));
+        rail.windows.get_mut(&8).unwrap().show = SW_HIDE;
+        assert!(!rail.menu_active(7));
+        rail.windows.get_mut(&8).unwrap().show = 5;
+        assert!(rail.menu_active(7) && !rail.menu_active(9));
+        rail.let_go = true;
+        assert!(!rail.menu_active(7), "the focus was elsewhere since");
+        rail.activates(9);
+        assert!(!rail.menu_active(7), "a dialog");
+        rail.forget(9);
+        assert!(!rail.has_active(9), "the number can be reused");
+    }
+
     /// Back before the server answered that focus left (or with its word from before
     /// that still coming in): the window is activated again.
     #[test]
@@ -3147,6 +3316,16 @@ mod tests {
         assert!(!rail.has_active(7));
         rail.activates(7);
         assert!(rail.has_active(7));
+    }
+
+    /// Input for a window waits for the server to have it active, or something newer.
+    #[test]
+    fn input_waits_for_its_window_to_be_active() {
+        let w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        assert!(w.over(Some(7)));
+        assert!(!w.over(Some(5)), "word from before");
+        assert!(!w.over(None), "none is, for a moment");
+        assert!(w.over(Some(9)), "its dialog");
     }
 
     /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
