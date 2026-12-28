@@ -17,7 +17,7 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_shell, delegate_xdg_window,
+    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     subcompositor::SubcompositorState,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
@@ -2316,6 +2316,7 @@ impl PointerHandler for App {
                     self.release_buttons();
                     self.pointer_serial = None;
                     self.rel.focus = None;
+                    self.rail_pointer_left();
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked() => {}
                 PointerEventKind::Motion { .. } => {
@@ -2469,6 +2470,7 @@ delegate_keyboard!(App);
 delegate_pointer!(App);
 delegate_xdg_shell!(App);
 delegate_xdg_window!(App);
+delegate_xdg_popup!(App);
 delegate_registry!(App);
 delegate_simple!(App, WpViewporter, 1);
 delegate_simple!(App, WpFractionalScaleManagerV1, 1);

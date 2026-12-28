@@ -16,7 +16,11 @@
 #   K6   in part: a dialog has a window of its own, over its owner; it goes, and typing goes
 #        to the owner again.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
-#        own, and goes.
+#        own, and goes; one that would run past the screen's bottom edge shows whole over
+#        it, and a click in it, or a press outside it that is let go in it, is the server's
+#        at the point under the pointer.
+#   pointer  off the program's windows, the server has it over none of them; not when it only
+#        goes from a window to its menu.
 #   K4, K5  in part: a size given here reaches the server, and a size, a maximize and a
 #        restore by the server reach the window: its picture is whole at each.
 #   office  what Office's windows do (#49, #51, #52): its shadow's strips aren't shown; a
@@ -336,6 +340,8 @@ main_windows() {
     tell main "rail delete 200"
     expect "K2: it goes, and what was under it is back" settled 3 whole_there main
 
+    pointer_and_edge
+
     # K4, K5
     m=$(smark main)
     wm main "Untitled - Notepad" "resize set 700 500"
@@ -383,6 +389,62 @@ main_windows() {
     expect "K13: restored, it has its size of before, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
     wm main "Untitled - Notepad" focus
     expect "K13: and it takes typing" settled 2 goes_to main 35 100
+}
+# The window (640x400) at 100,100, the server's screen as large as this one.
+pointer_and_edge() {
+    local m l
+    # vp W H STEP...: a pointer that stays when it ends (keep_pointer's).
+    p() { timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" "$@"; }
+    at_server() { heard main "$m" "mouse event \\(flags:$1 pos:$2\\)" "${3:-3}"; }
+    keep_pointer
+    tell main "cursor watch" "cursor watch on"
+    m=$(smark main)
+    p @300,300 s300
+    expect "pointer: over the window, the server has it there" at_server 0x0800 200,200
+    tell main "rail window 200 60,50 200x100 $GREEN popup owner=100"
+    settled 3 menu_shows
+    m=$(smark main)
+    p @300,300 s50 @200,200 s400
+    expect "pointer: from the window to its menu, it never left" eval 'at_server 0x0800 100,100 && ! at_server 0x0800 1599,999 0.3'
+    tell main "rail delete 200"
+    m=$(smark main)
+    p @300,300 s50 @1200,800 s300
+    expect "pointer: off the windows, the server has it over none" at_server 0x0800 1599,999
+
+    # Low on the screen: 300 of the window's 400 rows are on it.
+    wm main "Untitled - Notepad" "move position 100 700"
+    l=$(lmark main)
+    tell main "rail window 200 60,250 200x150 $GREEN popup owner=100"
+    expect "K2: a menu past the screen's bottom edge shows whole, at the edge" settled 3 menu_at 160 850
+    expect "K2: it never showed elsewhere" [ "$(tail -n +"$(( l + 1 ))" "$W/main.log" | grep -aoE "popup 200 (shows \\(0, -100\\)|drawn)" | head -1)" = "popup 200 shows (0, -100)" ]
+    m=$(smark main)
+    p @260,900 s50 c272 s200
+    expect "K2: a click in it is the server's at the point under the pointer" eval 'at_server 0x9000 160,300 && at_server 0x1000 160,300'
+    tell main "rail delete 200"
+    # At the pointer: over it, not under it.
+    p @260,940 s200
+    tell main "rail window 201 160,260 200x150 $GREEN popup owner=100"
+    expect "K2: one opened at the pointer goes above it" settled 3 menu_at 260 770
+    tell main "rail delete 201"
+    m=$(smark main)
+    p @260,940 d272 s1500 @270,800 s300 u272 s200 &
+    heard main "$m" "flags:0x9000 pos:160,240" 5
+    tell main "rail window 202 160,260 200x150 $GREEN popup owner=100"
+    wait $!
+    expect "K2: opened by a press, let go in it: the server's at the point under the pointer" at_server 0x1000 170,290
+    tell main "rail delete 202"
+    p @1200,200 s300
+    drop_pointer
+    wm main "Untitled - Notepad" "move position 100 100"
+    settled 3 whole main "Untitled - Notepad" $BLUE
+}
+# menu_at X Y: a menu of 200x150 there on the screen, whole: green in a darker border.
+menu_at() {
+    grim -t ppm "$W/shot.ppm" || return 1
+    near $GREEN $(($1 + 10)) $(($2 + 10)) && near $GREEN $(($1 + 189)) $(($2 + 139)) \
+        && near 106010 $(($1 + 100)) $(($2 + 4)) && near 106010 $(($1 + 100)) $(($2 + 145)) \
+        && near 106010 $(($1 + 4)) $(($2 + 75)) && near 106010 $(($1 + 195)) $(($2 + 75)) \
+        && near $BLUE $(($1 + 100)) $(($2 - 10))
 }
 menu_shows() {
     local x y

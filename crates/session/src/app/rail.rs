@@ -3,7 +3,7 @@
 //! window"). Top-level windows are undecorated xdg toplevels, since remote windows draw
 //! their own frames; popups (menus, tooltips, drop-downs) are subsurfaces of a top-level
 //! window, placed where they are relative to it on the remote desktop, since Wayland
-//! lets no client place a toplevel.
+//! lets no client place a toplevel (moved to stay on the screen: see `fit`).
 //!
 //! The remote desktop's coordinates stay the server's: input on a window goes to its
 //! remote position plus the pointer's place in it.
@@ -26,6 +26,8 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use super::App;
 use crate::render::Target;
+
+mod fit;
 
 /// Win32 window styles that decide how a window is shown.
 const WS_POPUP: u32 = 0x8000_0000;
@@ -428,8 +430,11 @@ pub(crate) struct Local {
     /// shown before would show at the parent's corner, over its title bar, and take
     /// the pointer there).
     placed: bool,
-    /// Popups: the position last given to its subsurface, and the crop it was for.
+    /// Popups: the place in its window that Windows has it at, as last worked out (its
+    /// subsurface goes there, moved by `fit`), and the crop it was for.
     position: Option<((i32, i32), Crop)>,
+    /// Popups: how far from there it shows, to be on the screen.
+    fit: fit::Fit,
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
@@ -814,6 +819,8 @@ pub(crate) struct Rail {
     z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
     edge: Option<(u32, u16)>,
+    /// When the pointer left our surfaces, until the server is told or it is back.
+    left_at: Option<std::time::Instant>,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
     /// monitors; else it is the desktop's size from 0,0.
     bounds: Option<(i32, i32, i32, i32)>,
@@ -1630,6 +1637,9 @@ impl App {
         // A resize ends with its configure, unless the compositor never started it (the
         // button was up again by then, say): the window follows the server again.
         if !matches!(e.kind, PointerEventKind::Leave { .. }) {
+            if let Some(rail) = self.rail.as_mut() {
+                rail.left_at = None;
+            }
             let now = std::time::Instant::now();
             let stuck = self.rail.as_ref().and_then(|rail| {
                 rail.windows.iter().find_map(|(&id, r)| r.local.as_ref().filter(|l| l.surface() == &e.surface && l.resize.as_ref().is_some_and(|rs| never_started(rs.started, rs.asked_at, now))).map(|_| id))
@@ -2022,7 +2032,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -2092,7 +2102,8 @@ impl App {
                     let pos = offset_to_local((at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32), scale);
                     // Only where that changes: its window is drawn again for it.
                     if l.position != Some((pos, l.crop)) {
-                        sub.set_position(pos.0, pos.1);
+                        let to = l.fit.shifted(pos);
+                        sub.set_position(to.0, to.1);
                         l.position = Some((pos, l.crop));
                         l.dirty = true;
                         l.placed = true;
@@ -2106,6 +2117,7 @@ impl App {
                 Vec::new()
             }
         };
+        self.rail_fit(id, qh);
         self.rail_place(id);
         for p in resync {
             self.rail_sync(p, qh);
@@ -2185,6 +2197,10 @@ impl App {
             let has_picture = g.has_window(u64::from(*id));
             let blank = !has_picture && !l.mapped && r.show == SW_MINIMIZE && matches!(l.role, Role::Toplevel(_));
             if !l.configured || l.frame_pending || !l.dirty || !(has_picture || blank) {
+                continue;
+            }
+            // One opening waits to hear where it fits on the screen.
+            if !l.mapped && l.fit.waits() {
                 continue;
             }
             // A menu opening at another size than it was last drawn at waits for a picture
@@ -2752,8 +2768,12 @@ impl App {
     /// RemoteApp window.
     pub(super) fn rail_point(&self, surface: &WlSurface, pos: (f64, f64)) -> Option<(i32, i32)> {
         let rail = self.rail.as_ref()?;
-        let r = rail.windows.values().find(|r| r.local.as_ref().is_some_and(|l| l.surface() == surface))?;
+        let (&id, r) = rail.windows.iter().find(|(_, r)| r.local.as_ref().is_some_and(|l| l.surface() == surface))?;
         let l = r.local.as_ref()?;
+        // With a button down, over a menu it opened: the point of the menu, which may show
+        // away from its place (a popup's own points count from its corner, wherever it is).
+        let shift = if self.buttons_down.is_empty() || !matches!(l.role, Role::Toplevel(_)) { (0, 0) } else { rail.shift_at(id, pos) };
+        let pos = (pos.0 - f64::from(shift.0), pos.1 - f64::from(shift.1));
         // Shown unscaled while the sizes differ (a resize not yet applied remotely).
         let dx = if l.anchor.0 { r.size.0 as f64 - l.size.0 as f64 } else { 0.0 };
         let dy = if l.anchor.1 { r.size.1 as f64 - l.size.1 as f64 } else { 0.0 };
