@@ -1,6 +1,8 @@
 # Several RemoteApp programs in one session: the plan
 
 Asked for on 2026-12-28. **Nothing here is built.** What is marked *assumed* was not tried.
+Amended the same day with what [#50](https://github.com/HLalumiere/rustytsc/pull/50) taught
+(Scarpy19's `--app-control`, see "From #50").
 
 mstsc runs the RemoteApp programs a user starts on one computer over one connection, in one
 session. rustytsc makes a connection for each. The goal is mstsc's behaviour: the second
@@ -11,7 +13,8 @@ disturbs the other.
 - Every start is a `rustytsc-session` process with a connection of its own;
   `disableconnectionsharing` is read and ignored for that reason (`catalog.rs`).
 - Where Windows allows one session per user (desktop Windows always, Windows Server by
-  default), the second connection takes the session over (*assumed*, step 1 checks it). The
+  default), the second connection takes the session over (seen by #50's author on Windows 10; not
+  tried here, step 1 does). The
   first process is cut off with ERRINFO 0x5. FreeRDP doesn't reconnect after that code, so the
   two don't fight over the session, but the user gets a "Connection failed" message, while the
   first program's windows come back under the second process.
@@ -64,12 +67,47 @@ session, and the log can still say which setting kept two programs apart.
   open): the app holds the second's question until the first is connected, then joins it. If
   the first fails or is cancelled, the second is told to connect.
 - **The session is logging off:** it can't be stopped any more, and a connection made now might
-  land in it. The app waits until that process has ended (20 s at most), then says Connect.
+  land in it. The app waits until that process has ended (20 s at most), then says Connect;
+  if a window holds the logoff up instead, the session starts the program (#50).
 - **The connection is broken:** the session starts the program once it is back, or says no if
-  it gives up.
+  it gives up. One the server was asked for just before the break, and hasn't answered, is
+  told as failed: the server may or may not have started it, and won't say (#50).
 - **The program is started, with no window yet:** the session must not log off meanwhile
   because the last other window closed. A start holds the logoff back until a window shows, or
-  for 10 s.
+  for 30 s (10 s here at first; #50 waits 30, and Office can be slow to start). It is over at
+  once when the server says that the program didn't start.
+- **Which window is whose:** the server doesn't say. As in #50, a new window of its own (no
+  owner, never shown before) goes to the oldest program started and still without one.
+
+### From #50
+The pull request starts more programs in an open session through a Unix datagram socket,
+`--app-control=PATH`: `PROGRAM`, or `PROGRAM NUL ARGUMENTS`. Its author runs Word and Excel
+from their own desktop entries with it, live, on Windows 10. It answers the same need from the
+other side: the caller finds the session, where here the app does.
+
+**Taken over into this plan:**
+- The session's half: a queue of programs asked for, each with its state (waiting, asked,
+  started), the logoff held while one is open, and the answers above. #50's `control.rs` and
+  its hooks in `rail.rs` are the place to start from in step 2.6, with the host socket in
+  place of its own, and its author credited.
+- FreeRDP's limits, checked before a start is sent: 260 UTF-16 units of program, 8000 of
+  arguments. More is an error there, and the server never answers.
+- A start that fails while the first program hasn't shown a window doesn't end the session as
+  long as another is open.
+- A program asked for during the logoff is started after all if a window holds the logoff up (a
+  question whether to save, say). Only if the session does end is the new process told to
+  connect.
+
+**Different here:**
+- Nobody has to know a path, or whether a session is there. `rustytsc file.rdp --app=...` from
+  a desktop entry or a script goes to the app, which finds the session.
+- What has to match is compared. With a socket, the caller decides, and a program can get
+  another file's redirections.
+
+**Open, the user's to decide:** whether sessions started without the app (`rustytsc-session` in
+a script) get a way to be asked too. If so, #50's socket is the one to take, as an addition
+beside the app's way. To settle for it then: in the Flatpak a path outside the sandbox's own
+folders isn't seen by the others, and the switch would have to be kept from then on.
 
 ## Steps
 Each stands on its own and merges on the user's go. Step 1 is a patch; step 2 raises the minor
@@ -136,6 +174,13 @@ therefore means a new sign-in; Microsoft described a wait of 20 s for this case 
 search summary only). Started by the app, a session waits 20 s; from a terminal it stays at
 2 s, as nothing can join it. Its smoke tests set the time with a hidden option.
 
+## Before step 2: clicks between programs
+With several programs in one session, a click that brings up another program's window can land
+on the one that was in front: the activation and the click go to Windows by different ways
+([#53](https://github.com/HLalumiere/rustytsc/pull/53), seen with Word, Excel and Explorer). It
+happens now and then, and only with windows of more than one program as far as reported, so
+sharing makes it everyone's. #53, or what comes of it, goes in first.
+
 ## Tests
 | Layer | What it shows |
 |---|---|
@@ -158,4 +203,5 @@ Controls that must fail: the app always answering Connect, and always answering 
 ## Left out
 - RD Web feeds, and `enableworkspacereconnect`: no feed is read yet.
 - A desktop and a program in one session: Windows doesn't offer it over one connection.
-- Sharing between sessions started without the app.
+- Sharing between sessions started without the app, unless the user decides otherwise ("From
+  #50").
