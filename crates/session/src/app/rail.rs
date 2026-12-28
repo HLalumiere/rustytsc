@@ -121,6 +121,15 @@ impl Remote {
         self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
+    /// Its show state, as far as its place goes with it. Restored, a window is told of as
+    /// shown and then, in an order of its own at times, as being back in its place: until
+    /// then its size is the small one Windows parks minimized windows at, and it counts as
+    /// minimized, or it would be sent to its place at that size.
+    fn show_state(&self) -> u32 {
+        const PARKED: i32 = -32000;
+        if self.show != SW_HIDE && !self.is_popup() && self.offset == (PARKED, PARKED) { SW_MINIMIZE } else { self.show }
+    }
+
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
     /// see [`overlay_screen`]): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
     /// a window is dragged. Menus and tooltips are never that big. Without alpha they
@@ -1856,7 +1865,7 @@ impl App {
             let Some(r) = rail.windows.get(&id) else { return };
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let free = r.sized_by_desktop(super::caps::is_gnome());
-            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
+            let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show_state());
             // The local window's limits and viewport, kept about the remote desktop.
             let held = cap_size(size, rail.extent(desk));
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
@@ -3289,6 +3298,21 @@ mod tests {
         assert!(answers(max(true), false, false, true));
         // Nothing waited for.
         assert!(answers(None, false, true, false) && !answers(None, false, false, true));
+    }
+
+    /// A restore told in two orders: the state, then the place and size.
+    #[test]
+    fn a_restored_window_waits_for_its_place() {
+        let mut r = Remote { show: 5, size: (1368, 843), style: WS_CAPTION, ..Default::default() };
+        r.merge(&RailWindow { show: Some(SW_MINIMIZE), ..RailWindow::default() });
+        r.merge(&RailWindow { offset: Some((-32000, -32000)), size: Some((160, 28)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE);
+        r.merge(&RailWindow { show: Some(5), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_MINIMIZE, "still at the parked size");
+        r.merge(&RailWindow { offset: Some((0, 0)), size: Some((1368, 843)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), 5);
+        r.merge(&RailWindow { show: Some(SW_HIDE), offset: Some((-32000, -32000)), ..RailWindow::default() });
+        assert_eq!(r.show_state(), SW_HIDE);
     }
 
     /// GNOME may size a window that can be resized and maximized remotely, no other.
