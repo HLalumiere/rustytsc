@@ -652,8 +652,8 @@ jobs:
     continue-on-error: ${{ github.event_name != 'schedule' }}
     timeout-minutes: 40
     steps:
-      - name: git
-        run: pacman -Syu --noconfirm --needed git >/dev/null
+      - name: git, and diff (scripts/aur.sh)
+        run: pacman -Syu --noconfirm --needed git diffutils >/dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -860,7 +860,11 @@ jobs:
 
   # A GitHub release with that run's packages. Its notes are the annotated tag's message,
   # less its first line: make the tag with `git tag -a --cleanup=verbatim`, or git drops
-  # its `## ` headings.
+  # its `## ` headings. A first line that ends in "(pre-release)" makes it a pre-release:
+  # not the latest one, and not in the package repositories. Tried and found good, it
+  # becomes a release with the same packages: `gh release edit vX.Y.Z --prerelease=false
+  # --latest --title "rustytsc X.Y.Z"`, then this workflow by hand with release_tag, for
+  # the repositories.
   release:
     name: Release
     needs: tested
@@ -913,8 +917,14 @@ jobs:
           # The annotated tag's message, less its first line (the title) and the blank
           # line after it. (gh's --notes-from-tag needs a checkout.)
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
-          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message >message.md
+          tail -n +3 message.md >notes.md
           test -s notes.md
+          kind=()
+          if head -n 1 message.md | grep -q '(pre-release)$'; then
+            kind=(--prerelease)
+            title="$title (pre-release)"
+          fi
           # Every release says what its AppImage needs, and what Arch's recipe is for: as the
           # two files are at the tag, after the tag's own text (which needn't say it).
           for note in packaging/release-arch.md packaging/release-appimage.md; do
@@ -927,18 +937,23 @@ jobs:
           (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" "rustytsc-$version-x86_64.AppImage" "rustytsc-$version-arch-recipe.tar.gz" THIRD-PARTY-NOTICES.md > SHA256SUMS)
           cat dist/SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$title" --notes-file notes.md \
+            --title "$title" --notes-file notes.md "${kind[@]}" \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" \
             "dist/rustytsc-$version-x86_64.AppImage" "dist/rustytsc-$version-x86_64.AppImage.zsync" dist/THIRD-PARTY-NOTICES.md \
             "dist/rustytsc-$version-arch-recipe.tar.gz" dist/SHA256SUMS
 
       # The package repositories hold one build, the newest release's: publishing an older
-      # tag again (to put its files right, say) must not put that build in its place.
+      # tag again (to put its files right, say) must not put that build in its place. Nor
+      # must a pre-release: whoever installs from them didn't ask to try one.
       - name: Whether it is the newest release
         id: newest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" != false ]; then
+            echo "::notice::$TAG is a pre-release: the package repositories stay as they are."
+            exit 0
+          fi
           released="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')"
           newest="$(printf '%s\n' "$released" "$TAG" | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)"
           if [ "$newest" = "$TAG" ]; then
