@@ -1,9 +1,11 @@
-# Build, unit tests, clippy, the smoke tests and the packages when main changes (a merge);
-# `cargo audit` too, and once a week for advisories published since. A release tag builds
-# and tests nothing again: it publishes the packages of main's run on the same commit,
-# which has to have passed, as CodeQL has (codeql.yml). Pushes to other branches and pull
-# requests run nothing here; a run on another branch can still be started by hand
-# (workflow_dispatch).
+# Build, unit tests, clippy, the smoke tests and the packages, for a branch about to be
+# merged: started by hand (workflow_dispatch), as pushes to other branches and pull requests
+# run nothing here. When main changes (a merge), the same, unless a run passed on exactly
+# these files already, as the branch's did when main hadn't moved: then only `cargo audit`
+# ("Tested already?", below). A release tag builds and tests nothing again: it publishes
+# that run's packages, once main's run and CodeQL (codeql.yml) passed on the same commit.
+# Once a week: `cargo audit` for advisories published since, and the checks that are too
+# slow, or too much the outside world's, for each merge.
 #
 # Every action is pinned to a commit and every container image to a digest, the tag or
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
@@ -26,6 +28,10 @@ on:
         description: "Only publish this tag's release (vX.Y.Z, pushed already), as its push would; empty: build and test"
         type: string
         default: ""
+      long_sound:
+        description: "Play remote sound for ten minutes instead of 90 seconds (once a week it does)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,10 +69,70 @@ env:
   # git to publish them.
   REPOS_PACKAGES: ca-certificates git gpg gpg-agent flatpak dpkg-dev createrepo-c rpm python3
 
+  # apt-get install, for a mirror that crawls: twice on 2026-12-28 the runner's sent 100 kB
+  # a second, and the job sat there for a quarter of an hour. Only the download has a time
+  # limit (it takes well under a minute), never the installing. Another try goes on with
+  # what is there already, from Ubuntu's own mirror instead of the runner's. Here and not in
+  # scripts/, as the containers need git installed to check anything out.
+  #   bash -c "$APT_INSTALL" apt PACKAGES AND OPTIONS...
+  APT_INSTALL: |
+    set -eu
+    as=; [ "$(id -u)" = 0 ] || as=sudo
+    export DEBIAN_FRONTEND=noninteractive
+    limited() { $as timeout -k 10 "$1" apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 "${@:2}"; }
+    lists= got=
+    for limit in 120 240 600; do
+      # The lists once only: in the containers, fetching them deletes the packages kept so far.
+      if [ -z "$lists" ]; then limited "$limit" update -q && lists=1; fi
+      if [ -n "$lists" ] && limited "$limit" install -y -q --download-only "$@"; then got=1; break; fi
+      echo "::warning::The packages weren't all downloaded within $limit s"
+      if [ -f /etc/apt/apt-mirrors.txt ]; then $as sed -i /azure/d /etc/apt/apt-mirrors.txt; fi
+    done
+    [ -n "$got" ] || { echo "::error::The packages can't be downloaded"; exit 1; }
+    $as env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+
 jobs:
+  # On main: whether these files passed already, on the branch that was merged
+  # (scripts/tested-run.sh). Then the jobs below have nothing to add. Not when what the
+  # builds depend on changed (the crates, FreeRDP, the compiler): a branch's caches are its
+  # own, and main's run makes the ones that every branch starts from. No clear answer means
+  # a full run.
+  tested-already:
+    name: Tested already?
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+      - id: find
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          full() { echo "::notice::Everything runs: $1"; exit 0; }
+          git fetch -q --depth=1 origin "$BEFORE" || full "no commit to compare with"
+          # (Less the workspace's own versions, which each release raises.)
+          changed="$(git diff "$BEFORE" HEAD -- Cargo.lock '*Cargo.toml' vendor/FreeRDP | grep -E '^[-+]' \
+            | grep -vE '^(\+\+\+|---) |^[-+](version = .*)?$' || true)"
+          changed+="$(git diff "$BEFORE" HEAD -- .github/workflows/ci.yml | grep -E '^[-+] *RUST_TOOLCHAIN:' || true)"
+          [ -z "$changed" ] || full "what the builds depend on changed"
+          run="$(bash scripts/tested-run.sh "$GITHUB_SHA" 2>why)" || full "$(cat why)"
+          echo "::notice::These files passed already: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   test:
     name: Build, test, clippy
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    needs: tested-already
+    if: needs.tested-already.outputs.run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -75,10 +141,17 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends $APT_PACKAGES
+      # Twice, here and below: a download that fails once (2026-12-28, the AppImage's job)
+      # would fail the whole run.
+      - id: rust
+        continue-on-error: true
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
@@ -116,35 +189,42 @@ jobs:
   # shard, side by side, so the smoke tests take as long as the longest shard, not as
   # long as all of them (the test job checks that the list and this matrix agree). A
   # shard runs each of its scripts even when an earlier one failed, so one failure
-  # doesn't hide the others, and the run's page has a table of what each did. The vnc
-  # shard is VNC's: the session against TigerVNC's Xvnc on the runner (each way to sign
-  # in, sizes, keys, the clipboard, several monitors) and our RFB crate's probe against
-  # Xvnc and x11vnc; the launcher's script starts an Xvnc of its own too. Started by
-  # hand (workflow_dispatch), remote sound plays for ten minutes instead of 90 s.
+  # doesn't hide the others, and the run's page has a table of what each did. VNC's are
+  # the session against TigerVNC's Xvnc on the runner (each way to sign in, sizes, keys,
+  # the clipboard, several monitors) and our RFB crate's probe against Xvnc and x11vnc;
+  # the launcher's script starts an Xvnc of its own too.
   smoke:
     name: Smoke tests (${{ matrix.shard }})
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    needs: tested-already
+    if: needs.tested-already.outputs.run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       # A shard that failed doesn't stop the others.
       fail-fast: false
       matrix:
-        shard: [dialogs, sound, live, app, screen, vnc]
-    steps:
+        shard: [launcher, directory, sound, live, app, vnc, servers]
+    steps: &smoke-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
       - name: Build dependencies and the headless desktop
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
+          bash -c "$APT_INSTALL" apt --no-install-recommends $APT_PACKAGES \
             sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr at-spi2-core \
             pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi \
             gir1.2-gtk-4.0 gir1.2-secret-1 tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base \
             x11-utils x11-xserver-utils ffmpeg
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - &rust
+        id: rust
+        continue-on-error: true
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - &rust-again
+        if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       # The same environment as the test job's when the cache is looked up: rust-cache's
@@ -179,7 +259,7 @@ jobs:
       # sink, recorded there.
       - name: The smoke tests
         env:
-          SMOKE_SOUND_SOAK: ${{ github.event_name == 'workflow_dispatch' && '600' || '90' }}
+          SMOKE_SOUND_SOAK: ${{ (github.event_name == 'schedule' || inputs.long_sound) && '600' || '90' }}
         run: bash scripts/smoke.sh --ci --shard ${{ matrix.shard }} --logs "$RUNNER_TEMP/smoke"
       - name: Logs and pictures
         if: failure()
@@ -241,6 +321,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Once a week, remote sound for ten minutes: longer than all the other smoke tests take
+  # side by side, so not at each run (long_sound, by hand, has it there too).
+  long-sound:
+    name: Remote sound for ten minutes
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        shard:
+          - sound
+    steps: *smoke-steps
+
   audit:
     name: Dependency advisories
     if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
@@ -286,9 +379,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends $APT_PACKAGES
       - id: oldest
         run: |
           version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
@@ -303,7 +394,8 @@ jobs:
   # The licenses of what the packages bundle, the same for all of them.
   notices:
     name: Third-party notices
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    needs: tested-already
+    if: needs.tested-already.outputs.run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -311,9 +403,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - *rust
+      - *rust-again
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-about
@@ -353,18 +444,13 @@ jobs:
       # Before the checkout, which needs git for the submodule; the images have no curl
       # (the toolchain's step) and no certificates either.
       - name: Build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends ca-certificates curl zstd $APT_PACKAGES
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends ca-certificates curl zstd $APT_PACKAGES
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - *rust
+      - *rust-again
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.id }}
@@ -396,11 +482,7 @@ jobs:
         with:
           name: deb-${{ matrix.id }}
       - name: Install
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q ./*.deb
+        run: bash -c "$APT_INSTALL" apt ./*.deb
       - name: Run
         env:
           ID: ${{ matrix.id }}
@@ -446,9 +528,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - *rust
+      - *rust-again
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: fedora-release
@@ -493,18 +574,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends ca-certificates zstd $APT_PACKAGES $APPIMAGE_PACKAGES
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends ca-certificates zstd $APT_PACKAGES $APPIMAGE_PACKAGES
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - *rust
+      - *rust-again
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: appimage
@@ -683,11 +759,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Tools
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends $REPOS_PACKAGES
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends $REPOS_PACKAGES
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -733,8 +805,7 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends ca-certificates wget python3 gpg gpg-agent
+          bash -c "$APT_INSTALL" apt --no-install-recommends ca-certificates wget python3 gpg gpg-agent
           tar -xf test-repos.tar
           bash scripts/repos-test.sh apt site
 
@@ -901,11 +972,7 @@ jobs:
       TAG: ${{ needs.tested.outputs.tag }}
     steps:
       - name: Tools
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends $REPOS_PACKAGES
+        run: bash -c "$APT_INSTALL" apt --no-install-recommends $REPOS_PACKAGES
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

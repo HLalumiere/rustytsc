@@ -34,36 +34,37 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
-# The list. A shard is one of CI's parallel jobs: they are filled to take about as long
-# as each other (the seconds are CI's, 2026-12-22), under the Flatpak job's nine minutes,
-# so the smoke tests no longer decide how long a run takes. What CI requires: its runner
+# The list. A shard is one of CI's parallel jobs, whatever fits: they are filled to take
+# about as long as each other (the seconds are CI's, 2026-12-28), none longer than the
+# launcher's script alone, which ends with the last of the packages' jobs. Seven and not
+# more: GitHub runs 20 jobs of ours at once, CodeQL's included. What CI requires: its runner
 # has it, so with --ci a check can't skip for want of it.
 #
-# name        shard    CI requires     script                    seconds
+# name        shard     CI requires     script                    seconds
 SUITE='
-launcher      dialogs  XVNC            launcher-smoke.sh         330
-devices       dialogs  -               devices-smoke.sh          16
-reconnect     dialogs  PIPEWIRE,GI     reconnect-smoke.sh        46
-sound         sound    PIPEWIRE        sound-smoke.sh            189
-classic       sound    -               classic-smoke.sh          105
-rail          sound    GPU,GI          rail-smoke.sh             40
-live          live     XVNC            live-smoke.sh             193
-clip          live     GI,NOFUSE,APP   clip-smoke.sh             92
-test-server   live     -               test-server.sh            17
-rt-server     live     -               rt-server-smoke.sh        11
-tabs          app      -               tabs-smoke.sh             59
-prefs         app      -               prefs-smoke.sh            50
-session       app      GPU             session-smoke.sh          78
-shortcut      app      -               shortcut-smoke.sh         74
-consent       app      PROMPTER        consent-smoke.sh          29
-gateway       app      -               gateway-smoke.sh          10
-directory     app      -               directory-smoke.sh        95
-input         screen   PIPEWIRE        input-smoke.sh            85
-outputs       screen   GPU             outputs-smoke.sh          90
-display       screen   GPU             display-smoke.sh          108
-gfx           screen   GPU,H264        gfx-smoke.sh              76
-vnc           vnc      XVNC,GI,FFMPEG  vnc-smoke.sh              177
-rfb-servers   vnc      XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     240
+launcher      launcher  XVNC            launcher-smoke.sh         394
+directory     directory -               directory-smoke.sh        273
+gfx           directory GPU,H264        gfx-smoke.sh              91
+sound         sound     PIPEWIRE        sound-smoke.sh            225
+classic       sound     -               classic-smoke.sh          99
+reconnect     sound     PIPEWIRE,GI     reconnect-smoke.sh        45
+live          live      XVNC            live-smoke.sh             224
+clip          live      GI,NOFUSE,APP   clip-smoke.sh             59
+test-server   live      -               test-server.sh            17
+rt-server     live      -               rt-server-smoke.sh        8
+rail          live      GPU,GI          rail-smoke.sh             30
+consent       live      PROMPTER        consent-smoke.sh          29
+input         app       PIPEWIRE        input-smoke.sh            120
+session       app       GPU             session-smoke.sh          77
+shortcut      app       -               shortcut-smoke.sh         71
+tabs          app       -               tabs-smoke.sh             61
+devices       app       -               devices-smoke.sh          25
+gateway       app       -               gateway-smoke.sh          6
+vnc           vnc       XVNC,GI,FFMPEG  vnc-smoke.sh              209
+display       vnc       GPU             display-smoke.sh          116
+prefs         vnc       -               prefs-smoke.sh            33
+rfb-servers   servers   XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     255
+outputs       servers   GPU             outputs-smoke.sh          120
 '
 # Smoke scripts that aren't in the list, each with its reason.
 LEFT_OUT='
