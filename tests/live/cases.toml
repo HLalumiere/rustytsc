@@ -461,6 +461,8 @@ expect = [
     { see = "They show at once above Notepad, never black first, with a thin grey border.", do = ["Open File, Edit and View in turn, several times each; Esc each time."] },
     { see = "It stays open when clicked.", do = ["View › Zoom; click into it."], then = ["Esc."] },
     { see = "The whole menu shows, past Notepad's bottom edge, with no white area around it.", do = ["Make Notepad about 400×300 from its corner; open Edit."], then = ["Esc."] },
+    { see = "Each menu is whole on the screen (not on WSLg), and a click does what is under it.", do = ["Move Notepad half below the screen's edge; open Edit, then right-click in the text."], then = ["Esc."] },
+    { see = "The button's highlight goes when the pointer does.", do = ["Point at Notepad's Minimize button, then move off the window, straight up."] },
 ]
 
 # In part unattended: scripts/rail-smoke.sh (sizes and maximize sent to our own server

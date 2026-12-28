@@ -67,7 +67,7 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/session-smoke.sh` | A13, A23's screen, B3, B4, B6, B7, C1, D4 |
 | `scripts/launcher-smoke.sh` | U1, U2, U3, U4, U5, U7, U9, U10, U11 (and U8's link), U13, U18, U20, U24, U28 (but the drag), R7, R15, R16, R21 (a tooltip closing under the pointer) |
 | `scripts/directory-smoke.sh` | U12, U25's manager, U26 (with the fake session), U29, U6's logic; the review of 2026-12-26's #1, #3, #4 and #5 (a half-typed place, an entry changed under its editor, changes not saved); an open connection saved to the directory (W3) |
-| `scripts/rail-smoke.sh` | K1, K10, K13, K16, K17, and K2 to K6 in part, on our own test server's RemoteApp; Office's shadows, passing styles and restores in two orders (#49, #51, #52); the same review's #22 (the server restarted) and #27, #28 (a farm that sends the client on) |
+| `scripts/rail-smoke.sh` | K1, K10, K13, K16, K17, and K2 to K6 in part, on our own test server's RemoteApp; menus kept on the screen, and the pointer off the windows; Office's shadows, passing styles and restores in two orders (#49, #51, #52); the same review's #22 (the server restarted) and #27, #28 (a farm that sends the client on) |
 | `scripts/gateway-smoke.sh` | A12, A36, and the same review's #6, #9 and #19, through a stand-in gateway (`tests/smoke/fake-gateway.py`) |
 | `scripts/tabs-smoke.sh`, `scripts/prefs-smoke.sh` | the manager's tabs (R17); the app's preferences: U24's start mode, files in a tab and the notification area (R18) |
 | `scripts/shortcut-smoke.sh` | U19, E4, E5 |
@@ -292,7 +292,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 ### K. RemoteApp
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| K2 menus | session `remoteapp-notepad` (terminal) | File, Edit and View several times each; click into View › Zoom; Edit in a small Notepad | At once, never black first, with a thin grey border; the submenu stays; whole past the window's edge | | |
+| K2 menus | session `remoteapp-notepad` (terminal) | File, Edit and View several times each; click into View › Zoom; Edit in a small Notepad, then in one low on the screen, and a right click there; the pointer off the window from a button | At once, never black first, with a thin grey border; the submenu stays; whole past the window's edge, and on the screen (not on WSLg); the button's highlight goes | | |
 | K3 moving and sizes | session `remoteapp-notepad` (terminal) | Drag the title bar, edges and corners; maximize, minimize, restore; GNOME's tiling; a screen at 200 % (optional) | Follows the pointer, picture whole, no bands; refused sizes put right within a second; clicks land where shown | | |
 | K6 dialogs, two windows, focus | session `remoteapp-notepad` (terminal) | Save as; a second Notepad; Ctrl held from one to the other; a local window and back | Each its own window, text and focus; Notepad's own icon where the desktop takes one | | |
 | K1 other screens, and the end | session `remoteapp-notepad`, last (terminal) | Ctrl+Alt+End, Escape; close Notepad with its ×, Don't save | A notification tells of the security screen after about 5 s, and goes; then the session is logged off within about 2 s and the client exits | `shows a screen that isn't the program's`, `The remote session was logged off.`; never `the server didn't log off` | |

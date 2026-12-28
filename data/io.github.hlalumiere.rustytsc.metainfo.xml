@@ -68,6 +68,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.8.5" date="2026-12-28" type="stable">
+      <description>
+        <p>Menus and floating toolbars of RemoteApp programs.</p>
+        <ul>
+          <li>Menus stay whole on the screen when the program's window is near its bottom or right edge.</li>
+          <li>Word's floating toolbar and tooltips go away when the pointer leaves the window.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.4" date="2026-12-28" type="stable">
       <description>
         <p>Word, Excel and other Office programs as RemoteApp windows.</p>
