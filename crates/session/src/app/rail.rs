@@ -933,12 +933,16 @@ struct Held {
 }
 
 impl Rail {
+    fn disabled(&self, id: Option<u32>) -> bool {
+        id.and_then(|id| self.windows.get(&id)).is_some_and(|r| r.style & WS_DISABLED != 0)
+    }
+
     fn ignore_button(&mut self, id: Option<u32>, button: u32, down: bool) -> bool {
         let ignored = self.ignored_buttons.remove(&button);
         if !down {
             return ignored;
         }
-        if id.and_then(|id| self.windows.get(&id)).is_some_and(|r| r.style & WS_DISABLED != 0) {
+        if self.disabled(id) {
             self.ignored_buttons.insert(button);
             return true;
         }
@@ -1764,6 +1768,13 @@ impl App {
             Some(l @ Local { role: Role::Toplevel(_), .. }) if l.surface() == &e.surface => Some((id, r.resizable(), to_local(l.size, scale), l.resize.is_some())),
             _ => None,
         });
+        // A wheel over a disabled document can change a control in the dialog.
+        if matches!(e.kind, PointerEventKind::Axis { .. }) && rail.disabled(hit.map(|h| h.0)) {
+            if crate::flags::debug("rail") {
+                rail_log!("ignored wheel on disabled window");
+            }
+            return true;
+        }
         // A disabled window may overlap its modal dialog on the remote desktop.
         // A click sent there can press a button in the dialog instead.
         if let PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } = e.kind {
@@ -3292,6 +3303,13 @@ mod tests {
         rail.server_active = Some(2);
         assert_eq!(rail.focus_target(1), 2);
         assert_eq!(rail.focus_target(3), 3);
+        rail.entry(3).unwrap().owner = 2;
+        rail.windows.get_mut(&3).unwrap().show = 5;
+        rail.server_active = Some(3);
+        assert_eq!(rail.focus_target(1), 3);
+        rail.windows.get_mut(&3).unwrap().show = SW_MINIMIZE;
+        assert_eq!(rail.focus_target(1), 1);
+        rail.server_active = Some(2);
         rail.windows.get_mut(&1).unwrap().style = 0;
         assert_eq!(rail.focus_target(1), 1);
     }
@@ -3304,10 +3322,13 @@ mod tests {
         owner.style = frame;
         owner.merge(&RailWindow { style: Some((WS_DISABLED, 0)), ..Default::default() });
         assert_eq!(owner.style, frame | WS_DISABLED);
+        assert!(rail.disabled(Some(1)));
+        assert!(!rail.disabled(None));
         rail.entry(2).unwrap().owner = 1;
         assert!(rail.ignore_button(Some(1), BTN_LEFT, true));
         rail.windows.get_mut(&1).unwrap().merge(&RailWindow { style: Some((0, 0)), ..Default::default() });
         assert_eq!(rail.windows[&1].style, frame);
+        assert!(!rail.disabled(Some(1)));
         assert!(rail.ignore_button(Some(2), BTN_LEFT, false));
         assert!(!rail.ignore_button(Some(2), BTN_LEFT, true));
         rail.windows.get_mut(&1).unwrap().style = WS_DISABLED;
