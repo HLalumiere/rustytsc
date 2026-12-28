@@ -79,7 +79,9 @@ class App:
 
     def find(self, what):
         role, name = what.split(":", 1) if re.match(r"[a-z ]+:", what) else (None, what)
-        return [n for n in self.shown() if n[2] == name and (n[0] == role if role else n[0] != "label")]
+        # (Without the underscore of an access key: GTK 4.24 leaves it out of a check box's name.)
+        name = name.replace("_", "")
+        return [n for n in self.shown() if n[2].replace("_", "") == name and (n[0] == role if role else n[0] != "label")]
 
 
 def until(seconds, test):

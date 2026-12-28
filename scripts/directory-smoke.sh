@@ -293,7 +293,7 @@ row() { front "$MANAGER"; click 100 $(( 76 + 38 * $1 )); sleep 0.2; }
 search() {
     local x y b h _
     read -r x y _ <<< "$(rect_of "$1")"
-    read -r _ b _ h <<< "$(ui place "Show _advanced settings")"
+    read -r _ b _ h <<< "$(ui place "Show advanced settings")"
     click $(( x + 200 )) $(( y + b + h / 2 )); ctrl 30; type_text "$2"; sleep 0.4
 }
 run() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
@@ -558,7 +558,7 @@ case_U6() {
     press "Span the monitors"
 
     search "$DIALOG" a; key 14; sleep 0.3
-    read -r x y _ <<< "$(rect_of "$DIALOG")"; read -r a b w h <<< "$(ui place "Show _advanced settings")"
+    read -r x y _ <<< "$(rect_of "$DIALOG")"; read -r a b w h <<< "$(ui place "Show advanced settings")"
     click $(( x + a + w / 2 )) $(( y + b + h / 2 )); sleep 0.4
     [ "$(advanced_pages)" = 3 ] && pass "U6: advanced settings: Network, Graphics and Diagnostics" || { fail "U6: $(advanced_pages) of the three advanced pages"; picture advanced; }
     act "$d" save-as; choose "Save As" "$f"

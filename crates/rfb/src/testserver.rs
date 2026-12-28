@@ -544,6 +544,11 @@ fn anonymous_acceptor(small: bool) -> openssl::ssl::SslAcceptor {
     b.set_cipher_list(if small { "ADH+AES:@SECLEVEL=0" } else { crate::stream::ANONYMOUS }).expect("the anonymous suites");
     let group = if small { openssl::dh::Dh::get_1024_160() } else { openssl::dh::Dh::get_2048_256() }.expect("a group");
     b.set_tmp_dh(&group).expect("the group");
+    if small {
+        // OpenSSL 4 takes a group that both sides name (RFC 7919) before this one, and none
+        // of those is small. The server names none: it then sends no key, and says so.
+        b.set_groups_list("P-256").expect("the groups");
+    }
     b.build()
 }
 

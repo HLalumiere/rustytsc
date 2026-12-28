@@ -1200,10 +1200,10 @@ case_U2() {
     local x y w h
     read -r x y w h <<< "$(app_windows | head -1 | cut -d'|' -f4)"
     echo "  (the consent dialog: $x $y $w $h)"
+    # From the right and the bottom: the text above takes a line more in some fonts.
     if [ "$ADW" -gt 5 ]; then
-        U2_SWITCH_X=361 U2_CLIPBOARD_Y=292 U2_BOX_X=38 U2_BOX_Y=400
+        U2_SWITCH_X=$(( w - 61 )) U2_CLIPBOARD_Y=$(( h - 211 )) U2_BOX_X=38 U2_BOX_Y=$(( h - 103 ))
     else
-        # From the right and the bottom: the text above takes a line more in some fonts.
         U2_SWITCH_X=$(( w - 67 )) U2_CLIPBOARD_Y=$(( h - 189 )) U2_BOX_X=43 U2_BOX_Y=$(( h - 82 ))
     fi
     ppm 0-asked
