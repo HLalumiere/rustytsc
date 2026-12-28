@@ -248,6 +248,8 @@ chmod +x rustytsc-*-x86_64.AppImage
 
 "Add to the Applications Menu", in its own menu, gives it an entry, its icon and its file types; keep the file where it is after that, or start it once from its new place. It needs `fusermount3` (the package `fuse3`), which most desktops have; without it, unpack the file once with `--appimage-extract` and start `squashfs-root/AppRun`. It doesn't update itself: download the next release, or use a tool such as AppImageUpdate. The libraries inside get their fixes only with a new rustytsc, so prefer a package above if there is one for your system.
 
+**Arch Linux:** a recipe that builds and installs it with pacman comes with each release (`rustytsc-VERSION-arch-recipe.tar.gz`; the release's notes have the steps). It isn't in the AUR yet, which takes no new accounts at the moment. It doesn't update itself.
+
 The [releases](https://github.com/HLalumiere/rustytsc/releases) have the same packages as files. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
 
 Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](https://github.com/HLalumiere/rustytsc/wiki/Installing) has the details, and how to build it from source.

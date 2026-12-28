@@ -591,7 +591,7 @@ jobs:
         run: |
           git config --global --add safe.directory "$PWD"
           git config --global --add safe.directory "$PWD/vendor/FreeRDP"
-          scripts/aur.sh ${{ github.event_name != 'schedule' && '--here' || '' }}
+          scripts/aur.sh --archive ${{ github.event_name != 'schedule' && '--here' || '' }}
       - name: Build it, install it, run it
         run: scripts/aur-test.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -803,6 +803,12 @@ jobs:
     outputs:
       newest: ${{ steps.newest.outputs.newest }}
     steps:
+      # (For Arch's recipe, which compares the sources it names with these, and the notes.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.tested.outputs.tag }}
+          submodules: true
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -838,19 +844,22 @@ jobs:
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
-          # Every release says what its AppImage needs: packaging/release-appimage.md, as it is
-          # at the tag, after the tag's own text (which needn't say it).
-          gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/packaging/release-appimage.md?ref=$TAG" >appimage.md
-          grep -q '^## The AppImage' appimage.md
-          { echo; cat appimage.md; } >>notes.md
+          # Every release says what its AppImage needs, and what Arch's recipe is for: as the
+          # two files are at the tag, after the tag's own text (which needn't say it).
+          for note in packaging/release-arch.md packaging/release-appimage.md; do
+            grep -q '^## ' "$note"
+            { echo; sed "s/VERSION/$version/g" "$note"; } >>notes.md
+          done
+          # The recipe, for Arch's users while the AUR takes no new accounts.
+          scripts/aur.sh "$version" --archive --notices=dist/THIRD-PARTY-NOTICES.md
           # To check a download against: `sha256sum --ignore-missing -c SHA256SUMS`.
-          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" "rustytsc-$version-x86_64.AppImage" THIRD-PARTY-NOTICES.md > SHA256SUMS)
+          (cd dist && sha256sum -- *.deb *.rpm "rustytsc-$version-x86_64.flatpak" "rustytsc-$version-x86_64.AppImage" "rustytsc-$version-arch-recipe.tar.gz" THIRD-PARTY-NOTICES.md > SHA256SUMS)
           cat dist/SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" \
             "dist/rustytsc-$version-x86_64.AppImage" "dist/rustytsc-$version-x86_64.AppImage.zsync" dist/THIRD-PARTY-NOTICES.md \
-            dist/SHA256SUMS
+            "dist/rustytsc-$version-arch-recipe.tar.gz" dist/SHA256SUMS
 
       # The package repositories hold one build, the newest release's: publishing an older
       # tag again (to put its files right, say) must not put that build in its place.
