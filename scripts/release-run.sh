@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# The CI run whose packages a release publishes: main's, on the tag's own commit, where
-# every job passed (the smoke tests too) and the packages are still kept. CodeQL must
-# have passed on the commit there too, and main have no open alert of high or critical
-# severity. So a release is what was tested, not a second build, and a commit that never
-# passed can't be released.
+# The CI run whose packages a release publishes: one where every job passed (the smoke
+# tests too) on exactly the tag's files, and whose packages are still kept. That is main's
+# run on the tag's commit, or, when main's found those files tested already, the branch's
+# run before the merge (scripts/tested-run.sh). Main's own run must have passed on the
+# commit either way, CodeQL too, and main have no open alert of high or critical severity.
+# So a release is what was tested, not a second build, and a commit that never passed
+# can't be released.
 #
 #   scripts/release-run.sh TAG      prints the run's id; exits 1, saying why, without one
 #
@@ -29,18 +31,11 @@ scanned() {
 
 sha=$(gh api "repos/$repo/commits/$tag" --jq .sha 2> /dev/null) || fail "$tag: no such tag in $repo"
 short=${sha:0:7}
-# Pushes to main only: a tag's run, or one started by hand, doesn't count.
-runs=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push" \
-    --jq '.workflow_runs[] | "\(.id) \(.conclusion // .status)"')
-[ -n "$runs" ] || fail "$tag ($short) has no CI run on main: merge it, and tag it once its run passed"
-while read -r id result; do
-    [ "$result" = success ] || { why="run $id: $result"; continue; }
-    kept=$(gh api "repos/$repo/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
-    missing=
-    for name in notices deb-ubuntu24.04 deb-ubuntu26.04 deb-debian13 rpm appimage rustytsc-x86_64.flatpak; do
-        grep -qxF "$name" <<< "$kept" || missing+=" $name"
-    done
-    [ -z "$missing" ] && { scanned; echo "$id"; exit 0; }
-    why="run $id passed, but these packages are gone:$missing (run it again)"
-done <<< "$runs"
-fail "$tag ($short) has no CI run on main to release: $why"
+# Main's run on the commit itself: a tag's run, or one started by hand, doesn't count.
+results=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push" \
+    --jq '.workflow_runs[] | .conclusion // .status') || fail "can't read CI's runs"
+[ -n "$results" ] || fail "$tag ($short) has no CI run on main: merge it, and tag it once its run passed"
+grep -qx success <<< "$results" || fail "$tag ($short): CI's run on main didn't pass (${results//$'\n'/, })"
+run=$(bash "$(dirname "$0")/tested-run.sh" "$sha") || fail "$tag ($short) has no run with packages to release: start CI on main by hand"
+scanned
+echo "$run"
