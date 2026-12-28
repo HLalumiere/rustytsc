@@ -104,10 +104,10 @@ other side: the caller finds the session, where here the app does.
 - What has to match is compared. With a socket, the caller decides, and a program can get
   another file's redirections.
 
-**Open, the user's to decide:** whether sessions started without the app (`rustytsc-session` in
-a script) get a way to be asked too. If so, #50's socket is the one to take, as an addition
-beside the app's way. To settle for it then: in the Flatpak a path outside the sandbox's own
-folders isn't seen by the others, and the switch would have to be kept from then on.
+**Settled with its author (2026-12-28):** asking through the app is enough for them, so
+sessions started without the app (`rustytsc-session` in a script) get no way to be asked. Their
+Word and Excel differ in nothing that is compared. Two things come of their answer, both in step 2:
+a start that waits (2.8), and an icon for each program on GNOME too (2.9).
 
 ## Steps
 Each stands on its own and merges on the user's go. Step 1 is a patch; step 2 raises the minor
@@ -149,12 +149,27 @@ version; steps 3 and 4 follow as they are ready.
    program, oldest first. A failed start no longer ends a session that has other programs.
 7. **`disableconnectionsharing` is honoured:** its catalog entry, tip and wiki text change, and
    it leaves the Unsupported-Options page.
+8. **`rustytsc --wait`:** the command stays until its session has ended, with status 0, or
+   ends with an error if the program didn't start. WinApps needs it: it takes a program as in
+   use for as long as the process it started runs. Today `rustytsc` hands its command line to
+   the app that runs already and ends at once, for a first program too. The app can keep the
+   handed-over command line open until then, and give it its status. With no app running, the
+   command would become the app and stay as long as that does; with `--wait` it starts the app
+   as a process of its own and hands over to it. Once step 3.1 tells which windows are a
+   program's, the wait is for that program's last window.
+9. **An `app_id` for each program,** no longer one for the session, made from the program the
+   window is given to ("Which window is whose"); a window with an owner has its owner's. Where
+   the desktop takes icons from pixels (KDE) it is used as now. Elsewhere (GNOME) only if a
+   desktop entry of that name is installed, as the user's own entry for Word can be: with none,
+   the desktop would show a blank icon in place of rustytsc's. The names are documented, for
+   such entries. The `app_id` is no setting and doesn't keep two programs apart.
 
 A `rustytsc-session --app=...` typed in a terminal has no app to ask and connects by itself.
 The wiki says so.
 
 *Done when* two programs run over one connection in the smoke tests and live, and two that
-differ in one redirection don't.
+differ in one redirection don't; each has its own `app_id`, and `rustytsc --wait` ends with the
+session, for the first program and for one that joined.
 
 ### 3. A session with several programs
 1. **After a reconnect to a new session,** all its programs are started again, not only the
@@ -165,8 +180,8 @@ differ in one redirection don't.
 2. **The manager** lists the programs under one session in "Active sessions"; Disconnect ends
    them all. An entry that joined has its green dot as long as the session runs, or as long as
    its program does, if the server told.
-3. **On KDE,** the windows' `app_id` is made from the first program, so the taskbar would group
-   the second under it. It is made per program where the application is known.
+3. **The windows' `app_id`** (2.9) follows the application the server names, where it does, in
+   place of the guess by order: a second document's window is then its own program's too.
 
 ### 4. A longer wait before logging off
 A session logs off 2 s after its last window. Closing Word and opening Excel 5 s later
@@ -186,7 +201,7 @@ sharing makes it everyone's. #53, or what comes of it, goes in first.
 |---|---|
 | Unit | the key: each setting that must split does, each left-out one doesn't, case and default values; the app's choice for each state; both protocols' new messages, cut short and oversized; two starts answered out of order; no logoff while a start is open |
 | `rail-smoke.sh` | the session's half with a stand-in app on both sockets: join, refusal while logging off, a program that isn't there beside one that runs, a new session starting both again |
-| `launcher-smoke.sh`, given `rt-server --gfx --rail` (it has no RemoteApp now) | the whole way: two entries, one connection in the server's log, two windows; both started at once, one password question; one redirection apart, two connections; the first cancelled, the second connects |
+| `launcher-smoke.sh`, given `rt-server --gfx --rail` (it has no RemoteApp now) | the whole way: two entries, one connection in the server's log, two windows; both started at once, one password question; one redirection apart, two connections; the first cancelled, the second connects; `--wait` with the app running, with none, and for a program that doesn't start |
 | Live | two new cases beside K16: two programs, one session (copy from one to the other, close one, the other stays, close it, logged off); and `disableconnectionsharing` |
 
 Controls that must fail: the app always answering Connect, and always answering Joined.
@@ -203,5 +218,4 @@ Controls that must fail: the app always answering Connect, and always answering 
 ## Left out
 - RD Web feeds, and `enableworkspacereconnect`: no feed is read yet.
 - A desktop and a program in one session: Windows doesn't offer it over one connection.
-- Sharing between sessions started without the app, unless the user decides otherwise ("From
-  #50").
+- Sharing between sessions started without the app ("From #50").
