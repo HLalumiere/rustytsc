@@ -68,6 +68,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.8.3" date="2026-12-28" type="stable">
+      <description>
+        <p>The Flatpak no longer writes a running session's password to disk.</p>
+        <ul>
+          <li>On GNOME and KDE, the password a session holds to reconnect went into an encrypted file of the Flatpak's, and could stay there after the session. It is held in the keyring's memory now, and what was left in the file is removed the first time a session uses the keyring.</li>
+          <li>KDE's keyring can't hold a password in memory only: the Flatpak there asks for it again when a connection breaks, as the other packages do.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.2" date="2026-12-28" type="stable">
       <description>
         <p>Screenshots in software centres, and a recipe to download for Arch Linux.</p>
