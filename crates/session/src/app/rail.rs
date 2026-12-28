@@ -23,6 +23,10 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use wayland_client::protocol::{wl_output::WlOutput, wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::QueueHandle;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1};
+
+wayland_client::delegate_noop!(App: ignore XdgWmDialogV1);
+wayland_client::delegate_noop!(App: ignore XdgDialogV1);
 
 use super::App;
 use crate::render::Target;
@@ -416,6 +420,7 @@ pub(crate) struct Local {
     mapped: bool,
     /// Toplevels: the surface of the one it was tied to (see [`Rail::tie`]).
     tied: Option<WlSurface>,
+    modal: Option<XdgDialogV1>,
     /// Its style made it a popup ([`RemoteWindow::is_popup`]) when it was made; it may
     /// still be a toplevel, when there was no toplevel to go on. Made again only when
     /// the style changes, not when a toplevel to go on turns up.
@@ -488,6 +493,9 @@ impl Local {
 
 impl Drop for Local {
     fn drop(&mut self) {
+        if let Some(dialog) = self.modal.take() {
+            dialog.destroy();
+        }
         self.gl = None;
         if let Some(v) = self.viewport.take() {
             v.destroy();
@@ -1154,38 +1162,64 @@ impl Rail {
         found.filter(|_| !self.windows.contains_key(&at))
     }
 
+    // A compositor may still give keyboard focus to a disabled document.
+    // Keep Windows' active dialog in that case, including nested dialogs.
+    fn focus_target(&self, id: u32) -> u32 {
+        let Some(active) = self.server_active else { return id };
+        if self.windows.get(&id).is_some_and(|r| r.style & WS_DISABLED != 0)
+            && self.windows.get(&active).is_some_and(|r| !r.is_popup() && !r.cloaked && r.show != SW_HIDE && r.show != SW_MINIMIZE)
+            && self.belongs_to(active, |r| std::ptr::eq(r, &self.windows[&id])) == Some(id)
+        {
+            return active;
+        }
+        id
+    }
+
     /// Have the desktop keep each dialog over the window it belongs to, as Windows does:
     /// a click on a window whose dialog doesn't let it be used would else hide the dialog.
-    fn tie(&mut self) {
+    fn tie(&mut self, manager: Option<&XdgWmDialogV1>, qh: &QueueHandle<App>) {
         let shows = |r: &Remote| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. }));
         let window = |id: u32| match &self.windows.get(&id)?.local.as_ref()?.role {
             Role::Toplevel(w) => Some(w.clone()),
             Role::Popup { .. } => None,
         };
-        let changed: Vec<(u32, Option<(u32, Window)>)> = self
+        let changed: Vec<_> = self
             .windows
             .iter()
             .filter_map(|(id, r)| {
                 let l = r.local.as_ref().filter(|l| matches!(l.role, Role::Toplevel(_)))?;
                 let to = self.belongs_to(*id, shows).and_then(|p| Some((p, window(p)?)));
-                (to.as_ref().map(|(_, w)| w.wl_surface()) != l.tied.as_ref()).then_some((*id, to))
+                let modal = manager.is_some() && to.as_ref().is_some_and(|(p, _)| self.windows[p].style & WS_DISABLED != 0);
+                let retie = to.as_ref().map(|(_, w)| w.wl_surface()) != l.tied.as_ref();
+                (retie || modal != l.modal.is_some()).then_some((*id, to, retie, modal))
             })
             .collect();
         // All let go first: two tied to each other, for a moment, is a protocol error.
         for tie in [false, true] {
-            for (id, to) in &changed {
+            for (id, to, retie, modal) in &changed {
                 let Some(l) = self.windows.get_mut(id).and_then(|r| r.local.as_mut()) else { continue };
                 let Role::Toplevel(w) = &l.role else { continue };
                 match to {
-                    Some((p, parent)) if tie => {
+                    Some((p, parent)) if tie && *retie => {
                         w.set_parent(Some(parent));
                         l.tied = Some(parent.wl_surface().clone());
                         if crate::flags::debug("rail") {
                             rail_log!("window {id} belongs to window {p}");
                         }
                     }
-                    _ if !tie && l.tied.take().is_some() => w.set_parent(None),
+                    _ if !tie && *retie && l.tied.take().is_some() => w.set_parent(None),
                     _ => {}
+                }
+                if tie && *modal && l.modal.is_none() {
+                    if let Some(manager) = manager {
+                        let dialog = manager.get_xdg_dialog(w.xdg_toplevel(), qh, ());
+                        dialog.set_modal();
+                        l.modal = Some(dialog);
+                    }
+                } else if !tie && !*modal {
+                    if let Some(dialog) = l.modal.take() {
+                        dialog.destroy();
+                    }
                 }
             }
         }
@@ -2106,7 +2140,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, modal: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -2233,7 +2267,7 @@ impl App {
         let Self { rail, gpu, user, host, compositor, loop_handle, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         // Before a dialog's first frame, which has the desktop place it.
-        rail.tie();
+        rail.tie(self.dialogs.as_ref(), qh);
         let scale = rail.scale();
         let extent = rail.extent(desk);
         // Title-bar label of who is signed in where, as on the connection bar.
@@ -2412,7 +2446,7 @@ impl App {
             }
         }
         // A window that showed only now may have dialogs.
-        rail.tie();
+        rail.tie(self.dialogs.as_ref(), qh);
         if drew && !self.pending_acks.is_empty() {
             self.flush_acks();
         }
@@ -2908,6 +2942,7 @@ impl App {
                 _ => None,
             })
         });
+        let id = id.map(|id| rail.focus_target(id));
         if id == rail.focused {
             return;
         }
@@ -3245,6 +3280,20 @@ mod tests {
         assert_eq!(r.title.len(), crate::prompt::MAX_TITLE);
         r.merge(&RailWindow { size: Some((640, 480)), offset: Some((-8, 20)), ..Default::default() });
         assert_eq!((r.size, r.offset), ((640, 480), (-8, 20)));
+    }
+
+    #[test]
+    fn a_disabled_document_keeps_its_dialog_active() {
+        let mut rail = Rail::default();
+        rail.entry(1).unwrap().style = WS_DISABLED;
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.show = 5;
+        rail.server_active = Some(2);
+        assert_eq!(rail.focus_target(1), 2);
+        assert_eq!(rail.focus_target(3), 3);
+        rail.windows.get_mut(&1).unwrap().style = 0;
+        assert_eq!(rail.focus_target(1), 1);
     }
 
     #[test]
