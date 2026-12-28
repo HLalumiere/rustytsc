@@ -139,7 +139,8 @@ FreeRDP keeps a picture of the whole desktop for classic updates, which a server
 ## The AppImage (2026-12-27, not released)
 One file for distributions without a package (`scripts/appimage.sh`, `crates/bundle`); what is in it, why, and what is left is in [PACKAGES-PLAN.md](PACKAGES-PLAN.md), step 3.
 - **Checked:** unit tests and clippy; `scripts/appimage-test.sh` in clean systems of Ubuntu 24.04, Debian 13, Fedora 45, Arch and openSUSE Tumbleweed; a session signing in with NLA on the last four; the smoke scripts with the AppImage's programs in place of the debug build's. They found one fault: links went past the desktop's portal (fixed). Two scripts asked the system's libadwaita where to click, and ask the program's own now.
-- **Not checked:** a live session against Windows, a desktop's menu with the entry in it, AMD and Intel graphics.
+- **First live session from it** (KDE Plasma, 2026-12-27, CI's file): signed in to Windows with the saved credentials, UDP and the graphics pipeline up, drawn with EGL on NVIDIA, from full screen into the app and closed cleanly, in 8 seconds. Its log doesn't say which decoder drew it (`--debug=stats` does), nor whether sound was heard; the app wasn't closed under it.
+- **Not checked:** on GNOME; which decoder a live session uses; sound; closing the app under a live session; a desktop's menu with the entry in it, AMD and Intel graphics.
 
 ## Left to do
 On this machine:
