@@ -2,7 +2,7 @@
 
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
 apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
-1.7.0, and step 3 in 1.8.0; step 4 is built, and not in the AUR yet.** What is marked *assumed* was
+1.7.0, and step 3 in 1.8.0; step 4 is ready in 1.8.1, and not in the AUR yet.** What is marked *assumed* was
 not tried. It takes in the AppImage's own plan of 2026-12-26 (until
 then `docs/APPIMAGE-PLAN.md` on the branch `appimage`).
 
@@ -160,7 +160,7 @@ Not a `-bin`: it would break each time Arch moves FFmpeg to a new library versio
   archives with the tag before it takes their checksums. The package is laid out as the
   others (`scripts/package.sh`), our FreeRDP in `/usr/lib/rustytsc`.
 - **Arch's versions** (FFmpeg 9.1, OpenSSL 4.1, Rust 1.101) needed no change in rustytsc.
-  Three things came out of it, all for **the release after 1.8.0**, so the AUR starts there:
+  Three things came out of it, all in **1.8.1**, so the AUR starts there:
   - FreeRDP turned sndio, GStreamer and systemd's journal on where they are installed, so
     the package would have needed whatever the computer that built it had. Off now, as they
     were in every other package.
@@ -175,7 +175,6 @@ Not a `-bin`: it would break each time Arch moves FFmpeg to a new library versio
 - **CI:** the `aur` job builds, installs and runs it in an Arch container
   (`scripts/aur-test.sh`). It holds up no merge. Once a week it builds the newest release's
   recipe instead, with that day's Arch: that failing says the recipe in the AUR is broken.
-  (Until there is a release after 1.8.0 it fails, by the test above.)
 
 ### Publishing it
 
