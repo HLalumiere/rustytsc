@@ -144,6 +144,10 @@ One file for distributions without a package (`scripts/appimage.sh`, `crates/bun
 - **Live with the system's FFmpeg** (KDE Plasma, Ubuntu 26.04's FFmpeg 8, 2026-12-27): signed in to Windows, H.264 decoded by NVDEC (the statistics' Decode line, read by the user), AAC sound opened through PipeWire, full screen and in the app, closed cleanly.
 - **Not checked:** on GNOME; whether the sound was heard; closing the app under a live session; a desktop's menu with the entry in it, AMD and Intel graphics; a camera; OpenH264's speed; the notice about FFmpeg on a real desktop.
 
+## Arch's package (2026-12-27, not in the AUR)
+Built, installed and run on Arch from `packaging/aur` (`scripts/aur.sh`, `scripts/aur-test.sh`); what is in it and how it is published: [PACKAGES-PLAN.md](PACKAGES-PLAN.md), step 4. It starts with the release after 1.8.0, whose own sources fail a test with OpenSSL 4.
+Thirteen smoke scripts were run there against the installed package (GTK 4.24, libadwaita 1.10, headless sway, no GPU): rt-server, session, gfx, clip, devices, reconnect, gateway, classic, prefs, consent, directory and launcher pass, the last two after fixes to the tests (a label GTK 4.24 names without its underscore; where a click went in Arch's font). In vnc all but RA2's sign-in passes: Arch's own Xvnc (1.16.2, nettle 4) can't load its RSA key, and TigerVNC's viewer gets the same.
+
 ## Left to do
 On this machine:
 - **Speed on bare metal:** `scripts/compare-tab.sh` on GNOME with the tabs' shared pictures; video with the host at 60 (`DWMFRAMEINTERVAL` 15), against WSLg's figures of 2026-12-17: a tab at 2560x1360 33 to 50 frames a second (held back by the copies that are gone now), a tab at 1080p 60 to 62, the session's own full screen 37 to 57. And UDP over Wi-Fi.
