@@ -778,6 +778,12 @@ pub(crate) struct Rail {
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
+    /// The last window it named active, which it may have since left for none of ours.
+    named: Option<u32>,
+    /// Windows it didn't say are active when asked, until it names another than `named`.
+    /// Windows says nothing of one that is active already, nor of one that a dialog keeps
+    /// from it: input isn't held for them again.
+    silent: HashSet<u32>,
     /// The server was told that focus left, and of no window active since: what it last
     /// said is active may be from before that.
     let_go: bool,
@@ -979,12 +985,29 @@ impl Rail {
         if let Some(seen) = self.resync.as_mut() {
             seen.remove(&id);
         }
+        self.silent.remove(&id);
         self.windows.remove(&id)
     }
 
     /// Whether the server has window `id` active, as far as we know.
     fn has_active(&self, id: u32) -> bool {
         self.server_active == Some(id) && !self.let_go
+    }
+
+    /// The server says that window `active` is, or none of ours.
+    fn says_active(&mut self, active: Option<u32>) {
+        self.server_active = active;
+        if active.is_some() && active != self.named {
+            self.named = active;
+            self.silent.clear();
+        }
+    }
+
+    /// Asked to make window `id` active, the server didn't say that it is: asked again at
+    /// the next click, which isn't held.
+    fn says_nothing(&mut self, id: u32) {
+        self.silent.insert(id);
+        self.server_active = None;
     }
 
     /// The server is told that window `id` is active.
@@ -1015,6 +1038,8 @@ impl Rail {
     /// it leads to, perhaps another.
     fn reconnected(&mut self) {
         self.resync = None;
+        self.named = None;
+        self.silent.clear();
         let broke = self.broke.take().unwrap_or_else(std::time::Instant::now);
         // Closed as the connection broke, or while it was broken: nothing told us.
         let asked = |r: &Remote| r.asked_to_close.is_some_and(|t| broke.saturating_duration_since(t) <= CLOSED_UNHEARD);
@@ -1345,7 +1370,7 @@ impl App {
             }
             RailEvent::Desktop { active, z_order } => {
                 if let Some(a) = active {
-                    rail.server_active = (a != u32::MAX).then_some(a);
+                    rail.says_active((a != u32::MAX).then_some(a));
                 }
                 let now = active.and(rail.server_active);
                 if let Some(z) = z_order {
@@ -1873,22 +1898,28 @@ impl App {
         self.rail_activate(id);
     }
 
-    /// Have the server make window `id` active; input waits until it has.
+    /// Have the server make window `id` active; input waits until it has, unless the server
+    /// said nothing the last time.
     fn rail_activate(&mut self, id: u32) {
         // Held for another window: that one's.
         if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window != id) {
             self.rail_go_on();
         }
         let Some(rail) = self.rail.as_mut() else { return };
+        if rail.silent.contains(&id) {
+            rail.let_go = false;
+            rail.server_active = None;
+            self.rail_send(RailCommand::Activate { id, active: true });
+            return;
+        }
         let before = rail.server_active;
         rail.activates(id);
         self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, settles: false, input: Vec::new() }).settles = false;
         self.rail_send(RailCommand::Activate { id, active: true });
         self.rail_go_on_after(ACTIVE_WITHIN, move |app| {
             rail_log!("window {id}: the server didn't say that it is active");
-            // Asked again at the next click.
             if let Some(rail) = app.rail.as_mut() {
-                rail.server_active = None;
+                rail.says_nothing(id);
             }
         });
     }
@@ -3091,6 +3122,26 @@ mod tests {
         // The logoff's own program.
         let mut rail = Rail { logging_off: true, ..Rail::default() };
         assert!(!rail.start_failed("conhost.exe", 3, 5) && rail.not_started.is_none());
+    }
+
+    /// A program's window and its dialog, clicked in turn: Windows leaves the dialog active
+    /// and says nothing. Each is waited for once, until another window is active.
+    #[test]
+    fn a_window_the_server_says_nothing_of_is_waited_for_once() {
+        let mut rail = Rail::default();
+        rail.says_active(Some(9));
+        rail.says_nothing(7);
+        rail.says_nothing(9);
+        assert!(rail.silent.contains(&7) && rail.silent.contains(&9));
+        assert!(!rail.has_active(7) && !rail.has_active(9), "asked again");
+        rail.says_active(None);
+        rail.says_active(Some(9));
+        assert!(rail.silent.contains(&7), "still the dialog");
+        rail.says_active(Some(7));
+        assert!(rail.silent.is_empty(), "the dialog closed");
+        rail.says_nothing(7);
+        rail.forget(7);
+        assert!(rail.silent.is_empty(), "its number may be another's");
     }
 
     /// Back before the server answered that focus left (or with its word from before

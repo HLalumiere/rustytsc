@@ -13,6 +13,8 @@
 #        to the one with the focus; one closed, the other stays and takes typing.
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
 #        window, and back in it the first key typed already goes there.
+#   silent  a server that doesn't say which window is active (#53): a click waits for that
+#        once for each window, not every time.
 #   K6   in part: a dialog has a window of its own, over its owner; it goes, and typing goes
 #        to the owner again.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
@@ -297,6 +299,7 @@ main_windows() {
     expect "K12: a key typed in the second goes to it" settled 2 goes_to main 30 300
     wm main "Untitled - Notepad" focus
     expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
+    [ "$BREAK" = deaf ] || silent
     m=$(smark main)
     swaymsg workspace 2 > /dev/null
     expect "K8: the focus elsewhere here, the server is told" heard main "$m" "rail: activate 100 off" 3
@@ -359,6 +362,37 @@ main_windows() {
     expect "K13: restored, it has its size of before, whole" eval 'settled 3 sized main "Untitled - Notepad" "520 360" && settled 3 whole main "Untitled - Notepad" $BLUE'
     wm main "Untitled - Notepad" focus
     expect "K13: and it takes typing" settled 2 goes_to main 35 100
+}
+# A server that doesn't say which window is active: the first click on each window waits
+# for that in vain, and goes; those after aren't held.
+silent() {
+    local m l unheard="the server didn't say that it is active"
+    clicks() { times main "$m" 'Client sent a mouse event \(flags:0x9000 '; }
+    unsaid() { tail -n +"$(( l + 1 ))" "$W/main.log" | grep -ac -- "$unheard"; }
+    click() {
+        local x y
+        read -r _ x y _ <<< "$(window main "$1")"
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(( x + 150 )) $(( y + 150 )) 272 1
+        # Longer than one is held.
+        sleep 0.7
+    }
+    tell main "cursor watch" "cursor"
+    tell main "rail deaf on"
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: a click on each window waits, and goes" eval '[ "$(clicks)" = 2 ] && [ "$(unsaid)" = 2 ]'
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: those after aren't held" eval '[ "$(clicks)" = 3 ] && [ "$(unsaid)" = 0 ]'
+    expect "silent: each window is still asked for before its click" heard main "$m" "rail: activate 300 on" 1
+    tell main "rail deaf off"
+    m=$(smark main); l=$(lmark main)
+    click "Second - Notepad"
+    click "Untitled - Notepad"
+    expect "silent: and once it answers, all is as before" eval '[ "$(clicks)" = 2 ] && [ "$(unsaid)" = 0 ] && state_is main "100=[^;]* active"'
 }
 menu_shows() {
     local x y
