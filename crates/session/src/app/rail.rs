@@ -1256,6 +1256,9 @@ impl App {
 
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.
     fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
+        if matches!(ev, RailEvent::Started) {
+            self.control_listen();
+        }
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
             RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } | RailEvent::WindowDeleted(id) => rail.heard(*id),
@@ -1833,6 +1836,11 @@ impl App {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
         self.rail_send(RailCommand::Activate { id, active: true });
+    }
+
+    /// Start another program in this session (`--app-control`).
+    pub(super) fn rail_start_program(&self, program: String, arguments: String) {
+        self.rail_send(RailCommand::Execute { program, arguments });
     }
 
     /// Send a RemoteApp command (logged with `--debug=rail`).

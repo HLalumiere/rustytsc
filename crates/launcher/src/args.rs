@@ -53,7 +53,7 @@ pub struct Args {
 }
 
 impl Args {
-    /// The files (and the session's `--log-file=`) made absolute against `cwd`, the folder the command was given in (a
+    /// The files (and the session's `--log-file=` and `--app-control=`) made absolute against `cwd`, the folder the command was given in (a
     /// running instance gets the command line of another start, from its folder).
     pub fn resolve(mut self, cwd: Option<&std::path::Path>) -> Self {
         if let (Some(cwd), Action::Dialog(Some(f)) | Action::Connect(Some(f))) = (cwd, &mut self.action) {
@@ -68,10 +68,10 @@ impl Args {
         }
         if let Some(cwd) = cwd {
             for a in &mut self.pass {
-                let Some(path) = a.strip_prefix("--log-file=").filter(|p| !p.is_empty()) else { continue };
+                let Some((switch, path)) = a.split_once('=').filter(|(s, p)| matches!(*s, "--log-file" | "--app-control") && !p.is_empty()) else { continue };
                 // (A folder whose name isn't text can't be passed on in a switch.)
                 if let Some(abs) = cwd.join(path).to_str() {
-                    *a = format!("--log-file={abs}");
+                    *a = format!("{switch}={abs}");
                 }
             }
         }
@@ -421,6 +421,8 @@ mod tests {
         assert_eq!(a.pass, ["--log-file=/home/me/work/trace.log", "/f"]);
         let a = pv(&["pc.rdp", "--log-file=/tmp/t.log", "--log-file="]).unwrap().resolve(Some(cwd));
         assert_eq!(a.pass, ["--log-file=/tmp/t.log", "--log-file="]);
+        let a = pv(&["pc.rdp", "--app-control=apps"]).unwrap().resolve(Some(cwd));
+        assert_eq!(a.pass, ["--app-control=/home/me/work/apps"]);
         assert_eq!(pv(&["pc.rdp", "--log-file=t.log"]).unwrap().resolve(None).pass, ["--log-file=t.log"]);
     }
 

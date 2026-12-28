@@ -61,6 +61,7 @@ use crate::keymap;
 use crate::render::{Gpu, Target};
 
 mod clip;
+mod control;
 mod bar;
 mod frame;
 mod host;
@@ -74,6 +75,8 @@ mod caps;
 mod relmouse;
 mod shortcuts;
 mod testpanel;
+
+pub use control::Control;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
@@ -460,6 +463,8 @@ pub struct App {
     pub test_drop: Option<crate::testdrop::Plan>,
     /// `--stats`: open the statistics overlay once the window exists.
     pub stats_at_start: bool,
+    /// `--app-control`'s socket.
+    pub app_control: Option<Control>,
     /// "signed in" was printed (once per session).
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
@@ -622,6 +627,7 @@ impl App {
             held_area: 0,
             test_drop: None,
             stats_at_start: false,
+            app_control: None,
             signed_in_said: false,
             hosted: None,
         })

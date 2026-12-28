@@ -123,6 +123,8 @@ pub struct Options {
     /// `--app`: start this RemoteApp program instead of a desktop, with `--app-args`.
     pub app: Option<String>,
     pub app_args: Option<String>,
+    /// `--app-control`: a socket that takes more programs for the RemoteApp session.
+    pub app_control: Option<PathBuf>,
     /// `--stats`: open the statistics overlay once connected.
     pub stats: bool,
     // Ours: diagnostics.
@@ -235,6 +237,8 @@ Window:
   --app=PROGRAM            start this program as a RemoteApp (a path, or ||alias for a
                            published one) instead of the desktop
   --app-args=TEXT          its command line
+  --app-control=PATH       make a Unix datagram socket here that starts more programs in
+                           the RemoteApp session: PROGRAM, or PROGRAM NUL ARGUMENTS
   --stats                  open the statistics overlay (Ctrl+Alt+Shift+F12) once connected
 
 Diagnostics:
@@ -256,7 +260,7 @@ fn takes_value(name: &str) -> Option<bool> {
         "trust-file" | "from-elsewhere" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "test-decoder-fail" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
-        | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
+        | "decoder" | "title" | "app" | "app-args" | "app-control" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
         _ => return None,
     })
@@ -561,6 +565,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         "app" | "app-args" if v.chars().any(char::is_control) => return Err(bad("control characters")),
         "app" => o.app = Some(v.to_string()),
         "app-args" => o.app_args = Some(v.to_string()),
+        "app-control" => o.app_control = Some(PathBuf::from(v)),
         "debug" => {
             for t in v.split(',').map(str::trim) {
                 if !DEBUG_TOPICS.contains(&t) {
@@ -749,6 +754,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         let o = p("/v:h --app=notepad --app-args=a.txt --set=remoteapplicationmode:i:0").unwrap();
         assert_eq!(o.set, ["remoteapplicationmode:i:1", "remoteapplicationprogram:s:notepad", "remoteapplicationcmdline:s:a.txt", "remoteapplicationmode:i:0"]);
         assert!(p("/v:h --app-args=x").is_err());
+        assert_eq!(p("a.rdp --app-control=/run/x").unwrap().app_control, Some(PathBuf::from("/run/x")));
     }
 
     #[test]

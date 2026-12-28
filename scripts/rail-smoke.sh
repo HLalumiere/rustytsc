@@ -9,6 +9,8 @@
 #   K16  a program that isn't on the server: no window, the session ends by itself, with a
 #        message that names the program and the reason, and a status that isn't 0.
 #   K10  the server's window icons reach the session, big and small.
+#   apps --app-control: another program is asked for in the open session; when it isn't on
+#        the server, the first one stays.
 #   K12  two windows of the program, each in its own window with its own picture; typing goes
 #        to the one with the focus; one closed, the other stays and takes typing.
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
@@ -274,7 +276,7 @@ k16() {
 # --- The program's windows, one session ------------------------------------------------------
 main_windows() {
     local m l id
-    session main --app=notepad --debug=rail
+    session main --app=notepad --debug=rail --app-control="$W/apps"
     said main "rail: window 100 drawn" 20 && settled 5 shows main "Untitled - Notepad" \
         || { fail "main: the program's window doesn't show"; dump main; return 1; }
     expect "RemoteApp: the program was started, once, and its window's picture is whole" settled 3 whole main "Untitled - Notepad" $BLUE
@@ -285,6 +287,13 @@ main_windows() {
     [ "$BREAK" = icons ] || tell main "rail icon 100"
     expect "K10: 'the remote computer sends window icons'" said main "remoteapp: the remote computer sends window icons" 3
     expect "K10: the big icon (32x32) and the small one (16x16) came" eval 'said main "window 100: big icon RailIcon\(32x32\)" 2 && said main "window 100: small icon RailIcon\(16x16\)" 2'
+
+    # --app-control: a program the test server has not, so that the windows below stay as they are.
+    m=$(smark main)
+    asks() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto("\0".join(sys.argv[2:]).encode(), sys.argv[1])' "$W/apps" "$@"; }
+    asks "||another" "a b"
+    expect "apps: another program is asked for in the same session" heard main "$m" 'rail: exec "\|\|another" "a b"' 3
+    expect "apps: one that isn't there leaves the first alone" eval 'said main "another didn.t start" 3 && shows main "Untitled - Notepad"'
 
     # K12, K8
     tell main "rail window 300 200,200 500x300 $PURPLE main Second - Notepad"
