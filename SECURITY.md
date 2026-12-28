@@ -32,7 +32,8 @@ affects rustytsc.
   - its redirections stay off unless you allow them;
   - settings that could weaken security or touch local files are dropped.
 - **Saved passwords:**
-  - they go in the desktop keyring;
+  - they go in the desktop keyring (the Flatpak's, where the desktop has the Secret portal,
+    as GNOME and KDE do, in an encrypted file of its own whose key is in the keyring);
   - a running session keeps none: the one it signed in with is held in the keyring's
     memory until the session ends, for it to sign in again if its connection breaks.
     The one exception: a password you asked to have remembered waits in the session's

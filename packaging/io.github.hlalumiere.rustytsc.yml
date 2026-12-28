@@ -39,10 +39,15 @@ finish-args:
   - --filesystem=/media
   - --filesystem=/run/media
   - --filesystem=/mnt
-  # Saved credentials and the directory's key (the Secret Service), and the
-  # notification area's icon. A known exposure: the Secret Service has no per-app
-  # limit, so this reaches every item in the unlocked keyring, not only the app's own.
+  # The Secret Service: the password a running session holds, in the keyring's memory.
+  # Saved credentials and the directory's key are there too, but only on a desktop
+  # without the Secret portal: with it (GNOME and KDE have it), the runtime's libsecret
+  # keeps those in an encrypted file of the app's, data/keyrings/default.keyring in
+  # ~/.var/app/io.github.hlalumiere.rustytsc, and the desktop's keyring only its key.
+  # A known exposure: the Secret Service has no per-app limit, so this reaches every item
+  # in the unlocked keyring, not only the app's own.
   - --talk-name=org.freedesktop.secrets
+  # The notification area's icon.
   - --talk-name=org.kde.StatusNotifierWatcher
   # Notices: a paste of files copied on the remote shows how its copy is going.
   - --talk-name=org.freedesktop.Notifications
