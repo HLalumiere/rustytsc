@@ -322,6 +322,7 @@ main_windows() {
     tell main "rail window 400 60,60 300x200 $RED dialog owner=100 Save As"
     settled 5 shows main "Save As"
     expect "K6: the dialog has a window of its own, its picture whole" settled 3 whole main "Save As" $RED
+    expect "K6: the desktop is told whose it is" said main "window 400 belongs to window 100" 1
     wm main "Save As" focus
     expect "K6: typing goes to the dialog" settled 2 goes_to main 33 400
     tell main "rail delete 400"
