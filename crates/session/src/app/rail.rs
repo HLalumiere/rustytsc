@@ -118,7 +118,20 @@ impl Remote {
     /// control. (A minimized toplevel stays: its Wayland window is minimized, keeping
     /// its taskbar entry.)
     fn visible(&self, screen: (u32, u32)) -> bool {
-        self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+        self.show != SW_HIDE && !self.cloaked && !self.is_shadow() && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+    }
+
+    /// Whether it is one of the four strips Office lays round its windows as their
+    /// shadow: 8 pixels thick (seen at 100 %), a layered tool window that isn't topmost (menus
+    /// and tooltips are). RemoteApp loses their transparency, so they'd show as black bands.
+    fn is_shadow(&self) -> bool {
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+        const WS_EX_LAYERED: u32 = 0x0008_0000;
+        const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+        let kind = self.ex_style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE) == WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        let (thin, long) = (self.size.0.min(self.size.1), self.size.0.max(self.size.1));
+        self.is_popup() && kind && thin <= 8 && long >= thin.saturating_mul(8)
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
@@ -3163,6 +3176,18 @@ mod tests {
         assert!(!never_started(false, at, at + RESIZE_START_MAX / 2));
         assert!(never_started(false, at, at + RESIZE_START_MAX));
         assert!(!never_started(true, at, at + RESIZE_START_MAX * 10));
+    }
+
+    #[test]
+    fn office_shadows_are_hidden() {
+        let strip = |ex_style, size| Remote { show: 5, style: WS_POPUP, ex_style, size, ..Default::default() };
+        let screen = (1920, 1080);
+        assert!(!strip(0x0008_0080, (1492, 8)).visible(screen));
+        assert!(!strip(0x0008_0080, (8, 844)).visible(screen));
+        assert!(strip(0x0008_0080, (300, 200)).visible(screen), "a layered popup of some size");
+        assert!(strip(0x0008_0080, (8, 8)).visible(screen), "a small one that is no strip");
+        assert!(strip(0x0808_0008, (629, 10)).visible(screen), "Office's other thin windows");
+        assert!(strip(0x0008_0088, (300, 8)).visible(screen), "topmost");
     }
 
     #[test]
