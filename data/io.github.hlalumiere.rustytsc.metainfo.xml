@@ -68,6 +68,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.8.4" date="2026-12-28" type="stable">
+      <description>
+        <p>Word, Excel and other Office programs as RemoteApp windows.</p>
+        <ul>
+          <li>Office's windows have no black bands along their edges any more.</li>
+          <li>On GNOME, they can be resized with the desktop's own gestures at any time.</li>
+          <li>A window restored from the taskbar no longer comes back at its smallest size at times.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.3" date="2026-12-28" type="stable">
       <description>
         <p>The Flatpak no longer writes a running session's password to disk.</p>
