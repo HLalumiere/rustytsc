@@ -96,6 +96,15 @@ if sed -n 's/.*R\(UN\)\{0,1\}PATH.*\[\(.*\)\]/\2/p' <<<"$rpaths" | tr ':' '\n' |
     echo "$rpaths" >&2
     exit 1
 fi
+# Nor any other path of the build's folder: FreeRDP looks for add-ins to load and for
+# settings where its build says (crates/freerdp-sys/build.rs).
+for lib in "$stage"/usr/lib/rustytsc/*.so.3; do
+    if grep -qaF "$(dirname "$freerdp")" "$lib"; then
+        echo "$(basename "$lib") names the folder it was built in, $(dirname "$freerdp"):" >&2
+        strings "$lib" | grep -F "$(dirname "$freerdp")" | head -5 >&2
+        exit 1
+    fi
+done
 # FreeRDP reads what a server sends: its libraries must have the protections its build asks
 # for (crates/freerdp-sys/build.rs), whatever the compiler's own defaults are here.
 for lib in "$stage"/usr/lib/rustytsc/*.so.3; do
