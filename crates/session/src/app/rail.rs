@@ -986,6 +986,8 @@ impl Rail {
             seen.remove(&id);
         }
         self.silent.remove(&id);
+        self.server_active.take_if(|a| *a == id);
+        self.named.take_if(|a| *a == id);
         self.windows.remove(&id)
     }
 
@@ -1013,7 +1015,7 @@ impl Rail {
     /// Whether the active window is a menu of window `id`: its program has the input then,
     /// and the server often doesn't say that the window is active.
     fn menu_active(&self, id: u32) -> bool {
-        !self.let_go && self.server_active.and_then(|a| self.windows.get(&a)).is_some_and(|r| r.owner == id && r.is_popup())
+        !self.let_go && self.server_active.and_then(|a| self.windows.get(&a)).is_some_and(|r| r.owner == id && r.is_popup() && r.show != SW_HIDE && !r.cloaked)
     }
 
     /// The server is told that window `id` is active.
@@ -1922,7 +1924,8 @@ impl App {
         }
         if rail.silent.contains(&id) {
             rail.let_go = false;
-            rail.server_active.take_if(|a| *a == id);
+            // A new request may change the active window without a reply.
+            rail.server_active = None;
             self.rail_send(RailCommand::Activate { id, active: true });
             return;
         }
@@ -3169,11 +3172,16 @@ mod tests {
             (r.owner, r.style) = (owner, style);
         }
         rail.says_active(Some(8));
+        rail.windows.get_mut(&8).unwrap().show = SW_HIDE;
+        assert!(!rail.menu_active(7));
+        rail.windows.get_mut(&8).unwrap().show = 5;
         assert!(rail.menu_active(7) && !rail.menu_active(9));
         rail.let_go = true;
         assert!(!rail.menu_active(7), "the focus was elsewhere since");
         rail.activates(9);
         assert!(!rail.menu_active(7), "a dialog");
+        rail.forget(9);
+        assert!(!rail.has_active(9), "the number can be reused");
     }
 
     /// Back before the server answered that focus left (or with its word from before
