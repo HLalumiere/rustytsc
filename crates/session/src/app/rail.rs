@@ -803,7 +803,9 @@ const RAIL_WMSZ_MOVE: u16 = 9;
 #[derive(Default)]
 pub(crate) struct Rail {
     windows: HashMap<u32, Remote>,
-    /// The remote window whose Wayland window has keyboard focus.
+    /// The window with keyboard focus here, before redirecting it to a dialog.
+    local_focus: Option<u32>,
+    /// The window we tell Windows has focus.
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
@@ -933,8 +935,15 @@ struct Held {
 }
 
 impl Rail {
-    fn disabled(&self, id: Option<u32>) -> bool {
-        id.and_then(|id| self.windows.get(&id)).is_some_and(|r| r.style & WS_DISABLED != 0)
+    // WS_DISABLED alone may be stale. Only a dialog over the window can
+    // receive input meant for it at the same remote coordinates.
+    fn blocked(&self, id: Option<u32>) -> bool {
+        let Some(id) = id else { return false };
+        let Some(owner) = self.windows.get(&id).filter(|r| r.style & WS_DISABLED != 0) else { return false };
+        self.windows.iter().any(|(&child, r)| {
+            !r.is_popup() && r.show_state() != SW_MINIMIZE && r.visible(self.extent((0, 0)), self.scale())
+                && self.belongs_to(child, |w| std::ptr::eq(w, owner)) == Some(id)
+        })
     }
 
     fn ignore_button(&mut self, id: Option<u32>, button: u32, down: bool) -> bool {
@@ -942,7 +951,7 @@ impl Rail {
         if !down {
             return ignored;
         }
-        if self.disabled(id) {
+        if self.blocked(id) {
             self.ignored_buttons.insert(button);
             return true;
         }
@@ -1022,6 +1031,12 @@ impl Rail {
 
     /// Window `id` is gone.
     fn forget(&mut self, id: u32) -> Option<Remote> {
+        self.local_focus.take_if(|f| *f == id);
+        if self.focused == Some(id) {
+            // The document may still have the keyboard here: there won't
+            // be another enter event before focus leaves the application.
+            self.focused = self.local_focus;
+        }
         if let Some(seen) = self.resync.as_mut() {
             seen.remove(&id);
         }
@@ -1177,6 +1192,12 @@ impl Rail {
             return active;
         }
         id
+    }
+
+    fn change_focus(&mut self, local: Option<u32>) -> Option<(Option<u32>, Option<u32>)> {
+        self.local_focus = local;
+        let target = local.map(|id| self.focus_target(id));
+        (self.focused != target).then(|| (std::mem::replace(&mut self.focused, target), target))
     }
 
     /// Have the desktop keep each dialog over the window it belongs to, as Windows does:
@@ -1597,9 +1618,6 @@ impl App {
                 r.local = None;
             }
         }
-        if rail.focused == Some(id) {
-            rail.focused = None;
-        }
     }
 
     /// The user started moving a window from its remote title bar (the server asks the
@@ -1769,7 +1787,7 @@ impl App {
             _ => None,
         });
         // A wheel over a disabled document can change a control in the dialog.
-        if matches!(e.kind, PointerEventKind::Axis { .. }) && rail.disabled(hit.map(|h| h.0)) {
+        if matches!(e.kind, PointerEventKind::Axis { .. }) && rail.blocked(hit.map(|h| h.0)) {
             if crate::flags::debug("rail") {
                 rail_log!("ignored wheel on disabled window");
             }
@@ -2953,11 +2971,7 @@ impl App {
                 _ => None,
             })
         });
-        let id = id.map(|id| rail.focus_target(id));
-        if id == rail.focused {
-            return;
-        }
-        let old = std::mem::replace(&mut rail.focused, id);
+        let Some((old, id)) = rail.change_focus(id) else { return };
         match (old, id) {
             // Back (from one of its menus, say) to the window the server has active: an
             // activate now would close its menus, and the click that brought it here with
@@ -3315,6 +3329,20 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_document_after_its_dialog_closes_deactivates_it() {
+        let mut rail = Rail::default();
+        rail.entry(1).unwrap().style = WS_DISABLED;
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.show = 5;
+        rail.server_active = Some(2);
+        assert_eq!(rail.change_focus(Some(2)), Some((None, Some(2))));
+        assert_eq!(rail.change_focus(Some(1)), None);
+        rail.forget(2);
+        assert_eq!(rail.change_focus(None), Some((Some(1), None)));
+    }
+
+    #[test]
     fn disabled_windows_do_not_send_clicks_to_their_dialogs() {
         let mut rail = Rail::default();
         let frame = WS_VISIBLE | WS_CAPTION;
@@ -3322,13 +3350,25 @@ mod tests {
         owner.style = frame;
         owner.merge(&RailWindow { style: Some((WS_DISABLED, 0)), ..Default::default() });
         assert_eq!(owner.style, frame | WS_DISABLED);
-        assert!(rail.disabled(Some(1)));
-        assert!(!rail.disabled(None));
-        rail.entry(2).unwrap().owner = 1;
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, true), "no dialog");
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, false));
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.size = (300, 200);
+        dialog.show = SW_HIDE;
+        assert!(!rail.blocked(Some(1)));
+        rail.windows.get_mut(&2).unwrap().show = SW_MINIMIZE;
+        assert!(!rail.blocked(Some(1)));
+        rail.windows.get_mut(&2).unwrap().show = 5;
+        rail.windows.get_mut(&2).unwrap().style = WS_POPUP;
+        assert!(!rail.blocked(Some(1)), "a menu");
+        rail.windows.get_mut(&2).unwrap().style = WS_CAPTION;
         assert!(rail.ignore_button(Some(1), BTN_LEFT, true));
+        rail.forget(2);
+        assert!(!rail.blocked(Some(1)), "stale disabled bit");
         rail.windows.get_mut(&1).unwrap().merge(&RailWindow { style: Some((0, 0)), ..Default::default() });
         assert_eq!(rail.windows[&1].style, frame);
-        assert!(!rail.disabled(Some(1)));
+        assert!(!rail.blocked(Some(1)));
         assert!(rail.ignore_button(Some(2), BTN_LEFT, false));
         assert!(!rail.ignore_button(Some(2), BTN_LEFT, true));
         rail.windows.get_mut(&1).unwrap().style = WS_DISABLED;
