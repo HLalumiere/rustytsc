@@ -24,6 +24,10 @@ use wayland_client::protocol::{wl_output::WlOutput, wl_shm, wl_subsurface::WlSub
 use wayland_client::QueueHandle;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1};
+
+wayland_client::delegate_noop!(App: ignore XdgWmDialogV1);
+wayland_client::delegate_noop!(App: ignore XdgDialogV1);
 
 use super::App;
 use crate::render::Target;
@@ -33,6 +37,7 @@ mod fit;
 /// Win32 window styles that decide how a window is shown.
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
+const WS_DISABLED: u32 = 0x0800_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 /// `SW_HIDE`; `SW_MINIMIZE` is 2 (shown, but minimized).
@@ -99,10 +104,12 @@ impl Remote {
         // Office takes its windows' caption, sizing border and WS_VISIBLE off for a moment,
         // again and again, as it draws its own frame, and that is often the last the server
         // tells for seconds. A window that is hidden says so in its show state, and one
-        // shown again comes with WS_VISIBLE: without it, the style of before stays.
+        // shown again comes with WS_VISIBLE. Keep the frame, but always follow WS_DISABLED.
         if let Some((s, ex)) = w.style.filter(|(s, _)| s & WS_VISIBLE != 0 || self.style & WS_VISIBLE == 0) {
             self.style = s;
             self.ex_style = ex;
+        } else if let Some((s, _)) = w.style {
+            self.style = (self.style & !WS_DISABLED) | (s & WS_DISABLED);
         }
         if let Some(s) = w.show {
             self.show = s;
@@ -508,6 +515,7 @@ pub(crate) struct Local {
     mapped: bool,
     /// Toplevels: the surface of the one it was tied to (see [`Rail::tie`]).
     tied: Option<WlSurface>,
+    modal: Option<XdgDialogV1>,
     /// Its style made it a popup ([`RemoteWindow::is_popup`]) when it was made; it may
     /// still be a toplevel, when there was no toplevel to go on. Made again only when
     /// the style changes, not when a toplevel to go on turns up.
@@ -583,6 +591,9 @@ impl Local {
 
 impl Drop for Local {
     fn drop(&mut self) {
+        if let Some(dialog) = self.modal.take() {
+            dialog.destroy();
+        }
         self.gl = None;
         if let Some(v) = self.viewport.take() {
             v.destroy();
@@ -922,7 +933,9 @@ const RAIL_WMSZ_MOVE: u16 = 9;
 #[derive(Default)]
 pub(crate) struct Rail {
     windows: HashMap<u32, Remote>,
-    /// The remote window whose Wayland window has keyboard focus.
+    /// The window with keyboard focus here, before redirecting it to a dialog.
+    local_focus: Option<u32>,
+    /// The window we tell Windows has focus.
     focused: Option<u32>,
     /// The server's active window, as it last reported it (`None`: none of ours).
     server_active: Option<u32>,
@@ -969,6 +982,9 @@ pub(crate) struct Rail {
     /// The server's move or resize loop the compositor is doing locally: it ends with a
     /// button release when the local one is over.
     held: Option<Held>,
+    /// Presses on disabled windows: swallow the matching releases too, even if a
+    /// dialog closed or the pointer moved in the meantime.
+    ignored_buttons: HashSet<u32>,
     /// The smallest remote monitor's size, when the desktop covers several.
     screen: Option<(u32, u32)>,
     /// The monitor layout sent, when the remote desktop covers the local screens, and
@@ -1063,6 +1079,29 @@ struct Held {
 }
 
 impl Rail {
+    // WS_DISABLED alone may be stale. Only a dialog over the window can
+    // receive input meant for it at the same remote coordinates.
+    fn blocked(&self, id: Option<u32>) -> bool {
+        let Some(id) = id else { return false };
+        let Some(owner) = self.windows.get(&id).filter(|r| r.style & WS_DISABLED != 0) else { return false };
+        self.windows.iter().any(|(&child, r)| {
+            !r.is_popup() && r.show_state() != SW_MINIMIZE && r.visible((u32::MAX, u32::MAX))
+                && self.belongs_to(child, |w| std::ptr::eq(w, owner)) == Some(id)
+        })
+    }
+
+    fn ignore_button(&mut self, id: Option<u32>, button: u32, down: bool) -> bool {
+        let ignored = self.ignored_buttons.remove(&button);
+        if !down {
+            return ignored;
+        }
+        if self.blocked(id) {
+            self.ignored_buttons.insert(button);
+            return true;
+        }
+        false
+    }
+
     /// Where a remote window is placed, and the area (left, top, right, bottom) it may
     /// grow into: the top-left corner of the remote monitor `on` (that of the local screen
     /// its window is on), else of the largest, and that monitor with the neighbours lined
@@ -1136,6 +1175,12 @@ impl Rail {
 
     /// Window `id` is gone.
     fn forget(&mut self, id: u32) -> Option<Remote> {
+        self.local_focus.take_if(|f| *f == id);
+        if self.focused == Some(id) {
+            // The document may still have the keyboard here: there won't
+            // be another enter event before focus leaves the application.
+            self.focused = self.local_focus;
+        }
         if let Some(seen) = self.resync.as_mut() {
             seen.remove(&id);
         }
@@ -1308,38 +1353,70 @@ impl Rail {
         found.filter(|_| !self.windows.contains_key(&at))
     }
 
+    // A compositor may still give keyboard focus to a disabled document.
+    // Keep Windows' active dialog in that case, including nested dialogs.
+    fn focus_target(&self, id: u32) -> u32 {
+        let Some(active) = self.server_active else { return id };
+        if self.windows.get(&id).is_some_and(|r| r.style & WS_DISABLED != 0)
+            && self.windows.get(&active).is_some_and(|r| !r.is_popup() && !r.cloaked && r.show != SW_HIDE && r.show != SW_MINIMIZE)
+            && self.belongs_to(active, |r| std::ptr::eq(r, &self.windows[&id])) == Some(id)
+        {
+            return active;
+        }
+        id
+    }
+
+    fn change_focus(&mut self, local: Option<u32>) -> Option<(Option<u32>, Option<u32>)> {
+        self.local_focus = local;
+        let target = local.map(|id| self.focus_target(id));
+        (self.focused != target).then(|| (std::mem::replace(&mut self.focused, target), target))
+    }
+
     /// Have the desktop keep each dialog over the window it belongs to, as Windows does:
     /// a click on a window whose dialog doesn't let it be used would else hide the dialog.
-    fn tie(&mut self) {
+    fn tie(&mut self, manager: Option<&XdgWmDialogV1>, qh: &QueueHandle<App>) {
         let shows = |r: &Remote| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. }));
         let window = |id: u32| match &self.windows.get(&id)?.local.as_ref()?.role {
             Role::Toplevel(w) => Some(w.clone()),
             Role::Popup { .. } => None,
         };
-        let changed: Vec<(u32, Option<(u32, Window)>)> = self
+        let changed: Vec<_> = self
             .windows
             .iter()
             .filter_map(|(id, r)| {
                 let l = r.local.as_ref().filter(|l| matches!(l.role, Role::Toplevel(_)))?;
                 let to = self.belongs_to(*id, shows).and_then(|p| Some((p, window(p)?)));
-                (to.as_ref().map(|(_, w)| w.wl_surface()) != l.tied.as_ref()).then_some((*id, to))
+                let modal = manager.is_some() && to.as_ref().is_some_and(|(p, _)| self.windows[p].style & WS_DISABLED != 0);
+                let retie = to.as_ref().map(|(_, w)| w.wl_surface()) != l.tied.as_ref();
+                (retie || modal != l.modal.is_some()).then_some((*id, to, retie, modal))
             })
             .collect();
         // All let go first: two tied to each other, for a moment, is a protocol error.
         for tie in [false, true] {
-            for (id, to) in &changed {
+            for (id, to, retie, modal) in &changed {
                 let Some(l) = self.windows.get_mut(id).and_then(|r| r.local.as_mut()) else { continue };
                 let Role::Toplevel(w) = &l.role else { continue };
                 match to {
-                    Some((p, parent)) if tie => {
+                    Some((p, parent)) if tie && *retie => {
                         w.set_parent(Some(parent));
                         l.tied = Some(parent.wl_surface().clone());
                         if crate::flags::debug("rail") {
                             rail_log!("window {id} belongs to window {p}");
                         }
                     }
-                    _ if !tie && l.tied.take().is_some() => w.set_parent(None),
+                    _ if !tie && *retie && l.tied.take().is_some() => w.set_parent(None),
                     _ => {}
+                }
+                if tie && *modal && l.modal.is_none() {
+                    if let Some(manager) = manager {
+                        let dialog = manager.get_xdg_dialog(w.xdg_toplevel(), qh, ());
+                        dialog.set_modal();
+                        l.modal = Some(dialog);
+                    }
+                } else if !tie && !*modal {
+                    if let Some(dialog) = l.modal.take() {
+                        dialog.destroy();
+                    }
                 }
             }
         }
@@ -1743,9 +1820,6 @@ impl App {
                 r.local = None;
             }
         }
-        if rail.focused == Some(id) {
-            rail.focused = None;
-        }
     }
 
     /// The user started moving a window from its remote title bar (the server asks the
@@ -1917,6 +1991,25 @@ impl App {
             Some(l @ Local { role: Role::Toplevel(_), .. }) if l.surface() == &e.surface => Some((id, r.resizable(), to_local(l.size, scale), l.resize.is_some())),
             _ => None,
         });
+        // A wheel over a disabled document can change a control in the dialog.
+        if matches!(e.kind, PointerEventKind::Axis { .. }) && rail.blocked(hit.map(|h| h.0)) {
+            if crate::flags::debug("rail") {
+                rail_log!("ignored wheel on disabled window");
+            }
+            return true;
+        }
+        // A disabled window may overlap its modal dialog on the remote desktop.
+        // A click sent there can press a button in the dialog instead.
+        if let PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } = e.kind {
+            let down = matches!(e.kind, PointerEventKind::Press { .. });
+            let id = hit.map(|h| h.0);
+            if rail.ignore_button(id, button, down) {
+                if crate::flags::debug("rail") && down {
+                    rail_log!("ignored button {button} on disabled window {id:?}");
+                }
+                return true;
+            }
+        }
         let kind = match (&e.kind, hit) {
             (PointerEventKind::Leave { .. }, _) | (_, None) => None,
             (_, Some((_, resizable, size, busy))) => (resizable && !busy).then(|| edge_at(e.position, size)).flatten(),
@@ -2337,7 +2430,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, fractional, screen_scale: None, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, refused: false, maximize_left: 0, restoring: None, moving_over: None, moved_over: 0, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, fractional, screen_scale: None, role, size, configured, frame_pending: false, drawn_at: None, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, refused: false, maximize_left: 0, restoring: None, moving_over: None, moved_over: 0, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, modal: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -2475,7 +2568,7 @@ impl App {
         let Self { rail, gpu, user, host, compositor, loop_handle, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         // Before a dialog's first frame, which has the desktop place it.
-        rail.tie();
+        rail.tie(self.dialogs.as_ref(), qh);
         let scale = rail.scale();
         let extent = rail.extent(desk);
         // Title-bar label of who is signed in where, as on the connection bar.
@@ -2675,7 +2768,7 @@ impl App {
             }
         }
         // A window that showed only now may have dialogs.
-        rail.tie();
+        rail.tie(self.dialogs.as_ref(), qh);
         if drew && !self.pending_acks.is_empty() {
             self.flush_acks();
         }
@@ -3270,10 +3363,7 @@ impl App {
                 _ => None,
             })
         });
-        if id == rail.focused {
-            return;
-        }
-        let old = std::mem::replace(&mut rail.focused, id);
+        let Some((old, id)) = rail.change_focus(id) else { return };
         match (old, id) {
             // Back (from one of its menus, say) to the window the server has active: an
             // activate now would close its menus, and the click that brought it here with
@@ -3659,6 +3749,74 @@ mod tests {
         assert_eq!(r.title.len(), crate::prompt::MAX_TITLE);
         r.merge(&RailWindow { size: Some((640, 480)), offset: Some((-8, 20)), ..Default::default() });
         assert_eq!((r.size, r.offset), ((640, 480), (-8, 20)));
+    }
+
+    #[test]
+    fn a_disabled_document_keeps_its_dialog_active() {
+        let mut rail = Rail::default();
+        rail.entry(1).unwrap().style = WS_DISABLED;
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.show = 5;
+        rail.server_active = Some(2);
+        assert_eq!(rail.focus_target(1), 2);
+        assert_eq!(rail.focus_target(3), 3);
+        rail.entry(3).unwrap().owner = 2;
+        rail.windows.get_mut(&3).unwrap().show = 5;
+        rail.server_active = Some(3);
+        assert_eq!(rail.focus_target(1), 3);
+        rail.windows.get_mut(&3).unwrap().show = SW_MINIMIZE;
+        assert_eq!(rail.focus_target(1), 1);
+        rail.server_active = Some(2);
+        rail.windows.get_mut(&1).unwrap().style = 0;
+        assert_eq!(rail.focus_target(1), 1);
+    }
+
+    #[test]
+    fn leaving_the_document_after_its_dialog_closes_deactivates_it() {
+        let mut rail = Rail::default();
+        rail.entry(1).unwrap().style = WS_DISABLED;
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.show = 5;
+        rail.server_active = Some(2);
+        assert_eq!(rail.change_focus(Some(2)), Some((None, Some(2))));
+        assert_eq!(rail.change_focus(Some(1)), None);
+        rail.forget(2);
+        assert_eq!(rail.change_focus(None), Some((Some(1), None)));
+    }
+
+    #[test]
+    fn disabled_windows_do_not_send_clicks_to_their_dialogs() {
+        let mut rail = Rail::default();
+        let frame = WS_VISIBLE | WS_CAPTION;
+        let owner = rail.entry(1).unwrap();
+        owner.style = frame;
+        owner.merge(&RailWindow { style: Some((WS_DISABLED, 0)), ..Default::default() });
+        assert_eq!(owner.style, frame | WS_DISABLED);
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, true), "no dialog");
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, false));
+        let dialog = rail.entry(2).unwrap();
+        dialog.owner = 1;
+        dialog.size = (300, 200);
+        dialog.show = SW_HIDE;
+        assert!(!rail.blocked(Some(1)));
+        rail.windows.get_mut(&2).unwrap().show = SW_MINIMIZE;
+        assert!(!rail.blocked(Some(1)));
+        rail.windows.get_mut(&2).unwrap().show = 5;
+        rail.windows.get_mut(&2).unwrap().style = WS_POPUP;
+        assert!(!rail.blocked(Some(1)), "a menu");
+        rail.windows.get_mut(&2).unwrap().style = WS_CAPTION;
+        assert!(rail.ignore_button(Some(1), BTN_LEFT, true));
+        rail.forget(2);
+        assert!(!rail.blocked(Some(1)), "stale disabled bit");
+        rail.windows.get_mut(&1).unwrap().merge(&RailWindow { style: Some((0, 0)), ..Default::default() });
+        assert_eq!(rail.windows[&1].style, frame);
+        assert!(!rail.blocked(Some(1)));
+        assert!(rail.ignore_button(Some(2), BTN_LEFT, false));
+        assert!(!rail.ignore_button(Some(2), BTN_LEFT, true));
+        rail.windows.get_mut(&1).unwrap().style = WS_DISABLED;
+        assert!(!rail.ignore_button(Some(1), BTN_LEFT, false));
     }
 
     #[test]

@@ -415,6 +415,7 @@ pub struct App {
     shortcuts: shortcuts::Shortcuts,
     /// Window icons from pixels (RemoteApp: the remote program's).
     toplevel_icons: icons::ToplevelIcons,
+    dialogs: Option<wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1>,
     /// Relative mouse mode (Ctrl+Alt+M).
     rel: relmouse::RelMouse,
     /// Sends events to our own loop (clipboard helper threads use it).
@@ -602,6 +603,7 @@ impl App {
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
             toplevel_icons: icons::ToplevelIcons::new(globals, qh),
+            dialogs: globals.bind(qh, 1..=1, ()).ok(),
             rel: relmouse::RelMouse::new(globals, qh),
             tx: None,
             last_serial: 0,

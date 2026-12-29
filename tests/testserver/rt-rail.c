@@ -48,6 +48,8 @@
  *                                 state only; its place and size follow with a "rail rect"
  *   rail style ID passing|own     its style without caption, sizing border and WS_VISIBLE,
  *                                 as Office tells it again and again, and its own again
+ *   rail style ID disabled|enabled    takes no input, as a window whose dialog has to be
+ *                                 answered first (its own style from then on), and does again
  *   rail title ID TITLE
  *   rail delete ID                it closed (what it owns too)
  *   rail letters ID               a stroke as ClearType draws it, and a red line, on its
@@ -1060,6 +1062,16 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 		}
 		ok = begin(c) && send_window(c, &told, FALSE, WINDOW_ORDER_FIELD_STYLE) && end(c);
 		LeaveCriticalSection(&desk.lock);
+	}
+	else if (strcmp(what, "style") == 0 &&
+	         (strcmp(rest, "disabled") == 0 || strcmp(rest, "enabled") == 0))
+	{
+		const UINT32 disabled = 0x08000000; /* WS_DISABLED */
+		EnterCriticalSection(&desk.lock);
+		rtWindow* win = find_window(id);
+		win->style = strcmp(rest, "disabled") == 0 ? win->style | disabled : win->style & ~disabled;
+		LeaveCriticalSection(&desk.lock);
+		ok = tell_window(c, id, FALSE, WINDOW_ORDER_FIELD_STYLE);
 	}
 	else if (strcmp(what, "title") == 0)
 	{

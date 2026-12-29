@@ -12,7 +12,13 @@ It becomes a normal release once these are good. Start a program with `--app=win
 3. **Scale:** a screen at 150 % and at 200 % (125 % is good): no black bands along the windows' edges, and the windows sharp and at the right size.
 4. **A window sent maximized to another screen** fills it.
 
-#56 (clicks and the keyboard stay with a dialog that has to be answered first) has the two changes asked for (89634bf2, read 2026-12-28, not run here); it is for the next version, together with a look on WSLg.
+## Dialogs that have to be answered first (2026-12-28, for the version after 1.8.5; Scarpy19's #56)
+On the branch `remoteapp-modal`, #56 (89634bf2) merged with main. Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
+- **Clicks and the wheel over the disabled window stay here** while a dialog of its own shows. On the remote desktop the dialog lies over it, so they would land in the dialog: three Help pages in a second, in Word.
+- **The keyboard on the disabled window is the dialog's:** the server isn't told to activate the window.
+- **The desktop is told that the dialog is modal** (`xdg_dialog_v1`), where it knows that.
+- **Checks:** `rail-smoke.sh`, "modal" (two of its steps fail without #56), and by hand on an off-screen KWin: asked for the document, it goes to the dialog, and it lets go when the dialog closes, when the window is enabled first, and when the window closes under it. Scarpy19 tried it with Word on GNOME 50.
+- **Left:** Word on KDE, and a dialog on WSLg.
 
 ## RemoteApp's menus at the screen's edge, and the pointer leaving (2026-12-28, 1.8.5)
 Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old as RemoteApp here:
