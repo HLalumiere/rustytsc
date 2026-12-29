@@ -26,12 +26,13 @@ disturbs the other.
 **The new process asks the app before it connects.** Starting a program begins as it does now,
 with a new `rustytsc-session`. Once it has read its file, checked the signature and asked for
 consent, and before it opens Wayland windows or connects, it tells the app what it is about to
-start and over which connection. The app knows every running session and answers one of three
+start and over which connection. The app knows every running session and answers one of four
 things:
 
 | Answer | When | The new process |
 |---|---|---|
-| Connect | no session matches | goes on as today; the app keeps its key for the next ones |
+| Connect | no session matches, and the user agreed if one to the same computer and account is open | goes on as today; the app keeps its key for the next ones |
+| Cancelled | the user didn't agree | exits with status 0, as when a file is declined |
 | Joined | a session matched, and the server started the program there | exits with status 0 |
 | Failed, with the reason | a session matched, and the server refused the program | exits with that message, as when a first program doesn't start (K16) |
 
@@ -58,7 +59,8 @@ match: the user name asked for, and the directory entry's account where the app 
 
 Strict on purpose. A program must never get a redirection its own file wasn't allowed, nor
 lose one it needs. Programs from one RD Web feed, or from one directory group, differ only in
-what is left out above, so the usual cases match. Anything else connects by itself, as now.
+what is left out above, so the usual cases match. Anything else gets a connection of its own,
+once the user has said so ("Decided by the user", 2).
 
 Values go to the app as hashes beside their key's name: a gateway token never leaves the
 session, and the log can still say which setting kept two programs apart.
@@ -214,14 +216,19 @@ which keep dialogs above their window and clicks with a dialog that has to be an
 
 Controls that must fail: the app always answering Connect, and always answering Joined.
 
-## Decided here, the user can change it
+## Decided by the user (2026-12-28)
 1. **Sharing is on by default,** as in mstsc.
-2. **Settings that differ connect by themselves,** even where that cuts the first program off;
-   step 1's message then says what happened. Asking first ("this closes Word's connection")
-   would need to know the server's policy, which it doesn't tell.
-3. **`prompt for credentials` is a setting like any other:** two programs that both ask share a
-   session, and the second doesn't ask. The session is open on screen by then.
-4. **20 s before logging off,** for sessions of the app.
+2. **Settings that differ: ask first.** With a RemoteApp session open to the same computer and
+   account, a program that can't join it asks before it connects: it may close the other
+   program's connection (the server doesn't tell whether it allows one session per user, so
+   the question shows on those that allow several too). The question names the programs open and
+   the settings that differ. A file with `disableconnectionsharing:i:1` isn't asked about: it
+   says itself that it wants a connection of its own.
+3. **20 s before logging off,** for sessions of the app; 2 s from a terminal.
+4. **All four steps** on one branch.
+
+Decided here, and not asked: `prompt for credentials` is a setting like any other. Two programs
+that both ask share a session, and the second doesn't ask; the session is open on screen by then.
 
 ## Left out
 - RD Web feeds, and `enableworkspacereconnect`: no feed is read yet.

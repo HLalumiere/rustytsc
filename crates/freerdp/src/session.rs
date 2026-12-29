@@ -799,7 +799,7 @@ unsafe fn session_loop(
     }
     let code = sys::freerdp_get_last_error(ctx);
     let info = sys::freerdp_error_info(instance);
-    if code == 0 || ended_on_purpose(info) {
+    if code == 0 || ended_on_purpose(info) || taken_over(info) {
         DisconnectReason::Server { error_info: info }
     } else {
         DisconnectReason::Error(last_error(ctx))
@@ -937,6 +937,13 @@ pub fn ended_on_purpose(error_info: u32) -> bool {
     const RPC_INITIATED_DISCONNECT_BY_USER: u32 = 0xB;
     const LOGOFF_BY_USER: u32 = 0xC;
     matches!(error_info, RPC_INITIATED_DISCONNECT | RPC_INITIATED_LOGOFF | RPC_INITIATED_DISCONNECT_BY_USER | LOGOFF_BY_USER)
+}
+
+/// ERRINFO says that another connection has the session now: the same user signed in again,
+/// on a computer that keeps one session a user (ERRINFO_DISCONNECTED_BY_OTHERCONNECTION).
+/// Nothing failed, and FreeRDP doesn't connect again after it.
+pub fn taken_over(error_info: u32) -> bool {
+    error_info == 0x5
 }
 
 /// ERRINFO says the session was logged off (rather than disconnected).

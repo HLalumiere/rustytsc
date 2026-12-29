@@ -23,12 +23,17 @@
  *   connection N: rail: syscommand ID close|minimize|maximize|restore|0xCODE
  *   connection N: rail: move ID L,T,R,B              (the window now covers this)
  *   connection N: rail: system menu ID at X,Y
- * and followed in the simple way: exec of a program it knows (notepad) makes a window,
- * the first at 100,80, 640x400; logoff.exe logs the session off; any other is answered as
+ *   connection N: rail: application of ID asked        (Get Application ID)
+ * and followed in the simple way: exec of a program it knows (notepad and paint) makes a
+ * window, the first at 100,80, 640x400, notepad's blue at first and paint's green; "||alias"
+ * is the program of that name; logoff.exe logs the session off; any other is answered as
  * "file not found". Activate raises the window; close deletes it and those it owns;
  * maximize gives it its monitor (the whole desktop where the client named none), or the
  * work area once the client sent one there, which windows already maximized there follow;
  * minimize and restore change its state, and a move its rectangle.
+ * A window is of a process: each start of a program is a new one, and a window made by a
+ * command is of its owner's, else of the active window's. Which is told when asked, with the
+ * program's path; "rail names off": never.
  * A move to a monitor of another scale goes as on Windows (seen with Word): the size sent is
  * taken as it is, its place told; then the window is sized anew by the ratio of the scales,
  * its picture first and its size a moment later.
@@ -73,6 +78,9 @@
  *                                 would take the window back as the loop ends
  *   rail desktop other|program    the session shows another screen (locked, say), or the
  *                                 program's again
+ *   rail names on|off             tells which program a window is of, when asked (on)
+ *   rail slow N                   a program's window comes N ms after the server said that it
+ *                                 started, and that N ms after it was asked (0)
  *   rail deaf on|off              messages are logged but not followed (on)
  *   rail restart N                the computer restarts: the session with its windows is
  *                                 gone, and the connection with it, unsaid. Who signs in
@@ -114,6 +122,8 @@ typedef struct
 		UINT32 w, h;
 	} normal; /* restored to */
 	BYTE rgb[3];
+	UINT32 process;   /* whose window it is */
+	const char* path; /* and that program's file */
 	BOOL icons, cloaked;
 	BOOL fixed;   /* not sized anew at another scale */
 	UINT32 frame; /* invisible borders at 100 % */
@@ -136,6 +146,9 @@ static struct
 	UINT32 next_id;
 	BOOL other_screen;
 	BOOL deaf;
+	BOOL nameless;    /* doesn't say which program a window is of */
+	UINT32 slow;      /* ms, twice for each start */
+	UINT32 processes; /* numbers given out */
 	BOOL work_area_set;
 	RECTANGLE_16 work_area;
 } desk;
@@ -150,7 +163,8 @@ typedef struct
 		EV_ACTIVATE,
 		EV_SYSCOMMAND,
 		EV_MOVE,
-		EV_WORK_AREA
+		EV_WORK_AREA,
+		EV_APP_ID
 	} kind;
 	UINT32 id;
 	UINT32 value;
@@ -173,7 +187,8 @@ typedef struct
 	RailServerContext* rail;
 	BOOL started; /* its thread runs */
 	BOOL hooked;
-	CRITICAL_SECTION lock; /* guards the queue */
+	volatile BOOL extended; /* it takes the extended answer on a window's application */
+	CRITICAL_SECTION lock;  /* guards the queue */
 	rtRailEvent queue[MAX_EVENTS];
 	size_t queued;
 	rtPicture pictures[MAX_WINDOWS]; /* the connection's thread's */
@@ -240,6 +255,7 @@ static void end_session(void)
 	desk.count = 0;
 	desk.active = 0;
 	desk.next_id = 0;
+	desk.slow = 0;
 	desk.other_screen = FALSE;
 	desk.work_area_set = FALSE;
 	LeaveCriticalSection(&desk.lock);
@@ -658,7 +674,10 @@ static UINT on_handshake(RailServerContext* rail, const RAIL_HANDSHAKE_ORDER* o)
 
 static UINT on_client_status(RailServerContext* rail, const RAIL_CLIENT_STATUS_ORDER* o)
 {
-	rt_say("connection %u: rail: client status 0x%08" PRIX32, peer_of(rail)->id, o->flags);
+	rtPeerContext* c = peer_of(rail);
+	rt_say("connection %u: rail: client status 0x%08" PRIX32, c->id, o->flags);
+	((rtRail*)c->m[RT_RAIL])->extended =
+	    (o->flags & TS_RAIL_CLIENTSTATUS_GET_APPID_RESPONSE_EX_SUPPORTED) != 0;
 	return CHANNEL_RC_OK;
 }
 
@@ -732,6 +751,14 @@ static UINT on_sysmenu(RailServerContext* rail, const RAIL_SYSMENU_ORDER* o)
 	return CHANNEL_RC_OK;
 }
 
+static UINT on_get_app_id(RailServerContext* rail, const RAIL_GET_APPID_REQ_ORDER* o)
+{
+	rtPeerContext* c = peer_of(rail);
+	rt_say("connection %u: rail: application of %" PRIu32 " asked", c->id, o->windowId);
+	const rtRailEvent ev = { .kind = EV_APP_ID, .id = o->windowId };
+	return queue(c, &ev);
+}
+
 /* --- What Windows would do (the connection's thread) --------------------------------- */
 
 /* The program's name in what the client asked for: "||alias", a path or a name, without
@@ -777,18 +804,23 @@ static BOOL run_program(rtPeerContext* c, const rtRailEvent* ev)
 		end_session();
 		return rt_run(c, "logoff");
 	}
-	if (_stricmp(name, "notepad") != 0)
+	const BOOL paint = _stricmp(name, "paint") == 0;
+	if (!paint && _stricmp(name, "notepad") != 0)
 		return exec_result(c, ev->program, RAIL_EXEC_E_FILE_NOT_FOUND, 2 /* ERROR_FILE_NOT_FOUND */);
+	Sleep(desk.slow);
 	if (!exec_result(c, ev->program, RAIL_EXEC_S_OK, 0))
 		return FALSE;
+	Sleep(desk.slow);
 	EnterCriticalSection(&desk.lock);
 	const UINT32 n = desk.next_id++;
 	const UINT32 id = 100 + n;
 	rtWindow* w = add_window(id, 100 + 40 * (INT32)(n % 8), 80 + 40 * (INT32)(n % 8), 640, 400);
 	if (w)
 	{
-		set_colour(w, colours_of[n % 4]);
-		(void)snprintf(w->title, sizeof(w->title), "Untitled - Notepad");
+		set_colour(w, paint ? "209040" : colours_of[n % 4]);
+		(void)snprintf(w->title, sizeof(w->title), paint ? "Untitled - Paint" : "Untitled - Notepad");
+		w->process = 4000 + 4 * ++desk.processes;
+		w->path = paint ? "C:\\Windows\\System32\\paint.exe" : "C:\\Windows\\System32\\notepad.exe";
 		desk.active = id;
 	}
 	LeaveCriticalSection(&desk.lock);
@@ -871,6 +903,37 @@ static BOOL move_window(rtPeerContext* c, UINT32 id, INT32 l, INT32 t, INT32 w, 
 	return tell_window(c, id, FALSE, RECT_FIELDS);
 }
 
+/* The program window `id` is of: its application (none of its own: the path again, as Windows
+ * says of programs that name none), its process and that one's file; only the first to a
+ * client that doesn't say it takes more. */
+static BOOL tell_app_id(rtPeerContext* c, UINT32 id)
+{
+	rtRail* r = c->m[RT_RAIL];
+	RAIL_GET_APPID_RESP_EX o = { 0 };
+	const char* path = NULL;
+	EnterCriticalSection(&desk.lock);
+	const rtWindow* w = find_window(id);
+	if (w && !desk.nameless)
+	{
+		path = w->path;
+		o.processId = w->process;
+	}
+	LeaveCriticalSection(&desk.lock);
+	if (!path)
+		return TRUE;
+	o.windowID = id;
+	if (ConvertUtf8ToWChar(path, o.applicationID, ARRAYSIZE(o.applicationID)) < 0 ||
+	    ConvertUtf8ToWChar(path, o.processImageName, ARRAYSIZE(o.processImageName)) < 0)
+		return FALSE;
+	RAIL_GET_APPID_RESP_ORDER plain = { .windowId = id };
+	memcpy(plain.applicationId, o.applicationID, sizeof(plain.applicationId));
+	const BOOL ok = (r->extended ? r->rail->ServerGetAppidRespEx(r->rail, &o)
+	                             : r->rail->ServerGetAppidResp(r->rail, &plain)) == CHANNEL_RC_OK;
+	rt_say("connection %u: rail: application of %" PRIu32 " %s: process %" PRIu32 " %s", c->id, id,
+	       ok ? "told" : "not told", o.processId, path);
+	return ok;
+}
+
 static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 {
 	rtRail* r = c->m[RT_RAIL];
@@ -881,6 +944,8 @@ static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 			return r->hooked || hook(c);
 		case EV_EXEC:
 			return desk.deaf || run_program(c, ev);
+		case EV_APP_ID:
+			return tell_app_id(c, ev->id);
 		case EV_WORK_AREA:
 			EnterCriticalSection(&desk.lock);
 			desk.work_area = ev->rect;
@@ -997,6 +1062,7 @@ static BOOL rail_activate(rtPeerContext* c)
 	rail->ClientSyscommand = on_syscommand;
 	rail->ClientWindowMove = on_move;
 	rail->ClientSysmenu = on_sysmenu;
+	rail->ClientGetAppidReq = on_get_app_id;
 	r->started = rail->Start(rail) == CHANNEL_RC_OK;
 	const RAIL_HANDSHAKE_EX_ORDER hello = {
 		0x4A65, TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_EXTENDED_SPI_SUPPORTED
@@ -1076,9 +1142,14 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 		p += used;
 	p += strspn(p, " ");
 	EnterCriticalSection(&desk.lock);
+	const rtWindow* by = find_window(owner ? owner : desk.active);
+	const UINT32 process = by ? by->process : 0;
+	const char* path = by ? by->path : NULL;
 	rtWindow* win = w && h && w <= 8192 && h <= 8192 ? add_window(id, x, y, w, h) : NULL;
 	if (win)
 	{
+		win->process = process;
+		win->path = path;
 		set_colour(win, colour);
 		win->owner = owner;
 		const rtWindow* of = owner ? find_window(owner) : NULL;
@@ -1290,6 +1361,18 @@ static BOOL rail_command(rtPeerContext* c, const char* line)
 	{
 		desk.deaf = strcmp(args, "on") == 0;
 		rt_say("connection %u: rail: deaf %s", c->id, args);
+		return TRUE;
+	}
+	if (strcmp(what, "names") == 0 && (strcmp(args, "on") == 0 || strcmp(args, "off") == 0))
+	{
+		desk.nameless = strcmp(args, "off") == 0;
+		rt_say("connection %u: rail: names %s", c->id, args);
+		return TRUE;
+	}
+	if (strcmp(what, "slow") == 0 && sscanf(args, "%u", &id) == 1 && id <= 10000)
+	{
+		desk.slow = id;
+		rt_say("connection %u: rail: slow %u", c->id, id);
 		return TRUE;
 	}
 	if (strcmp(line, "rail desktop other") == 0 || strcmp(line, "rail desktop program") == 0)

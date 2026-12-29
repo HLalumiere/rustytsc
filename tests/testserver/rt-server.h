@@ -61,6 +61,7 @@ typedef struct
 	unsigned id;
 	UINT32 frame_id;
 	UINT32 desktop_scale, device_scale; /* as the client last gave them, in percent */
+	volatile BOOL taken_over; /* --single-session: another connection has the session now */
 	volatile BOOL output_off; /* the client sent Suppress Output (display updates off) */
 	char pending[RT_COMMAND_MAX]; /* a command for this connection (under the lock) */
 	void* m[RT_MODULES];          /* each module's own state */

@@ -29,11 +29,15 @@
  *
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
  *             [--restricted-admin] [--remote-guard] [--no-logon-info] [--control=FIFO]
- *             [--listen=127.A.B.C] [--session=N] [--log-keys] [module options]
+ *             [--listen=127.A.B.C] [--session=N] [--single-session] [--log-keys]
+ *             [module options]
  *
  * Once a connection is activated it tells the client the user is signed in (Save
  * Session Info, a plain logon notice), as Windows does; not with --no-logon-info. With
  * --session=N the notice names the session, by that number and the user, as Windows' does.
+ * With --single-session a connection that signs in takes the session over, as where Windows
+ * keeps one session a user: the one that had it is ended with errinfo 5, what the session
+ * shows stays.
  * It listens on 127.0.0.1 only, or on the loopback address --listen gives (a farm's second
  * computer: a redirection names an address, never a port). --log-keys logs the client's
  * keyboard events, in the Sample server's words (tests/smoke/serverlog.py). With --nla, NLA is the only security offered (no TLS to
@@ -135,7 +139,7 @@ static struct
 	char sam[MAX_PATH];
 	BOOL nla, restricted_admin, remote_guard;
 	BOOL no_logon_info; /* these set once, before the listener */
-	BOOL log_keys;
+	BOOL log_keys, single_session;
 	char password[128]; /* the account's, for a redirection */
 	UINT32 session;     /* its number for the logon notice; under the lock */
 	CRITICAL_SECTION lock; /* guards the flags above (set), the pending commands and peers */
@@ -403,6 +407,12 @@ static BOOL rt_activate(freerdp_peer* client)
 {
 	rtPeerContext* c = (rtPeerContext*)client->context;
 	EnterCriticalSection(&rt.lock);
+	for (size_t i = 0; i < MAX_PEERS && rt.single_session && !c->activated; i++)
+		if (rt.peers[i] && rt.peers[i] != c && rt.peers[i]->activated)
+		{
+			rt.peers[i]->taken_over = TRUE;
+			rt_wake(rt.peers[i]);
+		}
 	c->activated = TRUE;
 	LeaveCriticalSection(&rt.lock);
 	say("connection %u: activated", c->id);
@@ -681,6 +691,13 @@ static DWORD WINAPI peer_main(LPVOID arg)
 			if (cmd[0] && !run_command(client, cmd))
 				break;
 		}
+		if (c->taken_over && !c->closing)
+		{
+			c->taken_over = FALSE;
+			say("connection %u: another connection takes the session over", c->id);
+			if (!run_command(client, "errinfo 5"))
+				break;
+		}
 		/* A command for this connection only (@N). */
 		char own[RT_COMMAND_MAX] = { 0 };
 		EnterCriticalSection(&rt.lock);
@@ -878,6 +895,8 @@ int main(int argc, char* argv[])
 			rt.remote_guard = TRUE;
 		else if (strcmp(a, "--no-logon-info") == 0)
 			rt.no_logon_info = TRUE;
+		else if (strcmp(a, "--single-session") == 0)
+			rt.single_session = TRUE;
 		else if (strcmp(a, "--log-keys") == 0)
 			rt.log_keys = TRUE;
 		else if (strncmp(a, "--session=", 10) == 0)
@@ -901,7 +920,7 @@ int main(int argc, char* argv[])
 		(void)fprintf(stderr, "usage: rt-server --port=N --cert=FILE --key=FILE [--nla "
 		                      "--account=USER:PASSWORD] [--restricted-admin] [--remote-guard] "
 		                      "[--no-logon-info] [--control=FIFO] [--listen=127.A.B.C] "
-		                      "[--session=N] [--log-keys]\n");
+		                      "[--session=N] [--single-session] [--log-keys]\n");
 		return 2;
 	}
 	/* First: the SAM file's MD4 needs OpenSSL's legacy provider, which this loads. */

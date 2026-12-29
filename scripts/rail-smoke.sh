@@ -47,6 +47,8 @@
 #              again, at once when the session has another number (#22), after 5 s when it has
 #              the same one; not when the session is still there, nor when the user had closed
 #              the program just before (then the session is logged off).
+#   takeover   the server keeps one session a user, and a second connection signs in: the first
+#              ends saying so in words, and its windows show in the second.
 #   farm       signed in, the server redirects to another: the session goes on there, in the
 #              same process and window, at the size of now; keys typed before are not sent
 #              there (#28), those typed after are, once. The same for a program's windows,
@@ -57,7 +59,7 @@
 # the icons (sway can't); a real lock screen; a farm with a broker.
 #
 #   bash scripts/rail-smoke.sh [--keep]     # --keep leaves the servers, sway and the windows
-#   CASES="K16 main restart farm scale"     # some of them (main: every other K, one session)
+#   CASES="K16 main restart takeover farm scale"     # some of them (main: every other K, one session)
 # Controls, each of which must FAIL (none is part of a normal run):
 #   RAIL_BREAK=deaf       the server follows no message (sizes, closes): K12, K4 and K1
 #   RAIL_BREAK=icons      it sends no icon: K10
@@ -93,9 +95,9 @@ PIX="python3 $ROOT/tests/smoke/pix.py"
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
-CASES=${CASES:-K16 main restart farm scale}
+CASES=${CASES:-K16 main restart takeover farm scale}
 for c in $CASES; do
-    case $c in K16 | main | restart | farm | scale) ;; *) echo "CASES: no case $c here (these are: K16 main restart farm scale)"; exit 2 ;; esac
+    case $c in K16 | main | restart | takeover | farm | scale) ;; *) echo "CASES: no case $c here (these are: K16 main restart takeover farm scale)"; exit 2 ;; esac
 done
 want() { [[ " $CASES " == *" $1 "* ]]; }
 case "$BREAK" in "" | deaf | icons | screen | drop) ;; *) echo "RAIL_BREAK is deaf, icons, screen or drop"; exit 2 ;; esac
@@ -152,7 +154,8 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 # connections, so two sessions can't share one.
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
-    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13)
+    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
+    [taken]=127.0.0.14 [taker]=127.0.0.14)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -677,6 +680,23 @@ closed() {
 closed_same() { closed closed 2; }
 closed_other() { closed closed2 3; }
 
+# --- One session a user, and a second connection --------------------------------------------
+takeover() {
+    session taken --app=notepad --debug=rail
+    opens taken || return
+    # Another connection to the same server, for the same user.
+    session taker --app=paint --debug=rail
+    expect "takeover: the second connection's program shows, its picture its own" eval 'said taker "rail: window 101 drawn" 20 && settled 5 shows taker "Untitled - Paint"'
+    expect "takeover: with the window of the first, whose session it is" settled 3 shows taker "Untitled - Notepad"
+    expect "takeover: the first ends, by itself, and that is no failure (status 0)" eval 'ended taken 10 && [ "$STATUS" = 0 ]'
+    expect "takeover: and says why, in words" said taken "The session was opened from another connection\." 1
+    expect "takeover: it doesn't connect again" [ "$(times taken 0 "connection [0-9]+: from ")" = 2 ]
+    wm taker "Untitled - Paint" kill
+    wm taker "Untitled - Notepad" kill
+    expect "takeover: the second ends with its last window, status 0" eval 'ended taker 12 && [ "$STATUS" = 0 ]'
+    expect "takeover: no panic" eval 'no_panic taken && no_panic taker'
+}
+
 # --- A farm: the server redirects the running session -----------------------------------------
 farm() {
     local m l id
@@ -902,7 +922,7 @@ scaled() {
 
 # --- The run -----------------------------------------------------------------------------------
 GPU=1
-if want K16 || want main || want restart || want scale; then
+if want K16 || want main || want restart || want takeover || want scale; then
     "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
     if ! grep -aq "^capability gpu: yes" "$W/capabilities.txt"; then
         GPU=
@@ -927,6 +947,7 @@ swaymsg 'no_focus [title="Notepad"]' > /dev/null
 if [ -n "$GPU" ] && want restart; then
     for p in restart closed_same closed_other; do part $p & PARTS+=("$p $!"); done
 fi
+if [ -n "$GPU" ] && want takeover; then serve taken --gfx --rail --single-session; part takeover & PARTS+=("takeover $!"); fi
 want farm && { part farm & PARTS+=("farm $!"); }
 [ -n "${MAIN:-}" ] && main_end
 for p in ${PARTS[@]+"${PARTS[@]}"}; do
