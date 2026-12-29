@@ -31,6 +31,11 @@ affects rustytsc.
   - an `.rdp` file rustytsc didn't save asks before it connects;
   - its redirections stay off unless you allow them;
   - settings that could weaken security or touch local files are dropped.
+- **RemoteApp programs that share a session:** only the app asks a session to start another
+  program, over a socket it made with that session, which nothing else can open; and only for
+  a connection you started, after its file's own question. The settings of the two are compared
+  first, as they apply: a program never gets a redirection its own file wasn't allowed. Nothing
+  the remote computer sends can start one.
 - **Saved passwords:**
   - they go in the desktop keyring (the Flatpak's, where the desktop has the Secret portal,
     as GNOME and KDE do, in an encrypted file of its own whose key is in the keyring);

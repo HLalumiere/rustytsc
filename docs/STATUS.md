@@ -1,9 +1,20 @@
-# Status (2026-12-28)
+# Status (2026-12-29)
 - Plan: [PLAN.md](PLAN.md); after 1.0, VNC and SPICE: [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md). Live tests: [LIVE-TESTS.md](LIVE-TESTS.md), results in [live-results](live-results).
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
 Main is at 1.9.0, the latest release and the fourteenth: each RemoteApp window at its screen's own scale, and what had gone wrong with drags and resizes on KDE ("RemoteApp, 1.9.0" below). Before it came 1.8.6, 1.8.3, 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+
+## Several RemoteApp programs in one session (2026-12-29; branch `claude/modest-lamarr-fa17a6`, not merged)
+A second program now opens in the RemoteApp session that is open to the same computer, with no new connection or sign-in, as mstsc does it. The plan, the user's four decisions and what was built differently: [REMOTEAPP-SHARING-PLAN.md](REMOTEAPP-SHARING-PLAN.md). The session's list of programs follows Scarpy19's #50.
+- **Shared** where the computer, the account and every setting that shapes the connection are the same. Where they aren't, the app names what differs and asks before it makes a second connection, which may close the first. `disableconnectionsharing` ("Never share a RemoteApp session") gives a program a connection of its own.
+- **Started at once,** or while the first signs in, the others wait for it: one password for all. If it is called off, the next one connects.
+- **Closing one leaves the others.** The session logs off 20 s after its last window (2 s when started without the app), and a program asked for meanwhile still opens. After a reconnect to a new session, those that were open are started again.
+- **The manager** names the programs under one session; Disconnect ends them all.
+- **The taskbar** tells the programs apart: on KDE by the remote computer's icons, elsewhere where a desktop entry for the program is installed.
+- **`rustytsc --wait`** stays until its program or connection is over: status 0, or 1 if it didn't start.
+- **A session taken over** by another connection says so, no longer "Connection failed".
+- **Checks:** unit tests, and `rail-smoke.sh`: `takeover`, `shared` (the session with a stand-in for the app) and `together` (the app itself). **Not tried on Windows:** K18, for the user.
 
 ## Dialogs that have to be answered first (2026-12-28, 1.8.6; Scarpy19's #56)
 Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
@@ -215,6 +226,10 @@ Built, installed and run on Arch from `packaging/aur` (`scripts/aur.sh`, `script
 Thirteen smoke scripts were run there against the installed package (GTK 4.24, libadwaita 1.10, headless sway, no GPU): rt-server, session, gfx, clip, devices, reconnect, gateway, classic, prefs, consent, directory and launcher pass, the last two after fixes to the tests (a label GTK 4.24 names without its underscore; where a click went in Arch's font). In vnc all but RA2's sign-in passes: Arch's own Xvnc (1.16.2, nettle 4) can't load its RSA key, and TigerVNC's viewer gets the same.
 
 ## Left to do
+RemoteApp programs in one session (above):
+- **K18 on Windows**, then the merge, at the user's word. #50 is still open; it is answered by this.
+- **The wiki**, once released: sharing and when it asks, "Never share a RemoteApp session", `--wait`, the names for desktop entries, and that `rustytsc-session --app=...` in a terminal always connects by itself.
+
 On this machine:
 - **Speed on bare metal:** `scripts/compare-tab.sh` on GNOME with the tabs' shared pictures; video with the host at 60 (`DWMFRAMEINTERVAL` 15), against WSLg's figures of 2026-12-17: a tab at 2560x1360 33 to 50 frames a second (held back by the copies that are gone now), a tab at 1080p 60 to 62, the session's own full screen 37 to 57. And UDP over Wi-Fi.
 - **Zero-copy H.264 by VA-API against Windows:** a session drawn on the AMD GPU; NVDEC's half passed live (above).

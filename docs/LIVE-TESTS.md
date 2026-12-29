@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't), and for a **VNC server**, if a chosen case is a VNC one;
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 90 cases in **65 groups**, one connection each, those that need you first, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 91 cases in **66 groups**, one connection each, those that need you first, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file (`.rustytsc` for a VNC group) from scratch and connects once for the whole group.
 
 **What belongs here:** only what Windows itself, real hardware, a real network, your own desktop or an eye can show. What our own test servers can show is a smoke test's (below, and "Retired cases"), and what the log decides is automatic: 35 of the 90 cases need you, 8 of them each for one kind of VNC server.
@@ -67,7 +67,7 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/session-smoke.sh` | A13, A23's screen, B3, B4, B6, B7, C1, D4 |
 | `scripts/launcher-smoke.sh` | U1, U2, U3, U4, U5, U7, U9, U10, U11 (and U8's link), U13, U18, U20, U24, U28 (but the drag), R7, R15, R16, R21 (a tooltip closing under the pointer) |
 | `scripts/directory-smoke.sh` | U12, U25's manager, U26 (with the fake session), U29, U6's logic; the review of 2026-12-26's #1, #3, #4 and #5 (a half-typed place, an entry changed under its editor, changes not saved); an open connection saved to the directory (W3) |
-| `scripts/rail-smoke.sh` | K1, K10, K13, K16, K17, and K2 to K6 in part, on our own test server's RemoteApp; menus kept on the screen, and the pointer off the windows; Office's shadows, passing styles and restores in two orders (#49, #51, #52); the same review's #22 (the server restarted) and #27, #28 (a farm that sends the client on) |
+| `scripts/rail-smoke.sh` | K1, K10, K13, K16, K17, K18 (but Windows' own programs), and K2 to K6 in part, on our own test server's RemoteApp; menus kept on the screen, and the pointer off the windows; Office's shadows, passing styles and restores in two orders (#49, #51, #52); the same review's #22 (the server restarted) and #27, #28 (a farm that sends the client on) |
 | `scripts/gateway-smoke.sh` | A12, A36, and the same review's #6, #9 and #19, through a stand-in gateway (`tests/smoke/fake-gateway.py`) |
 | `scripts/tabs-smoke.sh`, `scripts/prefs-smoke.sh` | the manager's tabs (R17); the app's preferences: U24's start mode, files in a tab and the notification area (R18) |
 | `scripts/shortcut-smoke.sh` | U19, E4, E5 |
@@ -299,6 +299,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | K10 icons from the host | session `remoteapp-notepad` | | The server sends Notepad's icons | `remoteapp: the remote computer sends window icons` (auto) | |
 | K13 maximized through a reconnect | session `remoteapp-notepad`, first (terminal) | Maximize Notepad within a minute; after the reconnect, type, restore, maximize | It ends above the taskbar before and after | `test: cut 1 TCP socket`, `reconnected` | |
 | K16 a program that doesn't start | `--app=\|\|rustytsc-no-such-program` | | No window; the session ends, naming the program and the reason | `didn't start:` (auto) | |
+| K18 two programs in one session | `rustytsc --manager`, the case's file (Notepad) imported into a throwaway `XDG_DATA_HOME`; the clipboard allowed | Duplicate the entry for Paint; both open over one connection with one sign-in; copy between them; close one, the other stays; open one again within 15 s; then "Never share a RemoteApp session": a connection of its own | `its program 1 started`, `The remote session was logged off.` | |
 
 ### U. The launcher and its dialogs
 Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--session-output=inherit`, so the session's output lands in the case's log, and with its own settings folder (`XDG_CONFIG_HOME=local/livetest/launcher-config`, emptied at the start of each run): FreeRDP's certificate store, the remembered consent answers, the recent computers, Default.rdp and the list of files rustytsc saved start empty, and your own `~/.config` is never touched. The runner's switches (`--test-fd`, `--credentials-fd`, `--connect-untrusted`) go through the launcher to the session.
@@ -390,7 +391,7 @@ On 2026-12-27 the catalogue went from 185 cases in 120 groups, 133 of them needi
 | V31 | V22; `sound-smoke.sh` |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 90 cases in 65 groups, about 27 of them needing you, which come first. Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 91 cases in 66 groups, about 28 of them needing you, which come first. Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

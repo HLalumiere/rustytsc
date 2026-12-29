@@ -1,6 +1,7 @@
 # Several RemoteApp programs in one session: the plan
 
-Asked for on 2026-12-28. **Nothing here is built.** What is marked *assumed* was not tried.
+Asked for on 2026-12-28. **Built 2026-12-28 and 29,** on the branch `claude/modest-lamarr-fa17a6`; not
+tried on Windows yet (live case K18). "As built" at the end has what differs from the plan.
 Amended the same day with what [#50](https://github.com/HLalumiere/rustytsc/pull/50) taught
 (Scarpy19's `--app-control`, see "From #50"). Checked against 1.9.0 the same day: the design
 holds; what changed is marked *1.9.0*.
@@ -229,6 +230,30 @@ Controls that must fail: the app always answering Connect, and always answering 
 
 Decided here, and not asked: `prompt for credentials` is a setting like any other. Two programs
 that both ask share a session, and the second doesn't ask; the session is open on screen by then.
+
+## As built (2026-12-29)
+- **More may differ** between programs that share: the settings of the Diagnostics page, and
+  `alternate shell` where it names the same program as `remoteapplicationprogram`.
+- **How long the server's answer is waited for:** 120 s, as Windows may be asking its user
+  (UAC). A start holds the logoff back for 30 s, as planned.
+- **When a program is over:** 5 s after its last window went, where the server names the
+  windows' programs. Otherwise, when the session ends.
+- **An open session set never to be shared** is asked about too, as a second connection may
+  close it. Where only the new program's file says so, nothing is asked.
+- **Accounts that may be the same** (`alice` and `corp\alice`, or one that isn't known) don't
+  share, and count as the same one for the question.
+- **A session whose link to the app is gone** can't be joined; the app asks before a second one.
+- **`--wait`** works with every connection, desktops too. In the Flatpak and the AppImage, with
+  no app running, the command is the app itself, whose files go with its first process: it then
+  stays as long as the app does.
+- **The app's half is checked in `rail-smoke.sh`** (`together`), not `launcher-smoke.sh`: the
+  server and the windows' helpers are there. Controls: `RAIL_BREAK=join` and `apart`.
+- **One live case, K18,** for both that were planned.
+- **The names for desktop entries:** a program's windows have the `app_id`
+  `io.github.hlalumiere.rustytsc-PROGRAM`: the program file's name in lower case, letters and
+  digits only, without `.exe` (`-winword`, `-excel`, `-mspaint`). An entry is found by its own
+  file name or its `StartupWMClass`, in the applications folders of `XDG_DATA_HOME` and
+  `XDG_DATA_DIRS`.
 
 ## Left out
 - RD Web feeds, and `enableworkspacereconnect`: no feed is read yet.
