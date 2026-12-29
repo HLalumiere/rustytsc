@@ -34,6 +34,7 @@ use super::programs::{self, Programs};
 use super::App;
 use crate::render::Target;
 
+mod aside;
 mod fit;
 
 /// Win32 window styles that decide how a window is shown.
@@ -113,6 +114,9 @@ pub(crate) struct Remote {
     was_shown: bool,
     /// When the user last asked it to close.
     asked_to_close: Option<std::time::Instant>,
+    /// Dialogs: its place on the server instead of its monitor's corner, out of the way of clicks
+    /// on its window (see `aside`).
+    aside: Option<(i32, i32)>,
 }
 
 /// Invisible borders: left, top, right, bottom.
@@ -832,6 +836,8 @@ pub(super) struct Waits {
     before: Option<u32>,
     /// The wait is over but for [`SETTLES_AFTER`].
     settles: bool,
+    /// A dialog has yet to be out of the way.
+    behind: Option<aside::Behind>,
     pub(super) input: Vec<remote::InputEvent>,
 }
 
@@ -1964,6 +1970,9 @@ impl App {
                     }
                 }
                 let (sized, placed, shown) = (window.size.is_some(), window.offset.is_some(), window.show.is_some());
+                if placed || shown {
+                    self.rail_moved_aside(id);
+                }
                 let stretched = sized && self.rail_stretched(id);
                 let rescaled = self.rail_follow_scale(id, old_size, sized, qh);
                 if stretched {
@@ -2199,6 +2208,8 @@ impl App {
         let of = rail.programs.number_of(id);
         rail.programs.window_gone(id, std::time::Instant::now());
         let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
+        self.rail_moved_aside(id);
+        let Some(rail) = self.rail.as_mut() else { return };
         if was_toplevel && rail.toplevels() == 0 {
             rail.last_closed = !rail.starting_again;
             rail.closed_last = of;
@@ -2698,7 +2709,8 @@ impl App {
         }
         let Some((offset, size)) = rail.windows.get(&id).map(|r| (r.offset, r.size)) else { return };
         let scale = rail.scale_of(id);
-        let (at, area) = rail.place(desk, on, offset, size, scale);
+        let placed_at = rail.place(desk, on, offset, size, scale);
+        let (at, area) = rail.place_aside(id, placed_at);
         // To a monitor of another scale, where Windows sizes it anew.
         let to = rail.told_at(at, (1, 1)).filter(|&to| to != scale && rail.told_at(offset, size) != Some(to));
         let Some(r) = rail.windows.get_mut(&id) else { return };
@@ -2714,7 +2726,7 @@ impl App {
         let kept = r.crossing.is_some() && !r.crosses();
         // Nor is an Office dialog at a larger scale moved but when it must be, wherever it is on
         // its monitor: each move may stretch it.
-        let on_it = by_hand && there_scale > 1.0 && r.offset.0 >= at.0 - 8 && r.offset.1 >= at.1 - 8;
+        let on_it = by_hand && r.aside.is_none() && there_scale > 1.0 && r.offset.0 >= at.0 - 8 && r.offset.1 >= at.1 - 8;
         let there = (r.offset == at || kept && about_there(r.offset, at) || on_it) && about_as_large(size, wanted);
         let at_place = there && i64::from(r.offset.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(r.offset.1) + i64::from(size.1) <= i64::from(area.3);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return };
@@ -2911,7 +2923,12 @@ impl App {
         }
         let before = rail.server_active;
         rail.activates(id);
-        self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, settles: false, input: Vec::new() }).settles = false;
+        {
+            let mut waits = self.rail_waits.borrow_mut();
+            let w = waits.get_or_insert_with(|| Waits { window: id, before, settles: false, behind: None, input: Vec::new() });
+            w.settles = false;
+            w.behind.iter_mut().for_each(|b| b.only = false);
+        }
         self.rail_send(RailCommand::Activate { id, active: true });
         self.rail_go_on_after(ACTIVE_WITHIN, move |app| {
             rail_log!("window {id}: the server didn't say that it is active");
@@ -2929,7 +2946,11 @@ impl App {
         let round = rail.waits_round;
         let _ = self.loop_handle.insert_source(Timer::from_duration(after), move |_, _, app: &mut App| {
             if app.rail_waits.borrow().is_some() && app.rail.as_ref().is_some_and(|r| r.waits_round == round) {
-                app.rail_go_on();
+                // Unless a dialog is still in the way: that is all it waits for then.
+                let behind = app.rail_waits.borrow_mut().as_mut().and_then(|w| w.behind.as_mut()).map(|b| b.only = true);
+                if behind.is_none() {
+                    app.rail_go_on();
+                }
                 then(app);
             }
             TimeoutAction::Drop
@@ -4178,6 +4199,12 @@ impl App {
     }
 }
 
+/// A program as the server names it.
+#[cfg(test)]
+fn application(process: u32, image: &str) -> freerdp::RailApplication {
+    freerdp::RailApplication { id: String::new(), process: Some(process), image: image.into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4501,7 +4528,7 @@ mod tests {
     /// Input for a window waits for the server to have it active, or something newer.
     #[test]
     fn input_waits_for_its_window_to_be_active() {
-        let w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        let w = Waits { window: 7, before: Some(5), settles: false, behind: None, input: Vec::new() };
         assert!(w.over(Some(7)));
         assert!(!w.over(Some(5)), "word from before");
         assert!(!w.over(None), "none is, for a moment");
@@ -4514,7 +4541,7 @@ mod tests {
         use remote::{InputEvent as I, MouseButton::Left};
         let button = |down| I::MouseButton { button: Left, down, x: 5, y: 6 };
         let key = |down| I::Key { scancode: 30, down, repeat: false, keysym: 0 };
-        let mut w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        let mut w = Waits { window: 7, before: Some(5), settles: false, behind: None, input: Vec::new() };
         w.input = vec![I::MouseMove { x: 5, y: 6 }, key(true), button(true), button(false), I::Wheel { delta: 120, horizontal: false }, key(false)];
         w.window_gone();
         assert_eq!(w.input, [I::MouseMove { x: 5, y: 6 }, key(true), button(false), key(false)]);
