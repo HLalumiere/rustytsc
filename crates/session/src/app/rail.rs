@@ -96,6 +96,9 @@ pub(crate) struct Remote {
     natural: Option<(f64, f64)>,
     /// One seen to get taller by its monitor's scale with each move ([`stretched`]).
     stretches: bool,
+    /// It got taller by that with the focus ([`grew`]): the server's active window then, and
+    /// how often with that one.
+    grown: Option<(Option<u32>, u8)>,
     /// The server's move loop for it runs, since then.
     in_loop: Option<std::time::Instant>,
     /// Its Wayland window, while shown.
@@ -157,6 +160,15 @@ fn stretched(sent: Borders, size: (u32, u32), scale: f64) -> bool {
     let (w, h) = (len(sent.0, sent.2), len(sent.1, sent.3));
     let within = |less: f64, most: f64| (-3.0..=most).contains(&less);
     h * (scale - 1.0) > 40.0 && within(h * scale - f64::from(size.1), 33.0) && within(w - f64::from(size.0) + 5.0, 45.0)
+}
+
+/// Whether an Office dialog, `was` large, got taller by its monitor's `scale` and is now `size`,
+/// with nothing sent: Word's Find and Replace does so on a monitor of a larger scale each time it
+/// becomes the active window or no longer is (360, 452, 567, 709 at 125 %).
+fn grew(was: (u32, u32), size: (u32, u32), scale: f64) -> bool {
+    let more = f64::from(was.1) * (scale - 1.0);
+    // (Its invisible border at the bottom grows with it.)
+    more > 8.0 && (-2.0..=8.0).contains(&(f64::from(size.1) - f64::from(was.1) - more)) && (0..=8).contains(&(i64::from(size.0) - i64::from(was.0)))
 }
 
 /// Whether an Office dialog sent somewhere as large as it `was` got another size, `size`, from
@@ -1973,7 +1985,7 @@ impl App {
                 if placed || shown {
                     self.rail_moved_aside(id);
                 }
-                let stretched = sized && self.rail_stretched(id);
+                let stretched = sized && self.rail_stretched(id, old_size);
                 let rescaled = self.rail_follow_scale(id, old_size, sized, qh);
                 if stretched {
                     if let Some(l) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.local.as_mut()) {
@@ -2768,16 +2780,30 @@ impl App {
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom });
     }
 
-    /// The server told a size of window `id`. True for an Office dialog that turns out to
-    /// stretch in answer to a move: it is to be sent there again, shorter. (One that the
-    /// program sized keeps that size from now on.)
-    fn rail_stretched(&mut self, id: u32) -> bool {
+    /// The server told a size of window `id`, which was `was` large. True for an Office dialog
+    /// that turns out to stretch in answer to a move, or got taller with the focus: it is to be
+    /// sent there again, at its size. (One that the program sized keeps that size from now on.)
+    fn rail_stretched(&mut self, id: u32, was: (u32, u32)) -> bool {
+        /// How often it is sent back until another window is active: no more, should that be
+        /// what makes it grow.
+        const MAX_BACK: u8 = 4;
         let Some(rail) = self.rail.as_mut() else { return false };
-        let scale = rail.scale_of(id);
+        let (scale, active) = (rail.scale_of(id), rail.server_active);
         let Some(told) = rail.windows.get(&id).and_then(|r| rail.told_at(r.offset, r.size)) else { return false };
         let Some(r) = rail.windows.get_mut(&id).filter(|r| r.sizes_by_hand()) else { return false };
         let size = r.size;
         let Some(sent) = r.local.as_ref().and_then(|l| l.sent) else {
+            if told == scale && grew(was, size, told) {
+                let times = r.grown.filter(|&(with, _)| with == active).map_or(0, |(_, n)| n);
+                r.grown = Some((active, times.saturating_add(1)));
+                if times < MAX_BACK {
+                    r.natural.get_or_insert((f64::from(was.0) / scale, f64::from(was.1) / scale));
+                    if crate::flags::debug("rail") {
+                        rail_log!("window {id} got taller by its monitor's scale, {told}, with nothing sent");
+                    }
+                    return true;
+                }
+            }
             r.natural.take_if(|n| !about_as_large(size, ((n.0 * scale).round() as u32, (n.1 * scale).round() as u32)));
             return false;
         };
@@ -4991,6 +5017,19 @@ mod tests {
         // Borders not known yet, or of another scale, are no such thing.
         assert!(!sizes_itself((519, 630), (501, 621)) && !sizes_itself((200, 100), (182, 91)));
         assert!(!about_there((0, 0), at));
+    }
+
+    /// Word's Find and Replace at 125 %, clicked in and out of (2026-12-29).
+    #[test]
+    fn an_office_dialog_that_grows_with_the_focus_is_known() {
+        for (was, now) in [((698, 286), (701, 360)), ((701, 360), (703, 452)), ((703, 452), (707, 567)), ((705, 565), (707, 709)), ((710, 889), (713, 1114))] {
+            assert!(grew(was, now, 1.25), "{was:?} {now:?}");
+            assert!(!grew(was, now, 1.0) && !grew(now, was, 1.25), "{was:?} {now:?}");
+        }
+        // Its "More" makes it larger by another measure, and a program may make one wider too.
+        assert!(!grew((698, 286), (698, 560), 1.25));
+        assert!(!grew((698, 286), (872, 358), 1.25));
+        assert!(!grew((698, 286), (698, 286), 1.25));
     }
 
     #[test]

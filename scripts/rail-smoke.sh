@@ -1165,6 +1165,11 @@ steady() {
     tail -n +$(( $1 + 1 )) "$W/follow.log" | grep -a "window 100 drawn at" | sed -E 's/.*drawn at \(([0-9]+), ([0-9]+)\).*scale ([0-9.]+).*/\1 \2 \3/' \
         | awk '{ n++; w = $3 == 1.25 ? 877 : 700; h = $3 == 1.25 ? 626 : 500; if (($1-w)^2 > 4 || ($2-h)^2 > 4) { print "a frame at " $0; bad = 1 } } END { exit bad || !n }'
 }
+# never_taller MARK: the dialog was drawn since, and no taller than its 300 pixels at 125 %.
+never_taller() {
+    tail -n +$(( $1 + 1 )) "$W/follow.log" | grep -a "window 400 drawn at" | sed -E 's/.*drawn at \([0-9]+, ([0-9]+)\).*/\1/' \
+        | awk '{ n++; if ($1 > 312) { print "a frame " $1 " high"; bad = 1 } } END { exit bad || !n }'
+}
 # A program that Windows draws at each monitor's scale.
 followed() {
     local m l moves='rail: window 100 from [0-9]+ to [0-9]+ %'
@@ -1220,6 +1225,13 @@ followed() {
     expect "scale: and back again, no taller, soon" eval 'heard follow "$m" "rail: move 400 " 2 && sleep 0.4 && state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " 1'
     expect "scale: as large on the screen as before" eval 'dialog_drawn 1.25 && dialog_is 240'
     expect "scale: in two moves at most" eval 'sleep 1.2; [ "$(times follow "$m" "rail: move 400 ")" -le 2 ]'
+    # Word makes it taller there each time it gets or loses the focus, too.
+    wm follow Font focus; sleep 0.4
+    m=$(smark follow); l=$(lmark follow)
+    for _ in 1 2 3; do wm follow "Untitled - Notepad" focus; sleep 0.4; wm follow Font focus; sleep 0.4; done
+    expect "scale: in and out of the focus, it is no taller, though the server makes it so each time" \
+        eval '[ "$(times follow "$m" "window 400 grew with the focus")" -ge 5 ] && state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " && dialog_is 240'
+    expect "scale: nor did a frame show it taller" never_taller "$l"
     tell follow "rail delete 400"
     settled 3 gone follow Font
     # One that Windows opened partly off the monitor has to be moved.
