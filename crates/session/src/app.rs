@@ -401,7 +401,8 @@ pub struct App {
     pointer_at: (i32, i32),
     /// Mouse buttons sent down and not yet up (each with whether it went as a relative
     /// one). A compositor grab (its overview, a screenshot tool) can take the pointer
-    /// mid-drag and keep the release: they are released when the pointer leaves.
+    /// mid-drag and keep the release: they are released when the pointer leaves
+    /// (not when it only goes between a RemoteApp window and its menus).
     buttons_down: Vec<(MouseButton, bool)>,
     /// Surface (and viewport) for server cursor images, made on first use.
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
@@ -2287,7 +2288,7 @@ impl PointerHandler for App {
     /// Motion, buttons and wheel, in desktop pixels. The local cursor stays the default
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for e in events {
+        for (i, e) in events.iter().enumerate() {
             let taken = if self.bar_pointer(e) {
                 Some("bar")
             } else if self.test_pointer(e) {
@@ -2325,7 +2326,13 @@ impl PointerHandler for App {
                 PointerEventKind::Leave { .. } => {
                     // With a button still down, a compositor grab took the pointer (an
                     // implicit grab would have kept it here): the release went elsewhere.
-                    self.release_buttons();
+                    // But KDE's implicit grab is the whole window's: from a menu to the
+                    // window under it, or back, it says leave and enter in one frame, and
+                    // the drag goes on.
+                    let to = events[i + 1..].iter().find(|n| matches!(n.kind, PointerEventKind::Enter { .. }));
+                    if !to.is_some_and(|n| self.rail_same_window(&e.surface, &n.surface)) {
+                        self.release_buttons();
+                    }
                     self.pointer_serial = None;
                     self.rel.focus = None;
                     self.rail_pointer_left(&e.surface);
