@@ -14,6 +14,35 @@ pub fn present(d: &adw::AlertDialog, parent: Option<&gtk::Window>) {
         Some(w) => d.present(Some(w)),
         None => d.present(None::<&gtk::Widget>),
     }
+    // Up to libadwaita 1.6 (Ubuntu 24.04), a question in a window of its own says nothing
+    // when that is closed, by Escape too: what asked would wait for good.
+    if (adw::major_version(), adw::minor_version()) < (1, 8) {
+        closed_is_answered(d, parent);
+    }
+}
+
+/// Closing the window that `d` has to itself (not `parent`) without an answer gives its
+/// close response, unless libadwaita does.
+fn closed_is_answered(d: &adw::AlertDialog, parent: Option<&gtk::Window>) {
+    use gtk::glib;
+    let Some(own) = d.root().and_downcast::<gtk::Window>().filter(|w| Some(w) != parent) else { return };
+    let answered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let a = answered.clone();
+    d.connect_response(None, move |_, _| a.set(true));
+    let d = d.downgrade();
+    own.connect_close_request(move |_| {
+        if let Some(d) = d.upgrade() {
+            // A button closes the window first and answers then.
+            let a = answered.clone();
+            glib::idle_add_local_once(move || {
+                if !a.get() {
+                    let r = d.close_response();
+                    d.emit_by_name_with_details::<()>("response", glib::Quark::from_str(&r), &[&r]);
+                }
+            });
+        }
+        glib::Propagation::Proceed
+    });
 }
 
 /// A toast showing `text` as plain text. AdwToast reads its title as markup by default,

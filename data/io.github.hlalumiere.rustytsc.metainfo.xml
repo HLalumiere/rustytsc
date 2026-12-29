@@ -77,6 +77,7 @@
           <li>"Never share a RemoteApp session" gives a program a connection of its own.</li>
           <li>rustytsc --wait stays until the program or the connection it started is over.</li>
           <li>A session that another connection took over says so.</li>
+          <li>On Ubuntu 24.04, closing a question no longer leaves the connection waiting.</li>
         </ul>
       </description>
     </release>

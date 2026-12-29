@@ -838,8 +838,7 @@ starts_entry() {
 exits() { PID[start]=$1; ended start "$2"; }
 running() { child "$1"; }
 # asked: a question of the app's is on screen and has the keyboard (within 20 s: the app logs
-# a question before it draws its first window, which takes CI's machine a while). A key
-# pressed sooner is lost.
+# a question before it draws its first window). A key pressed sooner is lost.
 asked() {
     local i
     for i in $(seq 100); do
