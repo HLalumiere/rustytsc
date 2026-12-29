@@ -68,7 +68,7 @@ mod icons;
 pub mod multi;
 mod notice;
 mod overlay;
-mod rail;
+pub(crate) mod rail;
 mod resize;
 mod caps;
 mod relmouse;
@@ -1889,7 +1889,7 @@ impl CompositorHandler for App {
 
     /// The compositor showed the last frame: draw again if more damage arrived meanwhile.
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
-        if self.rail_frame_done(surface) {
+        if self.rail_frame_done(surface, qh) {
             self.rail_present(qh);
             return;
         }

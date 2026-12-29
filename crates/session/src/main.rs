@@ -430,7 +430,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         }
         match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {
             Ok(mut p) => {
-                p.layout = p.layout.at_one_scale();
+                p.layout = app::rail::told_scales(p.layout);
                 module.set_layout(&p.layout)?;
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
                 // Remote coordinates put the primary monitor's corner at 0,0; the others

@@ -134,8 +134,8 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The same monitors, all at the scale of the largest one: for RemoteApp, whose windows
-    /// are drawn here at one scale. Windows would draw a window anew at the scale of each
+    /// The same monitors, all at the scale of the largest one: for RemoteApp where its windows
+    /// can't be drawn at each screen's own. Windows draws a window anew at the scale of each
     /// monitor it is on.
     pub fn at_one_scale(mut self) -> Self {
         let big = self.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));

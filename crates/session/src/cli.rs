@@ -235,11 +235,10 @@ Connection, sound and picture:
                            H.264 decoder (auto: NVDEC, then VA-API, then software)
   --copy-video             copy what the GPU decodes through memory, instead of drawing
                            it from the decoder's own
-  --enlarge-filter=crisp|smooth|ravu
-                           a RemoteApp window on a screen with a larger scale than the
-                           one Windows draws at: hard edges (default), even strokes
-                           without coloured fringes, or a trained filter with the
-                           firmest text (experimental)
+  --enlarge-filter=crisp|smooth
+                           a RemoteApp window that Windows draws at a smaller scale
+                           than its screen's: hard edges (default), or even strokes
+                           without coloured fringes
   --sharpen=PERCENT        how much such a window is sharpened, 0 to 100 (default 0)
 
 Window:
@@ -563,10 +562,10 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         }
         "enlarge-filter" => {
             o.enlarge_filter = match v {
-                "crisp" => EnlargeFilter::Crisp,
+                // "ravu" was a third one, until 1.8.6: a connection saved with it still opens.
+                "crisp" | "ravu" => EnlargeFilter::Crisp,
                 "smooth" => EnlargeFilter::Smooth,
-                "ravu" => EnlargeFilter::Ravu,
-                _ => return Err(bad("crisp, smooth or ravu")),
+                _ => return Err(bad("crisp or smooth")),
             }
         }
         "sharpen" => {
@@ -805,7 +804,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         let o = p("/v:h").unwrap();
         assert_eq!((o.enlarge_filter, o.sharpen), (EnlargeFilter::Crisp, None));
         assert!(p("/v:h --sharpen=100").is_ok() && p("/v:h --sharpen=101").is_err() && p("/v:h --sharpen=-1").is_err());
-        assert_eq!(p("/v:h --enlarge-filter=ravu").unwrap().enlarge_filter, EnlargeFilter::Ravu);
+        assert_eq!(p("/v:h --enlarge-filter=ravu").unwrap().enlarge_filter, EnlargeFilter::Crisp, "gone since 1.9.0");
         assert!(p("/v:h --enlarge-filter=lanczos").is_err());
         assert_eq!(p("/v:h --decoder=auto").unwrap().decoder, None);
         assert_eq!(p("/v:h --audio-backend=freerdp").unwrap().audio_backend, AudioBackend::Freerdp);

@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.hlalumiere.rustytsc</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>(MIT OR Apache-2.0) AND LGPL-3.0-or-later</project_license>
+  <project_license>MIT OR Apache-2.0</project_license>
   <name>rustytsc Remote Desktop</name>
   <summary>Connect to other computers over RDP and VNC</summary>
   <developer id="io.github.hlalumiere">
@@ -68,6 +68,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.9.0" date="2026-12-28" type="stable">
+      <description>
+        <p>RemoteApp windows are drawn at the scale of the screen they are on.</p>
+        <ul>
+          <li>Taken to a screen with another scale, a window is drawn anew for it by Windows: sharp, and as large as before.</li>
+          <li>Resizing a large RemoteApp window no longer falls behind on KDE.</li>
+          <li>Drags out of menus and drop-downs, and across the full-screen bar, no longer end early on KDE.</li>
+          <li>Office's dialogs no longer get narrower as they open.</li>
+          <li>The ways to enlarge windows are among the advanced settings now, and the RAVU one is gone.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.6" date="2026-12-28" type="stable">
       <description>
         <p>Dialogs of RemoteApp programs that have to be answered first.</p>

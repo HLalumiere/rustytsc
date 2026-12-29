@@ -184,11 +184,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.8.6** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.6)); the first, 1.0.0, came out 2026-12-21.
+Version **1.9.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.9.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 - **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
-- **Sharper RemoteApp windows** (1.8.6) on a screen with a larger scale than your largest one, with a choice of filter and sharpening.
 - **An AppImage** (1.8.0): one file for most distributions, nothing to install.
 - **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
 - **Save an open connection** (1.7.0) to the directory, from its tab or its window.
@@ -294,4 +294,4 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-FreeRDP (`vendor/FreeRDP`) is a separate project under the Apache License 2.0. RAVU ([`crates/session/src/render/ravu`](crates/session/src/render/ravu)), one of the filters for enlarged RemoteApp windows, is by Bin Jin and under the GNU LGPL, version 3 or later.
+FreeRDP (`vendor/FreeRDP`) is a separate project under the Apache License 2.0.

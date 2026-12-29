@@ -26,7 +26,6 @@ use crate::desktop::Desktop;
 
 mod compositor;
 mod dmabuf;
-mod ravu;
 mod video;
 
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
@@ -65,8 +64,6 @@ void main() {
 ///   two sides of a stroke, that make up for each other within a few texels: where that is
 ///   so, a pixel takes the mean colour of the five about it. Where they are of a kind (a
 ///   link, a red line one texel wide), it keeps its own.
-/// - 3, RAVU: read from `enlarged`, the picture at this size already ([`ravu`]), upside
-///   down; sharpened alike, with places a texel apart in it.
 macro_rules! sharp {
     () => {
         "uniform vec2 texels;
@@ -96,7 +93,6 @@ macro_rules! plain {
 /// drawn ([`Gpu::filtered`]): compiled into the ones that draw everything, it held up every
 /// session's first frame, by a second or more where the processor draws.
 const FILTERS: &str = "uniform int way;
-uniform sampler2D enlarged;
 uniform float sharpen;
 uniform vec4 bounds;
 vec3 tint(vec3 c) { return c - (c.r + c.g + c.b) / 3.0; }
@@ -121,34 +117,9 @@ void weigh(float f, out float w[6]) {
     w[4] = l.w - a * (l.z - 2.0 * l.w);
     w[5] = -a * l.w;
 }
-vec4 trained(vec2 uv, float a) {
-    vec2 part = bounds.zw - bounds.xy + 1.0;
-    vec2 at = (uv * texels - bounds.xy) / part;
-    at.y = 1.0 - at.y;
-    ivec2 last = textureSize(enlarged, 0) - 1;
-    ivec2 pixel = clamp(ivec2(floor(at * vec2(last + 1))), ivec2(0), last);
-    vec3 c = texelFetch(enlarged, pixel, 0).rgb;
-    if (sharpen > 0.0) {
-        vec3 low = c;
-        vec3 high = c;
-        vec3 sum = vec3(0.0);
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                vec3 next = texelFetch(enlarged, clamp(pixel + ivec2(x, y), ivec2(0), last), 0).rgb;
-                low = min(low, next);
-                high = max(high, next);
-                float w = (x == 0 ? 1.0 + sharpen : -0.5 * sharpen) * (y == 0 ? 1.0 + sharpen : -0.5 * sharpen);
-                sum += w * texture(enlarged, at + vec2(x, y) / part).rgb;
-            }
-        }
-        c = clamp(sum, low, high);
-    }
-    return vec4(c, a);
-}
 vec4 shown(vec2 uv) {
     vec2 at = sharp(uv);
     if (way == 0 || texels.x == 0.0) { return texture(tex, at); }
-    if (way == 3) { return trained(uv, texture(tex, at).a); }
     vec2 p = (way == 2 ? uv : at) * texels - 0.5;
     vec2 first = floor(p);
     // The texels it is kept between, counted from two before: smooth, the four about it;
@@ -213,8 +184,8 @@ void main() {
 );
 
 /// Where the uniforms of [`SHARP`] are in a program.
-type SharpLocs = [Option<glow::UniformLocation>; 6];
-const SHARP_UNIFORMS: [&str; 6] = ["texels", "per", "way", "sharpen", "bounds", "enlarged"];
+type SharpLocs = [Option<glow::UniformLocation>; 5];
+const SHARP_UNIFORMS: [&str; 5] = ["texels", "per", "way", "sharpen", "bounds"];
 
 /// The uniforms of [`FRAGMENT_KEY`]; the other shaders have the first.
 const KEY_UNIFORMS: [&str; 5] = ["src", "tex_size", "win", "band", "border"];
@@ -228,9 +199,6 @@ pub enum EnlargeFilter {
     Crisp,
     /// Lanczos-2, without ClearType's colour fringes: even strokes, softer edges.
     Smooth,
-    /// RAVU R3, a filter trained on pictures: the firmest text, its fringes as they were.
-    /// An experiment.
-    Ravu,
 }
 
 impl EnlargeFilter {
@@ -239,7 +207,6 @@ impl EnlargeFilter {
         match self {
             Self::Crisp => i32::from(by > 0.0),
             Self::Smooth => 2,
-            Self::Ravu => 3,
         }
     }
 }
@@ -279,7 +246,6 @@ unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src:
     let way = window.map_or(0, |(filter, by, _)| filter.way(by));
     let steeper = if window.is_some_and(|(filter, ..)| filter == EnlargeFilter::Crisp) { ROWS_STEEPER } else { 1.0 };
     gl.uniform_1_i32(locs[2].as_ref(), way);
-    gl.uniform_1_i32(locs[5].as_ref(), 1);
     if let Some((_, by, r)) = window {
         gl.uniform_1_f32(locs[3].as_ref(), by);
         gl.uniform_4_f32(locs[4].as_ref(), r.x as f32, r.y as f32, (r.x + r.width - 1) as f32, (r.y + r.height - 1) as f32);
@@ -399,6 +365,15 @@ pub fn quiet_driver_probing() {
     }
 }
 
+/// [`Gpu::set_label`]'s text drawn at one scale; `made` numbers it, so that a frame drawn
+/// under another one counts whole.
+struct Label {
+    scale: f64,
+    made: u64,
+    tex: glow::Texture,
+    size: (u32, u32),
+}
+
 /// The EGL display and the one GLES context, with the desktop texture.
 pub struct Gpu {
     egl: Rc<Egl>,
@@ -419,8 +394,6 @@ pub struct Gpu {
     /// 1): see [`Gpu::set_enlarging`].
     enlarge_filter: EnlargeFilter,
     sharpen: f32,
-    /// Made when a window is first drawn with [`EnlargeFilter::Ravu`].
-    ravu: Option<ravu::Ravu>,
     /// `program`, `with_alpha` and `keyed` with [`FILTERS`], each made when first needed.
     filtered: [Option<Filtered>; 3],
     /// Uploads since mipmaps were last built.
@@ -445,10 +418,9 @@ pub struct Gpu {
     key_sharp: SharpLocs,
     blend_sharp: SharpLocs,
     blend_src: Option<glow::UniformLocation>,
-    /// RemoteApp title-bar label: its text, texture and size.
-    label: Option<(String, glow::Texture, (u32, u32))>,
-    /// The scale the label was drawn at.
-    label_scale: f64,
+    /// RemoteApp title-bar label: its text, and it drawn at each scale a window has.
+    label_text: String,
+    labels: Vec<Label>,
     /// Counts the labels made, so that a frame drawn under another one counts whole.
     label_made: u64,
     /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
@@ -656,27 +628,6 @@ impl Gpu {
         self.sharpen = sharpen.min(100) as f32 / 100.0;
     }
 
-    /// Have the `src` part of `texture` (of `size` texels) enlarged to `to` pixels by RAVU,
-    /// for the draw after this. Where that fails, windows are drawn with
-    /// [`EnlargeFilter::Smooth`] from then on.
-    fn draw_ravu(&mut self, texture: glow::Texture, size: (u32, u32), src: Rect, to: (i32, i32)) {
-        let made = match self.ravu.take() {
-            Some(r) => Ok(r),
-            None => unsafe { ravu::Ravu::new(&self.gl) },
-        };
-        let drawn = made.and_then(|mut r| {
-            unsafe { r.draw(&self.gl, self.vao, texture, size, src, to)? };
-            Ok(r)
-        });
-        match drawn {
-            Ok(r) => self.ravu = Some(r),
-            Err(e) => {
-                eprintln!("the enlarge filter ravu can't be used here ({e}); using smooth");
-                self.enlarge_filter = EnlargeFilter::Smooth;
-            }
-        }
-    }
-
     /// Have the program with the filters for `kind` (as in `filtered`). Where it can't be made,
     /// windows are drawn as [`EnlargeFilter::Crisp`], not sharpened, from then on.
     fn make_filtered(&mut self, kind: usize) {
@@ -747,7 +698,6 @@ impl Gpu {
             enlarge_filter: EnlargeFilter::default(),
             sharpen: SHARPEN as f32 / 100.0,
             filtered: [None, None, None],
-            ravu: None,
             mips_stale: true,
             compositor: None,
             classic_said: false,
@@ -761,8 +711,8 @@ impl Gpu {
             key_locs,
             key_sharp,
             blend_sharp,
-            label: None,
-            label_scale: 1.0,
+            label_text: String::new(),
+            labels: Vec::new(),
             label_made: 0,
             host: None,
             swap_damage: None,
@@ -930,6 +880,12 @@ impl Gpu {
         self.draw_from(target, Some(window), src, out, None)
     }
 
+    /// Draw the part `src` of RemoteApp window `window` one pixel for one into an `out` that
+    /// may be a pixel larger or smaller (see `screen_pixels`), from its corner.
+    pub fn draw_window_exact(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {
+        self.draw_from(target, Some(window), src, out, Some((false, false)))
+    }
+
     /// Draw RemoteApp window `window`, of remote size `size`, unscaled into an `out` that
     /// isn't that size (while the compositor resizes it), against the corners `anchor`
     /// names (right, bottom); the rest is filled with a plain colour. (Its surface may be
@@ -974,20 +930,23 @@ impl Gpu {
         self.swap(target, None)
     }
 
-    /// The text labelled targets show over their title bar (drawn once, here; the
-    /// same for every window). Does nothing if the text is unchanged.
+    /// The text labelled targets of scale `scale` show over their title bar (drawn once,
+    /// here; the same for every window). Does nothing if it is there already.
     pub fn set_label(&mut self, text: &str, scale: f64) {
-        if self.label.as_ref().is_some_and(|(t, ..)| t == text) && self.label_scale == scale {
+        /// Scales come and go with the screens: the oldest makes room.
+        const MAX: usize = 8;
+        let same = self.label_text == text;
+        if same && self.labels.iter().any(|l| l.scale == scale) {
             return;
         }
         let Some(img) = crate::ui::label(text, scale) else { return };
-        self.label_scale = scale;
         self.label_made += 1;
         let _ = self.egl.make_current(self.display, None, None, Some(self.context));
         let gl = &self.gl;
+        let gone = if same { self.labels.len().saturating_sub(MAX - 1) } else { self.labels.len() };
         unsafe {
-            if let Some((_, old, _)) = self.label.take() {
-                gl.delete_texture(old);
+            for old in self.labels.drain(..gone) {
+                gl.delete_texture(old.tex);
             }
             let Ok(tex) = gl.create_texture() else { return };
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -1011,8 +970,14 @@ impl Gpu {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&img.pixels[..])),
             );
-            self.label = Some((text.to_string(), tex, (img.width, img.height)));
+            self.label_text = text.to_string();
+            self.labels.push(Label { scale, made: self.label_made, tex, size: (img.width, img.height) });
         }
+    }
+
+    /// The label for `target`, if it shows one.
+    fn label_of(&self, target: &Target) -> Option<&Label> {
+        self.labels.iter().find(|l| target.labelled && l.scale == target.scale)
     }
 
     /// Paint `target`'s outline and label, if it has them, over the frame just drawn
@@ -1022,7 +987,7 @@ impl Gpu {
         let (w, h) = (target.out.0 as i32, target.out.1 as i32);
         // Windows draws the frame at the remote scale.
         let px = |v: i32| (f64::from(v) * target.pixels()).round() as i32;
-        if let (true, Some((_, tex, (lw, lh)))) = (target.labelled, &self.label) {
+        if let Some(Label { tex, size: (lw, lh), .. }) = self.label_of(target) {
             let made = (*lw, *lh);
             let grown = |v: u32| target.enlarged.map_or(v as i32, |(_, by)| (f64::from(v) * by).round() as i32);
             let (lw, lh) = (grown(*lw), grown(*lh));
@@ -1083,9 +1048,6 @@ impl Gpu {
             None => (src, (0, 0, out.0 as i32, out.1 as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
-        if target.enlarged.is_some() && self.enlarge_filter == EnlargeFilter::Ravu && sharp((w, h), (place.2, place.3)).is_some() {
-            self.draw_ravu(texture, (dw, dh), src, (place.2, place.3));
-        }
         let keyed = target.keyed && !alpha && window.is_some();
         let kind = if alpha { 1 } else if keyed { 2 } else { 0 };
         let filters = |g: &Self| target.enlarged.is_some() && g.enlarge_filter.way(g.sharpen) != 0 && sharp((w, h), (place.2, place.3)).is_some();
@@ -1095,11 +1057,6 @@ impl Gpu {
         let filtered = self.filtered[kind].as_ref().filter(|_| filters(self));
         let gl = &self.gl;
         unsafe {
-            if let Some(r) = &self.ravu {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(r.picture));
-                gl.active_texture(glow::TEXTURE0);
-            }
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             // Shrinking samples from mipmaps (trilinear), or fine detail such as text
             // aliases; they are rebuilt when the desktop changed since. (Not for a
@@ -1149,14 +1106,13 @@ impl Gpu {
         // picture's damage differs from it, which is all the compositor needs to take
         // again. Another label (its text or scale changed) counts whole, as does a keyed
         // edge (it reaches into neighbouring pixels).
-        let label = target.labelled.then_some(self.label_made);
+        let label = self.label_of(target).map(|l| l.made);
         let key = DrawKey { window, texture, label, src, out, place, outline: target.outline, scale: target.scale, alpha };
         let base = target.last.replace(key) == Some(key) && !target.keyed;
         let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|mut d| {
-            // A pixel is read from up to three texels away, or five where a filter's picture
-            // is sharpened after it (see `SHARP`).
+            // A pixel is read from up to three texels away (see `SHARP`).
             if target.enlarged.is_some() {
-                let by = if self.enlarge_filter == EnlargeFilter::Ravu { 5 } else { 3 };
+                let by = 3;
                 d.iter_mut().for_each(|r| *r = Rect { x: r.x - by, y: r.y - by, width: r.width + 2 * by, height: r.height + 2 * by });
             }
             swap_rects(&d, src, place, out)
@@ -1627,9 +1583,6 @@ impl Drop for Gpu {
         unsafe {
             if let Some(mut c) = self.compositor.take() {
                 c.destroy(&self.gl);
-            }
-            if let Some(r) = self.ravu.take() {
-                r.destroy(&self.gl);
             }
             self.gl.delete_texture(self.texture);
             self.gl.delete_vertex_array(self.vao);
