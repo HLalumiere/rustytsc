@@ -29,6 +29,9 @@
  * maximize gives it its monitor (the whole desktop where the client named none), or the
  * work area once the client sent one there, which windows already maximized there follow;
  * minimize and restore change its state, and a move its rectangle.
+ * A move to a monitor of another scale goes as on Windows (seen with Word): the size sent is
+ * taken as it is, its place told; then the window is sized anew by the ratio of the scales,
+ * its picture first and its size a moment later.
  *
  * A window's picture is its colour within a border of BORDER pixels in half that colour,
  * exactly (SolidFills), so that pixels tell which window shows and whether it is whole.
@@ -50,6 +53,14 @@
  *                                 as Office tells it again and again, and its own again
  *   rail style ID disabled|enabled    takes no input, as a window whose dialog has to be
  *                                 answered first (its own style from then on), and does again
+ *   rail follow ID on|off|dialogs whether it is sized anew at another scale (on); dialogs:
+ *                                 it is, but the dialogs it opens from then on do as Word's:
+ *                                 they keep their size at another scale, and each move to or
+ *                                 at one of more than 100 % makes them taller by it, but the
+ *                                 first. They have its invisible borders
+ *   rail frame ID N               its invisible borders at the left, right and bottom: N
+ *                                 pixels at 100 %, rounded down at other scales (0). A move's
+ *                                 rectangle has them, what is told of the window doesn't
  *   rail title ID TITLE
  *   rail delete ID                it closed (what it owns too)
  *   rail letters ID               a stroke as ClearType draws it, and a red line, on its
@@ -57,7 +68,9 @@
  *   rail icon ID                  its big (32x32) and small (16x16) icons, in its colour
  *   rail minmax ID WxH WxH        the smallest and largest size it takes
  *   rail cloak ID on|off
- *   rail loop ID KIND X,Y | rail loop ID end X,Y    a move or size loop begins or ends
+ *   rail loop ID KIND X,Y | rail loop ID end X,Y    a move or size loop begins or ends. A
+ *                                 move sent meanwhile is logged ("in its loop"): Windows
+ *                                 would take the window back as the loop ends
  *   rail desktop other|program    the session shows another screen (locked, say), or the
  *                                 program's again
  *   rail deaf on|off              messages are logged but not followed (on)
@@ -102,6 +115,13 @@ typedef struct
 	} normal; /* restored to */
 	BYTE rgb[3];
 	BOOL icons, cloaked;
+	BOOL fixed;   /* not sized anew at another scale */
+	UINT32 frame; /* invisible borders at 100 % */
+	BOOL loop;    /* its move loop runs */
+	BOOL dialogs; /* the dialogs it opens are `word` */
+	BOOL word;    /* a dialog as Word's ("rail follow ID dialogs") */
+	BOOL moved;   /* it is one, and was moved before */
+	INT32 sent[4]; /* to here: left, top, width, height */
 	char title[80];
 } rtWindow;
 
@@ -505,6 +525,20 @@ static RECTANGLE_16 monitor_of(const rdpSettings* s, const rtWindow* w)
 		                   (UINT16)freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight) };
 }
 
+/* The scale, in percent, of the monitor under the middle of `w`. */
+static UINT32 scale_of(const rdpSettings* s, const rtWindow* w)
+{
+	const INT32 x = w->x + (INT32)(w->w / 2), y = w->y + (INT32)(w->h / 2);
+	const UINT32 n = freerdp_settings_get_uint32(s, FreeRDP_MonitorCount);
+	for (UINT32 i = 0; i < n; i++)
+	{
+		const rdpMonitor* m = freerdp_settings_get_pointer_array(s, FreeRDP_MonitorDefArray, i);
+		if (m && x >= m->x && x < m->x + m->width && y >= m->y && y < m->y + m->height)
+			return m->attributes.desktopScaleFactor ? m->attributes.desktopScaleFactor : 100;
+	}
+	return 100;
+}
+
 /* Over its monitor, or the work area if that is on it. */
 static void fill_monitor(const rdpSettings* s, rtWindow* w)
 {
@@ -762,6 +796,81 @@ static BOOL run_program(rtPeerContext* c, const rtRailEvent* ev)
 	return !w || tell_window(c, id, TRUE, ALL_FIELDS);
 }
 
+/* A * B / C, rounded to the nearest, as Windows' own. */
+static INT32 mul_div(INT32 a, INT32 b, INT32 c)
+{
+	return (a * b + c / 2) / c;
+}
+
+/* The client moved it to L,T, W by H with its invisible borders. */
+static BOOL move_window(rtPeerContext* c, UINT32 id, INT32 l, INT32 t, INT32 w, INT32 h)
+{
+	const rdpSettings* s = c->_p.settings;
+	const UINT32 place = WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET | WINDOW_ORDER_FIELD_WND_OFFSET |
+	                     WINDOW_ORDER_FIELD_VIS_OFFSET;
+	EnterCriticalSection(&desk.lock);
+	rtWindow* win = find_window(id);
+	const BOOL loop = win->loop;
+	const UINT32 was = scale_of(s, win);
+	rtWindow to = *win;
+	const INT32 b = (INT32)(win->frame * was / 100);
+	to.x = l + b;
+	to.y = t;
+	to.w = (UINT32)MAX(w - 2 * b, 1);
+	to.h = (UINT32)MAX(h - b, 1);
+	const UINT32 now = scale_of(s, &to);
+	const BOOL anew = now != was && !win->fixed && !win->word && win->show == WINDOW_SHOW;
+	const INT32 b2 = (INT32)(win->frame * now / 100);
+	BOOL same = FALSE;
+	if (anew)
+	{
+		win->x = to.x = l + b2;
+		win->y = t;
+		to.w = (UINT32)MAX(mul_div(w, (INT32)now, (INT32)was) - 2 * b2, 1);
+		to.h = (UINT32)MAX(mul_div(h, (INT32)now, (INT32)was) - b2, 1);
+	}
+	else
+	{
+		const rtWindow old = *win;
+		if (win->word)
+		{
+			to.x = l + b2;
+			to.w = (UINT32)MAX(w - 2 * b2, 1);
+			to.h = (UINT32)MAX((win->moved ? mul_div(h, (INT32)now, 100) : h) - b2, 1);
+			to.moved = TRUE;
+			/* The same rectangle again: Windows does nothing, and tells nothing. */
+			const INT32 sent[4] = { l, t, w, h };
+			same = win->moved && memcmp(win->sent, sent, sizeof(sent)) == 0;
+			memcpy(to.sent, sent, sizeof(sent));
+		}
+		*win = same ? old : to;
+	}
+	LeaveCriticalSection(&desk.lock);
+	if (loop)
+		rt_say("connection %u: rail: move %" PRIu32 " came in its loop", c->id, id);
+	if (same)
+		return TRUE;
+	if (!anew)
+		return tell_window(c, id, FALSE, RECT_FIELDS);
+	rt_say("connection %u: rail: window %" PRIu32 " from %" PRIu32 " to %" PRIu32 " %%: %" PRIu32
+	       "x%" PRIu32, c->id, id, was, now, to.w, to.h);
+	if (!tell_window(c, id, FALSE, place))
+		return FALSE;
+	Sleep(100);
+	EnterCriticalSection(&desk.lock);
+	win = find_window(id);
+	if (win)
+	{
+		win->w = to.w;
+		win->h = to.h;
+	}
+	LeaveCriticalSection(&desk.lock);
+	if (!draw_windows(c))
+		return FALSE;
+	Sleep(25);
+	return tell_window(c, id, FALSE, RECT_FIELDS);
+}
+
 static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 {
 	rtRail* r = c->m[RT_RAIL];
@@ -802,14 +911,7 @@ static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 		const INT32 w = (INT16)ev->rect.right - l, h = (INT16)ev->rect.bottom - t;
 		if (w <= 0 || h <= 0)
 			return TRUE;
-		EnterCriticalSection(&desk.lock);
-		rtWindow* win = find_window(ev->id);
-		win->x = l;
-		win->y = t;
-		win->w = (UINT32)w;
-		win->h = (UINT32)h;
-		LeaveCriticalSection(&desk.lock);
-		return tell_window(c, ev->id, FALSE, RECT_FIELDS);
+		return move_window(c, ev->id, l, t, w, h);
 	}
 	switch (ev->value)
 	{
@@ -979,6 +1081,12 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 	{
 		set_colour(win, colour);
 		win->owner = owner;
+		const rtWindow* of = owner ? find_window(owner) : NULL;
+		if (of && of->dialogs)
+		{
+			win->word = TRUE;
+			win->frame = of->frame;
+		}
 		if (style)
 		{
 			win->style = style;
@@ -1117,6 +1225,22 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 		LeaveCriticalSection(&desk.lock);
 		ok = r->rail->ServerCloak(r->rail, &o) == CHANNEL_RC_OK && draw_windows(c);
 	}
+	else if (strcmp(what, "follow") == 0 &&
+	         (strcmp(rest, "on") == 0 || strcmp(rest, "off") == 0 || strcmp(rest, "dialogs") == 0))
+	{
+		EnterCriticalSection(&desk.lock);
+		find_window(id)->fixed = strcmp(rest, "off") == 0;
+		find_window(id)->dialogs = strcmp(rest, "dialogs") == 0;
+		LeaveCriticalSection(&desk.lock);
+		ok = TRUE;
+	}
+	else if (strcmp(what, "frame") == 0 && sscanf(rest, "%u", &w) == 1 && w <= 32)
+	{
+		EnterCriticalSection(&desk.lock);
+		find_window(id)->frame = w;
+		LeaveCriticalSection(&desk.lock);
+		ok = TRUE;
+	}
 	else if (strcmp(what, "loop") == 0)
 	{
 		RAIL_LOCALMOVESIZE_ORDER o = { 0 };
@@ -1132,6 +1256,9 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 			return FALSE;
 		o.posX = (INT16)x;
 		o.posY = (INT16)y;
+		EnterCriticalSection(&desk.lock);
+		find_window(id)->loop = o.isMoveSizeStart && o.moveSizeType == RAIL_WMSZ_MOVE;
+		LeaveCriticalSection(&desk.lock);
 		ok = r->rail->ServerLocalMoveSize(r->rail, &o) == CHANNEL_RC_OK;
 	}
 	else

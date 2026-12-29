@@ -255,7 +255,7 @@ fn shift_at(p: (i32, i32), popups: &[Shown]) -> Option<(i32, i32)> {
 impl Rail {
     /// The popups shown on toplevel `parent` but for `but`, top first.
     fn popups_on(&self, parent: u32, but: Option<u32>) -> Vec<Shown> {
-        let scale = self.scale();
+        let scale = self.scale_of(parent);
         let on = |id: u32| {
             let r = self.windows.get(&id)?;
             let l = r.local.as_ref().filter(|l| l.mapped)?;
@@ -274,7 +274,7 @@ impl Rail {
             return (0, 0);
         }
         let Some(l) = self.windows.get(&id).and_then(|r| r.local.as_ref()) else { return (0, 0) };
-        let scale = self.scale();
+        let scale = self.scale_of(id);
         let far = |by: (i32, i32)| ((f64::from(by.0) * scale).round() as i32, (f64::from(by.1) * scale).round() as i32);
         let p = (pos.0.floor() as i32, pos.1.floor() as i32);
         let solid = |parent: u32, but: Option<u32>| self.popups_on(parent, but).into_iter().filter(|s| s.solid);
@@ -322,7 +322,7 @@ impl App {
         let pointer = self.pointer_serial.is_some().then_some(self.pointer_at);
         let Self { rail, xdg_shell, compositor, loop_handle, .. } = self;
         let Some(rail) = rail.as_mut() else { return };
-        let scale = rail.scale();
+        let scale = rail.scale_of(id);
         let Some(l) = rail.windows.get(&id).and_then(|r| r.local.as_ref()) else { return };
         let Some((parent, place)) = l.popup_place(scale) else { return };
         if l.fit.asked == Some(place) {

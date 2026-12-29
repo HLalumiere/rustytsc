@@ -179,7 +179,7 @@ Name:           rustytsc
 Version:        $version
 Release:        1%{?dist}
 Summary:        $summary
-License:        (MIT OR Apache-2.0) AND LGPL-3.0-or-later
+License:        MIT OR Apache-2.0
 URL:            https://github.com/HLalumiere/rustytsc
 Recommends:     (gnome-keyring or kf6-kwallet)
 # Loaded at run time (dlopen), so rpmbuild doesn't find them: libsecret for saved

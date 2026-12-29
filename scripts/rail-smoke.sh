@@ -32,10 +32,11 @@
 #        size given here is taken while its style has lost the frame for a moment; one
 #        restored in two orders isn't sent to its place at the size of a minimized one; a
 #        dialog told of without its caption has a window of its own.
-#   scale  on a screen at 125 % beside a larger one at 100 %, a window is drawn at the
+#   scale  a window taken to a screen at 125 % beside a larger one at 100 % is drawn anew by
+#          the server at that scale, and back, with no frame of another size between; one
+#          whose program doesn't follow is drawn at the
 #        screen's pixels, not left to the compositor to enlarge: with the crisp filter as it
-#        was sent, with the smooth one without ClearType's coloured fringes, with RAVU as it
-#        draws them.
+#        was sent, with the smooth one without ClearType's coloured fringes.
 #   K13  a maximized window after a reconnect: still maximized, in the same window here, its
 #        picture whole; and restore works.
 #   K17  the session on another screen (locked, say): a desktop notification after about 5 s,
@@ -151,7 +152,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 # connections, so two sessions can't share one.
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
-    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [ravu]=127.0.0.12)
+    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -248,7 +249,8 @@ whole() {
     read -r id x y w h _ <<< "$(window "$1" "$2")"
     [ -n "${id:-}" ] || return 1
     half=$(printf '%02X%02X%02X' $((16#${c:0:2} / 2)) $((16#${c:2:2} / 2)) $((16#${c:4:2} / 2)))
-    grim -t ppm "$W/shot.ppm" || return 1
+    # On one output's own picture where they have different scales (SHOT_OUT).
+    grim ${SHOT_OUT:+-o "$SHOT_OUT"} -t ppm "$W/shot.ppm" || return 1
     near "$c" $((x + 10)) $((y + 10)) && near "$c" $((x + w - 11)) $((y + h - 11)) && near "$c" $((x + w / 2)) $((y + h / 2)) \
         && near "$half" $((x + 4)) $((y + h / 2)) && near "$half" $((x + w - 5)) $((y + h / 2)) \
         && near "$half" $((x + 20)) $((y + 4)) && near "$half" $((x + w / 2)) $((y + h - 5))
@@ -760,24 +762,125 @@ as_sent() {
     grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
     near FF8000 200 "$1" && near 402000 201 "$1" && near 004080 202 "$1" && near 40A0FF 203 "$1" && near E00000 250 "$1"
 }
-# trained Y: there it is as RAVU draws it with 18 % of sharpening.
-trained() {
-    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
-    near FF9800 200 "$1" && near 3E0500 201 "$1" && near 00118F 202 "$1" && near 40C2FF 203 "$1" && near DF0000 250 "$1"
-}
-# enlarged NAME [OPTION...]: a session's window on the screen at 125 %, at 40,40.
+# enlarged NAME [OPTION...]: a session's window on the screen at 125 %, at 40,40, of a program
+# that isn't drawn at that scale.
 enlarged() {
+    swaymsg focus output HEADLESS-1 > /dev/null
     session "$@" --app=notepad --debug=rail
     said "$1" "rail: window 100 drawn" 20 && settled 5 shows "$1" "Untitled - Notepad" || { fail "$1: the program's window doesn't show"; dump "$1"; return 1; }
-    wm "$1" "Untitled - Notepad" "move container to output $OUT2"
-    wm "$1" "Untitled - Notepad" "move position 40 40"
+    tell "$1" "rail follow 100 off"
+    over "$1" "$OUT2"
+}
+# over NAME OUTPUT: its window on that screen, at 40,40.
+over() { wm "$1" "Untitled - Notepad" "move container to output $2"; wm "$1" "Untitled - Notepad" "move position 40 40"; }
+# sharp WIDTH HEIGHT: the window at 40,40 of the 125 % screen is WIDTH x HEIGHT of its pixels,
+# each the server's: 8 of border at every side, none a mixture.
+sharp() {
+    grim -o "$OUT2" -t ppm "$W/shot.ppm" || return 1
+    near 183060 57 300 && near $BLUE 58 300 && near $BLUE $((50 + $1 - 9)) 300 && near 183060 $((50 + $1 - 8)) 300 \
+        && near $BLUE 200 $((50 + $2 - 9)) && near 183060 200 $((50 + $2 - 8))
+}
+# dialog_shows: the dialog's red is on the 125 % screen.
+dialog_shows() {
+    local x y w h
+    read -r _ x y w h _ < <(window follow Font) && [ -n "$h" ] && grim -o "$OUT2" -t ppm "$W/shot.ppm" \
+        && near $RED $(( (x - 1600) * 5 / 4 + 60 )) $(( y * 5 / 4 + 60 ))
+}
+# dialog_drawn SCALE: drawn at that scale last. dialog_is N: N by N here, about.
+dialog_drawn() { grep -a "window 400 drawn at" "$W/follow.log" | tail -1 | grep -q "scale $1\$"; }
+dialog_is() { window follow Font | awk -v n="$1" '{ exit !(($4-n)^2 <= 36 && ($5-n)^2 <= 36) }'; }
+# about NAME WIDTH HEIGHT: the window's size here, to two pixels (the borders grow by whole ones).
+about() { window "$1" "Untitled - Notepad" | awk -v w="$2" -v h="$3" '{ exit !(($4-w)^2 <= 4 && ($5-h)^2 <= 4) }'; }
+# steady MARK: no frame since that line of the session's log showed the window at another size
+# than its scale's: 877x626 at 125 %, 700x500 at 100 % (each to 2 pixels).
+steady() {
+    tail -n +$(( $1 + 1 )) "$W/follow.log" | grep -a "window 100 drawn at" | sed -E 's/.*drawn at \(([0-9]+), ([0-9]+)\).*scale ([0-9.]+).*/\1 \2 \3/' \
+        | awk '{ n++; w = $3 == 1.25 ? 877 : 700; h = $3 == 1.25 ? 626 : 500; if (($1-w)^2 > 4 || ($2-h)^2 > 4) { print "a frame at " $0; bad = 1 } } END { exit bad || !n }'
+}
+# A program that Windows draws at each monitor's scale.
+followed() {
+    local m l moves='rail: window 100 from [0-9]+ to [0-9]+ %'
+    swaymsg focus output HEADLESS-1 > /dev/null
+    session follow --app=notepad --debug=rail
+    said follow "rail: window 100 drawn" 20 && settled 5 shows follow "Untitled - Notepad" || { fail "scale: the program's window doesn't show"; dump follow; return 1; }
+    tell follow "rail frame 100 7"
+    wm follow "Untitled - Notepad" "resize set 700 500"
+    expect "scale: its invisible borders are learnt (7 at 100 %)" state_is follow "100=0,0 700x500 "
+    m=$(smark follow); l=$(lmark follow)
+    over follow "$OUT2"
+    expect "scale: taken to the screen at 125 %, the window is sized anew there, once" eval 'heard follow "$m" "from 100 to 125 %: 877x626" 5 && sleep 1 && [ "$(times follow "$m" "$moves")" = 1 ]'
+    expect "scale: at its place with the borders of that scale (8), its size kept" state_is follow "100=1600,0 877x626 "
+    expect "scale: as large on the screen as before" about follow 700 500
+    expect "scale: drawn at that screen's pixels, one for one" settled 3 sharp 877 626
+    expect "scale: no frame between showed another size" steady "$l"
+    m=$(smark follow); l=$(lmark follow)
+    over follow HEADLESS-1
+    expect "scale: back on the first screen, it is as it was" eval 'heard follow "$m" "from 125 to 100 %" 5 && state_is follow "100=0,0 700x500 "'
+    expect "scale: as large on the screen, its picture whole" eval 'about follow 700 500 && SHOT_OUT=HEADLESS-1 settled 3 whole follow "Untitled - Notepad" $BLUE'
+    expect "scale: nor did a frame on the way back" steady "$l"
+    # Dragged by its title bar: Windows says that its own move loop is over only later.
+    m=$(smark follow); l=$(lmark follow)
+    tell follow "rail loop 100 9 300,10"
+    over follow "$OUT2"
+    expect "scale, dragged: over there, and still held here, Windows' move loop is told to end" said follow "window 100 is over on another scale" 1
+    timeout 5 "$W/vp" "$SWAY_W" "$SWAY_H" @1750,150 s50 @1755,155 s50
+    sleep 0.4
+    expect "scale, dragged: nothing is sent while Windows' move loop runs" [ "$(times follow "$m" "rail: move 100 ")" = 0 ]
+    tell follow "rail loop 100 end 300,10"
+    expect "scale, dragged: the window goes there once that is over, sized anew once" eval 'heard follow "$m" "from 100 to 125 %" 3 && sleep 1 && [ "$(times follow "$m" "$moves")" = 1 ] && [ "$(times follow "$m" "in its loop")" = 0 ]'
+    expect "scale, dragged: as large on the screen as before, one pixel for one" eval 'about follow 700 500 && settled 3 sharp 877 626'
+    expect "scale, dragged: no frame between showed another size" steady "$l"
+    # A size given there, and a menu.
+    wm follow "Untitled - Notepad" "resize set 600 400"; wm follow "Untitled - Notepad" "move position 40 40"
+    expect "scale: a size given there goes to the server in that screen's pixels" state_is follow "100=1600,0 750x500 "
+    expect "scale: and shows so" settled 3 sharp 750 500
+    tell follow "rail window 200 1650,50 200x100 $GREEN popup owner=100"
+    expect "scale: a menu there is at its place, at the same scale" settled 3 eval 'grim -o "$OUT2" -t ppm "$W/shot.ppm" && near $GREEN 110 110 && near $GREEN 290 190 && near $BLUE 97 130 && near $BLUE 303 130'
+    tell follow "rail delete 200"
+    # Dialogs as Word's: their contents follow the scale, their size doesn't, and each move at
+    # 125 % but the first makes them taller by that.
+    tell follow "rail follow 100 dialogs"
+    m=$(smark follow)
+    tell follow "rail window 400 1700,100 300x300 $RED bare owner=100 Font"
+    expect "scale: a dialog opens there at once, not black first" eval "sleep 0.5; dialog_shows"
+    expect "scale: where Windows had it, not moved" eval 'sleep 0.7; [ "$(times follow "$m" "rail: move 400 ")" = 0 ] && state_is follow "400=1700,100 300x300 "'
+    wm follow "Font" "move container to output HEADLESS-1"
+    expect "scale: taken to the screen at 100 %, it has its size there, soon" eval 'heard follow "$m" "rail: move 400 " 2 && sleep 0.4 && state_is follow "400=-?[0-9],0 2(3[2-9]|4[0-8])x2(3[2-9]|4[0-8]) " 1'
+    expect "scale: and shows at that scale, as large as before" eval 'dialog_drawn 1 && dialog_is 240'
+    m=$(smark follow)
+    wm follow "Font" "move container to output $OUT2"
+    expect "scale: and back again, no taller, soon" eval 'heard follow "$m" "rail: move 400 " 2 && sleep 0.4 && state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " 1'
+    expect "scale: as large on the screen as before" eval 'dialog_drawn 1.25 && dialog_is 240'
+    expect "scale: in two moves at most" eval 'sleep 1.2; [ "$(times follow "$m" "rail: move 400 ")" -le 2 ]'
+    tell follow "rail delete 400"
+    settled 3 gone follow Font
+    # One that Windows opened partly off the monitor has to be moved.
+    tell follow "rail window 401 1700,-40 300x300 $RED bare owner=100 Font"
+    expect "scale: a dialog off the screen's top is moved onto it, no taller" eval 'sleep 1.2; state_is follow "401=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) "'
+    expect "scale: and shows so" eval 'dialog_shows && dialog_is 240'
+    tell follow "rail delete 401"
+    settled 3 gone follow Font
+    # The screen's scale changes under a window maximized there (sway leaves it at the 600x400
+    # it has here) to five thirds, which Windows is told as 167 %.
+    tell follow "rail show 100 maximized"
+    expect "scale: maximized on the server, a window keeps the size it is given here" eval 'state_is follow "100=1600,0 1200x800 maximized" 5 && about follow 600 400'
+    m=$(smark follow); l=$(lmark follow)
+    swaymsg output "$OUT2" scale 1.6666666 > /dev/null
+    expect "scale changed to 167 %: the server hears of it" heard follow "$m" "layout 2 monitor" 8
+    expect "scale changed: the window has the size it is given in the screen's pixels of now" said follow "window 100 drawn at .1000, 667.*scale 1.6666" 5 "$l"
+    swaymsg output "$OUT2" scale 1.25 > /dev/null
+    expect "scale changed back: as it was" eval 'said follow "window 100 drawn at .750, 500.*scale 1.25" 5 "$(( $(grep -an "scale 1.6666" "$W/follow.log" | tail -1 | cut -d: -f1) ))"'
+    expect "scale: no panic" no_panic follow
+    kill "${PID[follow]}"; ended follow 6
 }
 scaled() {
     OUT2=
     smoke_outputs MAIN:1600x1000@0,0 OUT2:1200x800@1600,0*1.25 || { fail "scale: no second screen"; return 1; }
+    followed
     enlarged scale || return
-    expect "scale: the server is told one scale for both screens, the larger one's" \
-        eval 'heard scale 0 "rail: monitor 0,0 1600x1000 scale 100" 2 && heard scale 0 "rail: monitor 1600,0 1200x800 scale 100" 2'
+    expect "scale: the server is told each screen's scale" \
+        eval 'heard scale 0 "rail: monitor 0,0 1600x1000 scale 100" 2 && heard scale 0 "rail: monitor 1600,0 1200x800 scale 125" 2'
+    expect "scale: a program that isn't sized anew keeps its size" eval 'heard scale 0 "rail: move 100 1600,0," 3 && sleep 1.2 && about scale 640 400 && state_is scale "100=1600,0 640x400 "'
     expect "scale: on the screen at 125 % the window is drawn at its pixels, its edges sharp" settled 5 across 300
     tell scale "rail letters 100"
     expect "scale: a stroke keeps the colours it was sent with, the filter being crisp and nothing sharpened" settled 3 as_sent 200
@@ -790,11 +893,11 @@ scaled() {
     expect "scale, smooth: a stroke's ClearType fringes don't show, and a red line stays red" settled 3 plain 200
     expect "scale, smooth: no panic" no_panic smooth
     kill "${PID[smooth]}"; ended smooth 6
-    enlarged ravu --enlarge-filter=ravu --sharpen=18 || return
-    tell ravu "rail letters 100"
-    expect "scale, ravu: a stroke is dark, with its colours, and a red line stays red" settled 3 trained 200
-    expect "scale, ravu: the filter can be used here" eval '! grep -q "ravu can.t be used" "$W/ravu.log"'
-    expect "scale, ravu: no panic" no_panic ravu
+    # A filter there was until 1.8.6: a connection saved with it opens, with the default one.
+    enlarged gone --set "rustytsc enlarge filter:s:ravu" || return
+    tell gone "rail letters 100"
+    expect "scale: a connection saved with the RAVU filter opens, and is enlarged with the crisp one" settled 3 as_sent 200
+    expect "scale, a filter that is gone: no panic" no_panic gone
 }
 
 # --- The run -----------------------------------------------------------------------------------
@@ -835,7 +938,7 @@ for p in ${PARTS[@]+"${PARTS[@]}"}; do
 done
 # Alone, at the end: it changes the screen.
 if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
-if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve ravu --gfx --rail; echo "--- scale"; scaled; fi
+if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi
 echo "--- $(( SECONDS - T0 )) s"
 if [ $FAILED = 0 ]; then echo "PASS (the logs: $W)"; else echo "FAIL (the logs: $W)"; fi
 if [ "$KEEP" = --keep ]; then

@@ -28,6 +28,10 @@ struct Surface {
     /// has drawn into it since it was created.
     mapped_at: u64,
     painted: bool,
+    /// How much of it shows the window, and whether that is still a copy of the window's
+    /// picture before it, the server not having drawn here yet.
+    shows: (u32, u32),
+    copied: bool,
     /// The graphics frame that last drew into it (see `Compositor::frames`).
     painted_in: u64,
     /// ARGB: its alpha counts (else it is opaque, whatever the bytes say).
@@ -531,6 +535,13 @@ impl Gpu {
         self.window_texture(window).is_some_and(|(_, (w, h), _)| w <= size.0.saturating_add(SPARE) && h <= size.1.saturating_add(SPARE))
     }
 
+    /// RemoteApp: whether window `window` shows a picture that the server drew at exactly
+    /// `size` (not the one before it, which a new surface starts with).
+    pub fn window_drawn_at(&self, window: u64, size: (u32, u32)) -> bool {
+        let newest = self.compositor.as_ref().and_then(|c| c.surfaces.values().filter(|s| s.window == Some(window)).max_by_key(|s| s.mapped_at));
+        newest.is_some_and(|s| s.painted && !s.copied && s.shows == size)
+    }
+
     /// The number of graphics frames run so far (for [`painted_since`](Self::painted_since)).
     pub fn frames_run(&self) -> u64 {
         self.compositor.as_ref().map_or(0, |c| c.frames)
@@ -655,6 +666,7 @@ impl Gpu {
                 };
                 if let Some(s) = written.and_then(|id| c.surfaces.get_mut(&id)) {
                     s.painted = true;
+                    s.copied = false;
                     s.painted_in = this_frame;
                     if let Some(w) = s.window {
                         c.window_changed.insert(w);
@@ -690,7 +702,7 @@ impl Gpu {
                     GfxOp::Create { id, width, height, alpha } => {
                         let tex = texture(gl, *width, *height, max)?;
                         c.clear(gl, tex, [0xFF; 4]);
-                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, painted_in: 0, alpha: *alpha, planes: None }) {
+                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, shows: (0, 0), copied: false, painted_in: 0, alpha: *alpha, planes: None }) {
                             let window = old.window;
                             old.delete(gl);
                             if let Some(w) = window {
@@ -749,6 +761,11 @@ impl Gpu {
                                 c.window_whole.insert(w);
                             }
                             s.mapped_at = at;
+                            s.shows = (*width, *height);
+                            // Mapped again before the server drew here, it is a copy still.
+                            if blank {
+                                s.copied = current.is_some();
+                            }
                             s.painted |= current.is_some();
                             c.window_changed.insert(*window);
                             c.window_whole.insert(*window);
