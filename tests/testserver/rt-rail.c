@@ -32,7 +32,7 @@
  * work area once the client sent one there, which windows already maximized there follow;
  * minimize and restore change its state, and a move its rectangle.
  * A window is of a process: each start of a program is a new one, and a window made by a
- * command is of its owner's, else of the active window's. Which is told when asked, with the
+ * command is of its owner's, else (none, or no window here) of the active window's. Which is told when asked, with the
  * program's path; "rail names off": never.
  * A move to a monitor of another scale goes as on Windows (seen with Word): the size sent is
  * taken as it is, its place told; then the window is sized anew by the ratio of the scales,
@@ -62,7 +62,11 @@
  *                                 it is, but the dialogs it opens from then on do as Word's:
  *                                 they keep their size at another scale, and each move to or
  *                                 at one of more than 100 % makes them taller by it, but the
- *                                 first. They have its invisible borders
+ *                                 first. One moved before gets taller by it, too, each time
+ *                                 it becomes the active window there or no longer is, as
+ *                                 Word's Find and Replace does. They have its invisible borders.
+ *                                 "on" for such a dialog: it is one no more, as Word's
+ *                                 aren't once Word itself is on a monitor of that scale
  *   rail frame ID N               its invisible borders at the left, right and bottom: N
  *                                 pixels at 100 %, rounded down at other scales (0). A move's
  *                                 rectangle has them, what is told of the window doesn't
@@ -934,6 +938,40 @@ static BOOL tell_app_id(rtPeerContext* c, UINT32 id)
 	return ok;
 }
 
+/* Window `id` becomes the active one: a dialog as Word's, that one or the one before, gets
+ * taller by its monitor's scale, and a little wider to the left. */
+static BOOL activate(rtPeerContext* c, UINT32 id)
+{
+	const rdpSettings* s = c->_p.settings;
+	UINT32 grown[2];
+	size_t n = 0;
+	EnterCriticalSection(&desk.lock);
+	const UINT32 ids[2] = { desk.active, id };
+	for (size_t i = 0; i < 2 && desk.active != id; i++)
+	{
+		rtWindow* w = find_window(ids[i]);
+		const UINT32 scale = w ? scale_of(s, w) : 100;
+		if (!w || !w->word || !w->moved || scale == 100)
+			continue;
+		const UINT32 b = w->frame * scale / 100;
+		w->x -= 3;
+		w->w += 3;
+		w->h = (UINT32)mul_div((INT32)(w->h + b), (INT32)scale, 100) - b;
+		memset(w->sent, 0, sizeof(w->sent));
+		grown[n++] = w->id;
+	}
+	desk.active = id;
+	raise_window(id);
+	LeaveCriticalSection(&desk.lock);
+	BOOL ok = TRUE;
+	for (size_t i = 0; i < n; i++)
+	{
+		rt_say("connection %u: rail: window %" PRIu32 " grew with the focus", c->id, grown[i]);
+		ok = tell_window(c, grown[i], FALSE, RECT_FIELDS) && ok;
+	}
+	return tell_desktop(c) && ok;
+}
+
 static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 {
 	rtRail* r = c->m[RT_RAIL];
@@ -962,13 +1000,7 @@ static BOOL follow(rtPeerContext* c, const rtRailEvent* ev)
 		return TRUE;
 	if (ev->kind == EV_ACTIVATE)
 	{
-		if (!ev->value)
-			return TRUE;
-		EnterCriticalSection(&desk.lock);
-		desk.active = ev->id;
-		raise_window(ev->id);
-		LeaveCriticalSection(&desk.lock);
-		return tell_desktop(c);
+		return !ev->value || activate(c, ev->id);
 	}
 	if (ev->kind == EV_MOVE)
 	{
@@ -1142,7 +1174,9 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 		p += used;
 	p += strspn(p, " ");
 	EnterCriticalSection(&desk.lock);
-	const rtWindow* by = find_window(owner ? owner : desk.active);
+	const rtWindow* by = find_window(owner);
+	if (!by)
+		by = find_window(desk.active);
 	const UINT32 process = by ? by->process : 0;
 	const char* path = by ? by->path : NULL;
 	rtWindow* win = w && h && w <= 8192 && h <= 8192 ? add_window(id, x, y, w, h) : NULL;
@@ -1302,6 +1336,8 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 		EnterCriticalSection(&desk.lock);
 		find_window(id)->fixed = strcmp(rest, "off") == 0;
 		find_window(id)->dialogs = strcmp(rest, "dialogs") == 0;
+		if (strcmp(rest, "on") == 0)
+			find_window(id)->word = FALSE;
 		LeaveCriticalSection(&desk.lock);
 		ok = TRUE;
 	}

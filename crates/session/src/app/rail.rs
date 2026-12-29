@@ -34,6 +34,7 @@ use super::programs::{self, Programs};
 use super::App;
 use crate::render::Target;
 
+mod aside;
 mod fit;
 
 /// Win32 window styles that decide how a window is shown.
@@ -95,6 +96,9 @@ pub(crate) struct Remote {
     natural: Option<(f64, f64)>,
     /// One seen to get taller by its monitor's scale with each move ([`stretched`]).
     stretches: bool,
+    /// It got taller by that with the focus ([`grew`]), or came back too short ([`unstretched`]):
+    /// the server's active window then, and how often with that one.
+    sent_back: Option<(Option<u32>, u8)>,
     /// The server's move loop for it runs, since then.
     in_loop: Option<std::time::Instant>,
     /// Its Wayland window, while shown.
@@ -113,6 +117,9 @@ pub(crate) struct Remote {
     was_shown: bool,
     /// When the user last asked it to close.
     asked_to_close: Option<std::time::Instant>,
+    /// Dialogs: its place on the server instead of its monitor's corner, out of the way of clicks
+    /// on its window (see `aside`).
+    aside: Option<(i32, i32)>,
 }
 
 /// Invisible borders: left, top, right, bottom.
@@ -153,6 +160,24 @@ fn stretched(sent: Borders, size: (u32, u32), scale: f64) -> bool {
     let (w, h) = (len(sent.0, sent.2), len(sent.1, sent.3));
     let within = |less: f64, most: f64| (-3.0..=most).contains(&less);
     h * (scale - 1.0) > 40.0 && within(h * scale - f64::from(size.1), 33.0) && within(w - f64::from(size.0) + 5.0, 45.0)
+}
+
+/// Whether an Office dialog that stretched before, sent as `sent` less that ([`App::rail_send_move`]),
+/// came back `size`, just so much shorter: it stretches no more. (Word's do as long as Word is on
+/// a monitor of another scale than theirs.)
+fn unstretched(sent: Borders, size: (u32, u32), scale: f64) -> bool {
+    let h = f64::from((i32::from(sent.3) - i32::from(sent.1)).max(0));
+    let less = h / scale - f64::from(size.1);
+    h - h / scale > 40.0 && (-3.0..=33.0).contains(&less)
+}
+
+/// Whether an Office dialog, `was` large, got taller by its monitor's `scale` and is now `size`,
+/// with nothing sent: Word's Find and Replace does so on a monitor of a larger scale each time it
+/// becomes the active window or no longer is (360, 452, 567, 709 at 125 %).
+fn grew(was: (u32, u32), size: (u32, u32), scale: f64) -> bool {
+    let more = f64::from(was.1) * (scale - 1.0);
+    // (Its invisible border at the bottom grows with it.)
+    more > 8.0 && (-2.0..=8.0).contains(&(f64::from(size.1) - f64::from(was.1) - more)) && (0..=8).contains(&(i64::from(size.0) - i64::from(was.0)))
 }
 
 /// Whether an Office dialog sent somewhere as large as it `was` got another size, `size`, from
@@ -832,6 +857,8 @@ pub(super) struct Waits {
     before: Option<u32>,
     /// The wait is over but for [`SETTLES_AFTER`].
     settles: bool,
+    /// A dialog has yet to be out of the way.
+    behind: Option<aside::Behind>,
     pub(super) input: Vec<remote::InputEvent>,
 }
 
@@ -1964,7 +1991,10 @@ impl App {
                     }
                 }
                 let (sized, placed, shown) = (window.size.is_some(), window.offset.is_some(), window.show.is_some());
-                let stretched = sized && self.rail_stretched(id);
+                if placed || shown {
+                    self.rail_moved_aside(id);
+                }
+                let stretched = sized && self.rail_stretched(id, old_size);
                 let rescaled = self.rail_follow_scale(id, old_size, sized, qh);
                 if stretched {
                     if let Some(l) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.local.as_mut()) {
@@ -2199,6 +2229,8 @@ impl App {
         let of = rail.programs.number_of(id);
         rail.programs.window_gone(id, std::time::Instant::now());
         let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
+        self.rail_moved_aside(id);
+        let Some(rail) = self.rail.as_mut() else { return };
         if was_toplevel && rail.toplevels() == 0 {
             rail.last_closed = !rail.starting_again;
             rail.closed_last = of;
@@ -2491,6 +2523,7 @@ impl App {
     /// when it is over. False if it can't be resized.
     fn rail_start_resize(&mut self, id: u32, kind: u16) -> bool {
         let Some(edge) = resize_edge(kind) else { return false };
+        self.rail_back_to_corner(id);
         let Some((min_size, max_size)) = self.rail_limits(id, kind) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, |rail| rail.scale_of(id));
         let seat = self.seat_state.seats().next();
@@ -2518,7 +2551,10 @@ impl App {
         let rail = self.rail.as_ref()?;
         let r = rail.windows.get(&id)?;
         let (_, area) = rail.place(desk, on, r.offset, r.size, rail.scale_of(id));
-        Some(resize_limits(kind, r.offset, r.size, area, rail.extent(desk), r.min_max))
+        // On its way to another place there: from that one.
+        let sent = r.local.as_ref().filter(|l| l.awaiting()).and_then(|l| l.sent);
+        let from = sent.map_or(r.offset, |sent| without_margins(sent, r.margins.unwrap_or_default()).0);
+        Some(resize_limits(kind, from, r.size, area, rail.extent(desk), r.min_max))
     }
 
     /// The desktop gave toplevel `id` a size of its own (tiled it, or resizes it by its own
@@ -2528,6 +2564,7 @@ impl App {
         // Dropped at the screen's edge: the server's move loop is over, and would put the
         // window back.
         self.rail_end_held();
+        self.rail_back_to_corner(id);
         let limits = self.rail_limits(id, BOTTOM_RIGHT);
         let Some(rail) = self.rail.as_mut() else { return };
         let size = to_remote(given, rail.scale_of(id));
@@ -2698,7 +2735,8 @@ impl App {
         }
         let Some((offset, size)) = rail.windows.get(&id).map(|r| (r.offset, r.size)) else { return };
         let scale = rail.scale_of(id);
-        let (at, area) = rail.place(desk, on, offset, size, scale);
+        let placed_at = rail.place(desk, on, offset, size, scale);
+        let (at, area) = rail.place_aside(id, placed_at);
         // To a monitor of another scale, where Windows sizes it anew.
         let to = rail.told_at(at, (1, 1)).filter(|&to| to != scale && rail.told_at(offset, size) != Some(to));
         let Some(r) = rail.windows.get_mut(&id) else { return };
@@ -2714,8 +2752,9 @@ impl App {
         let kept = r.crossing.is_some() && !r.crosses();
         // Nor is an Office dialog at a larger scale moved but when it must be, wherever it is on
         // its monitor: each move may stretch it.
-        let on_it = by_hand && there_scale > 1.0 && r.offset.0 >= at.0 - 8 && r.offset.1 >= at.1 - 8;
-        let there = (r.offset == at || kept && about_there(r.offset, at) || on_it) && about_as_large(size, wanted);
+        let on_it = by_hand && r.aside.is_none() && there_scale > 1.0 && r.offset.0 >= at.0 - 8 && r.offset.1 >= at.1 - 8;
+        // Out of the way, a few pixels are no matter: its borders may be another scale's there.
+        let there = (r.offset == at || (kept || r.aside.is_some()) && about_there(r.offset, at) || on_it) && about_as_large(size, wanted);
         let at_place = there && i64::from(r.offset.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(r.offset.1) + i64::from(size.1) <= i64::from(area.3);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return };
         if at_place {
@@ -2751,19 +2790,41 @@ impl App {
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom });
     }
 
-    /// The server told a size of window `id`. True for an Office dialog that turns out to
-    /// stretch in answer to a move: it is to be sent there again, shorter. (One that the
-    /// program sized keeps that size from now on.)
-    fn rail_stretched(&mut self, id: u32) -> bool {
+    /// The server told a size of window `id`, which was `was` large. True for an Office dialog
+    /// that turns out to stretch in answer to a move, or no longer to, or got taller with the
+    /// focus: it is to be sent there again, at its size. (One that the program sized keeps that size from now on.)
+    fn rail_stretched(&mut self, id: u32, was: (u32, u32)) -> bool {
+        /// How often it is sent back until another window is active: no more, should that be
+        /// what makes it grow.
+        const MAX_BACK: u8 = 4;
         let Some(rail) = self.rail.as_mut() else { return false };
-        let scale = rail.scale_of(id);
+        let (scale, active) = (rail.scale_of(id), rail.server_active);
         let Some(told) = rail.windows.get(&id).and_then(|r| rail.told_at(r.offset, r.size)) else { return false };
         let Some(r) = rail.windows.get_mut(&id).filter(|r| r.sizes_by_hand()) else { return false };
         let size = r.size;
+        let mut again = || {
+            let times = r.sent_back.filter(|&(with, _)| with == active).map_or(0, |(_, n)| n);
+            r.sent_back = Some((active, times.saturating_add(1)));
+            times < MAX_BACK
+        };
         let Some(sent) = r.local.as_ref().and_then(|l| l.sent) else {
+            if told == scale && grew(was, size, told) && again() {
+                r.natural.get_or_insert((f64::from(was.0) / scale, f64::from(was.1) / scale));
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id} got taller by its monitor's scale, {told}, with nothing sent");
+                }
+                return true;
+            }
             r.natural.take_if(|n| !about_as_large(size, ((n.0 * scale).round() as u32, (n.1 * scale).round() as u32)));
             return false;
         };
+        if r.stretches && unstretched(sent, size, told) && again() {
+            r.stretches = false;
+            if crate::flags::debug("rail") {
+                rail_log!("window {id} no longer gets taller with each move");
+            }
+            return true;
+        }
         if r.stretches || !stretched(sent, size, told) {
             // Moved only, and of another size already: the program's own.
             let moved_as = r.local.as_ref().and_then(|l| l.moved_as).filter(|_| told == scale && !r.stretches);
@@ -2911,7 +2972,12 @@ impl App {
         }
         let before = rail.server_active;
         rail.activates(id);
-        self.rail_waits.borrow_mut().get_or_insert_with(|| Waits { window: id, before, settles: false, input: Vec::new() }).settles = false;
+        {
+            let mut waits = self.rail_waits.borrow_mut();
+            let w = waits.get_or_insert_with(|| Waits { window: id, before, settles: false, behind: None, input: Vec::new() });
+            w.settles = false;
+            w.behind.iter_mut().for_each(|b| b.only = false);
+        }
         self.rail_send(RailCommand::Activate { id, active: true });
         self.rail_go_on_after(ACTIVE_WITHIN, move |app| {
             rail_log!("window {id}: the server didn't say that it is active");
@@ -2929,7 +2995,11 @@ impl App {
         let round = rail.waits_round;
         let _ = self.loop_handle.insert_source(Timer::from_duration(after), move |_, _, app: &mut App| {
             if app.rail_waits.borrow().is_some() && app.rail.as_ref().is_some_and(|r| r.waits_round == round) {
-                app.rail_go_on();
+                // Unless a dialog is still in the way: that is all it waits for then.
+                let behind = app.rail_waits.borrow_mut().as_mut().and_then(|w| w.behind.as_mut()).map(|b| b.only = true);
+                if behind.is_none() {
+                    app.rail_go_on();
+                }
                 then(app);
             }
             TimeoutAction::Drop
@@ -4178,6 +4248,12 @@ impl App {
     }
 }
 
+/// A program as the server names it.
+#[cfg(test)]
+fn application(process: u32, image: &str) -> freerdp::RailApplication {
+    freerdp::RailApplication { id: String::new(), process: Some(process), image: image.into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4501,7 +4577,7 @@ mod tests {
     /// Input for a window waits for the server to have it active, or something newer.
     #[test]
     fn input_waits_for_its_window_to_be_active() {
-        let w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        let w = Waits { window: 7, before: Some(5), settles: false, behind: None, input: Vec::new() };
         assert!(w.over(Some(7)));
         assert!(!w.over(Some(5)), "word from before");
         assert!(!w.over(None), "none is, for a moment");
@@ -4514,7 +4590,7 @@ mod tests {
         use remote::{InputEvent as I, MouseButton::Left};
         let button = |down| I::MouseButton { button: Left, down, x: 5, y: 6 };
         let key = |down| I::Key { scancode: 30, down, repeat: false, keysym: 0 };
-        let mut w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        let mut w = Waits { window: 7, before: Some(5), settles: false, behind: None, input: Vec::new() };
         w.input = vec![I::MouseMove { x: 5, y: 6 }, key(true), button(true), button(false), I::Wheel { delta: 120, horizontal: false }, key(false)];
         w.window_gone();
         assert_eq!(w.input, [I::MouseMove { x: 5, y: 6 }, key(true), button(false), key(false)]);
@@ -4959,6 +5035,27 @@ mod tests {
         // Borders not known yet, or of another scale, are no such thing.
         assert!(!sizes_itself((519, 630), (501, 621)) && !sizes_itself((200, 100), (182, 91)));
         assert!(!about_there((0, 0), at));
+    }
+
+    /// Word's Find and Replace at 125 %, moved there: with Word at 100 %, and then at 125 % too.
+    #[test]
+    fn an_office_dialog_that_stretches_no_more_is_known() {
+        assert!(!unstretched((2553, 151, 3267, 445), (698, 285), 1.25), "it does");
+        assert!(unstretched((3775, 946, 4487, 1239), (695, 225), 1.25));
+        assert!(!unstretched((3775, 946, 4487, 1239), (695, 225), 1.0));
+    }
+
+    /// Word's Find and Replace at 125 %, clicked in and out of (2026-12-29).
+    #[test]
+    fn an_office_dialog_that_grows_with_the_focus_is_known() {
+        for (was, now) in [((698, 286), (701, 360)), ((701, 360), (703, 452)), ((703, 452), (707, 567)), ((705, 565), (707, 709)), ((710, 889), (713, 1114))] {
+            assert!(grew(was, now, 1.25), "{was:?} {now:?}");
+            assert!(!grew(was, now, 1.0) && !grew(now, was, 1.25), "{was:?} {now:?}");
+        }
+        // Its "More" makes it larger by another measure, and a program may make one wider too.
+        assert!(!grew((698, 286), (698, 560), 1.25));
+        assert!(!grew((698, 286), (872, 358), 1.25));
+        assert!(!grew((698, 286), (698, 286), 1.25));
     }
 
     #[test]
