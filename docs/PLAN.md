@@ -248,6 +248,7 @@ Before 1.0.0 the minor version was the share of the plan done (0.64.0 meant abou
 | M5 Enterprise | RD Gateway checked live, Kerberos/KDC proxy, smart card logon, Entra ID |
 | P7 dmabuf, relative mouse in tabs | other GPUs than NVIDIA's; `scripts/compare-tab.sh` again on GNOME |
 | CI and packages | the Flatpak run on a desktop, Flathub |
+| RemoteApp | several programs in one session, as mstsc: planned, not built ([REMOTEAPP-SHARING-PLAN.md](REMOTEAPP-SHARING-PLAN.md)) |
 
 M0, M1 and P1 to P6 are done. After these, VNC and SPICE ([PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md)).
 
