@@ -351,6 +351,19 @@ fn has_room(monitor: Edges, logical: (i32, i32), scale: f64) -> bool {
     i64::from(need.0) <= i64::from(monitor.2 - monitor.0) + 2 && i64::from(need.1) <= i64::from(monitor.3 - monitor.1) + 2
 }
 
+/// The monitors as Windows is told of them: all at one scale. A probe for
+/// docs/REMOTEAPP-SCALE-PLAN.md, step 1: with RUSTYTSC_OWN_SCALES set, each at its own (the
+/// windows on a larger scale then show too large here).
+pub(crate) fn told_scales(layout: layout::Layout) -> layout::Layout {
+    if std::env::var_os("RUSTYTSC_OWN_SCALES").is_none() {
+        return layout.at_one_scale();
+    }
+    for m in &layout.monitors {
+        rail_log!("probe: monitor {},{} {}x{} told at {} %", m.left, m.top, m.width(), m.height(), m.desktop_scale_factor);
+    }
+    layout
+}
+
 /// How often a maximize the desktop didn't follow is asked again (`refused`).
 const MAXIMIZE_AGAIN: u8 = 3;
 
@@ -1582,7 +1595,7 @@ impl App {
         let ids = selected.now(&outs);
         let plan = match super::multi::build_plan(outs, false, &ids) {
             Ok(mut p) => {
-                p.layout = p.layout.at_one_scale();
+                p.layout = told_scales(p.layout);
                 p
             }
             Err(e) => {

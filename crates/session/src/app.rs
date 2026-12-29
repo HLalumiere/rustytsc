@@ -68,7 +68,7 @@ mod icons;
 pub mod multi;
 mod notice;
 mod overlay;
-mod rail;
+pub(crate) mod rail;
 mod resize;
 mod caps;
 mod relmouse;

@@ -715,7 +715,10 @@ impl Gpu {
                             s.damage = vec![Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 }];
                         }
                     }
-                    GfxOp::MapWindow { id, window, .. } => {
+                    GfxOp::MapWindow { id, window, width, height, target, surface } => {
+                        if crate::flags::debug("rail") {
+                            rail_log!("window {window}: surface {id} of {surface:?} shows {width}x{height} of it, as {target:?}");
+                        }
                         c.mappings += 1;
                         let at = c.mappings;
                         // A window that changes size gets a new surface, which the server
