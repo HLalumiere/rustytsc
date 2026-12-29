@@ -684,6 +684,9 @@ fn end_reason(reason: DisconnectReason) -> EndReason {
                 (Some("The remote session was logged off.".to_string()), false)
             } else if freerdp::ended_on_purpose(error_info) {
                 (Some("The remote session was disconnected.".to_string()), false)
+            } else if freerdp::taken_over(error_info) {
+                // On purpose too, but maybe someone else's: told.
+                (Some("The session was opened from another connection.".to_string()), true)
             } else if error_info != 0 {
                 (Some(format!("The remote session ended (error info {error_info:#x}).")), true)
             } else {
@@ -967,8 +970,11 @@ mod tests {
         }
         // No code at all: an ordinary end, with nothing to say.
         assert_eq!(server(0), EndReason::Server { note: None, unexpected: false });
+        // The same user signed in again elsewhere, or someone else did in their name: told, in
+        // words.
+        assert_eq!(server(0x5), EndReason::Server { note: Some("The session was opened from another connection.".into()), unexpected: true });
         // Any other code is shown, as mstsc shows it.
-        assert_eq!(server(0x5), EndReason::Server { note: Some("The remote session ended (error info 0x5).".into()), unexpected: true });
+        assert_eq!(server(0x3), EndReason::Server { note: Some("The remote session ended (error info 0x3).".into()), unexpected: true });
         // A failure keeps FreeRDP's words.
         assert_eq!(end_reason(DisconnectReason::Error(freerdp::Error::TooManyAttempts)), EndReason::Error("the sign-in was rejected too many times".into()));
     }

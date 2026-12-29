@@ -886,6 +886,32 @@ expect = [
     { see = "What you type is in the window you clicked, on either screen.", do = ["Click a text field on each screen in turn and type a word."] },
 ]
 
+# With nobody, on the test server: scripts/rail-smoke.sh (shared, together, takeover). Here,
+# Windows' own programs and what it does with a second connection.
+[[case]]
+id = "K18"
+area = "remoteapp"
+title = "Two programs in one RemoteApp session, then a connection of its own"
+group = "remoteapp-shared"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+rdp = { "remoteapplicationmode" = "i:1", "remoteapplicationprogram" = "s:notepad", "remoteapplicationname" = "s:Notepad", "redirectclipboard" = "i:1" }
+before = ["--import={file}", "--allow=clipboard"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_DEBUG = "host,rail" }
+expect = [
+    { see = "Notepad opens in a window of its own.", do = ["Right-click K18 › Duplicate; Edit the copy: its RemoteApp program and name are mspaint; Save.", "Double-click K18 (answer the dialogs, if any)."] },
+    { see = "Paint opens beside it: no question, no sign-in; one line in Active sessions names both.", do = ["Double-click the copy."] },
+    { see = "Text copied in one pastes in the other, and each click goes to the window clicked.", do = ["Type a line in Notepad and copy it; paste it with Paint's text tool; click between the two."] },
+    { see = "Paint stays, and about 5 s later only Paint is named in Active sessions.", do = ["Close Notepad; Don't save."] },
+    { see = "Notepad opens again at once, with no sign-in.", do = ["Close Paint (Don't save), and double-click K18 within 10 s."] },
+    { see = "It connects anew, unasked. One session per user: the first says it was opened from elsewhere.", do = ["Edit the copy: Never share a RemoteApp session, on; Save; double-click it."] },
+    { see = "About 15 s after the last window the session is logged off, and Active sessions is empty.", do = ["Close every remote window."], then = ["Close the manager."] },
+]
+require_log = ["1 connection added.", "its program is to start in session", "its program 1 started", "The remote session was logged off."]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned", "ERRINFO_LOGOFF_BY_USER", "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+
 # --- Automatic, on the remote computer or the VNC server you named: nobody needed from here on
 
 # Unattended on our own test server: scripts/rt-server-smoke.sh (one refusal, then the

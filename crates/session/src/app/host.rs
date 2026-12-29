@@ -815,11 +815,12 @@ impl App {
         // In its own window: the tab's input and size no longer apply.
         // The clipboard still goes through the app (a paste there of a remote copy).
         if self.hosted.as_ref().is_some_and(|h| h.detached)
-            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::StartProgram { .. } | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
         {
             return;
         }
         match m {
+            ToSession::StartProgram { id, program, arguments } => self.start_program(id, program, arguments),
             ToSession::Size { width, height, scale } => {
                 if let Some(h) = self.hosted.as_mut() {
                     h.scale = scale;
@@ -1912,6 +1913,8 @@ fn debug_line(m: &ToSession) -> Option<String> {
         ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
         ToSession::Key { pressed, .. } => Some(format!("Key {{ pressed: {pressed} }}")),
         ToSession::Focus { focused, keys, locks } => Some(format!("Focus {{ focused: {focused}, keys held: {}, locks: {locks:?} }}", keys.len())),
+        // Arguments may name a document.
+        ToSession::StartProgram { id, program, .. } => Some(format!("StartProgram {{ id: {id}, program: {program:?} }}")),
         m => Some(format!("{m:?}")),
     }
 }
@@ -1937,6 +1940,8 @@ mod debug_tests {
         let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56], locks: Default::default() }).unwrap();
         assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
         assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");
+        let start = ToSession::StartProgram { id: 1, program: "||word".into(), arguments: "secret.docx".into() };
+        assert_eq!(debug_line(&start).unwrap(), "StartProgram { id: 1, program: \"||word\" }");
     }
 
     #[test]

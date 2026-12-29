@@ -309,6 +309,13 @@ fn may_sign_files(cert: &openssl::x509::X509Ref) -> bool {
         && cert.key_usage().is_none_or(|u| u.contains(X509KeyUsage::DIGITAL_SIGNATURE))
 }
 
+/// A digest of `text` to compare it by where it mustn't be shown: 128 bits of its SHA-256,
+/// in hexadecimal.
+#[cfg(feature = "verify")]
+pub fn digest(text: &str) -> String {
+    openssl::sha::sha256(text.as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Sign `file` as rdpsign does: every secure setting it has goes into the scope (in
 /// [`SCOPE`]'s order), and `alternate full address` is added from `full address` when
 /// missing, so it can't be changed afterwards. Replaces any earlier signature. For tests

@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 
 pub use remote::Capabilities;
 
@@ -54,6 +54,11 @@ pub const MAX_FDS: usize = 4;
 
 /// The longest string (a MIME type, a title, a cursor name).
 pub const MAX_STRING: usize = 4096;
+
+/// The longest program name and arguments of a [`ToSession::StartProgram`]: RDP's 260 and
+/// 8000 UTF-16 units, in UTF-8.
+pub const MAX_PROGRAM: usize = 260 * 3;
+pub const MAX_ARGUMENTS: usize = 8000 * 3;
 
 /// The most rectangles a [`ToApp::Frame`] lists: a session collapses more into the box
 /// around them, and the app makes a GL upload of each.
@@ -201,6 +206,13 @@ pub enum ToApp {
     /// The connection broke and the session tries to bring it back: attempt `attempt` of
     /// `max`, which the app says over the picture; attempt 0 once it is over.
     Reconnecting { attempt: u32, max: u32 },
+    /// What became of the program of a [`ToSession::StartProgram`] (`id` is its number
+    /// there): started, or why not. `id` 0 is the session's first program: told only when it
+    /// didn't start and the session goes on, for others.
+    ProgramStarted { id: u32, error: Option<String> },
+    /// That program is over, as far as the session can tell: its last window has closed.
+    /// The session goes on, for others (else its end says it).
+    ProgramEnded { id: u32 },
 }
 
 /// What a session says of itself wherever it is named.
@@ -355,6 +367,9 @@ pub enum ToSession {
     /// ([`Hold::Free`]: the session must ask again). While it is locked, motion comes as
     /// [`ToSession::Relative`], and buttons have no place.
     PointerHeld(Hold),
+    /// Start another RemoteApp program in the session: answered with
+    /// [`ToApp::ProgramStarted`], unless the session ends. `id` is the app's, from 1 up.
+    StartProgram { id: u32, program: String, arguments: String },
 }
 
 /// The keyboard's lock keys: on or off.
@@ -490,8 +505,12 @@ impl<'a> Reader<'a> {
         Ok(self.take(n)?.to_vec())
     }
     fn str(&mut self) -> Result<String, Error> {
+        self.str_of(MAX_STRING)
+    }
+    /// A string of `max` bytes at most.
+    fn str_of(&mut self, max: usize) -> Result<String, Error> {
         let n = self.u32()? as usize;
-        if n > MAX_STRING {
+        if n > max {
             return bad("string too long");
         }
         String::from_utf8(self.take(n)?.to_vec()).or_else(|_| bad("not UTF-8"))
@@ -723,6 +742,16 @@ impl Encode for ToApp {
                 w.u32(*max);
                 23
             }
+            ToApp::ProgramStarted { id, error } => {
+                w.u32(*id);
+                w.bool(error.is_none());
+                w.str(error.as_deref().unwrap_or_default());
+                24
+            }
+            ToApp::ProgramEnded { id } => {
+                w.u32(*id);
+                25
+            }
         };
         *out = w.buf;
         (tag, fds)
@@ -840,6 +869,11 @@ impl Message for ToApp {
             21 => ToApp::Capabilities(Capabilities::from_bits(r.u32()?)),
             22 => ToApp::Marks(Marks { view_only: r.bool()?, unencrypted: r.bool()? }),
             23 => ToApp::Reconnecting { attempt: r.u32()?, max: r.u32()? },
+            24 => {
+                let (id, started, why) = (r.u32()?, r.bool()?, r.str()?);
+                ToApp::ProgramStarted { id, error: (!started).then_some(why) }
+            }
+            25 => ToApp::ProgramEnded { id: r.u32()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -985,6 +1019,12 @@ impl Encode for ToSession {
                 w.u8(hold.byte());
                 25
             }
+            ToSession::StartProgram { id, program, arguments } => {
+                w.u32(*id);
+                w.str(program);
+                w.str(arguments);
+                26
+            }
         };
         *out = w.buf;
         (tag, Vec::new())
@@ -1067,6 +1107,13 @@ impl Message for ToSession {
             23 => ToSession::Locks(Locks::from_flags(r.u8()?)?),
             24 => ToSession::Dmabuf(r.bool()?),
             25 => ToSession::PointerHeld(Hold::from_byte(r.u8()?)?),
+            26 => {
+                let (id, program, arguments) = (r.u32()?, r.str_of(MAX_PROGRAM)?, r.str_of(MAX_ARGUMENTS)?);
+                if id == 0 || program.is_empty() {
+                    return bad("no program to start");
+                }
+                ToSession::StartProgram { id, program, arguments }
+            }
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1506,6 +1553,8 @@ mod tests {
             ToSession::PointerHeld(Hold::Free),
             ToSession::PointerHeld(Hold::Inside),
             ToSession::PointerHeld(Hold::Locked),
+            ToSession::StartProgram { id: 1, program: "||word".into(), arguments: String::new() },
+            ToSession::StartProgram { id: 2, program: "p".repeat(MAX_PROGRAM), arguments: "a".repeat(MAX_ARGUMENTS) },
         ] {
             round_session(m);
         }
@@ -1535,6 +1584,9 @@ mod tests {
         assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, scale: 0.5, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, scale: 0.5, pixels, .. } if pixels == px));
         assert!(matches!(round_app(ToApp::CursorNamed("text".into())), ToApp::CursorNamed(n) if n == "text"));
         assert!(matches!(round_app(ToApp::CursorHidden), ToApp::CursorHidden));
+        assert!(matches!(round_app(ToApp::ProgramStarted { id: 2, error: None }), ToApp::ProgramStarted { id: 2, error: None }));
+        assert!(matches!(round_app(ToApp::ProgramStarted { id: 0, error: Some("no".into()) }), ToApp::ProgramStarted { id: 0, error: Some(e) } if e == "no"));
+        assert!(matches!(round_app(ToApp::ProgramEnded { id: 7 }), ToApp::ProgramEnded { id: 7 }));
         assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));
         assert!(matches!(round_app(ToApp::ClipOffer { mimes: vec!["a".into()] }), ToApp::ClipOffer { mimes } if mimes == ["a"]));
         assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
@@ -1576,6 +1628,12 @@ mod tests {
         assert!(decode(3, &[1, 0, 0, 0, 2]).is_err(), "a boolean of 2");
         // A list claiming more items than the message holds.
         assert!(decode(11, &u32::MAX.to_le_bytes()).is_err());
+        // No program, no number, and a program or arguments no server takes.
+        let start = |id, program: usize, arguments: usize| frame(&ToSession::StartProgram { id, program: "p".repeat(program), arguments: "a".repeat(arguments) }).map(|(b, _)| decode(26, &b[HEADER..]));
+        assert!(start(1, 1, 0).unwrap().is_ok());
+        for (id, program, arguments) in [(0, 1, 0), (1, 0, 0), (1, MAX_PROGRAM + 1, 0), (1, 1, MAX_ARGUMENTS + 1)] {
+            assert!(start(id, program, arguments).is_ok_and(|m| m.is_err()), "{id} {program} {arguments}");
+        }
         // A size out of range, and a NaN.
         let (b, _) = frame(&ToSession::Size { width: 1, height: 1, scale: 1.0 }).unwrap();
         let mut p = b[HEADER..].to_vec();

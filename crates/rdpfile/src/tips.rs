@@ -139,7 +139,7 @@ const TIPS: &[(&str, &str)] = &[
     ("restricted administrative mode", "On: your password stays here; you sign in as an administrator without the remote computer receiving it. Things that need your password there (network shares) won't work.\nOff: you sign in normally."),
     ("redirectedauthentication", "On: your password stays here, but the remote computer can still reach network resources as you (Remote Credential Guard).\nOff: you sign in normally."),
     ("public mode", "On: nothing is remembered on this computer: no passwords, no certificate answers, no recent computers. For shared or public computers.\nOff: this computer remembers them."),
-    ("disableconnectionsharing", "On: this connection always runs on its own, apart from others to the same computer.\nOff: it may share with another connection to the same computer."),
+    ("disableconnectionsharing", "On: this RemoteApp program always gets a connection of its own.\nOff: it opens in a session that is open to the same computer with the same settings, without signing in again."),
     ("rustytsc authentication packages", "Which sign-in methods may be used, such as kerberos, or !ntlm to refuse the older NTLM.\nLeave empty to allow the usual ones."),
     ("rustytsc nla", "On: you may sign in before the session starts (Network Level Authentication), which is safer."),
     ("rustytsc tls", "On: the connection may be encrypted with TLS, the usual protection."),

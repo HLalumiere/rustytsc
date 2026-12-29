@@ -606,7 +606,7 @@ impl Manager {
 
     /// The entries whose session is connected now.
     fn connected_nodes(running: &[crate::app::SessionInfo]) -> HashSet<NodeId> {
-        running.iter().filter(|r| r.connected).filter_map(|r| r.node).collect()
+        running.iter().filter(|r| r.connected).flat_map(|r| r.node.into_iter().chain(r.programs.iter().filter_map(|(_, n)| *n))).collect()
     }
 
     /// Show or hide the green dots of the rows there are, as `connected` says. A row
@@ -886,7 +886,7 @@ impl Manager {
         for r in &running {
             let name = r.node.and_then(|n| store.as_ref().and_then(|s| s.dir.get(n).map(|x| s.dir.path(x.id))));
             let title = name.clone().unwrap_or_else(|| r.host.clone());
-            let row = adw::ActionRow::builder().title(glib::markup_escape_text(&title).as_str()).subtitle(glib::markup_escape_text(&format!("{} · {}", r.host, if r.connected { "connected" } else { "connecting" })).as_str()).build();
+            let row = adw::ActionRow::builder().title(glib::markup_escape_text(&title).as_str()).subtitle(glib::markup_escape_text(&session_line(r)).as_str()).build();
             if let Some(w) = l.view_widget(r.id).filter(|w| self.page_of(w).is_some()) {
                 let b = gtk::Button::builder().label("Show").valign(gtk::Align::Center).build();
                 let (me, w) = (self.me.clone(), w.downgrade());
@@ -2109,8 +2109,26 @@ fn statistics_icon() -> gtk::DrawingArea {
     area
 }
 
+/// What is said of a running session under its name: its computer, and the RemoteApp
+/// programs that share it. (Disconnect ends them all.)
+fn session_line(r: &crate::app::SessionInfo) -> String {
+    let mut line = format!("{} · {}", r.host, if r.connected { "connected" } else { "connecting" });
+    if !r.programs.is_empty() {
+        line += " · ";
+        line += &r.programs.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_shows_the_programs_that_share_it() {
+        let mut r = crate::app::SessionInfo { id: 1, host: "h".into(), connected: true, node: None, programs: Vec::new() };
+        assert_eq!(super::session_line(&r), "h · connected");
+        r.programs = vec![("Word".into(), None), ("Excel".into(), None)];
+        assert_eq!(super::session_line(&r), "h · connected · Word, Excel");
+    }
 
     #[test]
     fn minimize_and_maximize_beside_close() {

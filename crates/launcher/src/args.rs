@@ -34,6 +34,9 @@ pub enum Action {
     Menu(bool),
     Help,
     Version,
+    /// `--serve`: no window, only here for the command line that comes next (`--wait`
+    /// starts the app so; not in the usage text).
+    Serve,
 }
 
 /// The parsed command line.
@@ -50,6 +53,8 @@ pub struct Args {
     /// `--new-instance`: run apart from an already running rustytsc instead of handing
     /// it the command line (the live test runner uses it).
     pub new_instance: bool,
+    /// `--wait`: the command stays until what it connects is over.
+    pub wait: bool,
 }
 
 impl Args {
@@ -95,6 +100,9 @@ usage: rustytsc [file] [/v:host[:port]] [switches]
                    one over). A link may come from anywhere, so it asks first, as a
                    file from elsewhere does; /v:vnc://host[:port] is your own command
   /edit file       open this file in the connection dialog
+  --wait           with any of these but /edit: end only when the connection has, or a
+                   RemoteApp program its last window (where the server tells whose they
+                   are); with status 0, or 1 if it didn't connect or start
 
 The connections directory (encrypted, ~/.local/share/rustytsc/connections.rtd; opened by
 the desktop keyring, else its password):
@@ -183,6 +191,8 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     let mut session_binary = None;
     let mut inherit_output = false;
     let mut new_instance = false;
+    let mut wait = false;
+    let mut serve = false;
     let mut help = false;
     let mut version = false;
     let mut files_only = false;
@@ -255,6 +265,8 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
             (true, "help") | (false, "?") => help = true,
             (true, "version") => version = true,
             (true, "new-instance") => new_instance = true,
+            (true, "wait") => wait = true,
+            (true, "serve") => serve = true,
             (true, "connect") => match a.split_once('=') {
                 Some((_, v)) if !v.trim().is_empty() => entry = Some(v.to_string()),
                 Some(_) => return Err("--connect=Group/Name".into()),
@@ -304,7 +316,9 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     if menu.is_some() && (file.is_some() || edit || server || link.is_some() || directory_actions == 1) {
         return Err("--add-to-menu and --remove-from-menu go alone".into());
     }
-    let action = if help {
+    let action = if serve {
+        Action::Serve
+    } else if help {
         Action::Help
     } else if version {
         Action::Version
@@ -329,7 +343,10 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     } else {
         Action::Dialog(None)
     };
-    Ok(Args { action, pass, session_binary, inherit_output, new_instance })
+    if wait && !matches!(action, Action::Connect(_) | Action::Link(_) | Action::Entry(_) | Action::Help | Action::Version) {
+        return Err("--wait goes with a connection: a file, /v:, a link or --connect".into());
+    }
+    Ok(Args { action, pass, session_binary, inherit_output, new_instance, wait })
 }
 
 #[cfg(test)]
@@ -338,6 +355,19 @@ mod tests {
 
     fn pv(v: &[&str]) -> Result<Args, String> {
         parse(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn wait_goes_with_a_connection() {
+        for ok in [&["--wait", "a.rdp"][..], &["a.rdp", "--app=||word", "--wait"], &["--wait", "/v:h"], &["--wait", "vnc://h"], &["--wait", "--connect=x"]] {
+            let a = pv(ok).unwrap();
+            assert!(a.wait && !a.pass.iter().any(|p| p == "--wait"), "{ok:?}");
+        }
+        assert!(!pv(&["a.rdp"]).unwrap().wait);
+        for no in [&["--wait"][..], &["--wait", "--manager"], &["--wait", "/edit", "a.rdp"], &["--wait", "--serve"]] {
+            assert!(pv(no).is_err(), "{no:?}");
+        }
+        assert_eq!(pv(&["--serve"]).unwrap().action, Action::Serve);
     }
 
     #[test]

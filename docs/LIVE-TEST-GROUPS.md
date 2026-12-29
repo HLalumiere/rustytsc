@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 65 groups, one connection each. **35 cases need you**, in groups 1 to 23; 8 of those groups are each for one kind of VNC server, or one way to run it, so a run has about 27. The other 55 cases are **automatic**: the runner judges them from the log, those after group 23 with nobody there. What our own test servers can show isn't here: the smoke tests check it ([LIVE-TESTS.md](LIVE-TESTS.md), "Retired cases"). The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml). A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 66 groups, one connection each. **36 cases need you**, in groups 1 to 24; 8 of those groups are each for one kind of VNC server, or one way to run it, so a run has about 28. The other 55 cases are **automatic**: the runner judges them from the log, those after group 24 with nobody there. What our own test servers can show isn't here: the smoke tests check it ([LIVE-TESTS.md](LIVE-TESTS.md), "Retired cases"). The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml). A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/65: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/66: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -17,9 +17,9 @@ The whole live test in run order: 65 groups, one connection each. **35 cases nee
 - After the last case that needs you the runner says so: leave it running, the screen unlocked.
 
 ## Have ready
-- For groups 14, 16 to 23 and 34 to 36, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Groups 16 to 23 run only on their own kind of server; with no VNC server, Enter at the runner's question skips them all.
+- For groups 14, 16 to 23 and 35 to 37, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Groups 16 to 23 run only on their own kind of server; with no VNC server, Enter at the runner's question skips them all.
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 11, 13, 15, 61 and 62: `bash scripts/cargo.sh build -p rustytsc`. For D5, `bash scripts/cargo.sh build --release -p rustytsc-session`.
+- The launcher, for groups 11, 13, 15, 24, 62 and 63: `bash scripts/cargo.sh build -p rustytsc`. For D5, `bash scripts/cargo.sh build --release -p rustytsc-session`.
 - rustytsc's desktop entry, for B8's icon and U8's links and files, and on GNOME for every full-screen case (without it GNOME asks about shortcuts for every window): `bash scripts/install-desktop.sh --user`; on WSL `sudo bash scripts/install-desktop.sh`, then `wsl --shutdown` once.
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For D2, D8 and D10, a GPU that decodes H.264 (NVDEC or VA-API).
@@ -145,177 +145,182 @@ The whole live test in run order: 65 groups, one connection each. **35 cases nee
 
 # The automatic groups
 
-## 24. `wrong-password`: a wrong password, then the right one
+## 24. `remoteapp-shared`: two programs in one session
+- The app's manager with a throwaway directory: Notepad's entry, and a copy of it for Paint.
+- Needs you: **K18** Two programs in one RemoteApp session, then a connection of its own
+- Without anyone, in part: scripts/rail-smoke.sh.
+
+## 25. `wrong-password`: a wrong password, then the right one
 - Automatic: the runner gives a wrong password, then yours.
 - Without anyone, in part: scripts/rt-server-smoke.sh: a refusal, then the sign-in; three wrong ones end it.
 
-## 25. `admin-console`: /admin
+## 26. `admin-console`: /admin
 - Automatic.
 - Without anyone, in part: scripts/rt-server-smoke.sh: our own test server sees the console session asked for.
 
-## 26. `restricted-admin`: /restrictedAdmin
+## 27. `restricted-admin`: /restrictedAdmin
 - Automatic.
 - Without anyone, in part: scripts/rt-server-smoke.sh: signs in with no password sent; refused, exit 1.
 
-## 27. `remote-guard`: /remoteGuard
+## 28. `remote-guard`: /remoteGuard
 - Automatic.
 - Without anyone, in part: scripts/rt-server-smoke.sh: no password asked for or sent; with no Kerberos it gives up.
 
-## 28. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
+## 29. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
 - Automatic. Cuts the UDP tunnel 20 s in; needs UDP 3389 to the host, as H5.
 
-## 29. `rd-gateway`: through the RD Gateway
+## 30. `rd-gateway`: through the RD Gateway
 - Automatic. Needs a gateway entered at the start.
 - Without anyone, in part: scripts/gateway-smoke.sh: a stand-in gateway that passes the connection on.
 
-## 30. `rd-gateway-wrong-password`: a wrong password at the RD Gateway
+## 31. `rd-gateway-wrong-password`: a wrong password at the RD Gateway
 - Automatic: the runner gives a wrong password, then yours. Skipped without a gateway.
 - Without anyone, in part: scripts/gateway-smoke.sh: the refusal, asked again, the right one; a saved password refused.
 
-## 31. `monitor-subset`: selectedmonitors with some of the monitors
+## 32. `monitor-subset`: selectedmonitors with some of the monitors
 - Automatic. Needs three monitors.
 - Without anyone, in part: scripts/outputs-smoke.sh: two of three sway outputs.
 
-## 32. `system-freerdp`: built against the system's FreeRDP
+## 33. `system-freerdp`: built against the system's FreeRDP
 - Automatic. Needs the system build.
 - Without anyone, in part: scripts/gfx-smoke.sh (not on CI): H4's ldd and A1's and D1's checks with the system build, on our own test server.
 
-## 33. `remoteapp-not-started`: a program that isn't there
+## 34. `remoteapp-not-started`: a program that isn't there
 - Setup: `--app=||rustytsc-no-such-program`, `--debug=rail`.
 - Automatic: the session ends by itself, and its message names the program and the reason.
 - Without anyone, in part: scripts/rail-smoke.sh.
 
-## 34. `vnc-wrong-password`: a wrong VNC password
+## 35. `vnc-wrong-password`: a wrong VNC password
 - On the VNC server you named, which must ask for a password.
 - Automatic: the runner sends a wrong password, and the session ends with the server's reason.
 
-## 35. `vnc-password-again`: a wrong VNC password, then the right one
+## 36. `vnc-password-again`: a wrong VNC password, then the right one
 - Automatic: the runner gives a wrong password, then yours.
 - Without anyone, in part: scripts/vnc-smoke.sh: typed on a terminal, against Xvnc.
 
-## 36. `vnc-encryption-required`: encryption required
+## 37. `vnc-encryption-required`: encryption required
 - Setup: `vnc security:i:1`.
 - Automatic: it connects encrypted or not at all, as the server can.
 
-## 37. `fixed-size-utf8-file`: UTF-8 file, fixed 1280×720 desktop, address from /v:
+## 38. `fixed-size-utf8-file`: UTF-8 file, fixed 1280×720 desktop, address from /v:
 - On the test server: no remote computer or account needed.
 - Setup: a UTF-8 file naming `unreachable.invalid`, `/v:` giving the test server; a fixed 1280×720 desktop.
 - Automatic: A4, H1, B1.
 
-## 38. `untrusted-audio`: untrusted file, audio and microphone off
+## 39. `untrusted-audio`: untrusted file, audio and microphone off
 - On the test server: no remote computer or account needed.
 - Setup: every redirection asked for, audio off; no `--allow`.
 - Automatic: G7, G2, A9.
 - Without anyone, in part: scripts/devices-smoke.sh: A9's server half, no device reaches our own test server.
 
-## 39. `public-computer`: /public
+## 40. `public-computer`: /public
 - On the test server: no remote computer or account needed.
 - Setup: `/public`.
 - Automatic: A5, A27. The runner says yes once to the certificate question (it offers no "always") and types an account.
 
-## 40. `reconnect-off-in-file`: auto-reconnect turned off
+## 41. `reconnect-off-in-file`: auto-reconnect turned off
 - On the test server: no remote computer or account needed.
 - Automatic. `autoreconnection enabled:i:0`, then the connection is cut.
 
-## 41. `consent-no`: an untrusted file, and you say no
+## 42. `consent-no`: an untrusted file, and you say no
 - On the test server: no remote computer or account needed.
 - Automatic; the runner answers in the session's terminal: none at "Allow which?", then `n`.
 
-## 42. `consent-allow-clipboard`: an untrusted file, the clipboard allowed
+## 43. `consent-allow-clipboard`: an untrusted file, the clipboard allowed
 - On the test server: no remote computer or account needed.
 - Automatic; the runner answers in the session's terminal: `1`, `y`, then no at "Don't ask again".
 
-## 43. `check-only`: --check
+## 44. `check-only`: --check
 - On the test server: no remote computer or account needed.
 - Automatic. No session opens.
 
-## 44. `set-overrides-file`: --set turns auto-reconnect off
+## 45. `set-overrides-file`: --set turns auto-reconnect off
 - On the test server: no remote computer or account needed.
 - Automatic. As group `reconnect-off-in-file`, from `--set`.
 
-## 45. `version`: --version
+## 46. `version`: --version
 - Automatic. No session opens.
 
-## 46. `title-and-stats`: --title and --stats
+## 47. `title-and-stats`: --title and --stats
 - On the test server: no remote computer or account needed.
 - Setup: a 1600×900 window, a title of our own, the statistics open.
 - Automatic: the statistics' lines in the log. scripts/session-smoke.sh checks the title and the overlay on screen.
 
-## 47. `auto-reconnect-test-server`: the connection cut, the session comes back
+## 48. `auto-reconnect-test-server`: the connection cut, the session comes back
 - On the test server: no remote computer or account needed.
 - Automatic. The runner cuts the connection 10 s in.
 
-## 48. `consent-alternate-address`: the consent question names the alternate address
+## 49. `consent-alternate-address`: the consent question names the alternate address
 - On the test server: no remote computer or account needed.
 - Automatic; the file's alternate address is the test server; the runner answers none, then `n`.
 
-## 49. `check-alternate-address`: --check names the alternate address
+## 50. `check-alternate-address`: --check names the alternate address
 - On the test server: no remote computer or account needed.
 - Automatic. No session opens.
 
-## 50. `consent-remember`: allow the clipboard and don't ask again
+## 51. `consent-remember`: allow the clipboard and don't ask again
 - On the test server: no remote computer or account needed.
 - Automatic; the runner answers `1`, `y`, then `y` at "Don't ask again". The answer is kept in a settings folder of these three groups' own (`local/livetest/config/consent-kdc`, emptied each run), never in yours.
 
-## 51. `consent-remembered`: the same file again, no question
+## 52. `consent-remembered`: the same file again, no question
 - On the test server: no remote computer or account needed.
-- Automatic; after group 50 (picked alone, the runner adds it). Nothing to answer.
+- Automatic; after group 51 (picked alone, the runner adds it). Nothing to answer.
 
-## 52. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
+## 53. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
 - On the test server: no remote computer or account needed.
-- Automatic; after group 50. The runner answers none, then `n`.
+- Automatic; after group 51. The runner answers none, then `n`.
 
-## 53. `hostile-file`: hostile values in the file
+## 54. `hostile-file`: hostile values in the file
 - On the test server: no remote computer or account needed.
 - Automatic.
 
-## 54. `signed-file`: a signed file
+## 55. `signed-file`: a signed file
 - On the test server: no remote computer or account needed.
 - Automatic. The runner signs the file with a throwaway certificate.
 
-## 55. `tampered-signed-file`: a signed file changed after signing
+## 56. `tampered-signed-file`: a signed file changed after signing
 - On the test server: no remote computer or account needed.
 - Automatic. Refused before connecting.
 
-## 56. `tcp-only`: --tcp-only declines the UDP tunnel
+## 57. `tcp-only`: --tcp-only declines the UDP tunnel
 - On the test server: no remote computer or account needed.
 - Automatic. The Sample server asks for UDP; the session mustn't even try.
 
-## 57. `drive-names`: a drive's name can't be a drive itself
+## 58. `drive-names`: a drive's name can't be a drive itself
 - On the test server: no remote computer or account needed.
 - Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.
 
-## 58. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
+## 59. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
 - On the test server: no remote computer or account needed.
 - Automatic. Every camera and USB device asked for and allowed; checks what stays local.
 
-## 59. `file-session-options`: a file you wrote sets the session's own options
+## 60. `file-session-options`: a file you wrote sets the session's own options
 - On the test server: no remote computer or account needed.
 - Automatic. `--trust-file` with rustytsc's own keys: the CPU renderer and logged statistics.
 
-## 60. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
+## 61. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
 - On the test server: no remote computer or account needed.
 - Automatic. The same keys plus a proxy to nowhere and TLS and NLA off, from an untrusted file.
 
-## 61. `app-dies`: the app dies, its session carries on
+## 62. `app-dies`: the app dies, its session carries on
 - On the test server: no remote computer or account needed.
 - Automatic. The runner kills the app once the connection shows in its window, then ends the session left.
 
-## 62. `session-crashes`: a session crashes, the app carries on
+## 63. `session-crashes`: a session crashes, the app carries on
 - On the test server: no remote computer or account needed.
 - Automatic. The runner kills the session; the app shows its error, and the runner closes it.
 
-## 63. `vnc-test-server`: the runner's own VNC case, on an Xvnc it starts
+## 64. `vnc-test-server`: the runner's own VNC case, on an Xvnc it starts
 - On the test server: TigerVNC's Xvnc, which the runner starts on 127.0.0.1:5975. No VNC server or account needed; skipped where TigerVNC isn't installed.
 - Automatic.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 64. `vnc-reconnect`: a VNC connection that goes silent, and comes back
+## 65. `vnc-reconnect`: a VNC connection that goes silent, and comes back
 - On the test server: the runner's own Xvnc. Setup: `--debug=vnc`, `--test-drop=silent:5` (five seconds in, nothing comes from the server any more).
 - Automatic: the session gives the connection up after nine seconds of nothing, and is back at the first attempt.
 - Without anyone: scripts/live-smoke.sh runs it.
 
-## 65. `vnc-reconnect-off`: reconnecting turned off for a VNC connection
+## 66. `vnc-reconnect-off`: reconnecting turned off for a VNC connection
 - On the test server: the runner's own Xvnc. Setup: as above, with `--set=autoreconnection enabled:i:0`.
 - Automatic: the session ends with the reason, and nothing is tried again.
 - Without anyone: scripts/live-smoke.sh runs it.

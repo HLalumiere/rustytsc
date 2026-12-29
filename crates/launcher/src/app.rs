@@ -20,6 +20,10 @@ use crate::viewport::Viewport;
 use crate::window::{Dialog, NOT_SAVED};
 use crate::{prompts, store};
 
+pub mod joining;
+
+use joining::{Sharing, Stage, Wait};
+
 /// What the user is told when a session is of another version than the app (it speaks
 /// another prompt or host protocol): the package was updated while the app ran, and the
 /// app starts the new session program.
@@ -63,6 +67,8 @@ struct Running {
     recent: Option<String>,
     /// The app's end of the host socket, until its viewport takes it.
     host_socket: Option<std::os::unix::net::UnixStream>,
+    /// A RemoteApp one: the programs that share it, and its own question about that.
+    sharing: Sharing,
     _hold: gio::ApplicationHoldGuard,
 }
 
@@ -125,6 +131,8 @@ pub struct Launcher {
     manager_from: RefCell<Vec<Rc<Dialog>>>,
     /// Set while the manager is being built: it shows a missing directory itself.
     manager_opening: Cell<bool>,
+    /// Keeps an app started for a command line here until that comes ([`Action::Serve`]).
+    serving: RefCell<Option<gtk::gio::ApplicationHoldGuard>>,
     /// Each hosted session's viewport, wherever it shows (a tab, a window of ours, or
     /// nowhere while the session shows its own windows), with its directory entry.
     views: RefCell<HashMap<u32, (Viewport, Option<directory::NodeId>)>>,
@@ -181,6 +189,8 @@ pub struct SessionInfo {
     pub host: String,
     pub connected: bool,
     pub node: Option<directory::NodeId>,
+    /// The RemoteApp programs that run in it, with the entries they were started from.
+    pub programs: Vec<(String, Option<directory::NodeId>)>,
 }
 
 impl Launcher {
@@ -196,6 +206,7 @@ impl Launcher {
             manager: Default::default(),
             manager_from: Default::default(),
             manager_opening: Cell::new(false),
+            serving: RefCell::new(None),
             views: Default::default(),
             prefs: Cell::new(crate::prefs::Prefs::load()),
             locked: Cell::new(false),
@@ -395,18 +406,32 @@ impl Launcher {
     }
 
     /// Do what a command line asks (this start's, or one handed over by a later start).
-    pub fn open(self: &Rc<Self>, action: &Action, pass: &[String]) {
+    /// `wait`: the command line waits until what it starts is over.
+    pub fn open(self: &Rc<Self>, action: &Action, pass: &[String], wait: Option<Rc<Wait>>) {
         match action {
             // Plain `rustytsc`: what the preferences say.
             Action::Dialog(None) if pass.is_empty() && self.prefs.get().start == crate::prefs::Start::Manager => self.show_manager(),
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
-            Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
-            Action::Link(link) => crate::connect_link(self, link, pass),
-            Action::Entry(path) => self.connect_entry(path, pass),
+            Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass, wait),
+            Action::Link(link) => crate::connect_link(self, link, pass, wait),
+            Action::Entry(path) => self.connect_entry(path, pass, wait),
             Action::Manager => self.show_manager(),
             // Run in the calling process (main), never handed over.
             Action::List | Action::Import { .. } | Action::DirectoryPassword | Action::Menu(_) | Action::Help | Action::Version => {}
+            // Started for a command line that comes next: here until it does.
+            Action::Serve => {
+                self.serving.replace(Some(self.app.hold()));
+                let me = self.me.clone();
+                glib::timeout_add_local_once(SERVE_WAIT, move || {
+                    if let Some(l) = me.upgrade() {
+                        l.serving.take();
+                    }
+                });
+                return;
+            }
         }
+        // What it was here for holds the app itself by now.
+        self.serving.take();
     }
 
     /// A connection dialog on Default.rdp, whatever "Start with" says (the manager's
@@ -627,9 +652,22 @@ impl Launcher {
             });
         }
         {
+            let me = self.me.clone();
+            v.on_program(move |news| {
+                let Some(l) = me.upgrade() else { return };
+                match news {
+                    crate::viewport::ProgramNews::Started(number, error) => l.program_started(id, number, error),
+                    crate::viewport::ProgramNews::Over(number) => l.program_over(id, number),
+                }
+            });
+        }
+        {
             // The session ended: its tab or window goes.
             let (me, w) = (self.me.clone(), v.widget().downgrade());
             v.on_closed(move || {
+                if let Some(l) = me.upgrade() {
+                    l.link_broke(id);
+                }
                 let (Some(l), Some(w)) = (me.upgrade(), w.upgrade()) else { return };
                 if let Some(win) = crate::session_window::window_of(w.upcast_ref()) {
                     win.destroy();
@@ -733,6 +771,7 @@ impl Launcher {
                 pid,
                 recent: None,
                 host_socket: started.host,
+                sharing: Sharing::default(),
                 _hold: self.app.hold(),
             },
         );
@@ -1006,7 +1045,14 @@ impl Launcher {
 
     /// The running sessions, oldest first.
     pub fn sessions(&self) -> Vec<SessionInfo> {
-        let mut v: Vec<SessionInfo> = self.sessions.borrow().iter().map(|(id, r)| SessionInfo { id: *id, host: r.host.clone(), connected: r.connected, node: r.node }).collect();
+        let info = |id: &u32, r: &Running| {
+            let shares = r.sharing.stage == Stage::Hosts;
+            let programs: Vec<_> = r.sharing.programs.iter().filter(|p| p.started).map(|p| (p.name.clone(), p.node)).collect();
+            // Its own program over, the session goes on for others: not that entry's any more.
+            let node = r.node.filter(|n| !shares || !r.connected || programs.iter().any(|(_, p)| *p == Some(*n)));
+            SessionInfo { id: *id, host: r.host.clone(), connected: r.connected, node, programs }
+        };
+        let mut v: Vec<SessionInfo> = self.sessions.borrow().iter().map(|(id, r)| info(id, r)).collect();
         v.sort_by_key(|s| s.id);
         v
     }
@@ -1427,7 +1473,7 @@ impl Launcher {
 
     /// `--connect=Group/Name`: open the directory (asking for its password if the
     /// keyring can't), then connect that entry.
-    pub fn connect_entry(self: &Rc<Self>, path: &str, pass: &[String]) {
+    pub fn connect_entry(self: &Rc<Self>, path: &str, pass: &[String], wait: Option<Rc<Wait>>) {
         let hold = self.app.hold();
         let me = self.me.clone();
         let (path, pass) = (path.to_string(), pass.to_vec());
@@ -1436,7 +1482,7 @@ impl Launcher {
             Box::new(move |ok| {
                 let _ = &hold;
                 if let (true, Some(l)) = (ok, me.upgrade()) {
-                    l.connect_opened(&path, &pass);
+                    l.connect_opened(&path, &pass, wait);
                 }
             }),
         );
@@ -1563,7 +1609,7 @@ impl Launcher {
     }
 
     /// Connect the entry at `path` of the open directory.
-    fn connect_opened(self: &Rc<Self>, path: &str, pass: &[String]) {
+    fn connect_opened(self: &Rc<Self>, path: &str, pass: &[String], wait: Option<Rc<Wait>>) {
         let found = self.directory.borrow().as_ref().map(|s| s.dir.find(path));
         match found {
             // In a tab when the preferences say so (as the manager's Connect).
@@ -1571,10 +1617,15 @@ impl Launcher {
                 let mut pass = pass.to_vec();
                 pass.push("--host-tab".into());
                 let Some(session) = self.connect_node_hosted(id, &pass, true) else { return };
+                self.wait_for(session, wait);
                 let name = self.directory.borrow().as_ref().and_then(|s| s.dir.get(id).map(|n| n.name.clone())).unwrap_or_default();
                 self.host_view(session, &name, Some(id), Place::Tab);
             }
-            Some(Ok(id)) => self.connect_node(id, pass),
+            Some(Ok(id)) => {
+                if let Some(session) = self.connect_node(id, pass) {
+                    self.wait_for(session, wait);
+                }
+            }
             Some(Err(e)) => self.show_error(&format!("{e}."), None, None),
             None => {}
         }
@@ -1596,15 +1647,16 @@ impl Launcher {
     /// Connect entry `id` of the open directory: its effective settings in a private
     /// runtime file, its accounts kept to answer the session's questions.
     /// In a window of ours (or its own windows: full screen, several monitors, RemoteApp).
-    pub fn connect_node(self: &Rc<Self>, node: directory::NodeId, pass: &[String]) {
-        let Some(id) = self.connect_node_hosted(node, pass, true) else { return };
+    pub fn connect_node(self: &Rc<Self>, node: directory::NodeId, pass: &[String]) -> Option<u32> {
+        let id = self.connect_node_hosted(node, pass, true)?;
         let (name, size) = {
             let guard = self.directory.borrow();
-            let Some(s) = guard.as_ref() else { return };
+            let s = guard.as_ref()?;
             let name = s.dir.get(node).map(|n| n.name.clone()).unwrap_or_default();
             (name, file_size(&directory::resolve::to_rdp(&s.dir, node)))
         };
         self.host_view(id, &name, Some(node), Place::Window(size));
+        Some(id)
     }
 
     /// The host socket of session `id` (started for a tab), once.
@@ -1709,8 +1761,10 @@ impl Launcher {
                             store::Recent::note(&host);
                         }
                         eprintln!("session {id}: connected");
+                        r.sharing.programs.iter_mut().filter(|p| p.is_first()).for_each(|p| p.started = true);
                         drop(sessions);
                         self.notify_manager();
+                        self.settle_joins();
                         return;
                     }
                     Status::Reconnecting { attempt, max } => eprintln!("session {id}: reconnecting ({attempt} of {max})"),
@@ -1725,6 +1779,7 @@ impl Launcher {
                 }
                 return;
             }
+            ToLauncher::Join { id: q, join } => return self.asked_to_join(id, q, join),
             ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows. It is for the computer the user chose, not
@@ -1780,6 +1835,11 @@ impl Launcher {
                 crate::screens::ask(q, places, choose, remember, primary, screens, reply)
             }
         };
+        self.present_question(id, dialog);
+    }
+
+    /// Show session `id`'s question, which goes with it.
+    fn present_question(&self, id: u32, dialog: adw::AlertDialog) {
         let parent = self.session_parent(id);
         prompts::present(&dialog, parent.as_ref());
         // Only open dialogs are kept, to be closed if the session ends first: one closed
@@ -1864,7 +1924,7 @@ impl Launcher {
         if let Some(win) = view.and_then(|(v, _)| crate::session_window::window_of(v.widget().upcast_ref())) {
             win.destroy();
         }
-        let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
+        let Some(mut r) = self.sessions.borrow_mut().remove(&id) else { return };
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
             d.force_close();
@@ -1887,6 +1947,8 @@ impl Launcher {
                 })
             }
         };
+        let well = r.connected && r.ended.as_ref().map_or(r.stopped || code == Some(0), |(ok, _)| *ok);
+        self.sharing_over(id, std::mem::take(&mut r.sharing), well, message.as_deref());
         // A failure before connecting goes back to the dialog it came from.
         let back = r.dialog.as_ref().filter(|_| !r.connected);
         match message {
@@ -1950,6 +2012,9 @@ impl Launcher {
 /// sent a signal: a disconnect from the server takes a moment, a session still connecting
 /// (or stuck) may not end at all.
 const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an app started for a command line waits for it, with nothing else to do.
+const SERVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long an exited session's last messages are waited for, if its socket stays open.
 const LAST_WORDS: std::time::Duration = std::time::Duration::from_secs(1);

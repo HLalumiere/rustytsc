@@ -51,7 +51,7 @@ pub const KNOWN_KEYS: &[KeyInfo] = &[
     k("authentication level", Int, Security, "0 connect on failure, 1 refuse, 2 warn"),
     k("enablecredsspsupport", Int, Security, "Use CredSSP (NLA)"),
     k("negotiate security layer", Int, Security, "Negotiate the security layer"),
-    k("disableconnectionsharing", Int, Security, "Always start a new session process"),
+    k("disableconnectionsharing", Int, Security, "Never share a RemoteApp session with another program"),
     k("restricted administrative mode", Int, Security, "Connect in Restricted Admin mode"),
     k("redirectedauthentication", Int, Security, "Remote Credential Guard"),
     k("administrative session", Int, Security, "Connect to the console/admin session"),

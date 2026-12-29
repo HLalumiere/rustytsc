@@ -47,6 +47,20 @@
 #              again, at once when the session has another number (#22), after 5 s when it has
 #              the same one; not when the session is still there, nor when the user had closed
 #              the program just before (then the session is logged off).
+#   takeover   the server keeps one session a user, and a second connection signs in: the first
+#              ends saying so in words, and its windows show in the second.
+#   shared     several programs in one session, over one connection, with a stand-in for the
+#              app that asks for them (tests/smoke/stand-in-app.py): the session asks before it
+#              connects, and doesn't when told that another one has the program; a second
+#              program opens in a window with an app_id of its own; one that isn't there leaves
+#              the others be; one closed leaves the others too, and the app hears it; one asked
+#              for as the last window closed holds the logoff; the computer restarted, all that
+#              ran is started again, and nothing the user had closed; the last one closed, the
+#              session is logged off.
+#   together   the same with the app itself (rustytsc): programs started at once, one of which
+#              signs in for all (the first, called off, leaves it to the next); a setting
+#              apart asks before a second connection; --wait with the app running, with none,
+#              and for a program that doesn't start.
 #   farm       signed in, the server redirects to another: the session goes on there, in the
 #              same process and window, at the size of now; keys typed before are not sent
 #              there (#28), those typed after are, once. The same for a program's windows,
@@ -57,18 +71,23 @@
 # the icons (sway can't); a real lock screen; a farm with a broker.
 #
 #   bash scripts/rail-smoke.sh [--keep]     # --keep leaves the servers, sway and the windows
-#   CASES="K16 main restart farm scale"     # some of them (main: every other K, one session)
+#   CASES="K16 main restart takeover shared together farm scale"     # some of them (main: every other K, one session)
 # Controls, each of which must FAIL (none is part of a normal run):
+#   (RAIL_PICTURES=1: together leaves a picture of the manager with the programs listed)
 #   RAIL_BREAK=deaf       the server follows no message (sizes, closes): K12, K4 and K1
 #   RAIL_BREAK=icons      it sends no icon: K10
 #   RAIL_BREAK=screen     it shows another screen for the short switch only: K17
 #   RAIL_BREAK=drop       the connection is cut where the computer restarts and where the
 #                         farm redirects: restart and farm
+#   RAIL_BREAK=join       the stand-in app always says that another session has the program:
+#                         shared
+#   RAIL_BREAK=apart      every program started in the app asks for a connection of its own:
+#                         together
 #
 # RemoteApp needs EGL (llvmpipe does): without it, everything but the farm is skipped, or
 # fails where SMOKE_REQUIRE_GPU is set (CI). Its folder is /tmp/rt-rail (SMOKE_DIR), the
 # servers are on port 33930 (RT_PORT) of 127.0.0.1 and the loopback addresses after it: a
-# redirection names an address and never a port. Takes about 30 s. Headless; nothing touches
+# redirection names an address and never a port. Takes about 130 s. Headless; nothing touches
 # the desktop. Needs sway, grim, python3 with PyGObject, openssl, gcc.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,13 +112,14 @@ PIX="python3 $ROOT/tests/smoke/pix.py"
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
-CASES=${CASES:-K16 main restart farm scale}
+CASES=${CASES:-K16 main restart takeover shared together farm scale}
 for c in $CASES; do
-    case $c in K16 | main | restart | farm | scale) ;; *) echo "CASES: no case $c here (these are: K16 main restart farm scale)"; exit 2 ;; esac
+    case $c in K16 | main | restart | takeover | shared | together | farm | scale) ;; *) echo "CASES: no case $c here (these are: K16 main restart takeover shared together farm scale)"; exit 2 ;; esac
 done
 want() { [[ " $CASES " == *" $1 "* ]]; }
-case "$BREAK" in "" | deaf | icons | screen | drop) ;; *) echo "RAIL_BREAK is deaf, icons, screen or drop"; exit 2 ;; esac
+case "$BREAK" in "" | deaf | icons | screen | drop | join | apart) ;; *) echo "RAIL_BREAK is deaf, icons, screen, drop, join or apart"; exit 2 ;; esac
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+want together && [ ! -x "$BIN/rustytsc" ] && { echo "$BIN/rustytsc is missing: scripts/cargo.sh build -p rustytsc (or CASES without together)"; exit 2; }
 for tool in swaymsg grim python3 openssl gcc stdbuf; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
@@ -112,6 +132,7 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_term "^$BIN/rustytsc( |$)"
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     kb_stop
@@ -132,7 +153,7 @@ rt_build_server || exit 2
 # Every window floats at its own size, as on a desktop; the parts that run side by side
 # open theirs without taking the focus (see below).
 smoke_start_sway <<< "for_window [app_id=\"$APP_ID\"] floating enable" || { stop; exit 2; }
-SECS=180
+SECS=420
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 # One certificate for all of them: the sessions trust its fingerprint.
@@ -152,7 +173,8 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 # connections, so two sessions can't share one.
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
-    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13)
+    [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -202,6 +224,25 @@ session() {
         --credentials-fd=9 "$@" 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$W/$name.log" 2>&1 &
     PID[$name]=$!
 }
+# hosted NAME ANSWER [ARG...]: the same, started by the stand-in for the app, which answers
+# ANSWER when asked to join another session ("connect", say); wants NAME ID PROGRAM
+# [ARGUMENTS]: the app asks for another program there; hears NAME RE [SECONDS] [MARK]: what
+# the session tells it.
+declare -A SESSION=()
+hosted() {
+    local name=$1 answer=$2 i
+    shift 2
+    [ "$BREAK" = join ] && answer=joined
+    printf 'full address:s:%s:%s\r\nusername:s:%s\r\n' "${ADDRESS[$name]}" "$RT_PORT" "$RT_USER" > "$W/$name.rdp"
+    [ -p "$W/$name.wants" ] || mkfifo "$W/$name.wants"
+    XDG_CURRENT_DESKTOP=GNOME setsid python3 "$ROOT/tests/smoke/stand-in-app.py" "$W/$name.wants" "$W/$name-app.log" "$answer" -- \
+        "$BIN/rustytsc-session" "$W/$name.rdp" --connect-untrusted --cert-fingerprint="$RT_FP" --credentials-fd=9 "$@" \
+        9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$W/$name.log" 2>&1 &
+    PID[$name]=$!
+    for i in $(seq 50); do SESSION[$name]=$(pgrep -P "${PID[$name]}" -f "^$BIN/rustytsc-session ") && break; sleep 0.1; done
+}
+wants() { local name=$1; shift; echo "start $*" > "$W/$name.wants"; }
+hears() { said "$1-app" "${@:2}"; }
 # child PID: a process of ours still, not a pid used again (smoke_child knows only the main
 # shell's, and the parts that run side by side are shells of their own).
 child() { [ "$(ps -o ppid= -p "$1" 2> /dev/null | tr -d ' ')" = "$BASHPID" ]; }
@@ -225,8 +266,17 @@ def walk(n):
         print(n["id"], r["x"], r["y"], r["width"], r["height"], "yes" if n["focused"] else "no", n["name"])
     for c in n.get("nodes", []) + n.get("floating_nodes", []):
         walk(c)
-walk(json.load(sys.stdin))' "${PID[$1]}"
+walk(json.load(sys.stdin))' "${SESSION[$1]:-${PID[$1]}}"
 }
+# app_id NAME TITLE: the app_id of the window whose title begins so.
+app_id() { local id; id=$(window "$1" "$2" | cut -d' ' -f1); swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("id") == int(sys.argv[1]):
+        print(n["app_id"])
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))' "${id:-0}"; }
 # window NAME TITLE: the line of the one whose title begins so.
 window() { windows "$1" | awk -v t="$2" '{ s = $0; for (i = 0; i < 6; i++) sub(/^[^ ]+ /, "", s) } index(s, t) == 1 { print; exit }'; }
 shows() { [ -n "$(window "$1" "$2")" ]; }
@@ -677,6 +727,223 @@ closed() {
 closed_same() { closed closed 2; }
 closed_other() { closed closed2 3; }
 
+# --- One session a user, and a second connection --------------------------------------------
+takeover() {
+    session taken --app=notepad --debug=rail
+    opens taken || return
+    # Another connection to the same server, for the same user.
+    session taker --app=paint --debug=rail
+    expect "takeover: the second connection's program shows, its picture its own" eval 'said taker "rail: window 101 drawn" 20 && settled 5 shows taker "Untitled - Paint"'
+    expect "takeover: with the window of the first, whose session it is" settled 3 shows taker "Untitled - Notepad"
+    expect "takeover: the first ends, by itself, and that is no failure (status 0)" eval 'ended taken 10 && [ "$STATUS" = 0 ]'
+    expect "takeover: and says why, in words" said taken "The session was opened from another connection\." 1
+    expect "takeover: it doesn't connect again" [ "$(times taken 0 "connection [0-9]+: from ")" = 2 ]
+    wm taker "Untitled - Paint" kill
+    wm taker "Untitled - Notepad" kill
+    expect "takeover: the second ends with its last window, status 0" eval 'ended taker 12 && [ "$STATUS" = 0 ]'
+    expect "takeover: no panic" eval 'no_panic taken && no_panic taker'
+}
+
+# --- Several programs in one session ---------------------------------------------------------
+shared() {
+    local m l h
+    # One whose program another session has: it has nothing to do. And one that isn't to have
+    # a second connection, and one whose program didn't start there.
+    hosted asks joined --app=notepad
+    expect "shared: a program that another session has: this one ends, status 0" eval 'ended asks 10 && [ "$STATUS" = 0 ]'
+    hosted asks cancelled --app=notepad
+    expect "shared: not to connect a second time: it ends, status 0" eval 'ended asks 10 && [ "$STATUS" = 0 ]'
+    expect "shared: the app hears that it was called off" hears asks "^prompt: cancelled" 1
+    hosted asks "failed:it did not start there" --app=notepad
+    expect "shared: a program that didn't start in the other: a status that isn't 0, and why" eval 'ended asks 10 && [ "$STATUS" != 0 ] && hears asks "^prompt: ended .*it did not start there" 1'
+    expect "shared: none of them connected" [ "$(times asks 0 "connection [0-9]+: from ")" = 0 ]
+
+    # One program gone to the notification area, say, and the other one closed: the session is
+    # left, not logged off, which would end the first.
+    hosted asks connect --app=notepad --debug=rail --logoff-after=3
+    opens asks || return
+    wants asks 1 paint
+    expect "shared: hidden: two programs" settled 5 count_is asks 2
+    tell asks "rail show 101 hidden"
+    settled 3 count_is asks 1
+    wm asks "Untitled - Notepad" kill
+    expect "shared: one hidden, the last one on screen closed: the session is disconnected" eval 'ended asks 12 && said asks "the last window was hidden, not closed; disconnecting" 0'
+    expect "shared: and not logged off" [ "$(times asks 0 "rail: exec .conhost")" = 0 ]
+
+    # A desktop entry for one of the programs, whose windows then have its name.
+    mkdir -p "$XDG_DATA_HOME/applications"
+    printf '[Desktop Entry]\nType=Application\nName=Paint there\nExec=true\n' > "$XDG_DATA_HOME/applications/$APP_ID-paint.desktop"
+    hosted shared connect --app=notepad "--app-args=a b.txt" --debug=rail --logoff-after=3
+    opens shared || return
+    expect "shared: the session asked first: the program, the computer, the account, what differs from the usual" \
+        hears shared "^prompt: join\|0\|notepad\|a b\.txt\|notepad\|${ADDRESS[shared]}:$RT_PORT\|$RT_USER\|settings:" 1
+    wants shared 1 paint "c d.png"
+    expect "shared: a second program opens in the session, its picture its own" eval 'settled 5 shows shared "Untitled - Paint" && settled 3 whole shared "Untitled - Paint" 209040'
+    expect "shared: with its arguments, and the app hears that it started" eval 'heard shared 0 "rail: exec \"paint\" \"c d.png\"" 1 && hears shared "^host: started 1" 1'
+    expect "shared: beside the first one's, over one connection" eval 'count_is shared 2 && [ "$(times shared 0 "connection [0-9]+: from ")" = 1 ]'
+    expect "shared: its windows are told apart ($(app_id shared "Untitled - Paint"))" settled 3 eval '[ "$(app_id shared "Untitled - Paint")" = $APP_ID-paint ]'
+    expect "shared: one without a desktop entry has ours" [ "$(app_id shared "Untitled - Notepad")" = $APP_ID ]
+    wants shared 2 nothing-there
+    expect "shared: one that isn't there: the app hears why" hears shared "^host: failed 2 nothing-there didn't start: the program wasn't found" 3
+    sleep 1
+    expect "shared: and the others stay" count_is shared 2
+
+    wm shared "Untitled - Notepad" kill
+    expect "shared: one closed, the app hears it (after about 5 s)" hears shared "^host: over 0" 8
+    expect "shared: and the other stays" eval 'count_is shared 1 && shows shared "Untitled - Paint"'
+
+    # Slower than the 3 s the session waits for before it logs off.
+    tell shared "rail slow 2500"
+    m=$(smark shared)
+    wm shared "Untitled - Paint" kill
+    settled 3 count_is shared 0
+    sleep 1
+    wants shared 3 notepad
+    expect "shared: one asked for as the last window closed: its window comes" settled 8 shows shared "Untitled - Notepad"
+    sleep 1
+    expect "shared: and the session wasn't logged off" eval '[ "$(times shared "$m" "rail: exec .conhost")" = 0 ] && count_is shared 1'
+    tell shared "rail slow 0"
+
+    # The computer restarts, with a third program open and one closed before.
+    wants shared 4 paint
+    settled 5 shows shared "Untitled - Paint"
+    hears shared "^host: over 1" 8
+    m=$(smark shared); l=$(lmark shared)
+    tell shared "rail restart 3" "rail: restarting"
+    expect "shared: the computer restarted: both are started again, once each" \
+        eval 'heard shared "$m" "rail: exec \"paint\"" 15 && heard shared "$m" "rail: exec \"notepad\"" 5 && sleep 1 && [ "$(times shared "$m" "rail: exec \"")" = 2 ]'
+    expect "shared: their windows show" eval 'settled 5 shows shared "Untitled - Paint" && settled 5 shows shared "Untitled - Notepad" && count_is shared 2'
+    expect "shared: with its name again" settled 3 eval '[ "$(app_id shared "Untitled - Paint")" = $APP_ID-paint ]'
+
+    wm shared "Untitled - Notepad" kill
+    wm shared "Untitled - Paint" kill
+    expect "shared: the last closed, the session is logged off and ends, status 0" eval 'ended shared 12 && [ "$STATUS" = 0 ] && said shared "logging off the remote session" 0'
+    expect "shared: no panic" eval 'no_panic shared && no_panic asks'
+}
+
+# --- The same with the app ---------------------------------------------------------------------
+# starts ARG...: rustytsc for that server, in the background, all to one log; its pid in $!.
+starts() {
+    local apart=()
+    [ "$BREAK" = apart ] && apart=(--set=disableconnectionsharing:i:1)
+    XDG_CURRENT_DESKTOP=GNOME GDK_BACKEND=wayland setsid "$BIN/rustytsc" --session-binary="$BIN/rustytsc-session" --session-output=inherit "$W/together.rdp" \
+        --connect-untrusted --cert-fingerprint="$RT_FP" --logoff-after=3 "${apart[@]}" "$@" < /dev/null >> "$W/together.log" 2>&1 &
+}
+# starts_entry NAME ARG...: the same for an entry of the connections directory.
+starts_entry() {
+    XDG_CURRENT_DESKTOP=GNOME GDK_BACKEND=wayland setsid "$BIN/rustytsc" --session-binary="$BIN/rustytsc-session" --session-output=inherit "--connect=entries/$1" \
+        --cert-fingerprint="$RT_FP" --logoff-after=3 "${@:2}" < /dev/null >> "$W/together.log" 2>&1 &
+}
+# exits PID SECONDS: that start ends; its status in STATUS.
+exits() { PID[start]=$1; ended start "$2"; }
+running() { child "$1"; }
+# asked: a question of the app's is on screen and has the keyboard (within 20 s: the app logs
+# a question before it draws its first window). A key pressed sooner is lost.
+asked() {
+    local i
+    for i in $(seq 100); do
+        swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("focused") and n.get("pid"):
+        with open("/proc/%d/cmdline" % n["pid"], "rb") as f:
+            sys.exit(f.read().split(b"\0")[0].decode() != sys.argv[1])
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))
+sys.exit(1)' "$BIN/rustytsc" 2> /dev/null && { sleep 1; return 0; }
+        sleep 0.2
+    done
+    echo "asked: no question of the app's has the keyboard"
+    return 1
+}
+# password: the test server's, typed in the app's question.
+password() { asked; type_text "$RT_PASSWORD"; key 28; }
+# signed_in: how many connections signed in; is_session N: "together" is the app's session N.
+signed_in() { times together 0 "connection [0-9]+: logon nla"; }
+is_session() { SESSION[together]=$(tail -n +"$(( ${2:-0} + 1 ))" "$W/together.log" | sed -n "s/^session $1: started .*(pid \([0-9]*\))$/\1/p" | tail -1); [ -n "${SESSION[together]}" ]; }
+# need WHAT COMMAND...: as expect; without it the rest would only wait for nothing.
+need() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; grim -s 0.5 "$W/together-failed.png" 2> /dev/null; dump together; return 1; fi; }
+together() {
+    local first second third w l p
+    printf 'full address:s:%s:%s\r\nusername:s:%s\r\n' "${ADDRESS[together]}" "$RT_PORT" "$RT_USER" > "$W/together.rdp"
+    : > "$W/together.log"
+    # Two at once: one asks for the password, and is called off; the other goes on.
+    starts --app=notepad; first=$!
+    said together "session 1: asks for credentials" 20 || { fail "together: no question for the password"; dump together; return; }
+    starts --app=paint; second=$!
+    need "together: a second program waits for the first one's sign-in" said together "session 2: waits for another session" 10 || return
+    expect "together: its start is over, status 0 (the app has it)" eval 'exits $second 5 && [ "$STATUS" = 0 ]'
+    asked; key 1
+    need "together: the first called off, the second asks for the password" said together "session 2: asks for credentials" 10 || return
+    starts --app=notepad; third=$!
+    expect "together: and a third waits for that one" said together "session 3: waits for another session" 10
+    password
+    said together "session 2: connected" 20 || { fail "together: not connected"; dump together; return; }
+    is_session 2
+    need "together: both programs' windows show, in one session" eval 'settled 8 count_is together 2 && shows together "Untitled - Paint" && shows together "Untitled - Notepad"' || return
+    expect "together: over one connection, with one password typed" eval '[ "$(signed_in)" = 1 ] && [ "$(grep -ac "asks for credentials" "$W/together.log")" = 2 ]'
+    expect "together: the third session's process has gone" said together "session 3: exited \(status 0\)" 5
+
+    # --wait, for one that isn't there: beside the app that runs.
+    starts --wait --app=nothing-there; w=$!
+    expect "together: --wait for a program that isn't there: status 1" eval 'exits $w 15 && [ "$STATUS" = 1 ]'
+    expect "together: and it says why" said together "^rustytsc: nothing-there didn't start: the program wasn't found" 1
+    said together "error shown: nothing-there didn't start" 3; asked; key 28
+    expect "together: the others stay" count_is together 2
+    wm together "Untitled - Paint" kill
+    said together "session 2: its program 0 is over" 8
+    starts --wait --app=paint; w=$!
+    need "together: a program opens again, and --wait stays" eval 'settled 8 shows together "Untitled - Paint" && sleep 1 && running $w' || return
+    wm together "Untitled - Paint" kill
+    expect "together: until its windows are closed: status 0, the other one still there" eval 'exits $w 10 && [ "$STATUS" = 0 ] && count_is together 1'
+    expect "together: still one connection" [ "$(signed_in)" = 1 ]
+
+    # A setting apart.
+    starts --wait --app=paint --set=audiomode:i:2; w=$!
+    need "together: with another setting, the app asks before a second connection" said together "asks before a second connection \(session 2 differs in: [A-Z].*\)" 10 || return
+    asked; grim -s 0.5 "$W/together-asks.png" 2> /dev/null; key 1
+    expect "together: declined: nothing connects, and --wait says so with status 1" eval 'exits $w 10 && [ "$STATUS" = 1 ] && [ "$(signed_in)" = 1 ]'
+    l=$(lmark together)
+    starts --app=paint --set=audiomode:i:2
+    said together "asks before a second connection" 10 "$l"; asked; alt 24
+    need "together: agreed to: the second connection asks for its password" said together "asks for credentials" 10 "$l" || return
+    password
+    expect "together: and there are two" eval 'said together "session [0-9]+: connected" 20 "$l" && [ "$(signed_in)" = 2 ]'
+    smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
+    unset 'SESSION[together]'
+
+    # No app running: --wait starts one apart, which outlives it no longer than it has to.
+    # (With a server of its own: that one's windows outlive its connections.)
+    mkdir "$W/entries"
+    for p in notepad paint; do
+        printf 'full address:s:%s:%s\r\nusername:s:%s\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:%s\r\nremoteapplicationname:s:My %s\r\n' \
+            "${ADDRESS[alone]}" "$RT_PORT" "$RT_USER" "$p" "$p" > "$W/entries/$p.rdp"
+    done
+    timeout 30 "$BIN/rustytsc" "--import=$W/entries" > "$W/import.log" 2>&1 < /dev/null
+    l=$(lmark together)
+    starts_entry paint --wait; w=$!
+    said together "asks for credentials" 20 "$l" || { fail "together: --wait without an app: nothing asks"; dump together; return; }
+    expect "together: --wait with no app running: the app is a process of its own" eval '[ "$(pgrep -cf "^$BIN/rustytsc --serve")" -ge 1 ] && running $w'
+    password
+    said together "session 1: connected" 20 "$l"
+    is_session 1 "$l"
+    need "together: the program shows, and --wait stays" eval 'settled 8 shows together "Untitled - Paint" && running $w' || return
+    starts_entry notepad
+    expect "together: another entry of the directory opens beside it, over the same connection" eval 'settled 8 shows together "Untitled - Notepad" && count_is together 2 && [ "$(times alone 0 "connection [0-9]+: from ")" = 1 ]'
+    if [ -n "${RAIL_PICTURES:-}" ]; then
+        "$BIN/rustytsc" --manager < /dev/null >> "$W/together.log" 2>&1; sleep 2
+        grim "$W/together-manager.png"
+        swaymsg '[title="Connection Manager"] kill' > /dev/null; sleep 1
+    fi
+    wm together "Untitled - Notepad" kill
+    said together "session 1: its program 1 is over" 8 "$l"
+    wm together "Untitled - Paint" kill
+    expect "together: closed, the session ends, and --wait with it, status 0" eval 'exits $w 15 && [ "$STATUS" = 0 ]'
+    expect "together: and the app" settled 5 eval '[ -z "$(smoke_mine "^$BIN/rustytsc --serve")" ]'
+    expect "together: no panic" no_panic together
+}
+
 # --- A farm: the server redirects the running session -----------------------------------------
 farm() {
     local m l id
@@ -902,7 +1169,7 @@ scaled() {
 
 # --- The run -----------------------------------------------------------------------------------
 GPU=1
-if want K16 || want main || want restart || want scale; then
+if want K16 || want main || want restart || want takeover || want shared || want together || want scale; then
     "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
     if ! grep -aq "^capability gpu: yes" "$W/capabilities.txt"; then
         GPU=
@@ -927,6 +1194,8 @@ swaymsg 'no_focus [title="Notepad"]' > /dev/null
 if [ -n "$GPU" ] && want restart; then
     for p in restart closed_same closed_other; do part $p & PARTS+=("$p $!"); done
 fi
+if [ -n "$GPU" ] && want shared; then serve shared --gfx --rail; serve asks --gfx --rail; part shared & PARTS+=("shared $!"); fi
+if [ -n "$GPU" ] && want takeover; then serve taken --gfx --rail --single-session; part takeover & PARTS+=("takeover $!"); fi
 want farm && { part farm & PARTS+=("farm $!"); }
 [ -n "${MAIN:-}" ] && main_end
 for p in ${PARTS[@]+"${PARTS[@]}"}; do
@@ -936,6 +1205,8 @@ for p in ${PARTS[@]+"${PARTS[@]}"}; do
     # A part that checked nothing failed too.
     grep -q "^PASS: " "$W/${p% *}.out" && ! grep -q "^FAIL: " "$W/${p% *}.out" || FAILED=1
 done
+# Alone, for the keyboard: the app's questions are answered by it.
+if [ -n "$GPU" ] && want together; then serve together --gfx --rail; serve alone --gfx --rail; echo "--- together"; together; fi
 # Alone, at the end: it changes the screen.
 if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
 if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi

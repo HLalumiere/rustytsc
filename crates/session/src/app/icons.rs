@@ -5,6 +5,9 @@
 //! Elsewhere, WSLg included, every window shows the application's icon from its desktop
 //! entry (`scripts/install-desktop.sh`).
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use wayland_client::globals::GlobalList;
@@ -22,28 +25,69 @@ pub(super) struct ToplevelIcons {
     manager: Option<XdgToplevelIconManagerV1>,
     /// Said whether the remote computer's icons can be shown.
     told: bool,
-    /// The app_id of the windows given icons (see [`app_id`]).
-    app_id: String,
+    /// The session's first program: a window's, where nothing else is known.
+    program: String,
+    /// The app_ids of a program that this computer has a desktop entry for (see
+    /// [`entries`]), once looked for.
+    entries: Option<HashSet<String>>,
 }
 
-/// The app_id of `program`'s windows once they have its icon: not our own, whose desktop
+/// The app_id of `program`'s windows, once they have its icon or a desktop entry has that
+/// name: not our own, whose desktop
 /// entry's icon Plasma's taskbar shows whatever icon the window has (6.6). One for each
 /// program, by which the taskbar groups windows, as Windows' does. (A dash, not a dot: a
 /// desktop may look the part after the last dot up as a program of this computer.)
 fn app_id(program: &str) -> String {
-    let name = program.trim_start_matches('|').rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
-    let name: String = name.strip_suffix(".exe").unwrap_or(&name).chars().filter(char::is_ascii_alphanumeric).take(64).collect();
+    let name: String = super::programs::program_name(program).chars().filter(char::is_ascii_alphanumeric).take(64).collect();
     format!("{}-{}", super::caps::app_id(), if name.is_empty() { "remoteapp" } else { &name })
+}
+
+/// The app_ids of programs (`<ours>-word`) that `folders` have desktop entries for, by an
+/// entry's own name or its `StartupWMClass`: the user's own, for Word on the remote
+/// computer, say. A window with such an app_id shows that entry's icon and name.
+fn entries(folders: impl Iterator<Item = PathBuf>) -> HashSet<String> {
+    let ours = app_id("x").trim_end_matches('x').to_string();
+    let mut found = HashSet::new();
+    for file in folders.filter_map(|f| std::fs::read_dir(f).ok()).flatten().flatten().map(|e| e.path()) {
+        if file.extension().is_none_or(|e| e != "desktop") {
+            continue;
+        }
+        let named = file.file_stem().and_then(|n| n.to_str()).map(str::to_string);
+        // (Only regular files, of a size an entry has: a pipe there would never end.)
+        let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
+        let text = if small { std::fs::read_to_string(&file).unwrap_or_default() } else { String::new() };
+        let class = text.lines().find_map(|l| l.strip_prefix("StartupWMClass=")).map(|c| c.trim().to_string());
+        found.extend([named, class].into_iter().flatten().filter(|id| id.starts_with(&ours)));
+    }
+    found
+}
+
+/// Where desktop entries are, as the desktop finds them.
+fn entry_folders() -> impl Iterator<Item = PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    // (In a Flatpak, XDG_DATA_HOME is the app's own: the user's entries are here.)
+    let home = var("HOME").map(|h| PathBuf::from(h).join(".local/share"));
+    let dirs = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let dirs: Vec<PathBuf> = std::env::split_paths(&dirs).collect();
+    var("XDG_DATA_HOME").map(PathBuf::from).into_iter().chain(home).chain(dirs).map(|d| d.join("applications"))
 }
 
 impl ToplevelIcons {
     pub(super) fn new(globals: &GlobalList, qh: &QueueHandle<App>) -> Self {
-        Self { manager: globals.bind(qh, 1..=1, ()).ok(), told: false, app_id: app_id("") }
+        Self { manager: globals.bind(qh, 1..=1, ()).ok(), told: false, program: String::new(), entries: None }
     }
 
     /// The windows are those of RemoteApp program `program`.
     pub(super) fn set_program(&mut self, program: &str) {
-        self.app_id = app_id(program);
+        self.program = program.into();
+    }
+
+    /// The app_id for a window of `program` (`None`: not known) that has `icons` of the
+    /// remote computer's or not. Ours, where the desktop would find no icon for another.
+    pub(super) fn app_id(&mut self, program: Option<&str>, icons: bool) -> String {
+        let own = app_id(program.unwrap_or(&self.program));
+        let known = (icons && self.manager.is_some()) || self.entries.get_or_insert_with(|| entries(entry_folders())).contains(&own);
+        if known { own } else { super::caps::app_id().to_string() }
     }
 
     /// The compositor takes window icons from pixels.
@@ -78,7 +122,6 @@ impl ToplevelIcons {
         // Applied with the window's next commit.
         manager.set_icon(window.xdg_toplevel(), Some(&icon));
         icon.destroy();
-        window.set_app_id(self.app_id.as_str());
         buffers
     }
 }
@@ -145,6 +188,23 @@ mod tests {
             assert_eq!(app_id(program), format!("{own}-{name}"), "{program}");
         }
         assert!(app_id(&"x".repeat(10_000)).len() < 200);
+    }
+
+    #[test]
+    fn a_program_with_a_desktop_entry_is_known() {
+        let dir = std::env::temp_dir().join(format!("rustytsc-entries-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.desktop")).unwrap();
+        let (word, excel, paint) = (app_id("winword"), app_id("excel"), app_id("mspaint"));
+        std::fs::write(dir.join(format!("{word}.desktop")), "[Desktop Entry]\nName=Word\n").unwrap();
+        std::fs::write(dir.join("my excel.desktop"), format!("[Desktop Entry]\nStartupWMClass={excel}\n")).unwrap();
+        std::fs::write(dir.join(format!("{paint}.txt")), "").unwrap();
+        std::fs::write(dir.join("other.desktop"), "[Desktop Entry]\nStartupWMClass=other\n").unwrap();
+        let found = entries([dir.clone(), dir.join("missing")].into_iter());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, HashSet::from([word.clone(), excel]));
+        let mut icons = ToplevelIcons { manager: None, told: false, program: "||winword".into(), entries: Some(found) };
+        assert_eq!(icons.app_id(None, false), word, "the session's first program");
+        assert_eq!(icons.app_id(Some("mspaint"), true), super::super::caps::app_id(), "no icon to show for it");
     }
 
     #[test]

@@ -232,6 +232,7 @@ struct Inner {
     /// Ctrl+Alt+Enter went to us, not the session: its release too.
     swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
+    on_program: RefCell<Option<OnProgram>>,
     on_hello: RefCell<Option<HelloFn>>,
     on_refused: RefCell<Option<RefusedFn>>,
     on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
@@ -310,6 +311,16 @@ impl WeakViewport {
     }
 }
 
+/// Who hears it.
+type OnProgram = Box<dyn Fn(ProgramNews)>;
+
+/// What a session says of one of its programs, by its number there.
+pub enum ProgramNews {
+    /// It started, or why it didn't.
+    Started(u32, Option<String>),
+    Over(u32),
+}
+
 impl Viewport {
     /// A viewport for the session at the other end of `sock` (its `--host-fd`).
     pub fn new(sock: UnixStream) -> Viewport {
@@ -360,6 +371,7 @@ impl Viewport {
             touching: Cell::new(false),
             swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
+            on_program: RefCell::new(None),
             on_hello: RefCell::new(None),
             on_refused: RefCell::new(None),
             on_fullscreen: RefCell::new(None),
@@ -457,6 +469,17 @@ impl Viewport {
     /// Called once the session closed its end (it ended).
     pub fn on_closed(&self, f: impl Fn() + 'static) {
         *self.inner.on_closed.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Called when the session says what became of one of its RemoteApp programs.
+    pub fn on_program(&self, f: impl Fn(ProgramNews) + 'static) {
+        *self.inner.on_program.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn program(&self, news: ProgramNews) {
+        if let Some(f) = self.inner.on_program.borrow().as_ref() {
+            f(news);
+        }
     }
 
     /// Called with the session's first message: whether it shows itself in windows of
@@ -882,6 +905,8 @@ impl Viewport {
                 }
             }
             ToApp::Title(_) => {}
+            ToApp::ProgramStarted { id, error } => self.program(ProgramNews::Started(id, error)),
+            ToApp::ProgramEnded { id } => self.program(ProgramNews::Over(id)),
             ToApp::Overlay { x, y, width, height, pixels } => {
                 let was = inner.panel.borrow().is_some();
                 let now = width > 0 && height > 0;

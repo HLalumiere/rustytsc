@@ -156,6 +156,9 @@ pub struct Options {
     pub test_fd: Option<(i32, i32)>,
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
+    /// `--logoff-after=SECONDS`: log a RemoteApp session off so long after its last window
+    /// closed (0..=3600), not 15 s in a session of the app's and 2 s in another.
+    pub logoff_after: Option<u32>,
     /// `--test-decoder-fail`: a hardware H.264 decoder fails once ([`media::fail_hardware_once`]).
     pub test_decoder_fail: bool,
 }
@@ -269,7 +272,7 @@ fn takes_value(name: &str) -> Option<bool> {
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "enlarge-filter" | "sharpen"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
-        | "test-drop" | "prompt-fd" | "host-fd" => true,
+        | "test-drop" | "logoff-after" | "prompt-fd" | "host-fd" => true,
         _ => return None,
     })
 }
@@ -624,6 +627,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
             }
             o.test_drop = Some(v.to_string());
         }
+        "logoff-after" => o.logoff_after = Some(v.parse().ok().filter(|s| *s <= 3600).ok_or_else(|| bad("0 to 3600 seconds"))?),
         _ => unreachable!("takes_value lists {name} with a value"),
     }
     Ok(())

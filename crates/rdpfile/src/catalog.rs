@@ -695,7 +695,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "restricted administrative mode", page: Page::Security, section: "Sign-in", label: "Restricted Admin mode", help: "Your credentials aren't sent to the remote computer", switch: Some("/restrictedAdmin"), applies: Applies::FreeRdp("RestrictedAdminModeRequired"), advanced: true, ..BASE },
     Setting { key: "redirectedauthentication", page: Page::Security, section: "Sign-in", label: "Remote Credential Guard", help: "Sign in without sending your credentials to the remote computer", switch: Some("/remoteGuard"), applies: Applies::FreeRdp("RemoteCredentialGuard"), advanced: true, ..BASE },
     Setting { key: "public mode", page: Page::Security, section: "Sign-in", label: "Public computer", help: "Don't save credentials or certificate decisions", switch: Some("/public"), applies: Applies::Rustytsc, advanced: true, ..BASE },
-    Setting { key: "disableconnectionsharing", page: Page::Security, section: "Sign-in", label: "Always a new session process", help: "Run this connection in its own process (mstsc may share one)", applies: Applies::Ignored("every connection is its own process here"), advanced: true, ..BASE },
+    Setting { key: "disableconnectionsharing", page: Page::Security, section: "Sign-in", label: "Never share a RemoteApp session", help: "Give this program a connection of its own, even if a session with the same settings is open", applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "rustytsc authentication packages", page: Page::Security, section: "Sign-in", label: "Authentication packages", help: "Such as !ntlm to refuse NTLM, or kerberos", applies: Applies::FreeRdp("AuthenticationPackageList"), trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc nla", page: Page::Security, section: "Protocols", label: "NLA", help: "Network Level Authentication: sign in before the session starts", default: ON, applies: Applies::FreeRdp("NlaSecurity"), trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "rustytsc tls", page: Page::Security, section: "Protocols", label: "TLS", help: "Encrypt the connection with TLS", default: ON, applies: Applies::FreeRdp("TlsSecurity"), trust: Trust::Trusted, advanced: true, ..BASE },
@@ -763,6 +763,40 @@ const STEERS: &[&str] = &[
 /// counts too: nobody knows here what it does.
 pub fn steers(key: &str) -> bool {
     find(key).is_none_or(|s| matches!(s.page, Page::Gateway | Page::RemoteApp) || s.trust == Trust::Trusted || STEERS.contains(&s.key))
+}
+
+/// What a RemoteApp file says of its program alone: which it is, how it is started and
+/// what it is called.
+const PROGRAMS_OWN: &[&str] = &[
+    "remoteapplicationprogram",
+    "remoteapplicationcmdline",
+    "remoteapplicationname",
+    "remoteapplicationfile",
+    "remoteapplicationexpandcmdline",
+    "remoteapplicationexpandworkingdir",
+    "remoteapplicationguid",
+    "remoteapplicationicon",
+    "remoteapplicationfileextensions",
+    "rustytsc title",
+    // Of the file itself.
+    "signature",
+    "signscope",
+];
+
+/// Whether two RemoteApp programs may differ in `key` and still run in one session: it says
+/// nothing of the connection (the program's own, what is only logged, what does nothing
+/// here). A key the catalog doesn't have keeps them apart, as nobody knows here what it does.
+pub fn may_differ_in_a_session(key: &str) -> bool {
+    find(key).is_some_and(|s| PROGRAMS_OWN.contains(&s.key) || s.page == Page::Diagnostics || matches!(s.applies, Applies::Ignored(_)))
+}
+
+/// Whether `e` says what applies without it.
+pub fn is_default(e: &crate::Entry) -> bool {
+    match find(&e.key).map(|s| s.default) {
+        Some(Default::Int(d)) => e.int_value() == Some(d),
+        Some(Default::Str(d)) => e.str_value() == d,
+        None => false,
+    }
 }
 
 /// The setting for `key`, in any case.
@@ -843,6 +877,36 @@ mod tests {
         assert!(!steers("use multimon") && !steers("redirectclipboard"));
     }
     use crate::{keys, RdpFile};
+
+    /// A new setting of the RemoteApp page goes on one side or the other: one of the
+    /// connection left out would let a program into a session it didn't ask for, one of the
+    /// program's left in would keep every two programs apart.
+    #[test]
+    fn every_remoteapp_setting_is_the_programs_or_the_sessions() {
+        const SESSIONS: &[&str] = &["remoteapplicationmode", "disableremoteappcapscheck", "rustytsc enlarge filter", "rustytsc sharpen"];
+        const IGNORED: &[&str] = &["remoteappmousemoveinject", "workspace id"];
+        let of = |own: bool| page(Page::RemoteApp).map(|s| s.key).filter(move |k| may_differ_in_a_session(k) == own).collect::<Vec<_>>();
+        assert_eq!(of(false), SESSIONS);
+        assert!(of(true).iter().all(|k| PROGRAMS_OWN.contains(k) || IGNORED.contains(k)), "{:?}", of(true));
+        assert!(PROGRAMS_OWN.iter().all(|k| find(k).is_some_and(|s| s.key == *k)));
+        // Nothing that shares something, goes somewhere or protects something may differ.
+        for s in SETTINGS.iter().filter(|s| s.trust != Trust::Applied && s.page != Page::Diagnostics && !matches!(s.applies, Applies::Ignored(_))) {
+            assert!(!may_differ_in_a_session(s.key), "{}", s.key);
+        }
+        for k in ["Full Address", "username", "redirectclipboard", "disableconnectionsharing", "some future key"] {
+            assert!(!may_differ_in_a_session(k), "{k}");
+        }
+        assert!(may_differ_in_a_session("RemoteApplicationProgram") && may_differ_in_a_session("winposstr"));
+    }
+
+    #[test]
+    fn a_default_written_out_is_one() {
+        let f = RdpFile::parse_str("redirectclipboard:i:1\nredirectprinters:i:0\nusername:s:\naudiomode:i:2\nsome key:s:\n");
+        let written: Vec<_> = f.entries().filter(|e| is_default(e)).map(|e| e.key.as_str()).collect();
+        let clip = matches!(find("redirectclipboard").unwrap().default, Default::Int(1));
+        assert!(clip && written.contains(&"redirectclipboard") && written.contains(&"username"));
+        assert!(!written.contains(&"audiomode") && !written.contains(&"some key"));
+    }
 
     #[test]
     fn every_setting_names_its_protocols() {
@@ -995,8 +1059,8 @@ mod tests {
         }
         /// The interface's code, from `crates`.
         const INTERFACE: &[&str] = &["launcher/src", "session/src/app"];
-        /// Module glue among it: RemoteApp's windows and their icons, which only RDP has.
-        const GLUE: &[&str] = &["session/src/app/rail.rs", "session/src/app/icons.rs"];
+        /// Module glue among it: RemoteApp's windows, programs and icons, which only RDP has.
+        const GLUE: &[&str] = &["session/src/app/rail.rs", "session/src/app/programs.rs", "session/src/app/icons.rs"];
         fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
                 let p = e.unwrap().path();

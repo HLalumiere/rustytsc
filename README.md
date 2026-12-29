@@ -184,9 +184,10 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.9.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.9.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.10.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.10.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again.
 - **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 - **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
 - **An AppImage** (1.8.0): one file for most distributions, nothing to install.
