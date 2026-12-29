@@ -37,8 +37,8 @@ everything around them is rustytsc as it runs.</sub>
 - **mstsc's features:**
   - full screen on the monitors you pick, with GNOME's or KDE Plasma's primary monitor
     (where the desktop doesn't say which one it is, rustytsc asks you once);
-  - RemoteApp programs in Wayland windows of their own, each with its own icon on KDE
-    Plasma, and maximized and tiled as local ones on GNOME;
+  - RemoteApp programs, Office among them, in Wayland windows of their own, each with its
+    own icon on KDE Plasma, and maximized and tiled as local ones on GNOME;
   - sound, the microphone, the clipboard with files, drives, printers, cameras, USB
     devices and your location;
   - `.rdp` files opened, edited and saved as they are, and signed ones checked;
@@ -184,9 +184,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.8.3** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.3)); the first, 1.0.0, came out 2026-12-21.
+Version **1.8.6** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.8.6)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
+- **Sharper RemoteApp windows** (1.8.6) on a screen with a larger scale than your largest one, with a choice of filter and sharpening.
 - **An AppImage** (1.8.0): one file for most distributions, nothing to install.
 - **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
 - **Save an open connection** (1.7.0) to the directory, from its tab or its window.
