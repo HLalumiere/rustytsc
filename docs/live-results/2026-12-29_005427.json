@@ -1,0 +1,177 @@
+{
+  "stamp": "2026-12-29_005427",
+  "utc_offset": "-05:00",
+  "commit": "29b1aa24",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"
+    ],
+    [
+      "h264",
+      true,
+      "FFmpeg has a decoder"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "4 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      true,
+      "xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "gnome",
+      false,
+      "the desktop isn't GNOME"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/flatpak/exports/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "4 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      true,
+      "a /dev/video device"
+    ],
+    [
+      "usb-device",
+      true,
+      "a USB device for L3 to share"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 3840x2160 at 720,0 (logical 3840x2160, scale 1.00) HDMI-A-1",
+    "1: 2560x1440 at 4560,344 (logical 2560x1440, scale 1.00) primary DP-1",
+    "2: 1920x1080 at 7120,495 (logical 1920x1080, scale 1.00) DP-3",
+    "3: 720x480 at 0,794 (logical 720x480, scale 1.00) DP-2"
+  ],
+  "results": [
+    {
+      "id": "K18",
+      "area": "remoteapp",
+      "title": "Two programs in one RemoteApp session, then a connection of its own",
+      "status": "skip",
+      "reason": "skipped by you",
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"its program is to start in session\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"its program 1 started\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"The remote session was logged off.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 67,
+      "cpu_percent": null
+    }
+  ]
+}

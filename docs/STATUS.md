@@ -15,7 +15,7 @@ A second program now opens in the RemoteApp session that is open to the same com
 - **`rustytsc --wait`** stays until its program or connection is over: status 0, or 1 if it didn't start.
 - **A session taken over** by another connection says so, no longer "Connection failed".
 - **Checks:** unit tests, and `rail-smoke.sh`: `takeover`, `shared` (the session with a stand-in for the app) and `together` (the app itself). **On Windows** ([K18, 00:44](live-results/2026-12-29_004455.md)): Paint joined Notepad's session, and Notepad opened again in it within the wait, both with no sign-in; with "Never share" on, the first session ended with its message.
-- **Found by it: a wait of 20 s was too long** (15 s since, the user's choice). Windows disconnects a RemoteApp session by itself 20 s after its last window ([Microsoft](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/remoteapp-sessions-disconnected)). It did so 0.05 s after our logoff was sent, and refused that, so the session stayed on the computer, disconnected.
+- **Found by it: a wait of 20 s was too long** (15 s since, the user's choice). Windows disconnects a RemoteApp session by itself 20 s after its last window ([Microsoft](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/remoteapp-sessions-disconnected)). It did so 0.05 s after our logoff was sent, and refused that, so the session stayed on the computer, disconnected. With 15 s, Windows took the logoff and the session was logged off ([00:54](live-results/2026-12-29_005427.md), that step only).
 
 ## Dialogs that have to be answered first (2026-12-28, 1.8.6; Scarpy19's #56)
 Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
@@ -228,7 +228,7 @@ Thirteen smoke scripts were run there against the installed package (GTK 4.24, l
 
 ## Left to do
 RemoteApp programs in one session (above):
-- **K18's last step again on Windows,** now with 15 s before logging off, then the merge, at the user's word. #50 is still open; it is answered by this.
+- **The merge,** at the user's word. #50 is still open; it is answered by this.
 - **The wiki**, once released: sharing and when it asks, "Never share a RemoteApp session", `--wait`, the names for desktop entries, and that `rustytsc-session --app=...` in a terminal always connects by itself.
 
 On this machine:
