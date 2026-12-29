@@ -117,8 +117,8 @@ Sources:
   - [the UDP setting](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_plugin.c#L2645);
   - [scale from its preferences](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_settings.c#L798).
 - FreeRDP:
-  - [ChangeLog](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/ChangeLog);
-  - [build options](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/cmake/ConfigOptions.cmake#L146) (UDP, decoding on the GPU) and [the camera's](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/channels/rdpecam/ChannelOptions.cmake);
+  - [ChangeLog](https://github.com/FreeRDP/FreeRDP/blob/3.35.1/ChangeLog);
+  - [build options](https://github.com/FreeRDP/FreeRDP/blob/3.35.1/cmake/ConfigOptions.cmake#L146) (UDP, decoding on the GPU) and [the camera's](https://github.com/FreeRDP/FreeRDP/blob/3.35.1/channels/rdpecam/ChannelOptions.cmake);
   - [SDL RemoteApp](https://github.com/FreeRDP/FreeRDP/pull/13133).
 - GNOME Connections:
   - [gtk-frdp session](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-session.c) and [the scale it sends](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-channel-display-control.c#L239);
@@ -282,7 +282,7 @@ Bug reports from desktops we haven't tested are the most useful help right now. 
 
 ## Credits
 
-rustytsc is built on [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.35.0, which implements the RDP protocol, its codecs and channels, and on GTK, libadwaita, FFmpeg and many Rust crates. [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits) lists them all. Thank you to everyone who built them.
+rustytsc is built on [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.35.1, which implements the RDP protocol, its codecs and channels, and on GTK, libadwaita, FFmpeg and many Rust crates. [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits) lists them all. Thank you to everyone who built them.
 
 ## License
 

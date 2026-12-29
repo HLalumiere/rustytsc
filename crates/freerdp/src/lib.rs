@@ -60,7 +60,7 @@ pub use rail::{check_program, exec_error, RailApplication, RailCommand, RailEven
 
 pub use freerdp_sys as sys;
 
-/// FreeRDP library version string, e.g. "3.35.0".
+/// FreeRDP library version string, e.g. "3.35.1".
 pub fn version() -> &'static str {
     unsafe { ffi_util::cstr_static(sys::freerdp_get_version_string()) }
 }
