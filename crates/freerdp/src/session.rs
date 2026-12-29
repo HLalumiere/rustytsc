@@ -1112,12 +1112,29 @@ unsafe fn reconnects(ctx: *mut sys::rdpContext) -> bool {
     yes
 }
 
+/// Let go of the token the server gave for the session (the auto-reconnect cookie), so that
+/// the next attempt is what a new connection is: signed in with the credentials, and led to
+/// the user's session if there is one. Windows refuses the token's session again and again
+/// (ERRINFO_IDLE_TIMEOUT) once the user was signed out just as the connection broke, and
+/// lets a new connection in meanwhile (seen 2026-12-29). The next sign-in brings another.
+/// False if there was none.
+///
+/// # Safety
+/// `settings` must be a live context's, used on the session thread, with no connection up.
+unsafe fn forget_token(settings: *mut sys::rdpSettings) -> bool {
+    let id = sys::FreeRDP_Settings_Keys_Pointer::FreeRDP_ServerAutoReconnectCookie;
+    let token = sys::freerdp_settings_get_pointer_writable(settings, id).cast::<sys::ARC_SC_PRIVATE_PACKET>();
+    // Its length is what says that there is one.
+    !token.is_null() && std::mem::take(&mut (*token).cbLen) != 0
+}
+
 /// Pause between reconnect attempts (the first one goes at once).
 const RECONNECT_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// FreeRDP's `RetryDialog`, called before each reconnect attempt (`what` "connection",
 /// `current` from 0) and while an Azure VM starts (`what` "arm-transport", left to
-/// FreeRDP's own). Tells the handler, waits [`RECONNECT_PAUSE`] before every attempt but
+/// FreeRDP's own). After an attempt the server refused, lets go of the token it was made
+/// with ([`forget_token`]). Tells the handler, waits [`RECONNECT_PAUSE`] before every attempt but
 /// the first, and returns the pause FreeRDP adds after a failed attempt (none: we wait
 /// here, where a local disconnect can cut the wait short). -1 stops reconnecting.
 unsafe extern "C" fn retry_dialog(
@@ -1134,6 +1151,11 @@ unsafe extern "C" fn retry_dialog(
         let st = state(ctx);
         let max = SettingsRef::from_raw((*ctx).settings).get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AutoReconnectMaxRetries);
         if current > 0 {
+            // The last attempt's (each begins with none).
+            let refused = sys::freerdp_error_info(instance);
+            if refused != 0 && forget_token((*ctx).settings) {
+                eprintln!("reconnecting: refused (error info 0x{refused:X}); from here on not as the session's own connection, but as a new one");
+            }
             let until = std::time::Instant::now() + RECONNECT_PAUSE;
             while std::time::Instant::now() < until && !st.disconnect_requested() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
