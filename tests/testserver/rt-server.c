@@ -30,6 +30,7 @@
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
  *             [--restricted-admin] [--remote-guard] [--no-logon-info] [--control=FIFO]
  *             [--listen=127.A.B.C] [--session=N] [--single-session] [--log-keys]
+ *             [--reconnect-tokens]
  *             [module options]
  *
  * Once a connection is activated it tells the client the user is signed in (Save
@@ -38,12 +39,18 @@
  * With --single-session a connection that signs in takes the session over, as where Windows
  * keeps one session a user: the one that had it is ended with errinfo 5, what the session
  * shows stays.
+ * With --reconnect-tokens a connection that signs in is given a token for its session (the
+ * auto-reconnect cookie, checked by nobody), as Windows gives one, and a connection that
+ * comes with one is logged. "set refuse-tokens on" has such a connection refused before it
+ * is signed in, with errinfo 3: as Windows does (seen 2026-12-29) once the user was signed
+ * out just as the connection broke. One without a token gets in.
  * It listens on 127.0.0.1 only, or on the loopback address --listen gives (a farm's second
  * computer: a redirection names an address, never a port). --log-keys logs the client's
  * keyboard events, in the Sample server's words (tests/smoke/serverlog.py). With --nla, NLA is the only security offered (no TLS to
  * fall back to), and the account is the only one that signs in. The FIFO takes one
  * command a line:
- *   set nla|restricted-admin|remote-guard on|off   for connections accepted afterwards;
+ *   set nla|restricted-admin|remote-guard|refuse-tokens on|off
+ *                                                  for connections accepted afterwards;
  *                                                  answered "control: NAME is on|off"
  *   set session N                                  the session's number from now on (0:
  *                                                  the plain notice); "control: session is N"
@@ -80,6 +87,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <winpr/crypto.h>
 #include <winpr/winpr.h>
 #include <winpr/crt.h>
 #include <winpr/ssl.h>
@@ -137,9 +145,9 @@ static struct
 	const char* cert;
 	const char* key;
 	char sam[MAX_PATH];
-	BOOL nla, restricted_admin, remote_guard;
+	BOOL nla, restricted_admin, remote_guard, refuse_tokens;
 	BOOL no_logon_info; /* these set once, before the listener */
-	BOOL log_keys, single_session;
+	BOOL log_keys, single_session, tokens;
 	char password[128]; /* the account's, for a redirection */
 	UINT32 session;     /* its number for the logon notice; under the lock */
 	CRITICAL_SECTION lock; /* guards the flags above (set), the pending commands and peers */
@@ -382,6 +390,29 @@ void rt_scale(rtPeerContext* c, UINT32 desktop, UINT32 device)
 	say("connection %u: scale %" PRIu32 " %%, device %" PRIu32 " %%", c->id, desktop, device);
 }
 
+/* The client's information has come, the handshake goes on from here: a connection that comes
+ * with the token of an earlier one's session is refused now, if any is, and told why (Windows
+ * does it at the same point). */
+static BOOL rt_capabilities(freerdp_peer* client)
+{
+	rtPeerContext* c = (rtPeerContext*)client->context;
+	const ARC_CS_PRIVATE_PACKET* token =
+	    freerdp_settings_get_pointer(c->_p.settings, FreeRDP_ClientAutoReconnectCookie);
+	if (!rt.tokens || !token || token->cbLen == 0)
+		return TRUE;
+	EnterCriticalSection(&rt.lock);
+	const BOOL refuse = rt.refuse_tokens;
+	LeaveCriticalSection(&rt.lock);
+	say("connection %u: comes with the token of session %" PRIu32 "%s", c->id, token->logonId,
+	    refuse ? ": refused (errinfo 3)" : "");
+	if (!refuse)
+		return TRUE;
+	freerdp_set_error_info(c->_p.rdp, ERRINFO_IDLE_TIMEOUT);
+	if (!freerdp_send_error_info(c->_p.rdp))
+		say("connection %u: sending errinfo failed", c->id);
+	return FALSE;
+}
+
 /* After the Client Info PDU, which carries a password too unless the client leaves it
  * out (info.c: restricted admin and Remote Guard do). */
 static BOOL rt_post_connect(freerdp_peer* client)
@@ -439,6 +470,16 @@ static BOOL rt_activate(freerdp_peer* client)
 			say("connection %u: logon notice sent, session %" PRIu32, c->id, info.sessionId);
 		else
 			say("connection %u: logon notice sent", c->id);
+		if (rt.tokens)
+		{
+			logon_info_ex ex = { 0 };
+			ex.haveCookie = TRUE;
+			ex.LogonId = info.sessionId;
+			(void)winpr_RAND(ex.ArcRandomBits, sizeof(ex.ArcRandomBits));
+			if (!update->SaveSessionInfo ||
+			    !update->SaveSessionInfo(client->context, INFO_TYPE_LOGON_EXTENDED_INF, &ex))
+				say("connection %u: sending the reconnect token failed", c->id);
+		}
 	}
 	for (size_t i = 0; i < MODULE_COUNT; i++)
 		if (modules[i]->activate && !modules[i]->activate(c))
@@ -629,6 +670,7 @@ static DWORD WINAPI peer_main(LPVOID arg)
 		if (modules[i]->settings && !modules[i]->settings(c, s))
 			goto fail;
 	client->Logon = rt_logon;
+	client->Capabilities = rt_capabilities;
 	client->PostConnect = rt_post_connect;
 	client->Activate = rt_activate;
 	client->context->update->RefreshRect = rt_refresh_rect;
@@ -777,6 +819,8 @@ static DWORD WINAPI control_main(LPVOID arg)
 				flag = &rt.restricted_admin;
 			else if (strcmp(what, "remote-guard") == 0)
 				flag = &rt.remote_guard;
+			else if (strcmp(what, "refuse-tokens") == 0)
+				flag = &rt.refuse_tokens;
 			if (!flag || (!on && strcmp(value, "off") != 0))
 			{
 				say("control: unknown command \"%s\"", line);
@@ -899,6 +943,8 @@ int main(int argc, char* argv[])
 			rt.single_session = TRUE;
 		else if (strcmp(a, "--log-keys") == 0)
 			rt.log_keys = TRUE;
+		else if (strcmp(a, "--reconnect-tokens") == 0)
+			rt.tokens = TRUE;
 		else if (strncmp(a, "--session=", 10) == 0)
 			rt.session = (UINT32)strtoul(a + 10, NULL, 10);
 		/* Loopback only, whichever. */
@@ -920,7 +966,8 @@ int main(int argc, char* argv[])
 		(void)fprintf(stderr, "usage: rt-server --port=N --cert=FILE --key=FILE [--nla "
 		                      "--account=USER:PASSWORD] [--restricted-admin] [--remote-guard] "
 		                      "[--no-logon-info] [--control=FIFO] [--listen=127.A.B.C] "
-		                      "[--session=N] [--single-session] [--log-keys]\n");
+		                      "[--session=N] [--single-session] [--log-keys] "
+		                      "[--reconnect-tokens]\n");
 		return 2;
 	}
 	/* First: the SAM file's MD4 needs OpenSSL's legacy provider, which this loads. */

@@ -46,7 +46,9 @@
 #   restart    the server's computer restarted (its windows gone): the program is started
 #              again, at once when the session has another number (#22), after 5 s when it has
 #              the same one; not when the session is still there, nor when the user had closed
-#              the program just before (then the session is logged off).
+#              the program just before (then the session is logged off). And the user signed out
+#              as the connection broke, when the server refuses the session's own reconnect: the
+#              next attempt comes as a new connection, and the program is started again.
 #   takeover   the server keeps one session a user, and a second connection signs in: the first
 #              ends saying so in words, and its windows show in the second.
 #   shared     several programs in one session, over one connection, with a stand-in for the
@@ -174,7 +176,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
     [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
-    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18)
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -708,6 +710,30 @@ restart() {
     expect "restart: the session ends with its last window, status 0" eval 'ended restart 12 && [ "$STATUS" = 0 ]'
     expect "restart: no panic" no_panic restart
 }
+# The user is signed out just as the connection breaks: Windows refuses the session's own
+# reconnect again and again, and lets a new connection in (seen 2026-12-29).
+refused() {
+    local m l
+    session refused --app=notepad --debug=rail
+    opens refused || return
+    at refused rt_command "set refuse-tokens on" "^rt-server: control: refuse-tokens is on" 5
+    m=$(smark refused); l=$(lmark refused)
+    tell refused "rail restart 3" "rail: restarting"
+    expect "refused: the first attempt comes with the session's token, and is refused" heard refused "$m" "comes with the token of session 2: refused" 5
+    expect "refused: the next one gets in" said refused "^reconnected" 10 "$l"
+    expect "refused: without the token, which was refused once" [ "$(times refused "$m" "comes with the token")" = 1 ]
+    expect "refused: the log says so" said refused "^reconnecting: refused \(error info 0x3\)" 0 "$l"
+    expect "refused: the program is started again, its window shows" eval 'heard refused "$m" "rail: exec \"notepad\"" 8 && settled 5 shows refused "Untitled - Notepad"'
+    # The new session has a token of its own, good again.
+    at refused rt_command "set refuse-tokens off" "^rt-server: control: refuse-tokens is off" 5
+    m=$(smark refused); l=$(lmark refused)
+    tell refused drop drop
+    expect "refused: cut again, it comes back with the new session's token" eval 'said refused "^reconnected" 10 "$l" && [ "$(times refused "$m" "comes with the token of session 3")" = 1 ]'
+    sleep 1
+    wm refused "Untitled - Notepad" kill
+    expect "refused: the session ends with its last window, status 0" eval 'ended refused 12 && [ "$STATUS" = 0 ]'
+    expect "refused: no panic" no_panic refused
+}
 # The user closes the program, and the computer restarts before the server did anything of
 # it: it isn't started again, and the session goes.
 closed() {
@@ -1185,14 +1211,14 @@ if [ -n "$GPU" ]; then
         serve main --gfx --rail
         main_windows && MAIN=1
     fi
-    if want restart; then serve restart --gfx --rail; serve closed --gfx --rail; serve closed2 --gfx --rail; fi
+    if want restart; then serve restart --gfx --rail; serve closed --gfx --rail; serve closed2 --gfx --rail; serve refused --gfx --rail --reconnect-tokens; fi
 fi
 if want farm; then serve farm; serve farm2; fi
 echo "--- side by side from here ($(( SECONDS - T0 )) s)"
 # They have no use for the focus but the farm, which asks for it: no window opened takes it.
 swaymsg 'no_focus [title="Notepad"]' > /dev/null
 if [ -n "$GPU" ] && want restart; then
-    for p in restart closed_same closed_other; do part $p & PARTS+=("$p $!"); done
+    for p in restart closed_same closed_other refused; do part $p & PARTS+=("$p $!"); done
 fi
 if [ -n "$GPU" ] && want shared; then serve shared --gfx --rail; serve asks --gfx --rail; part shared & PARTS+=("shared $!"); fi
 if [ -n "$GPU" ] && want takeover; then serve taken --gfx --rail --single-session; part takeover & PARTS+=("takeover $!"); fi
