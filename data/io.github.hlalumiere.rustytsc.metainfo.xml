@@ -68,6 +68,17 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.10.1" date="2026-12-29" type="stable">
+      <description>
+        <p>Word's Find and Replace as RemoteApp, and reconnecting after Windows signed you out.</p>
+        <ul>
+          <li>Clicks on a Word document no longer land in its Find and Replace dialog.</li>
+          <li>On a screen at 125 %, that dialog no longer grows each time you click in or out of it.</li>
+          <li>If Windows signed you out just as the connection broke, reconnecting works again.</li>
+          <li>FreeRDP 3.35.1.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.10.0" date="2026-12-29" type="stable">
       <description>
         <p>Several RemoteApp programs share one session.</p>

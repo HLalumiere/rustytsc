@@ -619,7 +619,25 @@ modeless() {
     p @1400,900 c272 s800
     expect "modeless: a server that leaves it there has the click all the same" \
         eval 'at_server 0x9000 1400,900 && [ "$(clicks)" = 1 ] && said main "window 400: the server didn.t say that it is out of the way" 0'
+    # given_up: the dialog was sent somewhere three times (once more if the pointer had it sent
+    # before the click), and isn't any more.
+    sent() { times main "$m" "rail: move 400 "; }
+    given_up() { settled 6 eval '[ "$(sent)" -ge 3 ]' && sleep 2.3 && [ "$(sent)" -le 4 ] && local n && n=$(sent) && sleep 1.3 && [ "$(sent)" = "$n" ]; }
+    expect "modeless: nor is it sent there for ever" given_up
     tell main "rail deaf off"
+    p @1200,200 s300
+    m=$(smark main)
+    p @1400,900 c272 s300
+    expect "modeless: once the server moves windows again, the next click has it go first" after_move 0,0,300,200 1400,900
+    p @200,150 s300
+    settled 3 state_now main "400=1300,800 300x200 "
+    tell main "rail deaf on"
+    m=$(smark main)
+    tell main "rail rect 400 1280,780 300x200"
+    given_up
+    tell main "rail deaf off"
+    tell main "rail rect 400 1280,780 300x400"
+    expect "modeless: too large for its place by then, it is taken back onto the screen, whole" state_is main "400=0,0 300x400 "
     p @1200,200 s300
     tell main "rail delete 400"
     settled 3 gone main "Find and Replace"

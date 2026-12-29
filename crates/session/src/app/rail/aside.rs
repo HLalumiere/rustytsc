@@ -32,6 +32,17 @@ pub(in crate::app) struct Behind {
     pub(super) only: bool,
 }
 
+impl Remote {
+    /// It is to be sent to its place again, however often it was already ([`App::rail_place`]
+    /// gives up): the place is another, or the user clicks where it still is. A server that
+    /// didn't move it for a while, its program being busy, may do so now.
+    fn place_anew(&mut self) {
+        if let Some(l) = self.local.as_mut() {
+            l.place_tries = 0;
+        }
+    }
+}
+
 /// A window's rectangle on the remote desktop.
 fn rect(at: (i32, i32), size: (u32, u32)) -> Edges {
     (at.0, at.1, at.0 + size.0 as i32, at.1 + size.1 as i32)
@@ -115,10 +126,7 @@ impl Rail {
         let to = monitor_at(monitors, r.offset, r.size).and_then(|m| spot(m, r.size, rect(w.offset, w.size), p));
         if let (Some(_), Some(r)) = (to, self.windows.get_mut(&id)) {
             r.aside = to;
-            // A place it wasn't sent to yet.
-            if let Some(l) = r.local.as_mut() {
-                l.place_tries = 0;
-            }
+            r.place_anew();
         }
         to.is_some()
     }
@@ -130,7 +138,9 @@ impl Rail {
         let monitor = self.monitors.iter().find(|m| (m.0, m.1) == corner).copied().unwrap_or(area);
         let Some(r) = self.windows.get_mut(&id) else { return placed };
         let size = r.size;
-        r.aside.take_if(|at| !within(monitor, *at, size));
+        if r.aside.take_if(|at| !within(monitor, *at, size)).is_some() {
+            r.place_anew();
+        }
         r.aside.map_or(placed, |at| (at, monitor))
     }
 
@@ -160,6 +170,9 @@ impl App {
             // (A click closes it.)
             if !press && rail.has_popup(dialog) || !rail.step_aside(dialog, id, at, desk) {
                 continue;
+            }
+            if let Some(r) = rail.windows.get_mut(&dialog).filter(|_| press) {
+                r.place_anew();
             }
             self.rail_place(dialog);
             let goes = self.rail.as_ref().and_then(|r| r.windows.get(&dialog)?.local.as_ref()).is_some_and(|l| l.awaiting());
@@ -196,8 +209,9 @@ impl App {
 
     /// Window `id` is about to be resized: back to its monitor's corner, if it was out of the way.
     pub(super) fn rail_back_to_corner(&mut self, id: u32) {
-        let aside = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.aside.take());
-        if aside.is_some() {
+        let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return };
+        if r.aside.take().is_some() {
+            r.place_anew();
             self.rail_place(id);
         }
     }
