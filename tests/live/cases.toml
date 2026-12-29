@@ -905,9 +905,9 @@ expect = [
     { see = "Paint opens beside it: no question, no sign-in; one line in Active sessions names both.", do = ["Double-click the copy."] },
     { see = "Text copied in one pastes in the other, and each click goes to the window clicked.", do = ["Type a line in Notepad and copy it; paste it with Paint's text tool; click between the two."] },
     { see = "Paint stays, and about 5 s later only Paint is named in Active sessions.", do = ["Close Notepad; Don't save."] },
-    { see = "Notepad opens again at once, with no sign-in.", do = ["Close Paint (Don't save), and double-click K18 within 15 s."] },
+    { see = "Notepad opens again at once, with no sign-in.", do = ["Close Paint (Don't save), and double-click K18 within 10 s."] },
     { see = "It connects anew, unasked. One session per user: the first says it was opened from elsewhere.", do = ["Edit the copy: Never share a RemoteApp session, on; Save; double-click it."] },
-    { see = "About 20 s after the last window the session is logged off, and Active sessions is empty.", do = ["Close every remote window."], then = ["Close the manager."] },
+    { see = "About 15 s after the last window the session is logged off, and Active sessions is empty.", do = ["Close every remote window."], then = ["Close the manager."] },
 ]
 require_log = ["1 connection added.", "its program is to start in session", "its program 1 started", "The remote session was logged off."]
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned", "ERRINFO_LOGOFF_BY_USER", "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION", "ERRINFO_RPC_INITIATED_DISCONNECT"]

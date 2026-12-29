@@ -859,8 +859,9 @@ const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
 /// The same, in a session the app can start another program in: closing Word and opening
-/// Excel a moment later takes no new sign-in.
-const LOGOFF_AFTER_SHARED: Duration = Duration::from_secs(20);
+/// Excel a moment later takes no new sign-in. Less than Windows' own 20 s: it disconnects the
+/// session then, takes no logoff any more, and keeps it (seen live, 2026-12-29).
+const LOGOFF_AFTER_SHARED: Duration = Duration::from_secs(15);
 /// Back in what may be the same session, with none of the windows that were on screen: how
 /// long one of them, or another, has to come before the program is started again. The
 /// server's list is whole by then, so this is only for one that names windows after it;
@@ -4411,7 +4412,7 @@ mod tests {
     #[test]
     fn a_session_the_app_shares_waits_longer_for_the_next_program() {
         let after = |shared, set| Rail::new("||word", String::new(), shared, set).logoff_after.as_secs();
-        assert_eq!((after(false, None), after(true, None), after(true, Some(3))), (2, 20, 3));
+        assert_eq!((after(false, None), after(true, None), after(true, Some(3))), (2, 15, 3));
     }
 
     /// A program's window and its dialog, clicked in turn: Windows leaves the dialog active

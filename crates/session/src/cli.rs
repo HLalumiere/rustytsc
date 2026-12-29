@@ -157,7 +157,7 @@ pub struct Options {
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
     /// `--logoff-after=SECONDS`: log a RemoteApp session off so long after its last window
-    /// closed (0..=3600), not 20 s in a session of the app's and 2 s in another.
+    /// closed (0..=3600), not 15 s in a session of the app's and 2 s in another.
     pub logoff_after: Option<u32>,
     /// `--test-decoder-fail`: a hardware H.264 decoder fails once ([`media::fail_hardware_once`]).
     pub test_decoder_fail: bool,

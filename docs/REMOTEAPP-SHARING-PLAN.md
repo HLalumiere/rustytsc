@@ -1,7 +1,7 @@
 # Several RemoteApp programs in one session: the plan
 
-Asked for on 2026-12-28. **Built 2026-12-28 and 29,** on the branch `claude/modest-lamarr-fa17a6`; not
-tried on Windows yet (live case K18). "As built" at the end has what differs from the plan.
+Asked for on 2026-12-28. **Built 2026-12-28 and 29,** on the branch `claude/modest-lamarr-fa17a6`, and
+tried on Windows the same day (live case K18). "As built" at the end has what differs from the plan.
 Amended the same day with what [#50](https://github.com/HLalumiere/rustytsc/pull/50) taught
 (Scarpy19's `--app-control`, see "From #50"). Checked against 1.9.0 the same day: the design
 holds; what changed is marked *1.9.0*.
@@ -196,7 +196,7 @@ session, for the first program and for one that joined.
 ### 4. A longer wait before logging off
 A session logs off 2 s after its last window. Closing Word and opening Excel 5 s later
 therefore means a new sign-in; Microsoft described a wait of 20 s for this case (read as a
-search summary only). Started by the app, a session waits 20 s; from a terminal it stays at
+search summary only). Started by the app, a session waits 15 s (20 s at first, see "As built"); from a terminal it stays at
 2 s, as nothing can join it. Its smoke tests set the time with a hidden option.
 
 ## Before step 2: clicks between programs
@@ -225,7 +225,8 @@ Controls that must fail: the app always answering Connect, and always answering 
    the question shows on those that allow several too). The question names the programs open and
    the settings that differ. A file with `disableconnectionsharing:i:1` isn't asked about: it
    says itself that it wants a connection of its own.
-3. **20 s before logging off,** for sessions of the app; 2 s from a terminal.
+3. **15 s before logging off,** for sessions of the app; 2 s from a terminal. (20 s until
+   K18 on 2026-12-29.)
 4. **All four steps** on one branch.
 
 Decided here, and not asked: `prompt for credentials` is a setting like any other. Two programs
@@ -236,6 +237,10 @@ that both ask share a session, and the second doesn't ask; the session is open o
   `alternate shell` where it names the same program as `remoteapplicationprogram`.
 - **How long the server's answer is waited for:** 120 s, as Windows may be asking its user
   (UAC). A start holds the logoff back for 30 s, as planned.
+- **15 s before logging off, not 20:** Windows disconnects a RemoteApp session by itself 20 s
+  after its last window
+  ([Microsoft](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/remoteapp-sessions-disconnected)),
+  refuses the logoff from then on, and keeps the session, disconnected. K18 showed it.
 - **When a program is over:** 5 s after its last window went, where the server names the
   windows' programs. Otherwise, when the session ends.
 - **An open session set never to be shared** is asked about too, as a second connection may
