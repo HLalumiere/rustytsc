@@ -32,7 +32,7 @@
  * work area once the client sent one there, which windows already maximized there follow;
  * minimize and restore change its state, and a move its rectangle.
  * A window is of a process: each start of a program is a new one, and a window made by a
- * command is of its owner's, else of the active window's. Which is told when asked, with the
+ * command is of its owner's, else (none, or no window here) of the active window's. Which is told when asked, with the
  * program's path; "rail names off": never.
  * A move to a monitor of another scale goes as on Windows (seen with Word): the size sent is
  * taken as it is, its place told; then the window is sized anew by the ratio of the scales,
@@ -1142,7 +1142,9 @@ static BOOL cmd_window(rtPeerContext* c, const char* args)
 		p += used;
 	p += strspn(p, " ");
 	EnterCriticalSection(&desk.lock);
-	const rtWindow* by = find_window(owner ? owner : desk.active);
+	const rtWindow* by = find_window(owner);
+	if (!by)
+		by = find_window(desk.active);
 	const UINT32 process = by ? by->process : 0;
 	const char* path = by ? by->path : NULL;
 	rtWindow* win = w && h && w <= 8192 && h <= 8192 ? add_window(id, x, y, w, h) : NULL;

@@ -2323,6 +2323,7 @@ impl PointerHandler for App {
                     self.apply_cursor(qh);
                     // Locked, the remote pointer belongs to the program, not to us.
                     if !self.rel.locked() {
+                        self.rail_clear_way(&e.surface, (x, y), false);
                         self.pointer_at = (x, y);
                         self.send(InputEvent::MouseMove { x, y });
                     }
@@ -2343,6 +2344,7 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked() => {}
                 PointerEventKind::Motion { .. } => {
+                    self.rail_clear_way(&e.surface, (x, y), false);
                     self.pointer_at = (x, y);
                     self.send(InputEvent::MouseMove { x, y });
                 }
@@ -2368,7 +2370,9 @@ impl PointerHandler for App {
                         self.relative_button(button, down);
                     } else {
                         if down {
+                            let behind = self.rail_clear_way(&e.surface, (x, y), true);
                             self.rail_press(&e.surface);
+                            self.rail_wait_behind(&e.surface, behind);
                         }
                         if self.rail.is_some() && crate::flags::debug("rail") {
                             rail_log!("button {button:?} {} at {x},{y}", if down { "down" } else { "up" });

@@ -20,6 +20,10 @@
 #   modal  a dialog that has to be answered first (#56): clicks and the wheel over its window
 #        aren't sent, as they would land in the dialog; typing goes to the dialog; with it
 #        gone, its window takes them again, even if the server didn't say so.
+#   modeless  a dialog that leaves its window usable, whose owner is none the server tells of
+#        (Word's Find and Replace): it goes out of the way of a click on that window, which
+#        lands there and after that; beside the window, or away from the pointer over one as
+#        large as the screen; a server that doesn't move it has the click all the same.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
 #        own, and goes; one that would run past the screen's bottom edge shows whole over
 #        it, and a click in it, or a press outside it that is let go in it, is the server's
@@ -428,6 +432,7 @@ main_windows() {
 
     pointer_and_edge
     modal
+    modeless
 
     # K4, K5
     m=$(smark main)
@@ -569,6 +574,62 @@ modal() {
     expect "modal: and typing" settled 2 goes_to main 34 100
     p @1200,200 s300
     drop_pointer
+}
+# K6: a dialog that leaves its window usable. On the server it lies over it all the same.
+modeless() {
+    local m
+    clicks() { times main "$m" 'mouse event \(flags:0x9000 '; }
+    # after_move RECT X,Y: the dialog was sent to RECT, and one click came, at X,Y, after that.
+    after_move() {
+        heard main "$m" "flags:0x9000 pos:$2\\)" 3 && [ "$(clicks)" = 1 ] \
+            && tail -n +"$(( m + 1 ))" "$W/main/rt-server.log" | awk -v move="rail: move 400 $1$" -v click="flags:0x9000 pos:$2" \
+                '$0 ~ move && !a { a = NR } $0 ~ click && !b { b = NR } END { exit !(a && b && a < b) }'
+    }
+    keep_pointer
+    p @1200,200 s200
+    tell main "rail window 400 60,60 300x200 $RED dialog owner=4294967294 Find and Replace"
+    settled 5 shows main "Find and Replace"
+    wm main "Find and Replace" "move position 1000 500"
+    wm main "Find and Replace" focus
+    expect "modeless: the server has the dialog over its window, and active" state_is main "400=0,0 300x200 [^;]* active"
+    m=$(smark main)
+    p @200,200 c272 s300
+    expect "modeless: a click on its window lands there, the dialog beside it by then" after_move 656,0,956,200 100,100
+    expect "modeless: the window is active" state_is main "100=[^;]* active"
+    expect "modeless: here the dialog is where it was, whole" \
+        eval '[ "$(window main "Find and Replace" | cut -d" " -f2-5)" = "1000 500 300 200" ] && settled 3 whole main "Find and Replace" $RED'
+    m=$(smark main)
+    p @220,220 s100 c272 s300
+    expect "modeless: out of the way, it isn't moved again" eval 'at_server 0x9000 120,120 && [ "$(times main "$m" "rail: move 400 ")" = 0 ]'
+    m=$(smark main)
+    p @1100,600 s200 c272 s300
+    expect "modeless: a click in the dialog is the server's, where that has it" eval 'at_server 0x9000 756,100 && state_is main "400=[^;]* active"'
+
+    # No room beside it.
+    tell main "rail rect 100 0,0 ${SWAY_W}x${SWAY_H}"
+    settled 3 sized main "Untitled - Notepad" "$SWAY_W $SWAY_H"
+    wm main "Untitled - Notepad" "move position 0 0"
+    wm main "Untitled - Notepad" focus
+    m=$(smark main)
+    p @700,100 c272 s300
+    expect "modeless: over a window as large as the screen it goes away from the click" after_move 1300,800,1600,1000 700,100
+    tell main "rail deaf on"
+    m=$(smark main)
+    p @1400,900 c272 s800
+    expect "modeless: a server that leaves it there has the click all the same" \
+        eval 'at_server 0x9000 1400,900 && [ "$(clicks)" = 1 ] && said main "window 400: the server didn.t say that it is out of the way" 0'
+    tell main "rail deaf off"
+    p @1200,200 s300
+    tell main "rail delete 400"
+    settled 3 gone main "Find and Replace"
+    tell main "rail rect 100 0,0 640x400"
+    settled 3 sized main "Untitled - Notepad" "640 400"
+    wm main "Untitled - Notepad" "move position 100 100"
+    wm main "Untitled - Notepad" focus
+    drop_pointer
+    # A size given here so soon after one of the server's isn't taken (rail.rs, SIZE_SETTLES).
+    sleep 0.6
+    settled 3 state_now main "100=[^;]* active"
 }
 # menu_at X Y: a menu of 200x150 there on the screen, whole: green in a darker border.
 menu_at() {

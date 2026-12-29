@@ -187,12 +187,12 @@ fn edges(((x, y), (w, h)): Place) -> Edges {
 }
 
 /// The rectangle `e` grown by `by` on every side.
-fn grown(e: Edges, by: i32) -> Edges {
+pub(super) fn grown(e: Edges, by: i32) -> Edges {
     (e.0 - by, e.1 - by, e.2 + by, e.3 + by)
 }
 
 /// Whether the rectangle `e` has the point `p` in it.
-fn holds(e: Edges, p: (i32, i32)) -> bool {
+pub(super) fn holds(e: Edges, p: (i32, i32)) -> bool {
     (e.0..e.2).contains(&p.0) && (e.1..e.3).contains(&p.1)
 }
 
