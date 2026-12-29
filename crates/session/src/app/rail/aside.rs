@@ -115,6 +115,10 @@ impl Rail {
         let to = monitor_at(monitors, r.offset, r.size).and_then(|m| spot(m, r.size, rect(w.offset, w.size), p));
         if let (Some(_), Some(r)) = (to, self.windows.get_mut(&id)) {
             r.aside = to;
+            // A place it wasn't sent to yet.
+            if let Some(l) = r.local.as_mut() {
+                l.place_tries = 0;
+            }
         }
         to.is_some()
     }

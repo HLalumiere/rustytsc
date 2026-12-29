@@ -1272,6 +1272,9 @@ followed() {
 scaled() {
     OUT2=
     smoke_outputs MAIN:1600x1000@0,0 OUT2:1200x800@1600,0*1.25 || { fail "scale: no second screen"; return 1; }
+    # The keyboard that typed last may be gone (the passwords'), and sway then names none with the
+    # focus, which goes unheard so: Shift, on the one that stays.
+    typed 42
     followed
     enlarged scale || return
     expect "scale: the server is told each screen's scale" \

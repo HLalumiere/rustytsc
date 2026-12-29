@@ -2753,7 +2753,8 @@ impl App {
         // Nor is an Office dialog at a larger scale moved but when it must be, wherever it is on
         // its monitor: each move may stretch it.
         let on_it = by_hand && r.aside.is_none() && there_scale > 1.0 && r.offset.0 >= at.0 - 8 && r.offset.1 >= at.1 - 8;
-        let there = (r.offset == at || kept && about_there(r.offset, at) || on_it) && about_as_large(size, wanted);
+        // Out of the way, a few pixels are no matter: its borders may be another scale's there.
+        let there = (r.offset == at || (kept || r.aside.is_some()) && about_there(r.offset, at) || on_it) && about_as_large(size, wanted);
         let at_place = there && i64::from(r.offset.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(r.offset.1) + i64::from(size.1) <= i64::from(area.3);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return };
         if at_place {
