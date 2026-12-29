@@ -64,7 +64,9 @@
  *                                 at one of more than 100 % makes them taller by it, but the
  *                                 first. One moved before gets taller by it, too, each time
  *                                 it becomes the active window there or no longer is, as
- *                                 Word's Find and Replace does. They have its invisible borders
+ *                                 Word's Find and Replace does. They have its invisible borders.
+ *                                 "on" for such a dialog: it is one no more, as Word's
+ *                                 aren't once Word itself is on a monitor of that scale
  *   rail frame ID N               its invisible borders at the left, right and bottom: N
  *                                 pixels at 100 %, rounded down at other scales (0). A move's
  *                                 rectangle has them, what is told of the window doesn't
@@ -1334,6 +1336,8 @@ static BOOL cmd_on_window(rtPeerContext* c, const char* what, UINT32 id, const c
 		EnterCriticalSection(&desk.lock);
 		find_window(id)->fixed = strcmp(rest, "off") == 0;
 		find_window(id)->dialogs = strcmp(rest, "dialogs") == 0;
+		if (strcmp(rest, "on") == 0)
+			find_window(id)->word = FALSE;
 		LeaveCriticalSection(&desk.lock);
 		ok = TRUE;
 	}

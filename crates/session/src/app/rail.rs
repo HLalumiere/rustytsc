@@ -96,9 +96,9 @@ pub(crate) struct Remote {
     natural: Option<(f64, f64)>,
     /// One seen to get taller by its monitor's scale with each move ([`stretched`]).
     stretches: bool,
-    /// It got taller by that with the focus ([`grew`]): the server's active window then, and
-    /// how often with that one.
-    grown: Option<(Option<u32>, u8)>,
+    /// It got taller by that with the focus ([`grew`]), or came back too short ([`unstretched`]):
+    /// the server's active window then, and how often with that one.
+    sent_back: Option<(Option<u32>, u8)>,
     /// The server's move loop for it runs, since then.
     in_loop: Option<std::time::Instant>,
     /// Its Wayland window, while shown.
@@ -160,6 +160,15 @@ fn stretched(sent: Borders, size: (u32, u32), scale: f64) -> bool {
     let (w, h) = (len(sent.0, sent.2), len(sent.1, sent.3));
     let within = |less: f64, most: f64| (-3.0..=most).contains(&less);
     h * (scale - 1.0) > 40.0 && within(h * scale - f64::from(size.1), 33.0) && within(w - f64::from(size.0) + 5.0, 45.0)
+}
+
+/// Whether an Office dialog that stretched before, sent as `sent` less that ([`App::rail_send_move`]),
+/// came back `size`, just so much shorter: it stretches no more. (Word's do as long as Word is on
+/// a monitor of another scale than theirs.)
+fn unstretched(sent: Borders, size: (u32, u32), scale: f64) -> bool {
+    let h = f64::from((i32::from(sent.3) - i32::from(sent.1)).max(0));
+    let less = h / scale - f64::from(size.1);
+    h - h / scale > 40.0 && (-3.0..=33.0).contains(&less)
 }
 
 /// Whether an Office dialog, `was` large, got taller by its monitor's `scale` and is now `size`,
@@ -2781,8 +2790,8 @@ impl App {
     }
 
     /// The server told a size of window `id`, which was `was` large. True for an Office dialog
-    /// that turns out to stretch in answer to a move, or got taller with the focus: it is to be
-    /// sent there again, at its size. (One that the program sized keeps that size from now on.)
+    /// that turns out to stretch in answer to a move, or no longer to, or got taller with the
+    /// focus: it is to be sent there again, at its size. (One that the program sized keeps that size from now on.)
     fn rail_stretched(&mut self, id: u32, was: (u32, u32)) -> bool {
         /// How often it is sent back until another window is active: no more, should that be
         /// what makes it grow.
@@ -2792,21 +2801,29 @@ impl App {
         let Some(told) = rail.windows.get(&id).and_then(|r| rail.told_at(r.offset, r.size)) else { return false };
         let Some(r) = rail.windows.get_mut(&id).filter(|r| r.sizes_by_hand()) else { return false };
         let size = r.size;
+        let mut again = || {
+            let times = r.sent_back.filter(|&(with, _)| with == active).map_or(0, |(_, n)| n);
+            r.sent_back = Some((active, times.saturating_add(1)));
+            times < MAX_BACK
+        };
         let Some(sent) = r.local.as_ref().and_then(|l| l.sent) else {
-            if told == scale && grew(was, size, told) {
-                let times = r.grown.filter(|&(with, _)| with == active).map_or(0, |(_, n)| n);
-                r.grown = Some((active, times.saturating_add(1)));
-                if times < MAX_BACK {
-                    r.natural.get_or_insert((f64::from(was.0) / scale, f64::from(was.1) / scale));
-                    if crate::flags::debug("rail") {
-                        rail_log!("window {id} got taller by its monitor's scale, {told}, with nothing sent");
-                    }
-                    return true;
+            if told == scale && grew(was, size, told) && again() {
+                r.natural.get_or_insert((f64::from(was.0) / scale, f64::from(was.1) / scale));
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id} got taller by its monitor's scale, {told}, with nothing sent");
                 }
+                return true;
             }
             r.natural.take_if(|n| !about_as_large(size, ((n.0 * scale).round() as u32, (n.1 * scale).round() as u32)));
             return false;
         };
+        if r.stretches && unstretched(sent, size, told) && again() {
+            r.stretches = false;
+            if crate::flags::debug("rail") {
+                rail_log!("window {id} no longer gets taller with each move");
+            }
+            return true;
+        }
         if r.stretches || !stretched(sent, size, told) {
             // Moved only, and of another size already: the program's own.
             let moved_as = r.local.as_ref().and_then(|l| l.moved_as).filter(|_| told == scale && !r.stretches);
@@ -5017,6 +5034,14 @@ mod tests {
         // Borders not known yet, or of another scale, are no such thing.
         assert!(!sizes_itself((519, 630), (501, 621)) && !sizes_itself((200, 100), (182, 91)));
         assert!(!about_there((0, 0), at));
+    }
+
+    /// Word's Find and Replace at 125 %, moved there: with Word at 100 %, and then at 125 % too.
+    #[test]
+    fn an_office_dialog_that_stretches_no_more_is_known() {
+        assert!(!unstretched((2553, 151, 3267, 445), (698, 285), 1.25), "it does");
+        assert!(unstretched((3775, 946, 4487, 1239), (695, 225), 1.25));
+        assert!(!unstretched((3775, 946, 4487, 1239), (695, 225), 1.0));
     }
 
     /// Word's Find and Replace at 125 %, clicked in and out of (2026-12-29).

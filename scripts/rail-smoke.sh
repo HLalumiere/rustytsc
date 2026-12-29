@@ -1165,6 +1165,7 @@ steady() {
     tail -n +$(( $1 + 1 )) "$W/follow.log" | grep -a "window 100 drawn at" | sed -E 's/.*drawn at \(([0-9]+), ([0-9]+)\).*scale ([0-9.]+).*/\1 \2 \3/' \
         | awk '{ n++; w = $3 == 1.25 ? 877 : 700; h = $3 == 1.25 ? 626 : 500; if (($1-w)^2 > 4 || ($2-h)^2 > 4) { print "a frame at " $0; bad = 1 } } END { exit bad || !n }'
 }
+p2() { timeout 9 "$W/vp" "$SWAY_W" "$SWAY_H" "$@"; }
 # never_taller MARK: the dialog was drawn since, and no taller than its 300 pixels at 125 %.
 never_taller() {
     tail -n +$(( $1 + 1 )) "$W/follow.log" | grep -a "window 400 drawn at" | sed -E 's/.*drawn at \([0-9]+, ([0-9]+)\).*/\1/' \
@@ -1226,12 +1227,27 @@ followed() {
     expect "scale: as large on the screen as before" eval 'dialog_drawn 1.25 && dialog_is 240'
     expect "scale: in two moves at most" eval 'sleep 1.2; [ "$(times follow "$m" "rail: move 400 ")" -le 2 ]'
     # Word makes it taller there each time it gets or loses the focus, too.
-    wm follow Font focus; sleep 0.4
+    # to_focus TITLE ID: focused here, it is the server's active window, the dialog at its size.
+    to_focus() { wm follow "$1" focus; state_is follow "$2=[^;]* active" 5 && state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x" 5; }
+    to_focus Font 400
     m=$(smark follow); l=$(lmark follow)
-    for _ in 1 2 3; do wm follow "Untitled - Notepad" focus; sleep 0.4; wm follow Font focus; sleep 0.4; done
+    for _ in 1 2 3; do to_focus "Untitled - Notepad" 100; to_focus Font 400; done
     expect "scale: in and out of the focus, it is no taller, though the server makes it so each time" \
         eval '[ "$(times follow "$m" "window 400 grew with the focus")" -ge 5 ] && state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " && dialog_is 240'
     expect "scale: nor did a frame show it taller" never_taller "$l"
+    # Out of the way of a click on its window, it keeps its size as well: as long as moves make
+    # it taller, and once they don't any more.
+    wm follow Font "move position 700 350"
+    for on in "" on; do
+        [ -z "$on" ] || tell follow "rail follow 400 on"
+        m=$(smark follow)
+        p2 @2300,600 s300 @1720,140 s300 c272 s300
+        expect "scale: out of the way of a click there, it keeps its size${on:+, stretched no more}" \
+            eval '[ "$(times follow "$m" "rail: move 400 ")" -ge 1 ] && ! state_now follow "400=1[56][0-9][0-9],0 " && state_is follow "400=[0-9]+,[0-9]+ (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " && dialog_is 240'
+        # Back at the corner for the next one: its window's size leaves no other place.
+        [ -n "$on" ] || { wm follow Font "move container to output HEADLESS-1"; state_is follow "400=-?[0-9],0 2(3[2-9]|4[0-8])x2(3[2-9]|4[0-8]) " 5
+            wm follow Font "move container to output $OUT2"; state_is follow "400=1[56][0-9][0-9],0 (29[2-9]|30[0-8])x(29[2-9]|30[0-8]) " 5; wm follow Font "move position 700 350"; }
+    done
     tell follow "rail delete 400"
     settled 3 gone follow Font
     # One that Windows opened partly off the monitor has to be moved.
