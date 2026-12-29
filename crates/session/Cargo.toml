@@ -58,7 +58,7 @@ pangocairo = "0.22"
 # Desktop notifications (a paste copying files from the remote).
 gio = "0.22"
 # GNOME's saved monitor arrangement (monitors.xml), where its D-Bus service is out of reach.
-quick-xml = "0.41"
+quick-xml = "0.43"
 sctk-adwaita = "0.10"
 
 [dev-dependencies]
