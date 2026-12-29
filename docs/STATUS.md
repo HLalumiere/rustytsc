@@ -3,22 +3,30 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.8.5, a pre-release as 1.8.4 was, to be tried with Office first (below); 1.8.3 is the latest release and the twelfth, after 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.8.6, the latest release and the thirteenth: it has what the pre-releases 1.8.4 and 1.8.5 brought (Office as RemoteApp), and #56. Before it came 1.8.3, 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
-## To try with 1.8.5 (a pre-release, 2026-12-28)
-It becomes a normal release once these are good. Start a program with `--app=winword --debug=rail`; the log can hold names of hosts, users and documents: it isn't to be published.
-1. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. (Several clicks can open Help: that is #56, not in this.) Also on WSLg, whose compositor differs from the others.
+## Still to try with 1.8.6 (2026-12-28)
+Released without these, by the user's choice. Start a program with `--app=winword --debug=rail`; the log can hold names of hosts, users and documents: it isn't to be published.
+1. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. Several clicks and the wheel change nothing in it. Good on KDE. Left: on WSLg, whose compositor differs from the others.
 2. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late.
 3. **Scale:** a screen at 150 % and at 200 % (125 % is good): no black bands along the windows' edges, and the windows sharp and at the right size.
 4. **A window sent maximized to another screen** fills it.
 
-## Dialogs that have to be answered first (2026-12-28, for the version after 1.8.5; Scarpy19's #56)
-On the branch `remoteapp-modal`, #56 (89634bf2) merged with main. Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
+## Dialogs that have to be answered first (2026-12-28, 1.8.6; Scarpy19's #56)
+Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
 - **Clicks and the wheel over the disabled window stay here** while a dialog of its own shows. On the remote desktop the dialog lies over it, so they would land in the dialog: three Help pages in a second, in Word.
 - **The keyboard on the disabled window is the dialog's:** the server isn't told to activate the window.
 - **The desktop is told that the dialog is modal** (`xdg_dialog_v1`), where it knows that.
 - **Checks:** `rail-smoke.sh`, "modal" (two of its steps fail without #56), and by hand on an off-screen KWin: asked for the document, it goes to the dialog, and it lets go when the dialog closes, when the window is enabled first, and when the window closes under it. Scarpy19 tried it with Word on GNOME 50.
-- **Left:** Word on KDE, and a dialog on WSLg.
+- **With Word on KDE** (the user, 2026-12-28): good. 14 clicks and 39 turns of the wheel beside Font were kept here by the log; the dialog stayed as it was and on top, no Help opened, Tab, Esc and typing after it went where they should, and no input waited in vain for a window to become active.
+- **Left:** a dialog on WSLg.
+
+**A review of all the code since 1.8.4 (2026-12-28)** found five faults, fixed in 1.8.6, and nothing a server could use against the user:
+- A click held for a window that closed meanwhile went to whatever lay there: clicks and the wheel go with their window now (`Waits::window_gone`).
+- What was typed just before leaving a window was overtaken by the word that it was left (`rail_focus`; `rail-smoke.sh`, "silent").
+- Wide tooltips on small screens were taken for Windows' Snap Layouts bar: half a screen's width counts only above 2560 pixels (`is_overlay`).
+- Drop-downs made with `WS_POPUPWINDOW` had become windows of their own (`is_popup_style`): Office's bare dialogs have no border bits.
+- A keyboard move whose window closed left the word that the pointer is off the windows unsent (`Rail::key_loop`).
 
 ## RemoteApp's menus at the screen's edge, and the pointer leaving (2026-12-28, 1.8.5)
 Two things Scarpy19 met while trying 1.8.4 with Word (GNOME 50); both are as old as RemoteApp here:
@@ -224,7 +232,7 @@ On this machine:
 - **A Windows round** with the new live catalogue.
 - **Packages:** 1.0.0 brings the Flatpak the option pages' fix and pasting files, checked in the installed Flatpak (below). Flathub is out for now: its requirements (read 2026-12-18) forbid AI-written manifests and submission pull requests, take new apps only with a stable release, and generally refuse short histories; the self-hosted Flatpak repository stands in for it. More packages are planned, in this order (the user, 2026-12-27): `.deb`s for Ubuntu 26.04 and Debian 13, apt and dnf repositories, an AppImage, Arch's AUR: `docs/PACKAGES-PLAN.md`. The first two are in 1.7.0. The three `.deb`s (24.04's too): each is built and installed in containers of its own release, named after it (`1.7.0+ubuntu26.04`), and a release needs all three. CI passed whole on the branch (run 52159820737). The 26.04 package's programs, unpacked, passed session, gfx (less H4), clip and vnc of the smoke tests here (2026-12-27, 499 checks); installed on a real desktop (GNOME, NVIDIA) it ran a session with a Windows computer the same day, full screen and in a tab, and ended cleanly. The apt and dnf repositories: `scripts/package-repos.sh` makes them beside the Flatpak's, signed with the same key, and `scripts/repos-test.sh` tries them in CI (an upgrade, and what isn't ours refused). To check once 1.7.0 is out: the published ones, signed with the real key. Crates stay `publish = false` until a naming pass.
 
-RemoteApp, after 1.8.5:
+RemoteApp, after 1.8.6:
 - **Windows drawing each window at its screen's own scale** (asked for by the user, 2026-12-28), so that nothing is enlarged here and text is as sharp as a local program's. Windows is told one scale for all monitors now (`Layout::at_one_scale`), and `Rail::scale()` is one for all windows: it would be one for each window. The hard part is a window that moves between screens of different scales: Windows draws it anew at another size on the way, while the desktop is moving it. The filters stay for where it can't be done.
 - **Drags in menus and drop-downs that end early:** the pointer slipping from one of a window's surfaces onto another counts as leaving, which lets go of the button (`PointerEventKind::Leave` in `app.rs`): a scrollbar in Word's font list, for one.
 
