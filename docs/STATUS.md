@@ -5,13 +5,6 @@
 ## Where it stands
 Main is at 1.8.6, the latest release and the thirteenth: it has what the pre-releases 1.8.4 and 1.8.5 brought (Office as RemoteApp), and #56. Before it came 1.8.3, 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
-## Still to try with 1.8.6 (2026-12-28)
-Released without these, by the user's choice. Start a program with `--app=winword --debug=rail`; the log can hold names of hosts, users and documents: it isn't to be published.
-1. **Dialogs:** open Font, click once on the document beside it. The dialog stays on top. Several clicks and the wheel change nothing in it. Good on KDE. Left: on WSLg, whose compositor differs from the others.
-2. **Clicks between windows:** two documents partly over each other, click back and forth. Each click lands in the window clicked, and none feels late.
-3. **Scale:** a screen at 150 % and at 200 % (125 % is good): no black bands along the windows' edges, and the windows sharp and at the right size.
-4. **A window sent maximized to another screen** fills it.
-
 ## Dialogs that have to be answered first (2026-12-28, 1.8.6; Scarpy19's #56)
 Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
 - **Clicks and the wheel over the disabled window stay here** while a dialog of its own shows. On the remote desktop the dialog lies over it, so they would land in the dialog: three Help pages in a second, in Word.
@@ -19,7 +12,7 @@ Such a dialog's window is disabled in Windows (`WS_DISABLED`), and here:
 - **The desktop is told that the dialog is modal** (`xdg_dialog_v1`), where it knows that.
 - **Checks:** `rail-smoke.sh`, "modal" (two of its steps fail without #56), and by hand on an off-screen KWin: asked for the document, it goes to the dialog, and it lets go when the dialog closes, when the window is enabled first, and when the window closes under it. Scarpy19 tried it with Word on GNOME 50.
 - **With Word on KDE** (the user, 2026-12-28): good. 14 clicks and 39 turns of the wheel beside Font were kept here by the log; the dialog stayed as it was and on top, no Help opened, Tab, Esc and typing after it went where they should, and no input waited in vain for a window to become active.
-- **Left:** a dialog on WSLg.
+- **The four live checks 1.8.6 was released without** (a dialog on WSLg, clicks between two documents, screens at 150 % and 200 %, a window sent maximized to another screen) are closed at the user's word (2026-12-28): three work, the fourth doesn't matter for now.
 
 **A review of all the code since 1.8.4 (2026-12-28)** found five faults, fixed in 1.8.6, and nothing a server could use against the user:
 - A click held for a window that closed meanwhile went to whatever lay there: clicks and the wheel go with their window now (`Waits::window_gone`).
@@ -234,7 +227,8 @@ On this machine:
 
 RemoteApp, after 1.8.6:
 - **Windows drawing each window at its screen's own scale** (asked for by the user, 2026-12-28), so that nothing is enlarged here and text is as sharp as a local program's. Windows is told one scale for all monitors now (`Layout::at_one_scale`), and `Rail::scale()` is one for all windows: it would be one for each window. The hard part is a window that moves between screens of different scales: Windows draws it anew at another size on the way, while the desktop is moving it. The filters stay for where it can't be done.
-- **Drags in menus and drop-downs that end early:** the pointer slipping from one of a window's surfaces onto another counts as leaving, which lets go of the button (`PointerEventKind::Leave` in `app.rs`): a scrollbar in Word's font list, for one.
+- **Drags out of menus and drop-downs no longer end early** (2026-12-28, after 1.8.6, not released): on KDE a held button's pointer goes to whichever surface of the window it is over, with a leave and an enter in one frame, and any leave let go of the button. The button stays down now when both surfaces are of one RemoteApp window (`rail_same_window`); a leave alone, as a grab of the desktop's gives, lets go as before. And out of a menu moved up at the screen's edge, the point sent jumped by as much: it goes on as in the menu (`Rail::bend`). Seen without and with the fix on an off-screen KWin with KWin's simulated mouse, against the test server; sway keeps the pointer on the menu, so `rail-smoke.sh` can't show it. Not tried with Word.
+- **Nor do drags across the full-screen bar** (2026-12-28, not released): in any full-screen session on KDE, a drag that reached the bar let go of the button there. The bar has no input area now while a button pressed in the session is held (`App::bar_input`), and takes the pointer again once it is up. Seen without and with the fix on the same KWin: the bar hidden, showing and pinned, and its own clicks and drag as before. `input-smoke.sh`'s B5 has a drag across the bar (on sway only the log tells the difference). Not tried on a real desktop.
 
 **A window's size going back and forth on sway:** two sizes given in quick succession, while our first frame is slow to come, can set off a loop: sway takes our late answer to the first as a wish for that size and sends it again, and so on for as long as the window is open. The pointer is then off by the difference. 1.8.4 has it as well (1 run of 4 of `CASES=E3 scripts/input-smoke.sh`, four of them sharing one processor; 0 of 8 on two processors for each pair). To try: act on the newest of the sizes that wait only, in `configure_main`.
 

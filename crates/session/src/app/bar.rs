@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use smithay_client_toolkit::compositor::Region;
+use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::RegistrationToken;
 use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEventKind};
@@ -65,6 +65,9 @@ pub struct Bar {
     /// Meant to be visible (false once an unpinned bar starts hiding). Only a shown bar
     /// takes input.
     shown: bool,
+    /// It has an input area: shown, with no button held that was pressed in the session
+    /// ([`App::bar_input`]).
+    takes: bool,
     /// Logical x of the bar's left edge within its surface (which spans the window).
     x: i32,
     /// Surface width (the window's), logical.
@@ -84,6 +87,18 @@ pub struct Bar {
     slide: f64,
     anim: Option<Anim>,
     anim_timer: Option<RegistrationToken>,
+}
+
+impl Bar {
+    /// Give it an input area where it is drawn, or none; from its next commit on.
+    fn set_input(&mut self, compositor: &CompositorState, takes: bool) {
+        let Ok(region) = Region::new(compositor) else { return };
+        if takes {
+            region.add(self.x, 0, self.width as i32, ui::BAR_HEIGHT as i32);
+        }
+        self.surface.set_input_region(Some(region.wl_region()));
+        self.takes = takes;
+    }
 }
 
 impl Drop for Bar {
@@ -126,6 +141,7 @@ impl App {
                 surface,
                 buffer: None,
                 shown: true,
+                takes: false,
                 x,
                 canvas_width: win.size.0.max(width),
                 width,
@@ -169,7 +185,7 @@ impl App {
         let marks: Vec<String> = [(self.view_only, super::VIEW_ONLY), (self.unencrypted, super::NOT_ENCRYPTED)].iter().filter(|(on, _)| *on).map(|(_, mark)| mark.to_lowercase()).collect();
         let title = if marks.is_empty() { title } else { format!("{title} ({})", marks.join(", ")) };
         let (pinned, stats_on) = (self.bar_pinned, self.overlay.is_some());
-        let Self { pool, bar, compositor, .. } = self;
+        let Self { pool, bar, compositor, buttons_down, .. } = self;
         let Some(bar) = bar.as_mut() else { return };
         let look = BarLook { title: &title, pinned, stats_on, hover: bar.hover, slide: bar.slide };
         let Some(img) = ui::bar_panel(bar.width, &look, scale) else { return };
@@ -183,12 +199,7 @@ impl App {
         for y in 0..h as usize {
             canvas[y * row + left..y * row + left + img_row].copy_from_slice(&img.pixels[y * img_row..(y + 1) * img_row]);
         }
-        if let Ok(region) = Region::new(&**compositor) {
-            if bar.shown {
-                region.add(bar.x, 0, bar.width as i32, ui::BAR_HEIGHT as i32);
-            }
-            bar.surface.set_input_region(Some(region.wl_region()));
-        }
+        bar.set_input(compositor, bar.shown && buttons_down.is_empty());
         bar.surface.set_buffer_scale(s as i32);
         if buffer.attach_to(&bar.surface).is_err() {
             return;
@@ -196,6 +207,20 @@ impl App {
         bar.surface.damage_buffer(0, 0, w, h);
         bar.surface.commit();
         bar.buffer = Some(buffer);
+    }
+
+    /// Buttons went down or up in the session: while one is held, the bar has no input area.
+    /// KDE gives a held button's pointer to whichever surface of the window it is over, and
+    /// a drag onto the bar would end there.
+    pub(super) fn bar_input(&mut self) {
+        let Self { bar, compositor, buttons_down, .. } = self;
+        let Some(bar) = bar.as_mut() else { return };
+        let takes = bar.shown && buttons_down.is_empty();
+        if takes != bar.takes {
+            bar.set_input(compositor, takes);
+            bar.surface.commit();
+            super::debug_window(|| if takes { "bar takes the pointer again".into() } else { "bar leaves the pointer to the session".into() });
+        }
     }
 
     /// True if `e` is for the bar's surface; the bar then handles it. Hover, press and

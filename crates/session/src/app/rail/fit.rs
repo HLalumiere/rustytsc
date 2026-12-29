@@ -57,6 +57,8 @@ pub(super) struct Fit {
 #[derive(Clone, Copy)]
 pub(super) struct Pressed {
     at: Instant,
+    /// The window it was in.
+    id: u32,
     /// How far from the pointer the server was told of it (remote pixels).
     by: (i32, i32),
 }
@@ -279,10 +281,13 @@ impl Rail {
         match (l.popup_place(scale), pressed) {
             (None, None) => far(bend(p, to_local(l.size, scale), &solid(id, None).collect::<Vec<_>>())),
             // In a menu the press opened: that one's point. Else as the press was: a
-            // selection or a slider dragged over some toolbar mustn't jump.
+            // selection or a slider dragged over some toolbar mustn't jump. Nor must one
+            // dragged out of a menu, which KDE gives us through the window under it: as in
+            // the menu, for as long as that shows.
             (None, Some(press)) => {
                 let since: Vec<Shown> = solid(id, None).filter(|s| s.since >= press.at).collect();
-                shift_at(p, &since).map_or(press.by, |shift| far((-shift.0, -shift.1)))
+                let menu = self.windows.get(&press.id).and_then(|r| r.local.as_ref()).filter(|l| l.mapped && l.popup_place(scale).is_some());
+                shift_at(p, &since).or(menu.map(|l| l.fit.shift)).map_or(press.by, |shift| far((-shift.0, -shift.1)))
             }
             // Dragged out of a menu into its submenu, say, which may be off by another way.
             (Some((parent, (at, size))), Some(_)) if !holds(edges(((0, 0), size)), p) => {
@@ -386,7 +391,16 @@ impl App {
     pub(in crate::app) fn rail_pressed(&mut self, surface: &WlSurface, pos: (f64, f64)) {
         let Some(rail) = self.rail.as_mut() else { return };
         let id = rail.windows.iter().find(|(_, r)| r.local.as_ref().is_some_and(|l| l.surface() == surface)).map(|(&id, _)| id);
-        rail.pressed = id.map(|id| Pressed { at: Instant::now(), by: rail.bend(id, pos, None) });
+        rail.pressed = id.map(|id| Pressed { at: Instant::now(), id, by: rail.bend(id, pos, None) });
+    }
+
+    /// Whether `a` and `b` show in the same window here: a program's window, and its menus.
+    pub(in crate::app) fn rail_same_window(&self, a: &WlSurface, b: &WlSurface) -> bool {
+        let window = |s: &WlSurface| {
+            let (&id, l) = self.rail.as_ref()?.windows.iter().find_map(|(id, r)| r.local.as_ref().filter(|l| l.surface() == s).map(|l| (id, l)))?;
+            Some(if let Role::Popup { parent, .. } = l.role { parent } else { id })
+        };
+        window(a).is_some_and(|w| window(b) == Some(w))
     }
 
     /// The pointer left `surface`, one of ours: if it comes to no other, the server is told a
