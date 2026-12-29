@@ -34,7 +34,8 @@
 #   B5   the full-screen connection bar: hides 1.5 s on, shows "user @ host", Pin holds
 #        it, Statistics, back with the window, drags sideways and stays there, Restore;
 #        none of the bar's clicks or its drag reach the server, whose log shows B5's own
-#        moves over the desktop (else that "none" would prove nothing).
+#        moves over the desktop (else that "none" would prove nothing); a drag from the
+#        desktop across the bar is the server's, whole.
 # Not covered here (Windows judges them): the characters a layout, AltGr or dead keys
 # make, what Explorer does with back and forward, a microphone's level, Scroll Lock (the
 # session syncs Num and Caps only), and Minimize itself (sway ignores it). Nor, in B5 run
@@ -772,6 +773,21 @@ case_B5() {
     wait_win '\|1\|' 5 || { fail "B5: not in full screen ($(wins))"; end_session 0; return; }
     hover 1200 800
     bar_hidden 0 "at the start" || { end_session 0; return; }
+
+    # A drag from the desktop across the bar is the desktop's, whole. (sway would keep the
+    # pointer on the desktop anyway; KDE only does as the bar has no input area meanwhile,
+    # which the log tells.) Before the mark: none of the bar's own clicks reaches the server.
+    if reveal 300 "for a drag across it"; then
+        l=$(mark "$LOG")
+        pointer @800,500 s50 d272 s100 @800,17 s100 @820,17 s100 u272 s200
+        dragged() { [ "$(sevents "$m" mouse | tr '\n' ';')" = "mouse 9000 800 500;mouse 1000 820 17;" ]; }
+        settled 3 dragged && wait_log "window: bar takes the pointer again" 2 "$l" && since "$LOG" "$l" | grep -aqF "window: bar leaves the pointer to the session" \
+            && pass "B5: a drag across the bar goes on, the bar leaving it the pointer" || fail "B5: a drag across the bar: $(sevents "$m" mouse | tr '\n' ';') $(since "$LOG" "$l" | grep -aF 'window: bar' | tr '\n' ';')"
+        l=$(mark "$LOG")
+        hover 1200 800
+        bar_hidden "$l" "after the drag" || { end_session 0; return; }
+    fi
+    m=$(server_mark)
 
     # It hides about 1.5 s after it showed: the time between the two lines' arrival in the
     # log, watched from before the pointer moves (so the pointer's own time counts on

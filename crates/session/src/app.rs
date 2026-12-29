@@ -2250,6 +2250,7 @@ impl App {
                 self.send(InputEvent::MouseButton { button, down: false, x, y });
             }
         }
+        self.bar_input();
     }
 }
 
@@ -2359,6 +2360,7 @@ impl PointerHandler for App {
                         self.rail_pressed(&e.surface, e.position);
                     }
                     note_button(&mut self.buttons_down, button, down, self.rel.locked());
+                    self.bar_input();
                     if self.rel.locked() {
                         self.relative_button(button, down);
                     } else {
