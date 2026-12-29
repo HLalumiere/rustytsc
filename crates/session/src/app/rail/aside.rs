@@ -7,7 +7,8 @@
 //! So the dialog goes elsewhere on its monitor, on the server only, once the pointer comes to a
 //! point of the window that it covers there: beside the window if there is room, else (a
 //! maximized one) as far from the pointer as it can. All of it stays on the monitor, or Windows
-//! wouldn't draw the rest. A click waits until it is gone from there.
+//! wouldn't draw the rest. A click waits until it is gone from there. To be resized it goes
+//! back to the corner: from elsewhere it has less room to grow, or none.
 
 use std::time::Instant;
 
@@ -187,6 +188,14 @@ impl App {
             }
             TimeoutAction::Drop
         });
+    }
+
+    /// Window `id` is about to be resized: back to its monitor's corner, if it was out of the way.
+    pub(super) fn rail_back_to_corner(&mut self, id: u32) {
+        let aside = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)).and_then(|r| r.aside.take());
+        if aside.is_some() {
+            self.rail_place(id);
+        }
     }
 
     /// The server told something of window `id`, or that it is gone: if input waits for it to

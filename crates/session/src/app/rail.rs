@@ -2502,6 +2502,7 @@ impl App {
     /// when it is over. False if it can't be resized.
     fn rail_start_resize(&mut self, id: u32, kind: u16) -> bool {
         let Some(edge) = resize_edge(kind) else { return false };
+        self.rail_back_to_corner(id);
         let Some((min_size, max_size)) = self.rail_limits(id, kind) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, |rail| rail.scale_of(id));
         let seat = self.seat_state.seats().next();
@@ -2529,7 +2530,10 @@ impl App {
         let rail = self.rail.as_ref()?;
         let r = rail.windows.get(&id)?;
         let (_, area) = rail.place(desk, on, r.offset, r.size, rail.scale_of(id));
-        Some(resize_limits(kind, r.offset, r.size, area, rail.extent(desk), r.min_max))
+        // On its way to another place there: from that one.
+        let sent = r.local.as_ref().filter(|l| l.awaiting()).and_then(|l| l.sent);
+        let from = sent.map_or(r.offset, |sent| without_margins(sent, r.margins.unwrap_or_default()).0);
+        Some(resize_limits(kind, from, r.size, area, rail.extent(desk), r.min_max))
     }
 
     /// The desktop gave toplevel `id` a size of its own (tiled it, or resizes it by its own
@@ -2539,6 +2543,7 @@ impl App {
         // Dropped at the screen's edge: the server's move loop is over, and would put the
         // window back.
         self.rail_end_held();
+        self.rail_back_to_corner(id);
         let limits = self.rail_limits(id, BOTTOM_RIGHT);
         let Some(rail) = self.rail.as_mut() else { return };
         let size = to_remote(given, rail.scale_of(id));

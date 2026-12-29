@@ -23,7 +23,8 @@
 #   modeless  a dialog that leaves its window usable, whose owner is none the server tells of
 #        (Word's Find and Replace): it goes out of the way of a click on that window, which
 #        lands there and after that; beside the window, or away from the pointer over one as
-#        large as the screen; a server that doesn't move it has the click all the same.
+#        large as the screen; a server that doesn't move it has the click all the same. One
+#        that can be resized has the whole screen to grow into, wherever it went.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
 #        own, and goes; one that would run past the screen's bottom edge shows whole over
 #        it, and a click in it, or a press outside it that is let go in it, is the server's
@@ -622,6 +623,19 @@ modeless() {
     p @1200,200 s300
     tell main "rail delete 400"
     settled 3 gone main "Find and Replace"
+    # One that can be resized: from the far corner it would have no room.
+    tell main "rail window 401 60,60 300x200 $RED main owner=100 Palette"
+    settled 5 shows main Palette
+    wm main Palette "move position 600 400"
+    wm main Palette focus
+    p @200,150 s300
+    expect "modeless: one that can be resized goes to the far corner too" state_is main "401=1300,800 300x200 "
+    p @750,500 s200 @897,597 s200 d272 s300 ~990,690,20,30 s300 u272 s300
+    expect "modeless: and grows as far as it is dragged, from the near corner" state_is main "401=0,0 39[0-9]x29[0-9] "
+    expect "modeless: it has that size here too, where it was" eval 'window main Palette | grep -qE " 600 400 39[0-9] 29[0-9] "'
+    p @1200,200 s300
+    tell main "rail delete 401"
+    settled 3 gone main Palette
     tell main "rail rect 100 0,0 640x400"
     settled 3 sized main "Untitled - Notepad" "640 400"
     wm main "Untitled - Notepad" "move position 100 100"
