@@ -243,11 +243,11 @@ Before 1.0.0 the minor version was the share of the plan done (0.64.0 meant abou
 ### What is left
 | Part | What is left |
 |---|---|
-| M3 Acceleration | zero-copy H.264, first with VA-API ([issue #2](https://github.com/HLalumiere/rustytsc/issues/2)) |
+| M3 Acceleration | zero-copy H.264 by VA-API checked against Windows (built, and live with NVDEC, in 1.6.1) |
 | M4 Redirection | smart cards, serial ports, touch and pen; L4 and L5 on a host that allows location (sent to Windows 2026-12-26, its use not seen) |
-| M5 Enterprise | RD Gateway checked live, Kerberos/KDC proxy, smart card logon, Entra ID |
+| M5 Enterprise | RD Gateway checked with a real one, Kerberos/KDC proxy, smart card logon, Entra ID |
 | P7 dmabuf, relative mouse in tabs | other GPUs than NVIDIA's; `scripts/compare-tab.sh` again on GNOME |
-| CI and packages | the Flatpak run on a desktop, Flathub |
+| CI and packages | the AUR, once it takes new accounts; the AppImage on more desktops and GPUs |
 
 M0, M1 and P1 to P6 are done. After these, VNC and SPICE ([PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md)).
 

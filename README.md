@@ -37,8 +37,9 @@ everything around them is rustytsc as it runs.</sub>
 - **mstsc's features:**
   - full screen on the monitors you pick, with GNOME's or KDE Plasma's primary monitor
     (where the desktop doesn't say which one it is, rustytsc asks you once);
-  - RemoteApp programs, Office among them, in Wayland windows of their own, each with its
-    own icon on KDE Plasma, and maximized and tiled as local ones on GNOME;
+  - RemoteApp programs, Office among them, in Wayland windows of their own: several in one
+    session with one sign-in, each drawn at the scale of the screen it is on, with its own
+    icon on KDE Plasma, and maximized and tiled as local ones on GNOME;
   - sound, the microphone, the clipboard with files, drives, printers, cameras, USB
     devices and your location;
   - `.rdp` files opened, edited and saved as they are, and signed ones checked;
@@ -82,11 +83,11 @@ each one builds around it. This is as of December 2026, read from each project's
 
 ✅ yes · 🟡 in part, or not by default · ❌ no
 
-| | **rustytsc 1.6** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+| | **rustytsc 1.10** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
 | **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ [^sdl] | ❌ | ❌ |
 | **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ [^hw] | ❌ | ❌ |
-| **RemoteApp, each program in its own Wayland window** | ✅ | ❌ | 🟡 X11 windows [^sdl] | ❌ | ❌ |
+| **RemoteApp, each program in its own Wayland window** | ✅ **several in one session** | ❌ | 🟡 X11 windows [^sdl] | ❌ | ❌ |
 | **Groups that hand their settings down** | ✅ **nested** | 🟡 groups, no inheritance | ❌ no manager | ❌ | 🟡 bookmark folders, no inheritance |
 | **The whole connection list encrypted** | ✅ **one file** | 🟡 passwords only | ❌ no manager | 🟡 passwords only | 🟡 passwords only |
 | **`.rdp` files** | ✅ **edited in place, unknown settings kept** | 🟡 import and export | 🟡 opens | ❌ | 🟡 opens, some settings |
@@ -187,27 +188,29 @@ mind, and please report bugs, especially security ones.
 Version **1.10.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.10.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
-- **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again.
+- **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
+- **`rustytsc --wait`** (1.10.0) stays until the program or connection it started is over, for scripts and tools such as WinApps.
 - **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 - **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
-- **An AppImage** (1.8.0): one file for most distributions, nothing to install.
+- **Passwords in the Flatpak** (1.8.3): the password a running session keeps for reconnecting is no longer written to disk.
+- **An AppImage** (1.8.0): one file for most distributions, nothing to install. And a recipe for Arch Linux (1.8.1).
 - **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
 - **Save an open connection** (1.7.0) to the directory, from its tab or its window.
 - **Your monitor's scale** (1.6.4): the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
 - **Full screen from the manager** (1.6.4): a connection set to full screen opens so, not in a tab.
 - **A full review of the code** (1.6.3): 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
 - **Lighter VNC** (1.6.2): a film takes a fifth of the processor time it took, where the network has room.
-- **Video without copies:** H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
-- **Tabs without copies:** a tab's picture is shared with the app on the GPU, where the driver can.
-- **Relative mouse in tabs,** which lets go while the remote computer shows its pointer.
-- **Location** from the desktop's own location service.
-- **The primary monitor** is asked of GNOME and KDE Plasma, or of you where the desktop doesn't say.
-- **RemoteApp:** maximizing and tiling on GNOME, each program's icon in KDE Plasma's taskbar.
-- **No more frozen picture** when the graphics card's decoder fails.
+- **Video without copies** (1.6.1): H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
+- **Tabs without copies** (1.6.1): a tab's picture is shared with the app on the GPU, where the driver can.
+- **Relative mouse in tabs** (1.6.1), which lets go while the remote computer shows its pointer.
+- **Location** (1.6.1) from the desktop's own location service.
+- **The primary monitor** (1.6.1) is asked of GNOME and KDE Plasma, or of you where the desktop doesn't say.
+- **RemoteApp** (1.6.1): maximizing and tiling on GNOME, each program's icon in KDE Plasma's taskbar.
+- **No more frozen picture** (1.6.1) when the graphics card's decoder fails.
 
 What came before is in the [releases](https://github.com/HLalumiere/rustytsc/releases). [SECURITY.md](SECURITY.md) says what is protected and how.
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, tried only against a stand-in for one) and enterprise sign-in; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 
@@ -262,6 +265,7 @@ Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](ht
 - `rustytsc` opens mstsc's connection dialog: type the computer and your user name, then "Connect".
 - `rustytsc --manager` opens the connection manager, to keep your connections in groups.
 - `rustytsc work.rdp` connects with an `.rdp` file, as mstsc does.
+- `rustytsc work.rdp "--app=||excel"` opens one remote program in windows of its own ([RemoteApp](https://github.com/HLalumiere/rustytsc/wiki/RemoteApp)).
 
 [Getting Started](https://github.com/HLalumiere/rustytsc/wiki/Getting-Started) walks through the first connection.
 
