@@ -492,7 +492,8 @@ terminal = true
 expect = [
     "Notepad's own icon shows in the taskbar and switcher (where your desktop takes one).",
     { see = "The dialog has a window of its own above Notepad, and takes the typing.", do = ["Type a few letters; File › Save as; type; Cancel; type again in Notepad."] },
-    { see = "The dialog stays above Notepad.", do = ["File › Save as; click Notepad beside the dialog; Cancel."] },
+    { see = "The dialog stays above Notepad, and nothing in it changes.", do = ["File › Save as; click Notepad beside the dialog several times, and scroll over it."] },
+    { see = "Tab moves within the dialog, Esc closes it, and Notepad takes typing again.", do = ["Alt+Tab to a local window and back; Tab; Esc; type."] },
     { see = "Each shows its own text, nothing stale, while you type in the other.", do = ["File › New window; type in each in turn, one partly over the other."] },
     { see = "All the text of the one clicked is selected.", do = ["Hold Ctrl, click the other Notepad, press A, let go."] },
     { see = "Letters go only where you clicked, from the first one on.", do = ["Click a local window and type; click Notepad and type at once."] },

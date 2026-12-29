@@ -68,6 +68,17 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.8.6" date="2026-12-28" type="stable">
+      <description>
+        <p>Dialogs of RemoteApp programs that have to be answered first.</p>
+        <ul>
+          <li>Clicks and scrolling on a window behind such a dialog no longer land in the dialog.</li>
+          <li>Typing goes to the dialog, also after switching to another window and back.</li>
+          <li>What is typed just before leaving a window is no longer lost.</li>
+          <li>Wide tooltips show on small screens again.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.8.5" date="2026-12-28" type="stable">
       <description>
         <p>Menus, dialogs, clicks and sharper windows of RemoteApp programs.</p>

@@ -17,6 +17,9 @@
 #        once for each window, not every time.
 #   K6   in part: a dialog has a window of its own, over its owner; it goes, and typing goes
 #        to the owner again.
+#   modal  a dialog that has to be answered first (#56): clicks and the wheel over its window
+#        aren't sent, as they would land in the dialog; typing goes to the dialog; with it
+#        gone, its window takes them again, even if the server didn't say so.
 #   K2   in part: a menu shows its picture at its place over its window, as no window of its
 #        own, and goes; one that would run past the screen's bottom edge shows whole over
 #        it, and a click in it, or a press outside it that is let go in it, is the server's
@@ -357,12 +360,20 @@ main_windows() {
     expect "K2: it is no window of its own" count_is main 1
     tell main "rail delete 200"
     expect "K2: it goes, and what was under it is back" settled 3 whole_there main
-    # As on a wide monitor: over half the width of the screen, and not all of it.
-    tell main "rail window 420 40,60 900x100 $GREEN snapbar"
+    # As wide as the screen (what it is on a wider monitor: rail.rs's unit tests).
+    tell main "rail window 420 0,60 ${SWAY_W}x100 $GREEN snapbar"
     expect "Snap Layouts: Windows' bar over a dragged window doesn't show" eval 'sleep 0.5; whole_there main && ! menu_shows'
     tell main "rail delete 420"
+    # Nothing a server says of a menu may end the connection to the desktop.
+    tell main "rail window 200 60,50 200x100 $GREEN popup owner=100"
+    settled 3 menu_shows
+    tell main "rail rect 200 -2147483648,2147483647 3000000000x4294967295"
+    sleep 0.5
+    tell main "rail delete 200"
+    expect "K2: a menu of an absurd size and place harms nothing" eval 'settled 3 whole_there main && ! grep -aq "Broken pipe\|rotocol error\|reconnecting" "$W/main.log"'
 
     pointer_and_edge
+    modal
 
     # K4, K5
     m=$(smark main)
@@ -471,6 +482,40 @@ pointer_and_edge() {
     wm main "Untitled - Notepad" "move position 100 100"
     settled 3 whole main "Untitled - Notepad" $BLUE
 }
+# K6: a dialog that has to be answered first. On the server it lies over its window, which takes
+# no input meanwhile; here it may be anywhere, so a click on that window would be one in it.
+modal() {
+    local m
+    clicks() { times main "$m" 'mouse event \(flags:0x9000 '; }
+    wheels() { times main "$m" 'mouse event \(flags:0x0[23][0-9A-F]{2} '; }
+    keep_pointer
+    tell main "rail style 100 disabled"
+    tell main "rail window 400 60,60 300x200 $RED dialog owner=100 Save As"
+    settled 5 shows main "Save As"
+    wm main "Save As" "move position 1000 500"
+    wm main "Save As" focus
+    expect "modal: the dialog is the server's active window" state_is main "400=[^;]* active"
+    m=$(smark main)
+    p @300,300 s300 c272 s200 c272 s200 v1 s500
+    expect "modal: clicks and the wheel over its window stay here" eval '[ "$(clicks)" = 0 ] && [ "$(wheels)" = 0 ]'
+    wm main "Untitled - Notepad" focus
+    sleep 0.5
+    expect "modal: the keyboard on its window, typing still goes to the dialog" settled 2 goes_to main 33 400
+    m=$(smark main)
+    p @1100,600 s300 c272 s300 v1 s300
+    expect "modal: a click and the wheel in the dialog are the server's" eval 'at_server 0x9000 100,100 && at_server 0x1000 100,100 && [ "$(wheels)" = 1 ]'
+    # Its end told, and not (yet) that its window takes input again.
+    tell main "rail delete 400"
+    settled 3 gone main "Save As"
+    wm main "Untitled - Notepad" focus
+    m=$(smark main)
+    p @300,300 s300 c272 s300 v1 s300
+    expect "modal: the dialog gone, its window has them at once" eval 'at_server 0x9000 200,200 && [ "$(wheels)" = 1 ]'
+    tell main "rail style 100 enabled"
+    expect "modal: and typing" settled 2 goes_to main 34 100
+    p @1200,200 s300
+    drop_pointer
+}
 # menu_at X Y: a menu of 200x150 there on the screen, whole: green in a darker border.
 menu_at() {
     grim -t ppm "$W/shot.ppm" || return 1
@@ -509,6 +554,19 @@ silent() {
     click "Second - Notepad"
     click "Untitled - Notepad"
     expect "silent: and once it answers, all is as before" eval '[ "$(clicks)" = 2 ] && [ "$(unsaid)" = 0 ] && state_is main "100=[^;]* active"'
+    # Left while the input still waits: that goes first.
+    tell main "rail deaf on"
+    m=$(smark main)
+    wm main "Second - Notepad" focus
+    typed 35
+    swaymsg workspace 2 > /dev/null
+    heard main "$m" "rail: activate 300 off" 3
+    expect "silent: what is typed in a window just before it is left reaches the server first" \
+        eval 'tail -n +"$(( m + 1 ))" "$W/main/rt-server.log" | awk "/code:0x0023\)/ && !key { key = NR } /rail: activate 300 off/ && !off { off = NR } END { exit !(key && off && key < off) }"'
+    tell main "rail deaf off"
+    swaymsg workspace 1 > /dev/null
+    wm main "Untitled - Notepad" focus
+    settled 3 state_now main "100=[^;]* active"
 }
 menu_shows() {
     local x y
