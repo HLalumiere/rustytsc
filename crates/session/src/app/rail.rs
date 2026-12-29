@@ -1184,6 +1184,8 @@ pub(crate) struct Rail {
     logoff_after: Duration,
     /// Counts the times the last window closed, so that only the last one's timer acts.
     closed_round: u32,
+    /// The program of the last window that closed, by its number.
+    closed_last: Option<u32>,
     /// Several of them are being placed: drawn once all are.
     placing: bool,
     /// The window with keyboard focus here, before redirecting it to a dialog.
@@ -1735,6 +1737,11 @@ impl Rail {
         self.windows.values().any(|r| r.was_shown) && !self.windows.values().any(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))
     }
 
+    /// A program other than the one whose window closed last has a window it showed and hid.
+    fn another_hidden(&self) -> bool {
+        self.programs.another_has(self.closed_last, |w| self.windows.get(&w).is_some_and(|r| r.was_shown && r.local.is_none()))
+    }
+
     /// No toplevel is on screen, but one is waiting for its first frame (a program
     /// swapping its splash for its main window, on a slow link, say).
     fn first_frame_awaited(&self) -> bool {
@@ -1767,10 +1774,7 @@ fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
         if !rail.all_hidden() {
             return TimeoutAction::Drop;
         }
-        rail.backgrounded = true;
-        eprintln!("remoteapp: the last window was hidden, not closed; disconnecting");
-        crate::notify::program_hidden();
-        app.disconnect();
+        app.rail_to_background();
         TimeoutAction::Drop
     });
 }
@@ -2192,10 +2196,12 @@ impl App {
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
         rail.drop_questions(id);
+        let of = rail.programs.number_of(id);
         rail.programs.window_gone(id, std::time::Instant::now());
         let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             rail.last_closed = !rail.starting_again;
+            rail.closed_last = of;
             self.rail_last_closed();
         }
         let Some(rail) = self.rail.as_mut() else { return };
@@ -2939,7 +2945,11 @@ impl App {
     /// Send a RemoteApp command (logged with `--debug=rail`).
     pub(super) fn rail_send(&self, c: RailCommand) {
         if crate::flags::debug("rail") {
-            rail_log!("sending {c:?}");
+            match &c {
+                // Arguments may name a document.
+                RailCommand::Execute { program, .. } => rail_log!("sending Execute {{ program: {program:?} }}"),
+                c => rail_log!("sending {c:?}"),
+            }
         }
         if let Some(s) = self.session.as_deref() {
             crate::bridge::command(s, crate::bridge::RdpCommand::Rail(c));
@@ -3970,6 +3980,11 @@ impl App {
                 rounds += 1;
                 return TimeoutAction::ToDuration(LOGOFF_AFTER);
             }
+            // Another program is still there, in the notification area, say: not ours to end.
+            if rail.another_hidden() {
+                app.rail_to_background();
+                return TimeoutAction::Drop;
+            }
             rail.logging_off = true;
             rail.logoff_round = rail.logoff_round.wrapping_add(1);
             let round = rail.logoff_round;
@@ -3987,6 +4002,16 @@ impl App {
             });
             TimeoutAction::Drop
         });
+    }
+
+    /// What is left of the session has no window to see: it is disconnected, not logged off,
+    /// and a desktop notice says so.
+    fn rail_to_background(&mut self) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        rail.backgrounded = true;
+        eprintln!("remoteapp: the last window was hidden, not closed; disconnecting");
+        crate::notify::program_hidden();
+        self.disconnect();
     }
 
     /// The remote session switched to a screen the server tells no windows of: ours are

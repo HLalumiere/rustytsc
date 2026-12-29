@@ -39,7 +39,7 @@ fn question(protocol: Protocol, opts: &cli::Options, file: &RdpFile, app: &Remot
         program: app.program.clone(),
         arguments: arguments(app),
         name: prompt::clean(app.name.as_deref().unwrap_or(&app.program), false),
-        computer: format!("{}:{}", at.host.to_lowercase(), at.port),
+        computer: prompt::clean(&format!("{}:{}", at.host.to_lowercase(), at.port), false),
         account: account(opts, file),
         settings: settings(opts, file),
         alone: file.get_bool("disableconnectionsharing").unwrap_or(false),
@@ -65,11 +65,14 @@ fn settings(opts: &cli::Options, file: &RdpFile) -> Vec<(String, String)> {
     // The computer and the account are compared by themselves.
     const APART: &[&str] = &["full address", "alternate full address", "server port", "username", "domain", "disableconnectionsharing"];
     let program = file.get_str("remoteapplicationprogram").unwrap_or_default();
+    // A key given more than once counts whole: the last one applies, and that may be the
+    // default, as where a redirection the file wasn't allowed is turned off after it.
+    let all_default = |key: &str| file.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).all(catalog::is_default);
     for e in file.entries() {
         let key = e.key.to_ascii_lowercase();
         // Files made on a server name the program there too.
         let names_program = key == "alternate shell" && e.str_value().eq_ignore_ascii_case(program);
-        if APART.contains(&key.as_str()) || names_program || catalog::may_differ_in_a_session(&key) || catalog::is_default(e) {
+        if APART.contains(&key.as_str()) || names_program || catalog::may_differ_in_a_session(&key) || all_default(&key) {
             continue;
         }
         add(&key, &e.raw_value);
@@ -84,7 +87,8 @@ fn settings(opts: &cli::Options, file: &RdpFile) -> Vec<(String, String)> {
     for (key, value) in all {
         if out.len() + 1 < JOIN_SETTINGS {
             let digest = rdpfile::sign::digest(&format!("{key}{SEP}{value}"));
-            out.push((key.chars().take(JOIN_NAME).collect(), digest));
+            // (The name is only shown: the digest has the key as it is.)
+            out.push((prompt::clean(&key, false).chars().take(JOIN_NAME).collect(), digest));
         } else {
             rest += &format!("{key}{SEP}{value}{SEP}");
         }
@@ -244,6 +248,27 @@ mod tests {
         assert!(same(&token("abc"), &token("abc")) && !same(&token("abc"), &token("abd")));
         assert!(!format!("{:?}", token("abc").settings).contains("abc"));
         assert!(asked(&[], &format!("{FILE}disableconnectionsharing:i:1\n")).alone);
+    }
+
+    /// What an untrusted file asks for twice and isn't allowed is off in it, by a second line:
+    /// it must not pass for a session's that has it.
+    #[test]
+    fn a_key_given_twice_doesnt_hide_what_applies() {
+        let open = asked(&[], &format!("{FILE}drivestoredirect:s:*\n"));
+        let twice = RdpFile::parse_str(&format!("{FILE}drivestoredirect:s:*\ndrivestoredirect:s:*\n"));
+        let denied = rdpfile::trust::restrict(&twice, &[rdpfile::trust::Redirection::Clipboard]);
+        assert_eq!(denied.get_str("drivestoredirect"), Some(""));
+        let of = |f: &RdpFile| settings(&cli::Options::default(), f).into_iter().find(|(k, _)| k == "drivestoredirect");
+        assert!(of(&denied).is_some() && !open.settings.contains(&of(&denied).unwrap()));
+        assert!(!same(&asked(&[], &format!("{FILE}redirectclipboard:i:0\nredirectclipboard:i:1\n")), &asked(&[], &format!("{FILE}redirectclipboard:i:0\n"))));
+        assert!(same(&asked(&[], &format!("{FILE}redirectclipboard:i:1\nredirectclipboard:i:1\n")), &asked(&[], FILE)));
+    }
+
+    #[test]
+    fn what_is_shown_of_a_file_is_clean() {
+        let j = asked(&[], &FILE.replace("H.example", "h\u{202e}x").replace("username", "od\u{202e}d:i:1\nusername"));
+        assert_eq!(j.computer, "h?x:3389");
+        assert!(j.settings.iter().any(|(k, _)| k == "od?d"), "{:?}", j.settings);
     }
 
     #[test]

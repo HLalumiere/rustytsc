@@ -63,7 +63,7 @@ pub struct Program {
 pub struct Wait {
     line: gio::ApplicationCommandLine,
     /// The status of this process, when it is the one that waits.
-    own: Rc<Cell<u8>>,
+    own: Option<Rc<Cell<u8>>>,
 }
 
 impl Program {
@@ -75,7 +75,8 @@ impl Program {
 
 impl Wait {
     pub fn new(line: &gio::ApplicationCommandLine, own: Rc<Cell<u8>>) -> Rc<Self> {
-        own.set(1);
+        let own = (!line.is_remote()).then_some(own);
+        own.iter().for_each(|o| o.set(1));
         Rc::new(Self { line: line.clone(), own })
     }
 
@@ -83,7 +84,7 @@ impl Wait {
     /// having been called, it is told that it failed.)
     fn over(&self, well: bool) {
         self.line.set_exit_code(if well { gtk::glib::ExitCode::SUCCESS } else { gtk::glib::ExitCode::FAILURE });
-        self.own.set(u8::from(!well));
+        self.own.iter().for_each(|o| o.set(u8::from(!well)));
     }
 
     /// Why it failed, on its own terminal.

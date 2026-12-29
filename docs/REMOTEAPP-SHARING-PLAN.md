@@ -241,6 +241,9 @@ that both ask share a session, and the second doesn't ask; the session is open o
   after its last window
   ([Microsoft](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/remoteapp-sessions-disconnected)),
   refuses the logoff from then on, and keeps the session, disconnected. K18 showed it.
+- **A program hidden away** (in the notification area, say) isn't ended by another one's
+  last window closing: the session is then disconnected with a notice, not logged off.
+- **A session that is never shared** logs off after 2 s, as before: nothing can join it.
 - **When a program is over:** 5 s after its last window went, where the server names the
   windows' programs. Otherwise, when the session ends.
 - **An open session set never to be shared** is asked about too, as a second connection may

@@ -758,6 +758,18 @@ shared() {
     expect "shared: a program that didn't start in the other: a status that isn't 0, and why" eval 'ended asks 10 && [ "$STATUS" != 0 ] && hears asks "^prompt: ended .*it did not start there" 1'
     expect "shared: none of them connected" [ "$(times asks 0 "connection [0-9]+: from ")" = 0 ]
 
+    # One program gone to the notification area, say, and the other one closed: the session is
+    # left, not logged off, which would end the first.
+    hosted asks connect --app=notepad --debug=rail --logoff-after=3
+    opens asks || return
+    wants asks 1 paint
+    expect "shared: hidden: two programs" settled 5 count_is asks 2
+    tell asks "rail show 101 hidden"
+    settled 3 count_is asks 1
+    wm asks "Untitled - Notepad" kill
+    expect "shared: one hidden, the last one on screen closed: the session is disconnected" eval 'ended asks 12 && said asks "the last window was hidden, not closed; disconnecting" 0'
+    expect "shared: and not logged off" [ "$(times asks 0 "rail: exec .conhost")" = 0 ]
+
     # A desktop entry for one of the programs, whose windows then have its name.
     mkdir -p "$XDG_DATA_HOME/applications"
     printf '[Desktop Entry]\nType=Application\nName=Paint there\nExec=true\n' > "$XDG_DATA_HOME/applications/$APP_ID-paint.desktop"
@@ -825,8 +837,29 @@ starts_entry() {
 # exits PID SECONDS: that start ends; its status in STATUS.
 exits() { PID[start]=$1; ended start "$2"; }
 running() { child "$1"; }
+# asked: a question of the app's is on screen and has the keyboard (within 20 s: the app logs
+# a question before it draws its first window, which takes CI's machine a while). A key
+# pressed sooner is lost.
+asked() {
+    local i
+    for i in $(seq 100); do
+        swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("focused") and n.get("pid"):
+        with open("/proc/%d/cmdline" % n["pid"], "rb") as f:
+            sys.exit(f.read().split(b"\0")[0].decode() != sys.argv[1])
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))
+sys.exit(1)' "$BIN/rustytsc" 2> /dev/null && { sleep 1; return 0; }
+        sleep 0.2
+    done
+    echo "asked: no question of the app's has the keyboard"
+    return 1
+}
 # password: the test server's, typed in the app's question.
-password() { sleep 1; type_text "$RT_PASSWORD"; key 28; }
+password() { asked; type_text "$RT_PASSWORD"; key 28; }
 # signed_in: how many connections signed in; is_session N: "together" is the app's session N.
 signed_in() { times together 0 "connection [0-9]+: logon nla"; }
 is_session() { SESSION[together]=$(tail -n +"$(( ${2:-0} + 1 ))" "$W/together.log" | sed -n "s/^session $1: started .*(pid \([0-9]*\))$/\1/p" | tail -1); [ -n "${SESSION[together]}" ]; }
@@ -842,7 +875,7 @@ together() {
     starts --app=paint; second=$!
     need "together: a second program waits for the first one's sign-in" said together "session 2: waits for another session" 10 || return
     expect "together: its start is over, status 0 (the app has it)" eval 'exits $second 5 && [ "$STATUS" = 0 ]'
-    sleep 0.5; key 1
+    asked; key 1
     need "together: the first called off, the second asks for the password" said together "session 2: asks for credentials" 10 || return
     starts --app=notepad; third=$!
     expect "together: and a third waits for that one" said together "session 3: waits for another session" 10
@@ -857,7 +890,7 @@ together() {
     starts --wait --app=nothing-there; w=$!
     expect "together: --wait for a program that isn't there: status 1" eval 'exits $w 15 && [ "$STATUS" = 1 ]'
     expect "together: and it says why" said together "^rustytsc: nothing-there didn't start: the program wasn't found" 1
-    said together "error shown: nothing-there didn't start" 3; sleep 1; key 28
+    said together "error shown: nothing-there didn't start" 3; asked; key 28
     expect "together: the others stay" count_is together 2
     wm together "Untitled - Paint" kill
     said together "session 2: its program 0 is over" 8
@@ -870,11 +903,11 @@ together() {
     # A setting apart.
     starts --wait --app=paint --set=audiomode:i:2; w=$!
     need "together: with another setting, the app asks before a second connection" said together "asks before a second connection \(session 2 differs in: [A-Z].*\)" 10 || return
-    sleep 1; grim -s 0.5 "$W/together-asks.png" 2> /dev/null; key 1
+    asked; grim -s 0.5 "$W/together-asks.png" 2> /dev/null; key 1
     expect "together: declined: nothing connects, and --wait says so with status 1" eval 'exits $w 10 && [ "$STATUS" = 1 ] && [ "$(signed_in)" = 1 ]'
     l=$(lmark together)
     starts --app=paint --set=audiomode:i:2
-    said together "asks before a second connection" 10 "$l"; sleep 1; alt 24
+    said together "asks before a second connection" 10 "$l"; asked; alt 24
     need "together: agreed to: the second connection asks for its password" said together "asks for credentials" 10 "$l" || return
     password
     expect "together: and there are two" eval 'said together "session [0-9]+: connected" 20 "$l" && [ "$(signed_in)" = 2 ]'

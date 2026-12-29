@@ -92,7 +92,14 @@ pub(super) fn image_name(a: &RailApplication) -> String {
     let path = if a.image.is_empty() { a.id.as_str() } else { a.image.as_str() };
     // The host of all of Windows' own apps says nothing of which one it is.
     let name = if path.contains('\\') { program_name(path) } else { String::new() };
-    if name == "applicationframehost" { String::new() } else { name }
+    if name == APP_HOST { String::new() } else { name }
+}
+
+/// What shows the windows of all of Windows' own (store) apps, in one process.
+const APP_HOST: &str = "applicationframehost";
+
+fn is_app_host(a: &RailApplication) -> bool {
+    [&a.image, &a.id].into_iter().any(|p| program_name(p) == APP_HOST)
 }
 
 /// What the app is to hear of the program with this number.
@@ -264,7 +271,8 @@ impl Programs {
     /// The server says which program `window` is of. It may be another's than it looked.
     pub(super) fn window_named(&mut self, window: u32, a: &RailApplication) {
         let name = image_name(a);
-        if name.is_empty() && a.process.is_none() {
+        // Nothing to go by; and the host of Windows' own apps is one process for them all.
+        if name.is_empty() && (a.process.is_none() || is_app_host(a)) {
             return;
         }
         self.names = true;
@@ -282,7 +290,8 @@ impl Programs {
         let to = if stays {
             now
         } else {
-            let named = self.list.iter().position(|p| !p.seen && p.asked.is_some() && p.is_named(&name));
+            // (One that has shown only windows the server hasn't named: they may be another's.)
+            let named = self.list.iter().position(|p| (!p.seen || p.image.is_empty()) && p.asked.is_some() && p.is_named(&name));
             named.or(host).or(now)
         };
         let Some(to) = to else { return };
@@ -341,6 +350,16 @@ impl Programs {
         self.list.iter().find(|p| p.windows.contains(&window))
     }
 
+    /// The number of the program that has `window`.
+    pub(super) fn number_of(&self, window: u32) -> Option<u32> {
+        self.of(window).map(|p| p.id)
+    }
+
+    /// Whether a program other than number `but` has a window that `hidden` says is.
+    pub(super) fn another_has(&self, but: Option<u32>, hidden: impl Fn(u32) -> bool) -> bool {
+        self.list.iter().any(|p| Some(p.id) != but && p.windows.iter().any(|w| hidden(*w)))
+    }
+
     /// The name of the program that has `window`.
     pub(super) fn name_of(&self, window: u32) -> Option<String> {
         self.of(window).map(|p| program_name(&p.program))
@@ -385,17 +404,20 @@ impl App {
         }
     }
 
-    /// See to the programs again when the next of them runs out of time.
+    /// See to the programs that ran out of time, and again when the next of them does. (Some
+    /// may have while the connection was down, when nothing could be told of them.)
     pub(super) fn watch_programs(&mut self) {
+        let Some(p) = self.rail.as_mut().map(|r| &mut r.programs) else { return };
+        let told = p.over(Instant::now());
+        self.tell_programs(told);
         let Some(p) = self.rail.as_mut().map(|r| &mut r.programs) else { return };
         let Some(after) = p.next(Instant::now()) else { return };
         p.round = p.round.wrapping_add(1);
         let round = p.round;
         let _ = self.loop_handle.insert_source(Timer::from_duration(after), move |_, _, app: &mut App| {
-            let Some(p) = app.rail.as_mut().map(|r| &mut r.programs).filter(|p| p.round == round) else { return TimeoutAction::Drop };
-            let told = p.over(Instant::now());
-            app.tell_programs(told);
-            app.watch_programs();
+            if app.rail.as_ref().is_some_and(|r| r.programs.round == round) {
+                app.watch_programs();
+            }
             TimeoutAction::Drop
         });
     }
@@ -509,6 +531,67 @@ mod tests {
         p.window_came(7, now);
         p.window_named(7, &windows_says(99, r"C:\Windows\explorer.exe"));
         assert_eq!(p.name_of(7), None);
+    }
+
+    #[test]
+    fn a_window_is_found_after_a_wrong_guess() {
+        let now = Instant::now();
+        let mut p = word(now);
+        p.window_named(1, &windows_says(10, r"C:\WINWORD.EXE"));
+        // Word shows one for a moment as Excel starts: gone before the server names it.
+        with(&mut p, 1, "||excel", now);
+        p.answered("||excel", None);
+        p.window_came(2, now);
+        p.window_gone(2, now);
+        p.window_came(3, now);
+        p.window_named(3, &windows_says(11, r"C:\EXCEL.EXE"));
+        assert_eq!(p.number_of(3), Some(1));
+        assert!(p.over(now + OVER_AFTER).is_empty(), "it is open");
+    }
+
+    #[test]
+    fn windows_own_apps_arent_told_apart_by_their_host() {
+        let now = Instant::now();
+        let mut p = Programs::first("||calculator", String::new());
+        p.began(now);
+        p.answered("||calculator", None);
+        let host = windows_says(20, r"C:\Windows\System32\ApplicationFrameHost.exe");
+        p.window_came(1, now);
+        p.window_named(1, &host);
+        with(&mut p, 1, "||settings", now);
+        p.answered("||settings", None);
+        p.window_came(2, now);
+        p.window_named(2, &host);
+        assert_eq!((p.number_of(1), p.number_of(2)), (Some(FIRST), Some(1)));
+        assert!(p.over(now + WINDOW_WAIT).is_empty());
+    }
+
+    #[test]
+    fn a_program_hidden_away_is_known_from_the_one_that_closed() {
+        let now = Instant::now();
+        let mut p = word(now);
+        with(&mut p, 1, "||excel", now);
+        p.window_came(2, now);
+        assert!(p.another_has(Some(1), |w| w == 1) && !p.another_has(Some(FIRST), |w| w == 1));
+        assert!(!p.another_has(Some(1), |_| false));
+    }
+
+    #[test]
+    fn a_program_that_closed_while_the_connection_was_down_is_over_after() {
+        let now = Instant::now();
+        let mut p = word(now);
+        p.window_named(1, &windows_says(10, r"C:\WINWORD.EXE"));
+        with(&mut p, 1, "||excel", now);
+        p.answered("||excel", None);
+        p.window_came(2, now);
+        p.window_gone(2, now);
+        p.lost();
+        let later = now + OVER_AFTER * 2;
+        assert!(p.over(later).is_empty());
+        p.reconnected(&HashSet::new());
+        p.settled();
+        assert_eq!(p.next(later), None, "no timer would tell");
+        assert_eq!(p.over(later), [Told::Over(1)]);
     }
 
     #[test]
