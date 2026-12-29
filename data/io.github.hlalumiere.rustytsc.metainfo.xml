@@ -68,6 +68,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.10.0" date="2026-12-29" type="stable">
+      <description>
+        <p>Several RemoteApp programs share one session.</p>
+        <ul>
+          <li>A second program on the same computer opens in the session that is open, without signing in again. Closing one leaves the others.</li>
+          <li>Where the settings of the two differ, you are asked before a second connection is made.</li>
+          <li>"Never share a RemoteApp session" gives a program a connection of its own.</li>
+          <li>rustytsc --wait stays until the program or the connection it started is over.</li>
+          <li>A session that another connection took over says so.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.9.0" date="2026-12-28" type="stable">
       <description>
         <p>RemoteApp windows are drawn at the scale of the screen they are on.</p>

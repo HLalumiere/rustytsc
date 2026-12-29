@@ -52,8 +52,7 @@ live          live      XVNC            live-smoke.sh             224
 clip          live      GI,NOFUSE,APP   clip-smoke.sh             59
 test-server   live      -               test-server.sh            17
 rt-server     live      -               rt-server-smoke.sh        8
-rail          live      GPU,GI          rail-smoke.sh             30
-consent       live      PROMPTER        consent-smoke.sh          29
+rail          live      GPU,GI          rail-smoke.sh             130
 input         app       PIPEWIRE        input-smoke.sh            120
 session       app       GPU             session-smoke.sh          77
 shortcut      app       -               shortcut-smoke.sh         71
@@ -63,6 +62,7 @@ gateway       app       -               gateway-smoke.sh          6
 vnc           vnc       XVNC,GI,FFMPEG  vnc-smoke.sh              209
 display       vnc       GPU             display-smoke.sh          116
 prefs         vnc       -               prefs-smoke.sh            33
+consent       vnc       PROMPTER        consent-smoke.sh          29
 rfb-servers   servers   XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     255
 outputs       servers   GPU             outputs-smoke.sh          120
 '

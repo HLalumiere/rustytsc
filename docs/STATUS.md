@@ -3,9 +3,9 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.9.0, the latest release and the fourteenth: each RemoteApp window at its screen's own scale, and what had gone wrong with drags and resizes on KDE ("RemoteApp, 1.9.0" below). Before it came 1.8.6, 1.8.3, 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.10.0, the latest release and the fifteenth: several RemoteApp programs in one session (below). Before it came 1.9.0 (each RemoteApp window at its screen's own scale), 1.8.6, 1.8.3, 1.8.2, 1.8.1, 1.8.0, 1.7.0, 1.6.4, 1.6.3, 1.6.2, 1.6.1, 1.0.0 and 1.0.2 (both 2026-12-21) and 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
-## Several RemoteApp programs in one session (2026-12-29; branch `claude/modest-lamarr-fa17a6`, not merged)
+## Several RemoteApp programs in one session (2026-12-29, 1.10.0)
 A second program now opens in the RemoteApp session that is open to the same computer, with no new connection or sign-in, as mstsc does it. The plan, the user's four decisions and what was built differently: [REMOTEAPP-SHARING-PLAN.md](REMOTEAPP-SHARING-PLAN.md). The session's list of programs follows Scarpy19's #50.
 - **Shared** where the computer, the account and every setting that shapes the connection are the same. Where they aren't, the app names what differs and asks before it makes a second connection, which may close the first. `disableconnectionsharing` ("Never share a RemoteApp session") gives a program a connection of its own.
 - **Started at once,** or while the first signs in, the others wait for it: one password for all. If it is called off, the next one connects.
@@ -228,7 +228,6 @@ Thirteen smoke scripts were run there against the installed package (GTK 4.24, l
 
 ## Left to do
 RemoteApp programs in one session (above):
-- **The merge,** at the user's word. #50 is still open; it is answered by this.
 - **The wiki**, once released: sharing and when it asks, "Never share a RemoteApp session", `--wait`, the names for desktop entries, and that `rustytsc-session --app=...` in a terminal always connects by itself.
 
 On this machine:

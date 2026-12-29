@@ -87,7 +87,7 @@
 # RemoteApp needs EGL (llvmpipe does): without it, everything but the farm is skipped, or
 # fails where SMOKE_REQUIRE_GPU is set (CI). Its folder is /tmp/rt-rail (SMOKE_DIR), the
 # servers are on port 33930 (RT_PORT) of 127.0.0.1 and the loopback addresses after it: a
-# redirection names an address and never a port. Takes about 30 s. Headless; nothing touches
+# redirection names an address and never a port. Takes about 130 s. Headless; nothing touches
 # the desktop. Needs sway, grim, python3 with PyGObject, openssl, gcc.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -153,7 +153,7 @@ rt_build_server || exit 2
 # Every window floats at its own size, as on a desktop; the parts that run side by side
 # open theirs without taking the focus (see below).
 smoke_start_sway <<< "for_window [app_id=\"$APP_ID\"] floating enable" || { stop; exit 2; }
-SECS=180
+SECS=420
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 # One certificate for all of them: the sessions trust its fingerprint.

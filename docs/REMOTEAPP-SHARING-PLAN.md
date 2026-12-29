@@ -1,6 +1,6 @@
 # Several RemoteApp programs in one session: the plan
 
-Asked for on 2026-12-28. **Built 2026-12-28 and 29,** on the branch `claude/modest-lamarr-fa17a6`, and
+Asked for on 2026-12-28. **Built 2026-12-28 and 29** (1.10.0), and
 tried on Windows the same day (live case K18). "As built" at the end has what differs from the plan.
 Amended the same day with what [#50](https://github.com/HLalumiere/rustytsc/pull/50) taught
 (Scarpy19's `--app-control`, see "From #50"). Checked against 1.9.0 the same day: the design
