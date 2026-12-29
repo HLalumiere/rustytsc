@@ -2,7 +2,8 @@
 
 Asked for on 2026-12-28. **Nothing here is built.** What is marked *assumed* was not tried.
 Amended the same day with what [#50](https://github.com/HLalumiere/rustytsc/pull/50) taught
-(Scarpy19's `--app-control`, see "From #50").
+(Scarpy19's `--app-control`, see "From #50"). Checked against 1.9.0 the same day: the design
+holds; what changed is marked *1.9.0*.
 
 mstsc runs the RemoteApp programs a user starts on one computer over one connection, in one
 session. rustytsc makes a connection for each. The goal is mstsc's behaviour: the second
@@ -114,10 +115,9 @@ Each stands on its own and merges on the user's go. Step 1 is a patch; step 2 ra
 version; steps 3 and 4 follow as they are ready.
 
 ### 1. See it happen, and say it well
-1. **One live run on Windows,** before any code: Notepad and then Paint as RemoteApps, with
-   `--debug=rail`. It settles which of the two cases above this host is, the code the first
-   process gets, and whether its windows come back under the second. If the first isn't cut
-   off, the rest still holds, for the second sign-in alone.
+1. **No live run before the code** (*1.9.0*; there was to be one). #50's author has seen the
+   takeover on Windows 10, and the design is the same if a host allows several sessions. The
+   live cases at the end ("Tests") cover it.
 2. **ERRINFO 0x5 in words.** `bridge::end_reason` and `freerdp::ended_on_purpose` know it:
    "The session was opened from another connection." It is no failure to connect. It stays a
    message, as someone else may have signed in.
@@ -201,7 +201,8 @@ With several programs in one session, a click that brings up another program's w
 on the one that was in front: the activation and the click go to Windows by different ways
 ([#53](https://github.com/HLalumiere/rustytsc/pull/53), seen with Word, Excel and Explorer). It
 happens now and then, and only with windows of more than one program as far as reported, so
-sharing makes it everyone's. #53, or what comes of it, goes in first.
+sharing makes it everyone's. *1.9.0*: done. #53 is merged (1.8.5), and so are #55 and #56,
+which keep dialogs above their window and clicks with a dialog that has to be answered first.
 
 ## Tests
 | Layer | What it shows |
