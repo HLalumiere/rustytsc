@@ -418,7 +418,7 @@ impl App {
         let Some(rail) = self.rail.as_ref() else { return };
         // The compositor moves or sizes a window, for a loop of the server's or ours, or the
         // server does, by the keyboard: the window would follow the pointer.
-        if rail.held.is_some() || rail.key_loop || rail.windows.values().any(|r| r.local.as_ref().is_some_and(|l| l.resize.is_some())) {
+        if rail.held.is_some() || rail.key_loop.is_some() || rail.windows.values().any(|r| r.local.as_ref().is_some_and(|l| l.resize.is_some())) {
             return;
         }
         let windows: Vec<Edges> = rail

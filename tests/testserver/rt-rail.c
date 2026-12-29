@@ -270,7 +270,8 @@ static BOOL draw_windows(rtPeerContext* c)
 			if (!r->pictures[k].window)
 				free_one = &r->pictures[k];
 		}
-		if (has || !free_one)
+		/* No surface may be that large: only the window is told of. */
+		if (has || !free_one || w->w > 32766 || w->h > 32766)
 			continue;
 		r->surfaces = (UINT16)(r->surfaces % 30000 + 1);
 		free_one->window = w->id;

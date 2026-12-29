@@ -179,14 +179,14 @@ impl Remote {
     /// see [`overlay_screen`]): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
     /// a window is dragged. Menus and tooltips are never that big. Without alpha they
     /// would show black or white, so they aren't shown. On a monitor wider than 2560 the
-    /// bar is only that wide: a topmost layer of no window's, over half the screen's width,
-    /// is one too.
+    /// bar is only that wide: there, a topmost layer of no window's, over half the screen's
+    /// width, is one too. (Not on others: a tooltip may be that wide on a small one.)
     fn is_overlay(&self, screen: (u32, u32)) -> bool {
         const WS_EX_TOPMOST: u32 = 0x0000_0008;
         const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
         const WS_EX_LAYERED: u32 = 0x0008_0000;
         const BAR: u32 = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
-        let bar = self.owner == 0 && self.ex_style & BAR == BAR && self.size.0 >= screen.0.div_ceil(2);
+        let bar = screen.0 > 2560 && self.owner == 0 && self.ex_style & BAR == BAR && self.size.0 >= screen.0.div_ceil(2);
         self.is_popup() && self.ex_style & WS_EX_LAYERED != 0 && (bar || self.size.0 >= screen.0 || self.size.1 >= screen.1)
     }
 
@@ -223,7 +223,8 @@ fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
     const WS_EX_APPWINDOW: u32 = 0x0004_0000;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-    let framed = style & (WS_THICKFRAME | WS_SYSMENU) != 0;
+    // (With a border it is `WS_POPUPWINDOW`, which programs make their drop-downs with.)
+    let framed = style & WS_THICKFRAME != 0 || style & (WS_SYSMENU | WS_CAPTION) == WS_SYSMENU;
     let main = owner == 0 && ex_style & WS_EX_APPWINDOW != 0;
     let dialog = framed && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0;
     style & WS_POPUP != 0 && style & WS_CAPTION != WS_CAPTION && !main && !dialog
@@ -634,6 +635,13 @@ impl Waits {
     fn over(&self, active: Option<u32>) -> bool {
         active.is_some() && (active == Some(self.window) || active != self.before)
     }
+
+    /// Its window is gone: a click or the wheel meant for it would be one in whatever lies
+    /// there on the remote desktop now. Buttons and keys let go are still told.
+    fn window_gone(&mut self) {
+        use remote::InputEvent as I;
+        self.input.retain(|ev| !matches!(ev, I::MouseButton { down: true, .. } | I::RelButton { down: true, .. } | I::Wheel { .. }));
+    }
 }
 
 /// How long keyboard focus must stay away from our windows before the server hears.
@@ -971,8 +979,8 @@ pub(crate) struct Rail {
     left_at: Option<std::time::Instant>,
     /// The mouse buttons went down, and where the server was told so (while one is down).
     pressed: Option<fit::Pressed>,
-    /// The server moves or sizes a window by the keyboard (Alt+Space, then Move).
-    key_loop: bool,
+    /// The window the server moves or sizes by the keyboard (Alt+Space, then Move).
+    key_loop: Option<u32>,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
     /// monitors; else it is the desktop's size from 0,0.
     bounds: Option<(i32, i32, i32, i32)>,
@@ -1185,6 +1193,7 @@ impl Rail {
             seen.remove(&id);
         }
         self.silent.remove(&id);
+        self.key_loop.take_if(|k| *k == id);
         self.server_active.take_if(|a| *a == id);
         self.named.take_if(|a| *a == id);
         self.windows.remove(&id)
@@ -1245,7 +1254,7 @@ impl Rail {
     /// it leads to, perhaps another.
     fn reconnected(&mut self) {
         self.resync = None;
-        self.key_loop = false;
+        self.key_loop = None;
         self.named = None;
         self.silent.clear();
         let broke = self.broke.take().unwrap_or_else(std::time::Instant::now);
@@ -1709,10 +1718,10 @@ impl App {
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => {
-                rail.key_loop = kind > RAIL_WMSZ_MOVE;
+                rail.key_loop = (kind > RAIL_WMSZ_MOVE).then_some(id);
                 self.rail_local_move(id, kind, (x, y));
             }
-            RailEvent::MoveSize { start: false, .. } => rail.key_loop = false,
+            RailEvent::MoveSize { start: false, .. } => rail.key_loop = None,
             RailEvent::Cloak { id, cloaked } => {
                 if crate::flags::debug("rail") {
                     rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
@@ -1795,7 +1804,8 @@ impl App {
     /// toplevel, the session.
     fn rail_window_deleted(&mut self, id: u32) {
         // It won't be active any more, and its number may come again.
-        if self.rail_waits.borrow().as_ref().is_some_and(|w| w.window == id) {
+        let waited = self.rail_waits.borrow_mut().as_mut().filter(|w| w.window == id).map(Waits::window_gone).is_some();
+        if waited {
             self.rail_go_on();
         }
         let Some(rail) = self.rail.as_mut() else { return };
@@ -3383,8 +3393,12 @@ impl App {
             (Some(o), None) => {
                 let timer = Timer::from_duration(DEACTIVATE_AFTER);
                 let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
-                    if let Some(rail) = app.rail.as_mut().filter(|r| r.focused.is_none()) {
-                        rail.let_go = true;
+                    if app.rail.as_ref().is_some_and(|r| r.focused.is_none()) {
+                        // What was typed there still goes first.
+                        app.rail_go_on();
+                        if let Some(rail) = app.rail.as_mut() {
+                            rail.let_go = true;
+                        }
                         app.rail_send(RailCommand::Activate { id: o, active: false });
                     }
                     TimeoutAction::Drop
@@ -3710,6 +3724,29 @@ mod tests {
         assert!(w.over(Some(9)), "its dialog");
     }
 
+    /// Its window gone, a click that waited isn't one in what lies there now.
+    #[test]
+    fn a_click_that_waited_goes_with_its_window() {
+        use remote::{InputEvent as I, MouseButton::Left};
+        let button = |down| I::MouseButton { button: Left, down, x: 5, y: 6 };
+        let key = |down| I::Key { scancode: 30, down, repeat: false, keysym: 0 };
+        let mut w = Waits { window: 7, before: Some(5), settles: false, input: Vec::new() };
+        w.input = vec![I::MouseMove { x: 5, y: 6 }, key(true), button(true), button(false), I::Wheel { delta: 120, horizontal: false }, key(false)];
+        w.window_gone();
+        assert_eq!(w.input, [I::MouseMove { x: 5, y: 6 }, key(true), button(false), key(false)]);
+    }
+
+    /// A keyboard move ends with its window, told or not.
+    #[test]
+    fn a_keyboard_move_ends_with_its_window() {
+        let mut rail = on_screen(&[7, 9]);
+        rail.key_loop = Some(7);
+        rail.forget(9);
+        assert_eq!(rail.key_loop, Some(7));
+        rail.forget(7);
+        assert_eq!(rail.key_loop, None);
+    }
+
     /// A click where the desktop doesn't minimize (sway) brings focus and a press: one
     /// restore, not two.
     #[test]
@@ -3831,6 +3868,8 @@ mod tests {
         assert!(is_popup_style(popup | sizable, 0x80, 7));
         // Word's Font dialog, as the server first and last told of it.
         assert!(!is_popup_style(popup | sysmenu, 0, 7));
+        // A drop-down made with WS_POPUPWINDOW: a thin border and a system menu.
+        assert!(is_popup_style(popup | 0x0080_0000 | sysmenu, 0, 7));
         // The shell's own tool windows have a system menu too.
         assert!(is_popup_style(popup | sysmenu | 0x0003_0000, 0x0800_0088, 0));
         // A self-drawn main window.
@@ -4041,6 +4080,8 @@ mod tests {
         assert!(!bar(0x0008_0088, (2560, 360)).visible((3840, 2160)));
         assert!(bar(0x0008_0088, (397, 67)).visible((3840, 2160)), "Word's floating toolbar");
         assert!(bar(0x0000_0088, (2560, 360)).visible((3840, 2160)), "not see-through");
+        assert!(bar(0x0008_0088, (400, 60)).visible((720, 480)), "a wide tooltip on a small screen");
+        assert!(!bar(0x0008_0088, (720, 60)).visible((720, 480)), "the bar there");
         assert!(Remote { owner: 7, ..bar(0x0008_0088, (2560, 360)) }.visible((3840, 2160)), "a window's own");
     }
 
