@@ -2,7 +2,8 @@
 //! line over a Unix socket the launcher hands down as `--prompt-fd=N`.
 //!
 //! The session asks ([`ToLauncher`]: credentials, a certificate, consent for an untrusted
-//! `.rdp` file, an RD Gateway's terms, where the monitors are) and waits for the answer ([`ToSession`]), so its prompts show as GTK
+//! `.rdp` file, an RD Gateway's terms, where the monitors are, whether a RemoteApp session
+//! that is open can start its program) and waits for the answer ([`ToSession`]), so its prompts show as GTK
 //! dialogs while the session itself has no GTK dependency. It also reports how the
 //! connection goes ([`Status`]), so the launcher can show mstsc's error dialogs. Without
 //! `--prompt-fd` the session asks on the terminal, as before.
@@ -28,7 +29,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The exit status of a session that ended because it couldn't ask its question: the
 /// launcher was gone, or had closed the socket as it speaks another version. (Not part of
@@ -226,6 +227,63 @@ pub struct Screen {
     pub model: String,
 }
 
+/// A RemoteApp program about to be started, and the connection it would be started over:
+/// what [`ToLauncher::Join`] asks with. Two of the same `computer`, `account` and `settings`
+/// can share a session.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Join {
+    /// As the server is asked for it (a path, or `||alias`), and its arguments.
+    pub program: String,
+    pub arguments: String,
+    /// What the user calls it (cleaned).
+    pub name: String,
+    /// `host:port`, in lower case.
+    pub computer: String,
+    /// The account asked for, in lower case (`domain\user`, `user@realm`); empty: none
+    /// named.
+    pub account: String,
+    /// The settings that aren't at their defaults, by name, each with a digest of its value:
+    /// a value may be a secret (a gateway's token), and only whether two are the same counts.
+    pub settings: Vec<(String, String)>,
+    /// It asks for a connection of its own (`disableconnectionsharing:i:1`).
+    pub alone: bool,
+}
+
+/// (Without the arguments, which may name documents, and the account.)
+impl std::fmt::Debug for Join {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Join({}, {} settings{})", self.program, self.settings.len(), if self.alone { ", alone" } else { "" })
+    }
+}
+
+/// An account as [`Join::account`] has it, from a user name (`DOMAIN\user` and `user@realm`
+/// too) and a domain given apart, which one in the name goes before.
+pub fn account_key(user: &str, domain: &str) -> String {
+    let (user, domain) = (user.trim(), domain.trim());
+    if user.is_empty() || domain.is_empty() || user.contains(['\\', '@']) {
+        user.to_lowercase()
+    } else {
+        format!("{domain}\\{user}").to_lowercase()
+    }
+}
+
+/// The most settings [`Join::settings`] names, and the longest name there.
+pub const JOIN_SETTINGS: usize = 100;
+pub const JOIN_NAME: usize = 64;
+
+/// What to do about a [`Join`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinAnswer {
+    /// Connect: no open session can take the program.
+    Connect,
+    /// The program was started in a session that was open: nothing is left to do.
+    Joined,
+    /// The user doesn't want a second connection to that computer.
+    Cancelled,
+    /// A session that was open was asked, and the program didn't start, for this reason.
+    Failed(String),
+}
+
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
@@ -280,6 +338,9 @@ pub enum ToLauncher {
     /// one (`choose`): the user is asked. The screens' places and `primary` are what is
     /// used without an answer. `remember`: the answer is kept for these monitors.
     Screens { id: u32, places: bool, choose: bool, remember: bool, primary: u32, screens: Vec<Screen> },
+    /// Before a RemoteApp session connects: can one that is open start the program? Asked
+    /// once, after the file's consent and before anything is shown.
+    Join { id: u32, join: Join },
     Status(Status),
 }
 
@@ -295,6 +356,7 @@ pub enum ToSession {
     Gateway { id: u32, accepted: bool },
     /// The primary monitor and each monitor's place (id, x, y); `None`: not now.
     Screens { id: u32, answer: Option<ScreensAnswer> },
+    Join { id: u32, answer: JoinAnswer },
 }
 
 /// How the monitors lie, as the user says.
@@ -308,7 +370,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } => *id,
         }
     }
 }
@@ -504,6 +566,13 @@ impl ToLauncher {
                 let fields: Vec<String> = head.into_iter().chain(each).collect();
                 line_within(&fields.iter().map(String::as_str).collect::<Vec<_>>())
             }
+            Self::Join { id, join: j } => {
+                let id = id.to_string();
+                let mut fields = vec!["join", &id, b(j.alone), &j.program, &j.arguments, &j.name, &j.computer, &j.account];
+                fields.extend(j.settings.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]));
+                // Not cut short: a key cut could match another's.
+                line(&fields)
+            }
             Self::Status(s) => match s {
                 Status::Connecting { host } => line_within(&["connecting", host]),
                 Status::Connected => line_within(&["connected"]),
@@ -590,6 +659,18 @@ impl ToLauncher {
                     })
                     .collect::<Option<_>>()?,
             },
+            ("join", n) if n >= 8 && n % 2 == 0 && (n - 8) / 2 <= JOIN_SETTINGS => Self::Join {
+                id: f.num(1)?,
+                join: Join {
+                    alone: f.flag(2)?,
+                    program: f.take(3),
+                    arguments: f.take(4),
+                    name: f.take(5),
+                    computer: f.take(6),
+                    account: f.take(7),
+                    settings: (8..n).step_by(2).map(|i| (f.take(i), f.take(i + 1))).collect(),
+                },
+            },
             ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
             ("connected", 1) => Self::Status(Status::Connected),
             ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
@@ -613,6 +694,15 @@ impl ToSession {
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
             Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
+            Self::Join { id, answer } => {
+                let (what, why) = match answer {
+                    JoinAnswer::Connect => ("connect", ""),
+                    JoinAnswer::Joined => ("joined", ""),
+                    JoinAnswer::Cancelled => ("cancelled", ""),
+                    JoinAnswer::Failed(why) => ("failed", why.as_str()),
+                };
+                line_within(&["join", &id.to_string(), what, why])
+            }
             Self::Screens { id, answer: Some(a) } => {
                 let places = a.places.iter().map(|(id, x, y)| format!("{id},{x},{y}")).collect::<Vec<_>>().join(";");
                 line(&["screens", &id.to_string(), "1", &a.primary.to_string(), &places])
@@ -632,6 +722,16 @@ impl ToSession {
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
+            ("join", 4) => Self::Join {
+                id: f.num(1)?,
+                answer: match f.0[2].as_str() {
+                    "connect" => JoinAnswer::Connect,
+                    "joined" => JoinAnswer::Joined,
+                    "cancelled" => JoinAnswer::Cancelled,
+                    "failed" => JoinAnswer::Failed(f.take(3)),
+                    _ => return None,
+                },
+            },
             ("screens", 3) if !f.flag(2)? => Self::Screens { id: f.num(1)?, answer: None },
             ("screens", 5) if f.flag(2)? => {
                 let place = |p: &str| {
@@ -844,6 +944,48 @@ mod tests {
         }
     }
 
+    fn join(settings: usize) -> Join {
+        Join {
+            program: "||word".into(),
+            arguments: "/n \"C:\\a\tb.docx\"".into(),
+            name: "Word".into(),
+            computer: "h.example:3389".into(),
+            account: "corp\\alice".into(),
+            settings: (0..settings).map(|i| (format!("setting {i}"), format!("{i:032x}"))).collect(),
+            alone: settings == 0,
+        }
+    }
+
+    /// Every bit of what is compared, or nothing: a line cut short, or with more settings
+    /// than a session names, is no question.
+    #[test]
+    fn a_program_to_join_comes_through_whole() {
+        for n in [0, 1, JOIN_SETTINGS] {
+            let m = ToLauncher::Join { id: 3, join: join(n) };
+            assert_eq!(ToLauncher::decode(&m.encode()), Some(m));
+        }
+        assert_eq!(ToLauncher::decode(&ToLauncher::Join { id: 3, join: join(JOIN_SETTINGS + 1) }.encode()), None);
+        let l = ToLauncher::Join { id: 3, join: join(2) }.encode();
+        let cut = l.trim_end().rsplit_once('\t').unwrap().0;
+        assert_eq!(ToLauncher::decode(cut), None);
+        assert_eq!(ToLauncher::decode("join\t1\t0\tp\ta\tn\tc"), None);
+        assert_eq!(ToSession::decode("join\t1\tmaybe\t"), None);
+        // The longest a server takes fits in a line, whatever it is made of.
+        let longest = Join { program: "\\".repeat(260), arguments: "\u{20ac}".repeat(8000), ..join(JOIN_SETTINGS) };
+        assert!(ToLauncher::Join { id: u32::MAX, join: longest }.encode().len() <= MAX_LINE);
+        // Neither the document nor the account in a log.
+        let shown = format!("{:?}", ToLauncher::Join { id: 1, join: join(1) });
+        assert!(!shown.contains("docx") && !shown.contains("alice"), "{shown}");
+    }
+
+    #[test]
+    fn an_account_is_the_same_however_it_is_written() {
+        assert_eq!(account_key("Alice", "CORP"), "corp\\alice");
+        assert_eq!(account_key("CORP\\alice", "other"), "corp\\alice");
+        assert_eq!(account_key("alice@Corp.example", "corp"), "alice@corp.example");
+        assert_eq!((account_key(" alice ", "").as_str(), account_key("", "corp").as_str()), ("alice", ""));
+    }
+
     #[test]
     fn a_redirection_names_both_computers() {
         assert_eq!(Redirected { from: "farm".into(), to: "host7".into() }.text(), "farm redirected this connection to host7.");
@@ -861,6 +1003,10 @@ mod tests {
             ToSession::Consent { id: 6, allowed: Some(vec!["clipboard".into(), "drives".into()]), remember: false },
             ToSession::Gateway { id: 7, accepted: true },
             ToSession::Gateway { id: 8, accepted: false },
+            ToSession::Join { id: 10, answer: JoinAnswer::Connect },
+            ToSession::Join { id: 11, answer: JoinAnswer::Joined },
+            ToSession::Join { id: 12, answer: JoinAnswer::Cancelled },
+            ToSession::Join { id: 13, answer: JoinAnswer::Failed("no\tsuch\nprogram".into()) },
         ];
         for m in all {
             let l = m.encode();

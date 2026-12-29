@@ -464,6 +464,18 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     d
 }
 
+/// Whether to connect a second time to a computer that a RemoteApp session is open to,
+/// `why` that is needed. Answered "connect", or anything else for no.
+pub fn second_connection(why: &str) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some("Open a second connection?"), Some(why));
+    // Programs' names come from connection files, which may be anyone's.
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("connect", "C_onnect")]);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d
+}
+
 /// Closing `win` may end rustytsc, and with it the changes to the connections directory
 /// that couldn't be saved: ask first. `close` runs if they may go.
 pub fn unsaved(win: &impl IsA<gtk::Widget>, close: impl Fn() + 'static) {

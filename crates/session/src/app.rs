@@ -68,6 +68,7 @@ mod icons;
 pub mod multi;
 mod notice;
 mod overlay;
+mod programs;
 pub(crate) mod rail;
 mod resize;
 mod caps;
@@ -655,12 +656,14 @@ impl App {
     }
 
     /// Show RemoteApp windows instead of the desktop. Needs the GPU (the windows are
-    /// drawn from the graphics pipeline's surfaces). `program` is what it starts.
-    pub fn enable_remote_app(&mut self, program: &str) -> Result<(), String> {
+    /// drawn from the graphics pipeline's surfaces). `program` is what it starts, with
+    /// `arguments`; `shared`: the app that shows the session can start more in it.
+    /// `logoff_after`: see `--logoff-after`.
+    pub fn enable_remote_app(&mut self, program: &str, arguments: String, shared: bool, logoff_after: Option<u32>) -> Result<(), String> {
         if self.gpu.is_none() {
             return Err("RemoteApp needs the GPU renderer for now (not --renderer=shm)".into());
         }
-        self.rail = Some(Default::default());
+        self.rail = Some(rail::Rail::new(program, arguments, shared, logoff_after));
         self.toplevel_icons.set_program(program);
         Ok(())
     }

@@ -47,7 +47,7 @@ mod store;
 mod window;
 mod surfaces;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -94,6 +94,11 @@ fn main() -> ExitCode {
     appimage::keep_up();
     quiet_driver_probing();
     prefer_gl();
+    if a.wait && !a.new_instance && !in_a_bundle() {
+        if let Some(code) = wait_at_the_app(&a) {
+            return code;
+        }
+    }
     let binary = spawn::session_binary(a.session_binary.as_deref());
     // One app per user: a later start hands its command line (and folder) to this one,
     // which opens its dialog or connects; `--new-instance` runs apart.
@@ -113,6 +118,9 @@ fn main() -> ExitCode {
             *launcher.borrow_mut() = Some(app::Launcher::new(app.clone(), binary.clone(), inherit));
         });
     }
+    // `--wait`, where this process becomes the app: how what it waited for went.
+    let own: Rc<Cell<u8>> = Default::default();
+    let waited = own.clone();
     app.connect_command_line(move |_, cl| {
         let Some(l) = launcher.borrow().clone() else { return glib::ExitCode::FAILURE };
         // Checked before handing it over, so it parses here too.
@@ -131,8 +139,10 @@ fn main() -> ExitCode {
             };
             eprintln!("rustytsc: a later start handed over: {what}");
         }
-        l.open(&a.action, &a.pass);
-        glib::ExitCode::SUCCESS
+        let wait = a.wait.then(|| app::joining::Wait::new(cl, own.clone()));
+        l.open(&a.action, &a.pass, wait);
+        // One that waits has its status from what it waits for (see `Wait`).
+        if a.wait && cl.is_remote() { glib::ExitCode::FAILURE } else { glib::ExitCode::SUCCESS }
     });
     if let Err(e) = app.register(gio::Cancellable::NONE) {
         eprintln!("rustytsc: couldn't start: {e}");
@@ -143,7 +153,65 @@ fn main() -> ExitCode {
     }
     // Our arguments as given (GApplication ignores unknown options when it handles the
     // command line and has none of its own: mstsc's switches aren't its).
-    ExitCode::from(run_with_args_os(app.upcast_ref()))
+    let code = run_with_args_os(app.upcast_ref());
+    ExitCode::from(if code == 0 { waited.get() } else { code })
+}
+
+/// Whether this program's files go with its first process, as a Flatpak's or an AppImage's
+/// do: an app it starts wouldn't outlive it.
+fn in_a_bundle() -> bool {
+    Path::new("/.flatpak-info").exists() || bundle::appimage().is_some()
+}
+
+/// `--wait`: hand the command line to the app that runs, as any later start does, and stay
+/// until it says that what it started is over. With none running, one is started first, as a
+/// process of its own, or this one would stay as long as the app has anything open. `None`:
+/// that can't be done (no session bus, say), and this process is to be the app.
+fn wait_at_the_app(a: &args::Args) -> Option<ExitCode> {
+    let mut started = false;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        // (It never becomes the app itself: without one, registering fails.)
+        let app = gio::Application::new(Some(promptproto::APP_ID), gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER);
+        match app.register(gio::Cancellable::NONE) {
+            Ok(()) if app.is_remote() => return Some(ExitCode::from(run_with_args_os(&app))),
+            Ok(()) => return None,
+            Err(_) if started => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => {
+                start_the_app(a).map_err(|e| eprintln!("rustytsc: couldn't start the app apart: {e}")).ok()?;
+                started = true;
+            }
+        }
+    }
+    eprintln!("rustytsc: the app that was started doesn't answer; connecting from here");
+    None
+}
+
+/// Start `rustytsc --serve`, which waits for a command line, apart from this terminal and
+/// whatever reads this one's output.
+fn start_the_app(a: &args::Args) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(std::env::current_exe()?);
+    c.arg("--serve").stdin(Stdio::null());
+    if let Some(b) = &a.session_binary {
+        let mut option = std::ffi::OsString::from("--session-binary=");
+        option.push(b);
+        c.arg(option);
+    }
+    if a.inherit_output {
+        c.arg("--session-output=inherit");
+    } else {
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    // SAFETY: setsid may be called between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    c.spawn().map(drop)
 }
 
 /// `Application::run_with_args` with the arguments as bytes (gio's takes `str` only, and a
@@ -191,7 +259,7 @@ fn prefer_gl() {
 /// consent dialog). With `/v:` and no file, the dialog's last settings (Default.rdp)
 /// come along when they are rustytsc's own. Another program's file (a VNC viewer's, a
 /// Remmina profile) connects with what rustytsc reads of it, asking first too.
-pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pass: &[String]) {
+pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pass: &[String], wait: Option<Rc<app::joining::Wait>>) {
     let server = pass.iter().rev().find_map(|s| {
         let l = s.to_ascii_lowercase();
         (l.starts_with("/v:") || l.starts_with("-v:")).then(|| s[3..].to_string())
@@ -218,7 +286,9 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
     let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trust, switches: pass.to_vec() };
     // (Default.rdp's own computer isn't the one meant: `/v:` says which.)
     let (host, recent) = named(file.map(|_| settings.clone()), server.as_deref());
-    launcher.start_opened(launch, Some(&settings), &host, recent, temp);
+    if let Some(id) = launcher.start_opened(launch, Some(&settings), &host, recent, temp) {
+        launcher.wait_for(id, wait);
+    }
 }
 
 /// `rustytsc vnc://host:5901`: connect to the computer a link names. A link may come
@@ -226,7 +296,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
 /// that says where to connect and nothing more: the session asks before it connects,
 /// with the clipboard off unless the user allows it, and none of the dialog's last
 /// settings come along (they may allow what only the user's own connections may).
-pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String]) {
+pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String], wait: Option<Rc<app::joining::Wait>>) {
     let mut settings = rdpfile::RdpFile::new();
     model::set_computer(&mut settings, link);
     let copy = match private_copy(&settings.to_bytes()) {
@@ -234,7 +304,10 @@ pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[Str
         Err(e) => return launcher.show_error(&format!("{link} can't be opened: {e}."), None, None),
     };
     let (host, recent) = named(Some(settings.clone()), None);
-    launcher.start_opened(Launch { file: Some(copy.path().to_path_buf()), trust: Trust::None, switches: pass.to_vec() }, Some(&settings), &host, recent, Some(copy));
+    let launch = Launch { file: Some(copy.path().to_path_buf()), trust: Trust::None, switches: pass.to_vec() };
+    if let Some(id) = launcher.start_opened(launch, Some(&settings), &host, recent, Some(copy)) {
+        launcher.wait_for(id, wait);
+    }
 }
 
 /// What a connection started from the command line is called, from its file's

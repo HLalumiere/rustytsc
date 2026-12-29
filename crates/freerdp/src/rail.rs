@@ -89,6 +89,19 @@ pub enum RailEvent {
     /// Windows hid the window from view (`cloaked`), or showed it again, keeping its
     /// show state: framed apps' host windows, windows on another virtual desktop.
     Cloak { id: u32, cloaked: bool },
+    /// Which program the window is of, as asked with [`RailCommand::AskApplication`]. A
+    /// server may not answer.
+    Application { id: u32, application: RailApplication },
+}
+
+/// The program a window is of, in the server's words (untrusted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RailApplication {
+    /// Its Application User Model ID, or its file's path when it names none.
+    pub id: String,
+    /// Its process and that one's file, from a server that tells.
+    pub process: Option<u32>,
+    pub image: String,
 }
 
 /// Whether the remote session is the one the program was started in, by the computer's name
@@ -138,11 +151,32 @@ pub enum RailCommand {
     /// bars (MS-RDPERP Client System Parameters Update, SPI_SETWORKAREA); Windows sets
     /// the work area of the monitor the rectangle is on.
     WorkArea { left: i16, top: i16, right: i16, bottom: i16 },
-    /// Start the program asked for at connection again: the session is a new one.
-    Start,
-    /// Start a program in the session (MS-RDPERP Client Execute PDU), as the program
-    /// asked for at connection is started: `logoff.exe` ends the session.
-    Execute { program: String, arguments: String },
+    /// The session is a new one, and what ran in the one before is started in it, by
+    /// [`RailCommand::Execute`]: a reconnect from now on is to this one or another.
+    Anew,
+    /// Start a program in the session (MS-RDPERP Client Execute PDU). `in_folder`: in the
+    /// working folder the settings give the program asked for at connection.
+    /// ([`check_program`] says what a server takes; `logoff.exe` ends the session.)
+    Execute { program: String, arguments: String, in_folder: bool },
+    /// Ask which program a window is of ([`RailEvent::Application`]).
+    AskApplication { id: u32 },
+}
+
+/// Whether a server can be asked to start this (MS-RDPERP 2.2.2.3.1): FreeRDP sends nothing
+/// longer, and an answer would never come. The error says what is wrong with it.
+pub fn check_program(program: &str, arguments: &str) -> Result<(), &'static str> {
+    let units = |s: &str| s.encode_utf16().count();
+    if program.is_empty() {
+        Err("no program was named")
+    } else if units(program) > 260 {
+        Err("the program's name is too long")
+    } else if units(arguments) > 8000 {
+        Err("the program's arguments are too long")
+    } else if program.contains('\0') || arguments.contains('\0') {
+        Err("the program's name or arguments can't be sent")
+    } else {
+        Ok(())
+    }
 }
 
 /// The rail channel, while connected.
@@ -150,7 +184,7 @@ pub(crate) struct Channel {
     ptr: AtomicPtr<sys::RailClientContext>,
     /// The program was started. Once: the server says the desktop is ready again (after a
     /// monitor layout, or a reconnect), with the program still running. Should that be
-    /// another session, the front end starts it again ([`RailCommand::Start`]).
+    /// another session, the front end starts it again ([`RailCommand::Anew`]).
     started: AtomicBool,
     /// The connection was made again, and the server hasn't had our state on it yet.
     fresh: AtomicBool,
@@ -243,6 +277,8 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
     // FreeRDP says the client takes the server's cloak state (its default client status
     // flags), so Windows leaves cloaked windows to it.
     r.ServerCloak = Some(server_cloak);
+    r.ServerGetAppIdResponse = Some(server_get_app_id);
+    r.ServerGetAppidResponseExtended = Some(server_get_app_id_extended);
     let window = &mut *(*(*ctx).update).window;
     window.WindowCreate = Some(window_create);
     window.WindowUpdate = Some(window_update);
@@ -335,13 +371,23 @@ pub(crate) unsafe fn send(ctx: *mut sys::rdpContext, c: RailCommand) {
             let o = sys::RAIL_SYSMENU_ORDER { windowId: id, left: x, top: y };
             r.ClientSystemMenu.map(|f| f(rail, &o))
         }
-        RailCommand::Start => Some(start(ctx, rail)),
-        RailCommand::Execute { program, arguments } => {
+        RailCommand::Anew => {
+            state(ctx).rail.sessions().start();
+            Some(0)
+        }
+        RailCommand::AskApplication { id } => {
+            let o = sys::RAIL_GET_APPID_REQ_ORDER { windowId: id };
+            r.ClientGetAppIdRequest.map(|f| f(rail, &o))
+        }
+        RailCommand::Execute { program, arguments, in_folder } => {
             let (Ok(p), Ok(a)) = (std::ffi::CString::new(program), std::ffi::CString::new(arguments)) else {
                 eprintln!("remoteapp: a program name holds a NUL");
                 return;
             };
-            let o = sys::RAIL_EXEC_ORDER { flags: 0, RemoteApplicationProgram: p.as_ptr(), RemoteApplicationWorkingDir: c"".as_ptr(), RemoteApplicationArguments: a.as_ptr() };
+            let folder = in_folder.then_some(sys::FreeRDP_Settings_Keys_String::FreeRDP_ShellWorkingDirectory);
+            let folder = folder.map_or(std::ptr::null(), |k| sys::freerdp_settings_get_string((*ctx).settings, k));
+            let folder = if folder.is_null() { c"".as_ptr() } else { folder };
+            let o = sys::RAIL_EXEC_ORDER { flags: 0, RemoteApplicationProgram: p.as_ptr(), RemoteApplicationWorkingDir: folder, RemoteApplicationArguments: a.as_ptr() };
             r.ClientExecute.map(|f| f(rail, &o))
         }
     };
@@ -608,6 +654,33 @@ unsafe extern "C" fn server_min_max_info(rail: *mut sys::RailClientContext, m: *
         if let Some(ctx) = ctx_of(rail) {
             let m = &*m;
             emit(ctx, RailEvent::MinMax { id: m.windowId, min: (m.minTrackWidth, m.minTrackHeight), max: (m.maxTrackWidth, m.maxTrackHeight) });
+        }
+        0
+    })
+}
+
+/// A string field of fixed size, up to its NUL (FreeRDP has checked that there is one).
+/// Copied out of its struct: MS-RDPERP's aren't aligned.
+fn fixed(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+unsafe extern "C" fn server_get_app_id(rail: *mut sys::RailClientContext, r: *const sys::RAIL_GET_APPID_RESP_ORDER) -> u32 {
+    guard(0, || {
+        if let Some(ctx) = ctx_of(rail) {
+            let (window, id) = ((*r).windowId, (*r).applicationId);
+            emit(ctx, RailEvent::Application { id: window, application: RailApplication { id: fixed(&id), process: None, image: String::new() } });
+        }
+        0
+    })
+}
+
+unsafe extern "C" fn server_get_app_id_extended(rail: *mut sys::RailClientContext, r: *const sys::RAIL_GET_APPID_RESP_EX) -> u32 {
+    guard(0, || {
+        if let Some(ctx) = ctx_of(rail) {
+            let (window, process, id, image) = ((*r).windowID, (*r).processId, (*r).applicationID, (*r).processImageName);
+            emit(ctx, RailEvent::Application { id: window, application: RailApplication { id: fixed(&id), process: Some(process), image: fixed(&image) } });
         }
         0
     })

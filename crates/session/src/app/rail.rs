@@ -30,6 +30,7 @@ use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg
 wayland_client::delegate_noop!(App: ignore XdgWmDialogV1);
 wayland_client::delegate_noop!(App: ignore XdgDialogV1);
 
+use super::programs::{self, Programs};
 use super::App;
 use crate::render::Target;
 
@@ -66,6 +67,8 @@ fn is_parked(offset: (i32, i32)) -> bool {
 #[derive(Default)]
 pub(crate) struct Remote {
     owner: u32,
+    /// The program it is of, as the server names it, once asked.
+    application: Option<freerdp::RailApplication>,
     style: u32,
     ex_style: u32,
     show: u32,
@@ -704,6 +707,8 @@ pub(crate) struct Local {
     style_popup: bool,
     /// The title last given the toplevel (it is set again only when it changes).
     title: String,
+    /// The app_id it has, one for each program ([`App::rail_name_windows`]).
+    app_id: String,
     /// A popup's parts cut off (left, top, right, bottom), as shown: where it leaves its
     /// parent window left or above (see `popup_crop`), and right and bottom to an even
     /// size at 200 % (see `popup_cut`).
@@ -849,9 +854,13 @@ impl Waits {
 const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 
 /// How long no window may be shown, after the last one closed, before the session is
-/// logged off; and how long the server then has to end the connection.
+/// logged off (longer in one of the app's: [`LOGOFF_AFTER_SHARED`]); and how long the
+/// server then has to end the connection.
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+/// The same, in a session the app can start another program in: closing Word and opening
+/// Excel a moment later takes no new sign-in.
+const LOGOFF_AFTER_SHARED: Duration = Duration::from_secs(20);
 /// Back in what may be the same session, with none of the windows that were on screen: how
 /// long one of them, or another, has to come before the program is started again. The
 /// server's list is whole by then, so this is only for one that names windows after it;
@@ -868,7 +877,7 @@ const FIRST_FRAME_ROUNDS: u32 = 4;
 const OTHER_SCREEN_AFTER: Duration = Duration::from_secs(5);
 /// The program and arguments that log the session off: `logoff.exe` in a console host
 /// that shows no window.
-const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
+pub(super) const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
 /// WSLg menus: how long after a menu's first frame a throwaway surface is made under its
 /// window, and how long that surface lives. WSLg makes each menu its own Windows window,
 /// created under its parent, and tells Windows which window is active (the top one,
@@ -1168,6 +1177,12 @@ const RAIL_WMSZ_MOVE: u16 = 9;
 #[derive(Default)]
 pub(crate) struct Rail {
     windows: HashMap<u32, Remote>,
+    /// The programs that run in the session.
+    pub(super) programs: Programs,
+    /// How long after the last window closed the session is logged off.
+    logoff_after: Duration,
+    /// Counts the times the last window closed, so that only the last one's timer acts.
+    closed_round: u32,
     /// Several of them are being placed: drawn once all are.
     placing: bool,
     /// The window with keyboard focus here, before redirecting it to a dialog.
@@ -1255,6 +1270,7 @@ pub(crate) struct Rail {
     /// The notice that says so, while it lasts.
     other_notice: Option<crate::notify::Notice>,
     /// Why the program didn't start, while no window is shown: the session ends with it.
+    /// (Empty: the app knows why.)
     not_started: Option<String>,
     /// [`MAX_WINDOWS`] was reached, and said (once).
     full_said: bool,
@@ -1494,15 +1510,32 @@ impl Rail {
         self.other_screen && !self.logging_off && !self.backgrounded && (self.toplevels() > 0 || !self.shown_once)
     }
 
-    /// The server's answer to a program's start: whether it failed with nothing on screen,
-    /// which ends the session. (The logoff is started as a program too: its LOGOFF_WAIT
-    /// sees to that one.)
-    fn start_failed(&mut self, program: &str, code: u16, raw: u32) -> bool {
-        let failed = code != 0 && !self.logging_off && self.toplevels() == 0;
-        if failed {
-            self.not_started = Some(crate::bridge::not_started(program, code, raw));
+    /// A program didn't start, `why` (empty: the app was told): whether nothing is on
+    /// screen, nor will be, which ends the session. (The logoff is started as a program too:
+    /// its LOGOFF_WAIT sees to that one.)
+    fn start_failed(&mut self, why: String) -> bool {
+        // Of a session whose last window closed, the wait before the logoff goes on.
+        let waits = why.is_empty() && self.shown_once;
+        let ends = !self.logging_off && self.toplevels() == 0 && !waits && !self.programs.awaits_window(std::time::Instant::now());
+        if ends {
+            self.not_started = Some(why);
         }
-        failed
+        ends
+    }
+
+    /// Whether the session is being logged off: no time to start a program.
+    pub(super) fn logging_off(&self) -> bool {
+        self.logging_off
+    }
+
+    /// The name of the program window `id` is of, as far as can be told: the server's word,
+    /// or by its turn, or its owner's.
+    fn program_of(&self, id: u32) -> Option<String> {
+        let own = |id: u32| {
+            let named = self.windows.get(&id)?.application.as_ref().map(programs::image_name).filter(|n| !n.is_empty());
+            named.or_else(|| self.programs.name_of(id))
+        };
+        own(id).or_else(|| own(self.belongs_to(id, |r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))?))
     }
 
     /// The connection was made again: what the server tells from here on is of the session
@@ -1516,6 +1549,8 @@ impl Rail {
         // Closed as the connection broke, or while it was broken: nothing told us.
         let asked = |r: &Remote| r.asked_to_close.is_some_and(|t| broke.saturating_duration_since(t) <= CLOSED_UNHEARD);
         let closing = |id: &u32| self.windows.get(id).is_some_and(|r| asked(r) || self.windows.get(&r.owner).is_some_and(asked));
+        let closed_unheard = self.windows.keys().copied().filter(closing).collect();
+        self.programs.reconnected(&closed_unheard);
         let mut shown: HashSet<u32> = self.windows.iter().filter(|(_, r)| r.was_shown).map(|(id, _)| *id).collect();
         // Broken again before it was settled whether the last connection's session was the
         // same one: the windows it went by, gone from `windows` with that one's list.
@@ -1537,10 +1572,15 @@ impl Rail {
         // Hooked again meanwhile (a monitor layout): the timer runs.
         let Some(back) = self.back.as_ref().filter(|b| !b.waiting) else { return Again::No };
         let again = if self.logging_off || self.backgrounded { Again::No } else { start_again(session, back, self.any_visible()) };
+        // One asked for since is for the new session.
+        let again = if again == Again::End && self.programs.awaits_window(std::time::Instant::now()) { Again::Start } else { again };
         match again {
             Again::Wait => self.back.iter_mut().for_each(|b| b.waiting = true),
             Again::Start | Again::End => {}
-            Again::No => self.back = None,
+            Again::No => {
+                self.back = None;
+                self.programs.settled();
+            }
         }
         again
     }
@@ -1554,6 +1594,7 @@ impl Rail {
         let start = !self.logging_off && !self.backgrounded && !self.any_visible() && self.back.as_ref().is_some_and(|b| b.waiting && !b.named);
         if !start {
             self.back = None;
+            self.programs.settled();
         }
         start
     }
@@ -1719,7 +1760,7 @@ fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
         if rail.hidden_round != round || rail.logging_off || rail.backgrounded || app.session.is_none() {
             return TimeoutAction::Drop;
         }
-        if rail.first_frame_awaited() {
+        if rail.first_frame_awaited() || rail.programs.awaits_window(std::time::Instant::now()) {
             return TimeoutAction::ToDuration(LOGOFF_AFTER);
         }
         if !rail.all_hidden() {
@@ -1731,6 +1772,22 @@ fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
         app.disconnect();
         TimeoutAction::Drop
     });
+}
+
+/// `--debug=rail`: the app_id window `id` is given. (Program names may be the server's.)
+fn rail_name_log(id: u32, app_id: &str, program: Option<&str>) {
+    if crate::flags::debug("rail") {
+        rail_log!("window {id} has app_id {app_id} (program {})", program.map_or("not known".into(), |p| crate::prompt::clean(p, false)));
+    }
+}
+
+impl Rail {
+    /// The windows of `program`, started with `arguments`. `shared`: the app can start more
+    /// in the session; `logoff_after`: set for the tests, in seconds.
+    pub(super) fn new(program: &str, arguments: String, shared: bool, logoff_after: Option<u32>) -> Self {
+        let usual = if shared { LOGOFF_AFTER_SHARED } else { LOGOFF_AFTER };
+        Self { programs: Programs::first(program, arguments), logoff_after: logoff_after.map_or(usual, |s| Duration::from_secs(s.into())), ..Self::default() }
+    }
 }
 
 impl App {
@@ -1998,10 +2055,32 @@ impl App {
                     self.rail_other_screen();
                 }
             }
+            RailEvent::Started => {
+                rail.programs.began(std::time::Instant::now());
+                self.start_programs();
+            }
             RailEvent::ExecResult { code, raw, program } => {
-                if rail.start_failed(&program, code, raw) {
-                    self.rail_end_unstarted();
+                let failed = (code != 0).then(|| crate::bridge::not_started(&program, code, raw));
+                let told = rail.programs.answered(&program, failed.as_deref());
+                let mut ends = false;
+                if let Some(why) = failed {
+                    // The first program's fate is the session's, if it has no other.
+                    let first = !matches!(told, Some(programs::Told::Failed(id, _)) if id != programs::FIRST);
+                    ends = rail.start_failed(if first { why } else { String::new() });
+                    if ends {
+                        self.rail_end_unstarted();
+                    }
+                    ends &= first;
                 }
+                self.tell_programs(told.filter(|_| !ends).into_iter().collect());
+                self.watch_programs();
+            }
+            RailEvent::Application { id, application } => {
+                let Some(r) = rail.windows.get_mut(&id) else { return };
+                rail.programs.window_named(id, &application);
+                r.application = Some(application);
+                self.rail_name_windows();
+                self.watch_programs();
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
@@ -2038,6 +2117,7 @@ impl App {
                     *icon_buffers = self.toplevel_icons.set(w, &icons, &mut self.pool, qh);
                     w.commit();
                 }
+                self.rail_name_windows();
             }
             RailEvent::Reconnected => rail.reconnected(),
             RailEvent::Rehooked { session } => {
@@ -2045,10 +2125,11 @@ impl App {
                 // Asked for while the connection was down, the logoff never got there.
                 if rail.logging_off {
                     eprintln!("remoteapp: logging off again, after the reconnect");
+                    rail.programs.settled();
                     self.rail_log_off();
                 } else {
                     match again {
-                        Again::No => {}
+                        Again::No => self.start_programs(),
                         Again::Wait => self.rail_start_if_gone(),
                         Again::Start => self.rail_start_again(),
                         // With the last of them, the session.
@@ -2057,7 +2138,6 @@ impl App {
                 }
                 self.rail_relearn_work_areas();
             }
-            _ => {}
         }
     }
 
@@ -2069,17 +2149,22 @@ impl App {
         let _ = self.loop_handle.insert_source(Timer::from_duration(START_AGAIN_AFTER), move |_, _, app: &mut App| {
             if app.rail.as_mut().is_some_and(|r| r.waited(round)) {
                 app.rail_start_again();
+            } else {
+                app.start_programs();
             }
             TimeoutAction::Drop
         });
     }
 
-    /// Start the program again, in a new session: the old one's windows go.
+    /// Start what ran again, in a new session: the old one's windows go.
     fn rail_start_again(&mut self) {
         let Some(old) = self.rail.as_mut().map(|r| r.leave_old(true)) else { return };
         eprintln!("remoteapp: the connection came back to a new session; starting the program again");
         old.into_iter().for_each(|id| self.rail_window_deleted(id));
-        self.rail_send(RailCommand::Start);
+        let over = self.rail.as_mut().map(|r| r.programs.anew()).unwrap_or_default();
+        self.tell_programs(over);
+        self.rail_send(RailCommand::Anew);
+        self.start_programs();
     }
 
     /// The connection broke: what was asked of the server just before may have been done
@@ -2087,6 +2172,8 @@ impl App {
     pub(super) fn rail_broke(&mut self) {
         if let Some(rail) = self.rail.as_mut() {
             rail.broke.get_or_insert_with(std::time::Instant::now);
+            let lost = rail.programs.lost();
+            self.tell_programs(lost);
         }
         // As all input of the old connection: not for the new one.
         self.rail_waits.take();
@@ -2104,6 +2191,7 @@ impl App {
         // Hidden before its delete, it has no Wayland window by then; the check after
         // LOGOFF_AFTER still sees any other window shown.
         rail.drop_questions(id);
+        rail.programs.window_gone(id, std::time::Instant::now());
         let was_toplevel = rail.forget(id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             rail.last_closed = !rail.starting_again;
@@ -2121,6 +2209,25 @@ impl App {
             if let Some(r) = rail.windows.get_mut(&o) {
                 r.local = None;
             }
+        }
+        self.watch_programs();
+    }
+
+    /// Give each window its program's app_id, by which the desktop tells programs apart:
+    /// the server's word for one may come after the window, and so may its icon.
+    fn rail_name_windows(&mut self) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let ids: Vec<u32> = rail.windows.iter().filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. }))).map(|(id, _)| *id).collect();
+        for id in ids {
+            let program = rail.program_of(id);
+            let Some(r) = rail.windows.get_mut(&id) else { continue };
+            let app_id = self.toplevel_icons.app_id(program.as_deref(), r.icons.iter().any(Option::is_some));
+            let Some(l) = r.local.as_mut().filter(|l| l.app_id != app_id) else { continue };
+            if let Role::Toplevel(w) = &l.role {
+                w.set_app_id(app_id.as_str());
+                rail_name_log(id, &app_id, program.as_deref());
+            }
+            l.app_id = app_id;
         }
     }
 
@@ -2829,7 +2936,7 @@ impl App {
     }
 
     /// Send a RemoteApp command (logged with `--debug=rail`).
-    fn rail_send(&self, c: RailCommand) {
+    pub(super) fn rail_send(&self, c: RailCommand) {
         if crate::flags::debug("rail") {
             rail_log!("sending {c:?}");
         }
@@ -2840,7 +2947,7 @@ impl App {
 
     /// Bring window `id`'s Wayland window in line with its remote state.
     fn rail_sync(&mut self, id: u32, qh: &QueueHandle<Self>) {
-        let resync: Vec<u32> = {
+        let (resync, made): (Vec<u32>, bool) = {
             let desk = { let d = self.shared.desktop(); (d.width, d.height) };
             let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
             let Self { rail, compositor, xdg_shell, subcompositor, viewporter, fractional, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
@@ -2917,6 +3024,12 @@ impl App {
                 (None, true, Some((p, ..))) => rail.scale_of(*p),
                 _ => rail.scale_of(id),
             };
+            // A new window of no other is the next program's; one's dialog is its own.
+            let new_toplevel = rail.windows[&id].local.is_none() && !popup;
+            if new_toplevel && rail.belongs_to(id, |r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. }))).is_none() {
+                rail.programs.window_came(id, std::time::Instant::now());
+            }
+            let program = new_toplevel.then(|| rail.program_of(id)).flatten();
             let entry = rail.windows.get_mut(&id).expect("present");
             let mut made_toplevel = false;
             match entry.local.as_mut() {
@@ -2931,6 +3044,7 @@ impl App {
                     }
                     let icons: Vec<&freerdp::RailIcon> = entry.icons.iter().flatten().collect();
                     let mut icon_buffers = Vec::new();
+                    let app_id = toplevel_icons.app_id(program.as_deref(), !icons.is_empty());
                     let role = match (popup, parent, subcompositor.as_ref()) {
                         (true, Some((p, _, parent_surface, _)), Some(sc)) => {
                             let (sub, surface) = sc.create_subsurface(parent_surface, qh);
@@ -2941,7 +3055,8 @@ impl App {
                             let surface = compositor.create_surface(qh);
                             let window = xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
                             window.set_title(title.clone());
-                            window.set_app_id(super::caps::app_id());
+                            window.set_app_id(app_id.as_str());
+                            rail_name_log(id, &app_id, program.as_deref());
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size, but for
                             // those it may maximize and tile.
@@ -2981,7 +3096,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, fractional, screen_scale: None, role, size, configured, frame_pending: false, drawn_at: None, state: None, settling: None, resizing_to: None, resize_wait: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, moved_as: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, refused: false, maximize_left: 0, restoring: None, moving_over: None, moved_over: 0, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, modal: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
+                    entry.local = Some(Local { gl: None, viewport, fractional, screen_scale: None, role, size, configured, frame_pending: false, drawn_at: None, state: None, settling: None, resizing_to: None, resize_wait: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, moved_as: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, refused: false, maximize_left: 0, restoring: None, moving_over: None, moved_over: 0, maximized: false, maximized_size: None, given: None, sized_at: None, mapped: false, tied: None, modal: None, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, position: None, fit: fit::Fit::default(), opened_in, opened_at, black_since: None, painted: false, icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title, app_id });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -3070,12 +3185,18 @@ impl App {
                 }
             }
             // Shown (again): its popups still up come back on it.
-            if made_toplevel {
-                rail.windows.iter().filter(|(k, w)| **k != id && w.owner == id && w.local.is_none() && w.is_popup()).map(|(k, _)| *k).collect()
-            } else {
-                Vec::new()
-            }
+            let popups = rail.windows.iter().filter(|(k, w)| made_toplevel && **k != id && w.owner == id && w.local.is_none() && w.is_popup());
+            (popups.map(|(k, _)| *k).collect(), made_toplevel)
         };
+        if made {
+            // Dialogs too: Windows says whose they are as well.
+            if self.rail.as_ref().and_then(|r| r.windows.get(&id)).is_some_and(|r| r.application.is_none()) {
+                self.rail_send(RailCommand::AskApplication { id });
+            }
+            // One that showed during the logoff holds it up: what waited for the end of it
+            // is started here after all.
+            self.start_programs();
+        }
         self.rail_fit(id, qh);
         self.rail_place(id);
         for p in resync {
@@ -3136,6 +3257,8 @@ impl App {
         let mut recommit = Vec::new();
         // Toplevels drawn (committed) here: their placed popups can draw now.
         let mut committed = Vec::new();
+        // A window that showed during the logoff holds it up.
+        let mut held_up = false;
         // Popups that drew their first frame here (WSLg: see NUDGE_AFTER).
         let mut first_frames = Vec::new();
         // The scale of the screen each toplevel is on.
@@ -3326,6 +3449,7 @@ impl App {
                         // during it (see `rail_sync`).
                         if first && std::mem::take(&mut rail.logging_off) {
                             eprintln!("remoteapp: a window showed during the logoff; waiting for it");
+                            held_up = true;
                         }
                         committed.push(*id);
                         r.was_shown = true;
@@ -3339,6 +3463,9 @@ impl App {
         }
         // A window that showed only now may have dialogs.
         rail.tie(self.dialogs.as_ref(), qh);
+        if held_up {
+            self.start_programs();
+        }
         if drew && !self.pending_acks.is_empty() {
             self.flush_acks();
         }
@@ -3815,22 +3942,27 @@ impl App {
     /// The last window we showed is gone. A RemoteApp session would stay behind with
     /// whatever the server or the program leaves running (hidden windows, updaters), and
     /// the next start would add a window to it; so, unless a window shows again within
-    /// LOGOFF_AFTER (a program swapping its splash for its main window, say; a little longer
-    /// while one waits for its first frame: FIRST_FRAME_ROUNDS), the session is logged off, by starting `logoff.exe` in it, without a console window
+    /// `logoff_after` (a program swapping its splash for its main window, say; a little longer
+    /// while one waits for its first frame: FIRST_FRAME_ROUNDS; and while a program just
+    /// started has shown none), the session is logged off, by starting `logoff.exe` in it, without a console window
     /// (`conhost.exe --headless`; Windows 11 would show one). The server then ends the
     /// connection, which ends this client. If it doesn't (the program isn't allowed, say),
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
     /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
-        let timer = Timer::from_duration(LOGOFF_AFTER);
+        let Some(rail) = self.rail.as_mut() else { return };
+        rail.closed_round = rail.closed_round.wrapping_add(1);
+        let closed = rail.closed_round;
+        let timer = Timer::from_duration(rail.logoff_after);
         let mut rounds = 0;
         let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
-            let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
+            let Some(rail) = app.rail.as_mut().filter(|r| r.closed_round == closed) else { return TimeoutAction::Drop };
             if rail.toplevels() > 0 || rail.logging_off || rail.starting_again || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
-            // The connection is being made again, and the program perhaps started again.
-            if rail.unsettled() {
+            // The connection is being made again, and the program perhaps started again; or
+            // another was asked for, and has yet to show.
+            if rail.unsettled() || rail.programs.awaits_window(std::time::Instant::now()) {
                 return TimeoutAction::ToDuration(LOGOFF_AFTER);
             }
             if rail.first_frame_awaited() && rounds < FIRST_FRAME_ROUNDS {
@@ -3889,13 +4021,13 @@ impl App {
 
     /// Why the session ends, if it is that the program didn't start.
     pub fn rail_not_started(&mut self) -> Option<String> {
-        self.rail.as_mut()?.not_started.take()
+        self.rail.as_mut()?.not_started.take().filter(|why| !why.is_empty())
     }
 
     /// Log the remote session off ([`LOGOFF_COMMAND`]).
     fn rail_log_off(&self) {
         let (program, arguments) = LOGOFF_COMMAND;
-        self.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into() });
+        self.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into(), in_folder: false });
     }
 
     /// The user closed a toplevel: ask the remote window to close, as its own close
@@ -4259,12 +4391,27 @@ mod tests {
     #[test]
     fn a_program_that_didnt_start_is_why_the_session_ends() {
         let mut rail = Rail::default();
-        assert!(!rail.start_failed("||notepad", 0, 0) && rail.not_started.is_none());
-        assert!(rail.start_failed("||note\u{202e}pad", 3, 5));
+        let why = crate::bridge::not_started("||note\u{202e}pad", 3, 5);
+        assert!(rail.start_failed(why.clone()));
         assert_eq!(rail.not_started.as_deref(), Some("||note?pad didn't start: the program isn't on the server's RemoteApp allow list (code 3, 0x5)"));
         // The logoff's own program.
         let mut rail = Rail { logging_off: true, ..Rail::default() };
-        assert!(!rail.start_failed("conhost.exe", 3, 5) && rail.not_started.is_none());
+        assert!(!rail.start_failed(why.clone()) && rail.not_started.is_none());
+        // Another program was started, and has yet to show.
+        let mut rail = Rail::new("||word", String::new(), true, None);
+        assert!(!rail.start_failed(why) && rail.not_started.is_none());
+        // Nothing left, and the app knows why: it ends without another word, but for the
+        // wait before the logoff.
+        let mut rail = Rail::default();
+        assert!(rail.start_failed(String::new()) && rail.not_started.as_deref() == Some(""));
+        let mut rail = Rail { shown_once: true, ..Rail::default() };
+        assert!(!rail.start_failed(String::new()) && rail.not_started.is_none());
+    }
+
+    #[test]
+    fn a_session_the_app_shares_waits_longer_for_the_next_program() {
+        let after = |shared, set| Rail::new("||word", String::new(), shared, set).logoff_after.as_secs();
+        assert_eq!((after(false, None), after(true, None), after(true, Some(3))), (2, 20, 3));
     }
 
     /// A program's window and its dialog, clicked in turn: Windows leaves the dialog active

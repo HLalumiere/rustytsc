@@ -459,8 +459,11 @@ impl SettingsRef {
         // RemoteApp: window icons up to 96 pixels (TS_RAIL_CLIENTSTATUS_HIGH_DPI_ICONS_
         // SUPPORTED) instead of 32, for scaled screens.
         const HIGH_DPI_ICONS: u32 = 0x20;
+        // And a window's program with its process and file (..._GET_APPID_RESPONSE_EX_
+        // SUPPORTED), which tells the programs of a session apart.
+        const APPLICATIONS: u32 = 0x100;
         let flags = self.get_u32(U::FreeRDP_RemoteAppFeatureFlags);
-        self.set_u32(U::FreeRDP_RemoteAppFeatureFlags, flags | HIGH_DPI_ICONS)?;
+        self.set_u32(U::FreeRDP_RemoteAppFeatureFlags, flags | HIGH_DPI_ICONS | APPLICATIONS)?;
         Ok(())
     }
 
