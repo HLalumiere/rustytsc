@@ -1427,7 +1427,7 @@ fn carry_over_certificates(s: &SettingsRef) {
     let computer = s.get_string(S::FreeRDP_CertificateName).or_else(|| s.server_hostname());
     for (host, port) in [(computer, U::FreeRDP_ServerPort), (s.get_string(S::FreeRDP_GatewayHostname), U::FreeRDP_GatewayPort)] {
         if let Some(host) = host {
-            crate::certstore::carry_over(config.as_ref(), &host, s.get_u32(port));
+            crate::certstore::carry_over(config.as_ref(), &host, s.get_u32(port) as u16);
         }
     }
 }

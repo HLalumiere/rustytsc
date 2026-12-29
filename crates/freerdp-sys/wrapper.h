@@ -31,6 +31,7 @@
 #include <freerdp/codec/rfx.h>
 #include <freerdp/codec/h264.h>
 #include <freerdp/primitives.h>
+#include <freerdp/crypto/certificate_data.h>
 
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
