@@ -71,6 +71,18 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.12.0" date="2026-12-30" type="stable">
+      <description>
+        <p>Restarts waited for, your own keyboard layout, and more choices for RemoteApp.</p>
+        <ul>
+          <li>A remote computer that restarts is waited for, and connected to again once it is back.</li>
+          <li>A computer that can't reach its domain can be signed in to through its own sign-in, if you agree.</li>
+          <li>Text can be typed with this computer's keyboard layout, dead keys and Compose included, whatever layout Windows has.</li>
+          <li>RemoteApp: choose what is reopened when a reconnect leads to a new session, and whether windows are marked as remote.</li>
+          <li>RemoteApp: a desktop opened just after the last program closed no longer makes Windows ask about its session, and AltGr+Tab no longer opens Windows' window switcher.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.11.0" date="2026-12-30" type="stable">
       <description>
         <p>Virtual machines, over SPICE: QEMU's, Proxmox VE's and libvirt's.</p>
