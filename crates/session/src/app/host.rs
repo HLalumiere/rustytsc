@@ -833,12 +833,13 @@ impl App {
         // In its own window: the tab's input and size no longer apply.
         // The clipboard still goes through the app (a paste there of a remote copy).
         if self.hosted.as_ref().is_some_and(|h| h.detached)
-            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::StartProgram { .. } | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::StartProgram { .. } | ToSession::MakeWay | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
         {
             return;
         }
         match m {
             ToSession::StartProgram { id, program, arguments } => self.start_program(id, program, arguments),
+            ToSession::MakeWay => self.rail_make_way(),
             ToSession::Size { width, height, scale } => {
                 if let Some(h) = self.hosted.as_mut() {
                     h.scale = scale;

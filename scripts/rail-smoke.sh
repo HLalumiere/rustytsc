@@ -11,6 +11,8 @@
 #   K10  the server's window icons reach the session, big and small.
 #   K12  two windows of the program, each in its own window with its own picture; typing goes
 #        to the one with the focus; one closed, the other stays and takes typing.
+#   altgr  the Tab of AltGr+Tab isn't sent, a Tab by itself is (in farm's desktop, both are);
+#        nor is it with local text, which keeps AltGr itself here
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
 #        window, and back in it the first key typed already goes there.
 #   silent  a server that doesn't say which window is active (#53): a click waits for that
@@ -37,6 +39,7 @@
 #        size given here is taken while its style has lost the frame for a moment; one
 #        restored in two orders isn't sent to its place at the size of a minimized one; a
 #        dialog told of without its caption has a window of its own.
+#   plain  (with scale) --plain-windows: neither the outline nor the account's name is drawn.
 #   scale  a window taken to a screen at 125 % beside a larger one at 100 % is drawn anew by
 #          the server at that scale, and back, with no frame of another size between; one
 #          whose program doesn't follow is drawn at the
@@ -66,7 +69,8 @@
 #              session is logged off.
 #   together   the same with the app itself (rustytsc): programs started at once, one of which
 #              signs in for all (the first, called off, leaves it to the next); a setting
-#              apart asks before a second connection; --wait with the app running, with none,
+#              apart asks before a second connection; a desktop has a session with no window
+#              left end first; --wait with the app running, with none,
 #              and for a program that doesn't start.
 #   farm       signed in, the server redirects to another: the session goes on there, in the
 #              same process and window, at the size of now; keys typed before are not sent
@@ -181,7 +185,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
     [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
-    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19)
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21 [local]=127.0.0.22)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -316,6 +320,41 @@ whole() {
 # got it down since, that many times.
 typed() { kb "+$1" "-$1" s100; }
 presses() { times "$1" "$2" "keyboard event \(flags:0x0000 code:0x$(printf '%04X' "$3")\)"; }
+# altgr_tab NAME TABS: of AltGr+Tab, a Tab by itself and another key, the server hears AltGr
+# and that key once each, and TABS Tabs.
+altgr_tab() {
+    local m
+    m=$(smark "$1")
+    kb +100 s50 +15 -15 s50 -100 s50 +15 -15 s50 +48 -48 s50
+    heard "$1" "$m" "flags:0x8000 code:0x0030\)" 3 || return 1
+    [ "$(times "$1" "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses "$1" "$m" 48) $(presses "$1" "$m" 15)" = "1 1 $2" ]
+}
+# With local text, on a keyboard with an AltGr: neither it nor its Tab is sent.
+local_tab() {
+    local m
+    session local --app=notepad --debug=rail "--set=rustytsc local text:i:1"
+    opens local || return
+    kb_stop
+    VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "altgr: the Spanish keyboard didn't start"; return; }
+    wm local "Untitled - Notepad" focus
+    sleep 0.5
+    m=$(smark local)
+    kb +100 m128 s50 +15 -15 s50 -100 m0 s50 +15 -15 s50 +28 -28 s50
+    expect "altgr, local text: the key after them arrives" heard local "$m" "flags:0x8000 code:0x001C\)" 3
+    expect "altgr, local text: AltGr and its Tab aren't sent, a Tab by itself is" \
+        [ "$(times local "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses local "$m" 15)" = "0 1" ]
+    kb_stop; kb_start || fail "altgr: the US keyboard didn't come back"
+    wm local "Untitled - Notepad" kill
+    expect "altgr, local text: the session ends" ended local 12
+    expect "altgr, local text: no panic" no_panic local
+}
+# held_tab NAME: a Tab held since before AltGr goes up there again.
+held_tab() {
+    local m
+    m=$(smark "$1")
+    kb +15 s50 +100 s700 -15 s50 -100 s50 +48 -48 s50
+    heard "$1" "$m" "flags:0x8000 code:0x0030\\)" 3 && heard "$1" "$m" "keyboard event \\(flags:0x8000 code:0x000F\\)" 1
+}
 # goes_to NAME CODE ID: the key reaches the server, with its window ID the active one then.
 goes_to() {
     local m
@@ -374,6 +413,8 @@ main_windows() {
     expect "K12: a key typed in the second goes to it" settled 2 goes_to main 30 300
     wm main "Untitled - Notepad" focus
     expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
+    expect "altgr: AltGr+Tab doesn't open Windows' window switcher: a Tab by itself is all that is sent" altgr_tab main 1
+    expect "altgr: a Tab held since before AltGr is let go there" held_tab main
     [ "$BREAK" = deaf ] || silent
     m=$(smark main)
     swaymsg workspace 2 > /dev/null
@@ -1032,6 +1073,42 @@ together() {
     smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
     unset 'SESSION[together]'
 
+    # A desktop, right after the last window closed: the session, which would wait 30 s for
+    # another program, ends first. (Windows would ask in it whether to let the desktop in, and
+    # sign both out if it logs off before.) With a window open, a desktop doesn't wait: tried
+    # first, and ended before its sign-in.
+    l=$(lmark together)
+    starts --app=notepad --logoff-after=30
+    said together "asks for credentials" 20 "$l" || { fail "together: before a desktop: no question for the password"; dump together; return; }
+    password
+    said together "session 1: connected" 20 "$l"
+    is_session 1 "$l"
+    need "together: a program, before a desktop" settled 8 shows together "Untitled - Notepad" || return
+    starts
+    expect "together: a desktop beside a program's window doesn't wait" said together "session 2: asks for credentials" 8 "$l"
+    expect "together: nor is that session to end" not said together "ends first" 0 "$l"
+    p=${SESSION[together]}
+    is_session 2 "$l" && kill -TERM "${SESSION[together]}"
+    said together "session 2: exited" 8 "$l" || fail "together: that desktop goes on"
+    # (The program's windows again, from here on.)
+    SESSION[together]=$p
+    l=$(lmark together)
+    # (That server's windows outlive its connections: the ones from before are here too.)
+    for p in Notepad Paint; do while wm together "Untitled - $p" kill; do sleep 0.5; done; done
+    need "together: its windows closed, the session waits for another program" eval 'settled 8 count_is together 0 && sleep 1 && ! said together "session 1: exited" 0 "$l"' || return
+    starts
+    need "together: a desktop has it end first" said together "session 3: a desktop: session 1, with no window left, ends first" 10 "$l" || return
+    expect "together: it logs off" eval 'said together "session 1: exited \(status 0\)" 12 "$l" && said together "^The remote session was logged off\." 0 "$l"'
+    need "together: then the desktop asks for its password" said together "session 3: asks for credentials" 10 "$l" || return
+    expect "together: and not before" [ "$(tail -n +"$((l + 1))" "$W/together.log" | grep -anE 'session 1: exited|session 3: asks for credentials' | head -1 | grep -c 'exited')" = 1 ]
+    password
+    expect "together: the desktop connects" said together "session 3: connected" 20 "$l"
+    # (Full screen, it would keep the keyboard from what comes next.)
+    is_session 3 "$l" && kill -TERM "${SESSION[together]}"
+    expect "together: and ends when told to" said together "session 3: exited \(status 0\)" 8 "$l"
+    smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
+    unset 'SESSION[together]'
+
     # No app running: --wait starts one apart, which outlives it no longer than it has to.
     # (With a server of its own: that one's windows outlive its connections.)
     mkdir "$W/entries"
@@ -1077,6 +1154,7 @@ farm() {
     swaymsg "[con_id=$id] resize set 900 600, focus" > /dev/null
     expect "farm: resized here, the first server's desktop is 900x600" heard farm "$m" "resized to 900x600" 5
     expect "farm: a key reaches the first server" settled 3 eval 'typed 36; [ "$(presses farm "$m" 36)" -ge 1 ]'
+    expect "farm: AltGr+Tab in a desktop is sent whole" altgr_tab farm 2
     m=$(smark farm); l=$(lmark farm)
     # One held as the server redirects, and one typed right after.
     kb +37 s50
@@ -1315,7 +1393,32 @@ scaled() {
     tell gone "rail letters 100"
     expect "scale: a connection saved with the RAVU filter opens, and is enlarged with the crisp one" settled 3 as_sent 200
     expect "scale, a filter that is gone: no panic" no_panic gone
+    kill "${PID[gone]}"; ended gone 6
+    # The outline and the account's name are drawn over the server's border, or aren't.
+    swaymsg focus output HEADLESS-1 > /dev/null
+    session marked --app=notepad --debug=rail
+    opens marked && expect "plain windows: not asked for, a window has its outline and the account's name" settled 3 marked marked
+    kill "${PID[marked]}"; ended marked 6
+    session plain --app=notepad --debug=rail --plain-windows
+    opens plain && expect "plain windows: the picture is the server's to its very edges, with no name over it" settled 5 unmarked plain
+    expect "plain windows: no panic" no_panic plain
 }
+
+# marked NAME, unmarked NAME: this client's outline is on the window's edges and the account's
+# name at its top, or neither is: the edges and the inside have the server's colours.
+edges() {
+    local id x y w h i on=0 off=0
+    read -r id x y w h _ <<< "$(window "$1" "Untitled - Notepad")"
+    [ -n "${h:-}" ] && grim -o HEADLESS-1 -t ppm "$W/shot.ppm" || return 1
+    for i in "$x $((y + h / 2))" "$((x + w - 1)) $((y + h / 2))" "$((x + 40)) $y" "$((x + 40)) $((y + h - 1))"; do
+        near 183060 $i && off=$((off + 1)); near 3866B3 $i && on=$((on + 1))
+    done
+    NAMED=
+    $PIX "$W/shot.ppm" far $((x + 20)) $((y + 10)) $((x + w - 20)) $((y + 24)) 48 96 192 30 100 > /dev/null && NAMED=1
+    EDGES="$on $off"
+}
+marked() { edges "$1" && [ "$EDGES" = "4 0" ] && [ -n "$NAMED" ]; }
+unmarked() { edges "$1" && [ "$EDGES" = "0 4" ] && [ -z "$NAMED" ]; }
 
 # --- The run -----------------------------------------------------------------------------------
 GPU=1
@@ -1355,11 +1458,13 @@ for p in ${PARTS[@]+"${PARTS[@]}"}; do
     # A part that checked nothing failed too.
     grep -q "^PASS: " "$W/${p% *}.out" && ! grep -q "^FAIL: " "$W/${p% *}.out" || FAILED=1
 done
+# Alone, for the keyboard: another layout for a moment.
+if [ -n "$GPU" ] && want main; then serve local --gfx --rail; echo "--- local_tab"; local_tab; fi
 # Alone, for the keyboard: the app's questions are answered by it.
 if [ -n "$GPU" ] && want together; then serve together --gfx --rail; serve alone --gfx --rail; echo "--- together"; together; fi
 # Alone, at the end: it changes the screen.
 if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
-if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi
+if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve marked --gfx --rail; serve plain --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi
 echo "--- $(( SECONDS - T0 )) s"
 if [ $FAILED = 0 ]; then echo "PASS (the logs: $W)"; else echo "FAIL (the logs: $W)"; fi
 if [ "$KEEP" = --keep ]; then

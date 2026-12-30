@@ -39,11 +39,22 @@ fn question(protocol: Protocol, opts: &cli::Options, file: &RdpFile, app: &Remot
         program: app.program.clone(),
         arguments: arguments(app),
         name: prompt::clean(app.name.as_deref().unwrap_or(&app.program), false),
-        computer: prompt::clean(&format!("{}:{}", at.host.to_lowercase(), at.port), false),
+        computer: computer(&at.host, at.port),
         account: account(opts, file),
         settings: settings(opts, file),
         alone: file.get_bool("disableconnectionsharing").unwrap_or(false),
     })
+}
+
+/// The question for a desktop: only where, and as whom.
+fn desktop(opts: &cli::Options, file: &RdpFile) -> Option<Join> {
+    let at = Protocol::Rdp.target(file).filter(|a| !a.host.is_empty())?;
+    Some(Join { computer: computer(&at.host, at.port), account: account(opts, file), ..Join::default() })
+}
+
+/// The computer, as it is compared.
+fn computer(host: &str, port: u16) -> String {
+    prompt::clean(&format!("{}:{port}", host.to_lowercase()), false)
 }
 
 /// The account asked for, as it is compared.
@@ -114,12 +125,12 @@ fn switches(o: &cli::Options) -> Vec<(&'static str, String)> {
         // Logging, the app's own, and the test runner's.
         debug: _, log_level: _, log_filter: _, log_file: _, host_tab: _, credentials_fd: _, prompt_fd: _, host_fd: _, test_fd: _, logoff_after: _,
         from_elsewhere, admin, fullscreen, width, height, public, span, multimon, prompt, restricted_admin, remote_guard, location, cert_fingerprints,
-        tcp_only, audio_latency, audio_delay, audio_backend, renderer, enlarge_filter, sharpen, decoder, copy_video, stats, test_drop, test_decoder_fail,
+        tcp_only, audio_latency, audio_delay, audio_backend, renderer, enlarge_filter, sharpen, decoder, copy_video, plain_windows, stats, test_drop, test_decoder_fail,
     } = o;
     let mut out = Vec::new();
     let on = [
         ("--from-elsewhere", from_elsewhere), ("/admin", admin), ("/f", fullscreen), ("/public", public), ("/span", span), ("/multimon", multimon), ("/prompt", prompt),
-        ("/restrictedAdmin", restricted_admin), ("/remoteGuard", remote_guard), ("--tcp-only", tcp_only), ("--copy-video", copy_video), ("--stats", stats),
+        ("/restrictedAdmin", restricted_admin), ("/remoteGuard", remote_guard), ("--tcp-only", tcp_only), ("--copy-video", copy_video), ("--stats", stats), ("--plain-windows", plain_windows),
         ("--test-decoder-fail", test_decoder_fail),
     ];
     out.extend(on.into_iter().filter(|(_, v)| **v).map(|(k, _)| (k, "1".to_string())));
@@ -161,6 +172,20 @@ pub fn ask(protocol: Protocol, opts: &cli::Options, file: &RdpFile, app: &Remote
     if freerdp::check_program(&join.program, &join.arguments).is_err() {
         return Next::Connect;
     }
+    put(join)
+}
+
+/// The same for a desktop: a RemoteApp session to that computer that only waits for another
+/// program ends first. Windows, with one session for each user, would ask in it, seconds later,
+/// whether to let the desktop in, and sign both out if it logs off before.
+pub fn ask_desktop(opts: &cli::Options, file: &RdpFile) -> Next {
+    match desktop(opts, file) {
+        Some(join) if launcher::present() => put(join),
+        _ => Next::Connect,
+    }
+}
+
+fn put(join: Join) -> Next {
     match launcher::ask(|id| ToLauncher::Join { id, join }) {
         Some(ToSession::Join { answer, .. }) => match answer {
             JoinAnswer::Connect => Next::Connect,
@@ -232,6 +257,7 @@ mod tests {
             (&["--location=1,2"], ""),
             (&["--cert-fingerprint=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ""),
             (&["--sharpen=20"], ""),
+            (&["--plain-windows"], ""),
             (&["--set=redirectprinters:i:0"], ""),
             (&[], "drivestoredirect:s:*\n"),
             (&[], "redirectclipboard:i:0\n"),
@@ -262,6 +288,16 @@ mod tests {
         assert!(of(&denied).is_some() && !open.settings.contains(&of(&denied).unwrap()));
         assert!(!same(&asked(&[], &format!("{FILE}redirectclipboard:i:0\nredirectclipboard:i:1\n")), &asked(&[], &format!("{FILE}redirectclipboard:i:0\n"))));
         assert!(same(&asked(&[], &format!("{FILE}redirectclipboard:i:1\nredirectclipboard:i:1\n")), &asked(&[], FILE)));
+    }
+
+    /// A desktop names the computer and the account as a program there does, and no program.
+    #[test]
+    fn a_desktop_asks_for_the_same_place() {
+        let word = asked(&[], FILE);
+        let o = cli::parse(["f.rdp".to_string()]).unwrap();
+        let d = desktop(&o, &RdpFile::parse_str("full address:s:h.EXAMPLE\nusername:s:corp\\alice\n")).unwrap();
+        assert_eq!((&d.computer, &d.account, d.program.as_str()), (&word.computer, &word.account, ""));
+        assert!(desktop(&o, &RdpFile::parse_str("username:s:alice\n")).is_none());
     }
 
     #[test]
