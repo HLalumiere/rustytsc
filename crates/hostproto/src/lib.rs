@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 
 pub use remote::Capabilities;
 
@@ -213,6 +213,9 @@ pub enum ToApp {
     /// That program is over, as far as the session can tell: its last window has closed.
     /// The session goes on, for others (else its end says it).
     ProgramEnded { id: u32 },
+    /// The last window of a RemoteApp session closed, and it only waits a while for another
+    /// program before it logs off (`true`); or a window shows again. `false` unless sent.
+    Unused(bool),
 }
 
 /// What a session says of itself wherever it is named.
@@ -370,6 +373,9 @@ pub enum ToSession {
     /// Start another RemoteApp program in the session: answered with
     /// [`ToApp::ProgramStarted`], unless the session ends. `id` is the app's, from 1 up.
     StartProgram { id: u32, program: String, arguments: String },
+    /// A desktop is to open on the same computer: a session that is [`ToApp::Unused`] waits
+    /// for no other program, and logs off now. Any other goes on.
+    MakeWay,
 }
 
 /// The keyboard's lock keys: on or off.
@@ -752,6 +758,10 @@ impl Encode for ToApp {
                 w.u32(*id);
                 25
             }
+            ToApp::Unused(on) => {
+                w.bool(*on);
+                26
+            }
         };
         *out = w.buf;
         (tag, fds)
@@ -874,6 +884,7 @@ impl Message for ToApp {
                 ToApp::ProgramStarted { id, error: (!started).then_some(why) }
             }
             25 => ToApp::ProgramEnded { id: r.u32()? },
+            26 => ToApp::Unused(r.bool()?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1025,6 +1036,7 @@ impl Encode for ToSession {
                 w.str(arguments);
                 26
             }
+            ToSession::MakeWay => 27,
         };
         *out = w.buf;
         (tag, Vec::new())
@@ -1114,6 +1126,7 @@ impl Message for ToSession {
                 }
                 ToSession::StartProgram { id, program, arguments }
             }
+            27 => ToSession::MakeWay,
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1555,6 +1568,7 @@ mod tests {
             ToSession::PointerHeld(Hold::Locked),
             ToSession::StartProgram { id: 1, program: "||word".into(), arguments: String::new() },
             ToSession::StartProgram { id: 2, program: "p".repeat(MAX_PROGRAM), arguments: "a".repeat(MAX_ARGUMENTS) },
+            ToSession::MakeWay,
         ] {
             round_session(m);
         }
@@ -1587,6 +1601,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::ProgramStarted { id: 2, error: None }), ToApp::ProgramStarted { id: 2, error: None }));
         assert!(matches!(round_app(ToApp::ProgramStarted { id: 0, error: Some("no".into()) }), ToApp::ProgramStarted { id: 0, error: Some(e) } if e == "no"));
         assert!(matches!(round_app(ToApp::ProgramEnded { id: 7 }), ToApp::ProgramEnded { id: 7 }));
+        assert!(matches!(round_app(ToApp::Unused(true)), ToApp::Unused(true)));
         assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));
         assert!(matches!(round_app(ToApp::ClipOffer { mimes: vec!["a".into()] }), ToApp::ClipOffer { mimes } if mimes == ["a"]));
         assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));

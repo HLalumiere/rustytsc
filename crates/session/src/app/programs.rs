@@ -170,6 +170,18 @@ impl Programs {
         Ok(())
     }
 
+    /// Another program is asked for.
+    #[cfg(test)]
+    pub(super) fn ask_for_test(&mut self, id: u32) {
+        self.ask(id, "||another".into(), String::new()).unwrap();
+    }
+
+    /// The server is asked for what waits.
+    #[cfg(test)]
+    pub(super) fn asks_now(&mut self) -> bool {
+        !self.due(Instant::now()).is_empty()
+    }
+
     /// Whether a program asked for may still show a window: no time to log off.
     pub(super) fn awaits_window(&self, now: Instant) -> bool {
         self.list.iter().any(|p| p.awaits_window(now))
