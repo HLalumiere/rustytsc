@@ -45,7 +45,6 @@ use smithay_client_toolkit::data_device_manager::{
     data_source::{CopyPasteSource, DataSourceHandler},
     DataDeviceManagerState, WritePipe,
 };
-use smithay_client_toolkit::delegate_data_device;
 use wayland_client::protocol::{wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource};
 use wayland_client::{Connection, QueueHandle};
 
@@ -825,8 +824,6 @@ impl DataSourceHandler for App {
     /// Drag-and-drop source event: never happens for selection sources.
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }
-
-delegate_data_device!(App);
 
 #[cfg(test)]
 mod tests {

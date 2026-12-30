@@ -15,17 +15,16 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, Region},
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    delegate_dispatch2, delegate_registry,
     subcompositor::SubcompositorState,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{
-            CursorIcon, PointerData, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+            AxisScroll, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
         },
         Capability, SeatHandler, SeatState,
     },
@@ -367,7 +366,7 @@ pub struct App {
     /// For overlays; `None` if the compositor lacks wl_subcompositor.
     subcompositor: Option<Arc<SubcompositorState>>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    pointer: Option<ThemedPointer<PointerData>>,
+    pointer: Option<ThemedPointer<()>>,
     mods: Modifiers,
     /// Scancodes currently held down on the server, released if focus is lost.
     pressed: HashSet<u32>,
@@ -1320,7 +1319,7 @@ impl App {
                 let surface = win.window.wl_surface();
                 // The desktop is drawn opaque over the whole surface.
                 mark_opaque(compositor, surface, t, Some(win.size));
-                surface.frame(qh, surface.clone());
+                surface.frame(qh, FrameCallbackData(surface.clone()));
                 let started = Instant::now();
                 let src = win.view.unwrap_or(full);
                 // Only that part of the window goes to the compositor again.
@@ -1420,7 +1419,7 @@ impl App {
         for r in win.commit_damage.drain(..) {
             surface.damage_buffer(r.x, r.y, r.width, r.height);
         }
-        surface.frame(qh, surface.clone());
+        surface.frame(qh, FrameCallbackData(surface.clone()));
         if let Err(e) = b.buffer.attach_to(surface) {
             eprintln!("attach: {e}");
             return;
@@ -2084,7 +2083,7 @@ impl SeatHandler for App {
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
             let surface = self.compositor.create_surface(qh);
-            match self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()) {
+            match self.seat_state.get_pointer_with_theme::<_, ()>(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()) {
                 Ok(p) => self.pointer = Some(p),
                 Err(e) => eprintln!("pointer: {e}"),
             }
@@ -2160,6 +2159,11 @@ impl KeyboardHandler for App {
         self.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, false);
     }
 
+    /// The compositor's own repeat (wl_keyboard 10, which then turns ours off): as ours.
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, true);
+    }
+
     /// Key up: forward.
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
         self.key(ev.raw_code, 0, None, false, false);
@@ -2172,10 +2176,24 @@ impl KeyboardHandler for App {
     /// focus comes back (WSLg: Windows handles the lock keys while another app has
     /// focus, then corrects the compositor), and the first modifiers event after enter
     /// then carries a stale state.
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.mods = m;
         let enter = std::mem::take(&mut self.sync_locks);
         self.send_locks(enter);
+    }
+}
+
+/// How far a frame's scrolling turns the wheel, in 120ths of a notch (Wayland's sign:
+/// positive = down/right). A wheel says it in them since wl_pointer 8, less than a notch at
+/// a time where it is a fine one, and in whole notches before. A touchpad has neither: 15 px
+/// of its scrolling count as one notch.
+fn wheel_steps(a: &AxisScroll) -> i32 {
+    if a.value120 != 0 {
+        a.value120
+    } else if a.discrete != 0 {
+        a.discrete.saturating_mul(120)
+    } else {
+        (a.absolute * 8.0).round() as i32
     }
 }
 
@@ -2382,17 +2400,9 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
-                    // Wayland: positive = down/right. RDP: positive = up/right. Without
-                    // discrete steps (touchpads), 15 px of scrolling count as one notch.
-                    let steps = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| -> i32 {
-                        if a.discrete != 0 {
-                            a.discrete * 120
-                        } else {
-                            (a.absolute * 8.0).round() as i32
-                        }
-                    };
-                    let v = -steps(&vertical);
-                    let h = steps(&horizontal);
+                    // Wayland: positive = down/right. RDP: positive = up/right.
+                    let v = -wheel_steps(&vertical);
+                    let h = wheel_steps(&horizontal);
                     if v != 0 {
                         self.send(InputEvent::Wheel { delta: v.clamp(-32768, 32767) as i16, horizontal: false });
                     }
@@ -2439,20 +2449,6 @@ impl ProvidesRegistryState for App {
     registry_handlers![OutputState, SeatState];
 }
 
-impl AsMut<SimpleGlobal<WpViewporter, 1>> for App {
-    /// Required by `delegate_simple!`; the global is always bound when this is called.
-    fn as_mut(&mut self) -> &mut SimpleGlobal<WpViewporter, 1> {
-        self.viewporter.as_mut().expect("viewporter bound")
-    }
-}
-
-impl AsMut<SimpleGlobal<WpFractionalScaleManagerV1, 1>> for App {
-    /// Required by `delegate_simple!`; the global is always bound when this is called.
-    fn as_mut(&mut self) -> &mut SimpleGlobal<WpFractionalScaleManagerV1, 1> {
-        self.fractional.as_mut().expect("fractional scale bound")
-    }
-}
-
 impl Dispatch<WpViewport, ()> for App {
     /// wp_viewport has no events.
     fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
@@ -2494,19 +2490,12 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
     }
 }
 
-delegate_compositor!(App);
-delegate_subcompositor!(App);
-delegate_output!(App);
-delegate_shm!(App);
-delegate_seat!(App);
-delegate_keyboard!(App);
-delegate_pointer!(App);
-delegate_xdg_shell!(App);
-delegate_xdg_window!(App);
-delegate_xdg_popup!(App);
+// Everything of the toolkit's.
+delegate_dispatch2!(App);
 delegate_registry!(App);
-delegate_simple!(App, WpViewporter, 1);
-delegate_simple!(App, WpFractionalScaleManagerV1, 1);
+// These have no events.
+wayland_client::delegate_noop!(App: WpViewporter);
+wayland_client::delegate_noop!(App: WpFractionalScaleManagerV1);
 
 /// Size one window: the compositor's suggestion if it made one, else its view of the
 /// desktop (all of it, `dw`×`dh`, unless it shows one monitor's area) at 1:1 device
@@ -2938,6 +2927,20 @@ mod tests {
         // Locks unchanged, or not focused yet: nothing.
         assert!(super::lock_sync(false, (false, true, false), Some((false, true, false)), &held).is_empty());
         assert!(super::lock_sync(false, (false, true, false), None, &held).is_empty());
+    }
+
+    /// A fine wheel's parts of a notch go as they are, and a compositor older than them
+    /// gives whole notches; only a touchpad's scrolling is reckoned from its distance.
+    #[test]
+    fn a_wheel_turns_as_far_as_the_compositor_says() {
+        use smithay_client_toolkit::seat::pointer::AxisScroll;
+        let steps = |value120, discrete, absolute| super::wheel_steps(&AxisScroll { value120, discrete, absolute, ..Default::default() });
+        assert_eq!(steps(120, 0, 10.0), 120);
+        assert_eq!(steps(-240, 0, -20.0), -240);
+        assert_eq!(steps(15, 0, 1.25), 15);
+        assert_eq!(steps(0, -2, -20.0), -240);
+        assert_eq!(steps(0, 0, 15.0), 120);
+        assert_eq!(steps(0, 0, 0.0), 0);
     }
 
     /// Scroll Lock, once on, stays on through focus-ins and the other locks' changes.

@@ -40,7 +40,7 @@ bundle = { path = "../bundle" }
 # Clipboard images (PNG to and from Windows bitmaps).
 png = "0.18"
 zeroize.workspace = true
-smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-egl = "0.32"
@@ -58,8 +58,8 @@ pangocairo = "0.22"
 # Desktop notifications (a paste copying files from the remote).
 gio = "0.22"
 # GNOME's saved monitor arrangement (monitors.xml), where its D-Bus service is out of reach.
-quick-xml = "0.41"
-sctk-adwaita = "0.10"
+quick-xml = "0.43"
+sctk-adwaita = "0.12"
 
 [dev-dependencies]
 # The streams recorded from real VNC servers, and the crate's own drawing of them, to

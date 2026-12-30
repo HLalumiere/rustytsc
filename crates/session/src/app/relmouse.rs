@@ -317,6 +317,3 @@ impl RelativePointerHandler for App {
         self.relative_motion(ev.delta_unaccel);
     }
 }
-
-smithay_client_toolkit::delegate_pointer_constraints!(App);
-smithay_client_toolkit::delegate_relative_pointer!(App);

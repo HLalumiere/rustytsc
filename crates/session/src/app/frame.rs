@@ -160,7 +160,7 @@ impl App {
 
     /// Carry out what a click on the frame asked for.
     fn frame_action(&mut self, action: FrameAction, serial: u32) {
-        let seat = self.pointer.as_ref().and_then(|p| p.pointer().data::<PointerData>()).map(|d| d.seat().clone());
+        let seat = self.pointer.as_ref().and_then(|p| p.pointer().data::<PointerData<()>>()).map(|d| d.seat().clone());
         let Some(win) = &self.win else { return };
         match action {
             FrameAction::Close => self.end_session(),
