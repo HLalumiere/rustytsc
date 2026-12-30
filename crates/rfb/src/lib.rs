@@ -67,6 +67,6 @@ pub use security::ra2::ServerKey;
 pub use security::Ask;
 pub use session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle};
 pub use transport::Transport;
-pub use stream::Certificate;
+pub use ::tls::Certificate;
 pub use pixel::PixelFormat;
 pub use pseudo::{Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen, MAX_CURSOR_SIDE, PSEUDO};

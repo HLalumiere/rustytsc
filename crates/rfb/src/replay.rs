@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::handshake::Options;
 use crate::security::ra2::ServerKey;
 use crate::security::Ask;
-use crate::stream::Certificate;
+use ::tls::Certificate;
 use crate::testserver::Canvas;
 use remote::{Credentials, GfxFrame, GfxOp, Rect};
 use std::io::{self, Read, Write};

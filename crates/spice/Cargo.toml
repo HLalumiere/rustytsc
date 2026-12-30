@@ -1,0 +1,30 @@
+[package]
+name = "spice"
+description = "SPICE, client side, through spice-client-glib: the connection on a thread of its own, the picture as steps for the GPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The session's own types: the picture goes out as `remote::GfxOp`s.
+remote = { path = "../remote" }
+# Monitor layouts, protocol-free: what `remote::Backend::send_layout` takes.
+layout = { path = "../layout" }
+spice-sys = { path = "../spice-sys" }
+# A server's certificate is judged before the library connects.
+tls = { path = "../tls" }
+# The library is GObject's: its properties, signals and main loop.
+glib = "0.22"
+gio = "0.22"
+# The connections' own options and state.
+libc = "0.2"
+zeroize.workspace = true
+
+[dev-dependencies]
+tls = { path = "../tls", features = ["testing"] }
+openssl = "0.10"
+# An emulated USB device, for the test that hands one over.
+libloading = "0.8"

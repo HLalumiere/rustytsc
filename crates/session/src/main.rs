@@ -30,6 +30,7 @@ macro_rules! rail_log {
 
 pub(crate) mod app;
 mod arrange;
+mod beside;
 mod bridge;
 mod cli;
 mod clipformat;
@@ -55,9 +56,12 @@ mod prompt;
 mod remembered;
 mod render;
 mod signals;
+mod signin;
 mod sound;
 mod testdrop;
+mod tunnel;
 mod ui;
+mod spice;
 mod vnc;
 mod whereabouts;
 
@@ -97,6 +101,9 @@ fn line_buffered_stdout() {
 
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
+    if let Some(code) = tunnel::answer() {
+        return code;
+    }
     bundle::enter(bundle::Program::Session);
     // Parsing opens nothing, so the runner's pipes are still the only descriptors we
     // didn't open ourselves when they are claimed, first thing, on this only thread.
@@ -375,7 +382,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         return Ok(ExitCode::SUCCESS);
     }
     if opts.capabilities {
-        for (name, ok, why) in app.capabilities() {
+        for (name, ok, why) in app.capabilities().into_iter().chain(module::capabilities()) {
             println!("capability {name}: {} ({why})", if ok { "yes" } else { "no" });
         }
         return Ok(ExitCode::SUCCESS);
@@ -493,7 +500,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         app.title = prompt::title(&format!("{} - {}", app::VIEW_ONLY, app.title));
         app.host_send_marks();
     }
-    app.always_lock = protocol == Protocol::Vnc;
+    app.always_lock = matches!(protocol, Protocol::Vnc | Protocol::Spice);
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
@@ -811,8 +818,11 @@ fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::T
             let server = given("alternate full address").or_else(|| given("full address"));
             [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
         }
-        // A VNC server's password is kept for its host and port together.
-        protocol @ Protocol::Vnc => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Vnc, &a.host, a.port)).into_iter().collect(),
+        // These servers' passwords are kept for the host and port together.
+        protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| {
+            let host = tunnel::Jump::of(&named).ok().flatten().map_or_else(|| a.host.clone(), |j| j.kept(&a.host));
+            keyring::Target::at(keyring::Kind::of(protocol), &host, a.port)
+        }).into_iter().collect(),
     }
 }
 
@@ -1038,9 +1048,9 @@ mod tests {
         // RDP's alternate address is no part of a VNC connection.
         assert_eq!(unreadable("full address:s:vnc://a.example\nalternate full address:s:b.example:0xD3D\n", &[]), None);
         // A protocol this rustytsc doesn't have: --check says it doesn't connect.
-        let other = RdpFile::parse_str("rustytsc protocol:s:spice\nfull address:s:host\n");
+        let other = RdpFile::parse_str("rustytsc protocol:s:ssh\nfull address:s:host\n");
         let out = check(&cli::parse(["f.rdp", "--check"].map(String::from)).unwrap(), Some(&other));
-        assert!(out.contains("Refused: the file is for a protocol this rustytsc doesn't have (spice), so it doesn't connect.\n"), "{out}");
+        assert!(out.contains("Refused: the file is for a protocol this rustytsc doesn't have (ssh), so it doesn't connect.\n"), "{out}");
         // --check says so too, in place of what the consent would do, trusted or not.
         let f = RdpFile::parse_str("full address:s:host:3389x\n");
         for args in [&["f.rdp", "--check"][..], &["f.rdp", "--check", "--trust-file"], &["f.rdp", "--check", "--connect-untrusted"]] {

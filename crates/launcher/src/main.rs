@@ -258,7 +258,9 @@ fn prefer_gl() {
 /// file rustytsc saved is applied as written; any other asks first (in the session's
 /// consent dialog). With `/v:` and no file, the dialog's last settings (Default.rdp)
 /// come along when they are rustytsc's own. Another program's file (a VNC viewer's, a
-/// Remmina profile) connects with what rustytsc reads of it, asking first too.
+/// Remmina profile, virt-viewer's) connects with what rustytsc reads of it, asking first
+/// too. One that is for one connection and says to delete it (Proxmox's) is deleted once
+/// the session has started, as virt-viewer does: it holds a password.
 pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pass: &[String], wait: Option<Rc<app::joining::Wait>>) {
     let server = pass.iter().rev().find_map(|s| {
         let l = s.to_ascii_lowercase();
@@ -266,17 +268,21 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
     });
     // Each file is read once: how far it is trusted is decided on these bytes, and the
     // session gets a private copy of them, not a path it would read again.
-    let (settings, trust, bytes) = match file {
+    let mut used = None;
+    let Opened { settings, trust, bytes, password, .. } = match file {
         Some(f) => {
             let abs: PathBuf = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
             match read_opened(&SavedFiles::load(), &abs) {
-                Ok(r) => r,
+                Ok(r) => {
+                    used = r.once.then_some(abs);
+                    r
+                }
                 Err(e) => return launcher.show_error(&format!("{} can't be used: {e}.", abs.display()), None, None),
             }
         }
         None => {
-            let own = store::default_rdp().and_then(|p| read_opened(&SavedFiles::load(), &p).ok()).filter(|(_, trust, _)| trust.trusted());
-            own.unwrap_or_else(|| (rdpfile::RdpFile::new(), Trust::None, Vec::new()))
+            let own = store::default_rdp().and_then(|p| read_opened(&SavedFiles::load(), &p).ok()).filter(|o| o.trust.trusted());
+            own.unwrap_or_else(|| Opened::new(rdpfile::RdpFile::new(), Trust::None, Vec::new()))
         }
     };
     let temp = match (file.is_some() || trust.trusted()).then(|| private_copy(&bytes)).transpose() {
@@ -287,6 +293,15 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
     // (Default.rdp's own computer isn't the one meant: `/v:` says which.)
     let (host, recent) = named(file.map(|_| settings.clone()), server.as_deref());
     if let Some(id) = launcher.start_opened(launch, Some(&settings), &host, recent, temp) {
+        if let Some(p) = password {
+            launcher.give_password(id, p.0);
+        }
+        if let Some(f) = used {
+            match std::fs::remove_file(&f) {
+                Ok(()) => eprintln!("rustytsc: {} is for one connection: deleted", f.display()),
+                Err(e) => eprintln!("rustytsc: {} is for one connection, and couldn't be deleted: {e}", f.display()),
+            }
+        }
         launcher.wait_for(id, wait);
     }
 }
@@ -324,16 +339,34 @@ fn named(settings: Option<rdpfile::RdpFile>, server: Option<&str>) -> (String, O
 
 /// The connection file at `path`: its settings, how far they are trusted (by the list
 /// `saved`), and the bytes the session gets. Another program's file is never trusted, and
-/// its bytes are of what rustytsc reads of it.
-fn read_opened(saved: &SavedFiles, path: &Path) -> Result<(rdpfile::RdpFile, Trust, Vec<u8>), String> {
+/// its bytes are of what rustytsc reads of it: not the password it may have, which the
+/// session is given when it asks.
+fn read_opened(saved: &SavedFiles, path: &Path) -> Result<Opened, String> {
     let (bytes, trust) = store::read_trusted_by(saved, path, store::RDP_MAX).map_err(|e| e.to_string())?;
     if rdpfile::foreign::kind(path).is_some() {
-        let file = rdpfile::foreign::read(path, &bytes)?.file;
-        let bytes = file.to_bytes();
-        return Ok((file, Trust::None, bytes));
+        let read = rdpfile::foreign::read_to_connect(path, &bytes)?;
+        let bytes = read.file.to_bytes();
+        return Ok(Opened { password: read.password, once: read.once, ..Opened::new(read.file, Trust::None, bytes) });
     }
     let file = rdpfile::RdpFile::parse_bytes(&bytes).map_err(|e| e.to_string())?;
-    Ok((file, trust, bytes))
+    Ok(Opened::new(file, trust, bytes))
+}
+
+/// A connection file as [`read_opened`] read it.
+struct Opened {
+    settings: rdpfile::RdpFile,
+    trust: Trust,
+    bytes: Vec<u8>,
+    /// The password written in it.
+    password: Option<rdpfile::foreign::Password>,
+    /// It is for one connection, and to be deleted.
+    once: bool,
+}
+
+impl Opened {
+    fn new(settings: rdpfile::RdpFile, trust: Trust, bytes: Vec<u8>) -> Self {
+        Self { settings, trust, bytes, password: None, once: false }
+    }
 }
 
 /// A private connection file for a session holding `bytes`.
@@ -364,14 +397,20 @@ mod tests {
         let text = b"full address:s:pc.example\n\n; as written\n";
         std::fs::write(dir.join("pc.rdp"), text).unwrap();
         let pc = dir.join("pc.rdp").canonicalize().unwrap();
-        let (file, trust, bytes) = read_opened(&saved, &pc).unwrap();
+        let Opened { settings: file, trust, bytes, .. } = read_opened(&saved, &pc).unwrap();
         assert_eq!((file.get_str("full address"), trust, &bytes[..]), (Some("pc.example"), Trust::None, &text[..]));
         // Saved here, as the user's own or trusted by their answer: the session is told
         // which (review 2026-12-26 #6, second round).
         for trust in [Trust::Own, Trust::Answered] {
             saved.note(&pc, text, trust);
-            assert_eq!(read_opened(&saved, &pc).unwrap().1, trust);
+            assert_eq!(read_opened(&saved, &pc).unwrap().trust, trust);
         }
+        // Another program's, with a password: it is given aside, and isn't in what the
+        // session's file gets.
+        let vv = dir.join("vm.vv");
+        std::fs::write(&vv, "[virt-viewer]\ntype=spice\nhost=h\nport=5900\npassword=one time\ndelete-this-file=1\n").unwrap();
+        let o = read_opened(&saved, &vv).unwrap();
+        assert!(o.once && o.trust == Trust::None && o.password.unwrap().0.as_str() == "one time" && !rdpfile::RdpFile::parse_bytes(&o.bytes).unwrap().to_text().contains("one time"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -22,7 +22,7 @@ use rdpfile::trust::Redirection;
 use crate::render::EnlargeFilter;
 
 /// `--debug` topics.
-pub const DEBUG_TOPICS: [&str; 9] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor", "vnc"];
+pub const DEBUG_TOPICS: [&str; 10] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor", "vnc", "spice"];
 
 /// FreeRDP's log levels, for `--log-level`.
 const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
@@ -253,7 +253,7 @@ Window:
 
 Diagnostics:
   --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor,
-                           vnc (comma-separated); the RUSTYTSC_DEBUG environment
+                           vnc, spice (comma-separated); the RUSTYTSC_DEBUG environment
                            variable adds topics the same way
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)

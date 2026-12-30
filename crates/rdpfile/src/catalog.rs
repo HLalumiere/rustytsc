@@ -29,6 +29,8 @@ pub enum Protocol {
     Rdp,
     /// RFB, the protocol of VNC.
     Vnc,
+    /// SPICE, the protocol of QEMU's virtual machines.
+    Spice,
 }
 
 /// The key that names a connection's protocol ([`Protocol::name`]). A file without it
@@ -47,15 +49,19 @@ impl std::default::Default for Protocol {
     }
 }
 
+/// What the address of a SPICE server's socket begins with, as other programs write it.
+const SPICE_SOCKET: &str = "spice+unix://";
+
 impl Protocol {
     /// Those built in.
-    pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc];
+    pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc, Protocol::Spice];
 
     /// Its name in a file (`rustytsc protocol:s:vnc`) and before `://` in an address.
     pub fn name(self) -> &'static str {
         match self {
             Protocol::Rdp => "rdp",
             Protocol::Vnc => "vnc",
+            Protocol::Spice => "spice",
         }
     }
 
@@ -64,6 +70,7 @@ impl Protocol {
         match self {
             Protocol::Rdp => "RDP",
             Protocol::Vnc => "VNC",
+            Protocol::Spice => "SPICE",
         }
     }
 
@@ -76,15 +83,22 @@ impl Protocol {
     pub fn default_port(self) -> u16 {
         match self {
             Protocol::Rdp => crate::config::DEFAULT_PORT,
-            Protocol::Vnc => 5900,
+            // (SPICE has none registered: QEMU's displays, of either kind, count from here.)
+            Protocol::Vnc | Protocol::Spice => 5900,
         }
     }
 
     /// The protocol `address` begins with (`vnc://host`), and the address after it.
     /// RDP's addresses have none: mstsc's are a name and a port, and `rdp://` is
-    /// another thing altogether (a list of settings).
+    /// another thing altogether (a list of settings). A SPICE server's socket on this
+    /// computer is `spice+unix:///its/path`, and the path the address after it.
     pub fn of_address(address: &str) -> (Option<Protocol>, &str) {
         let address = address.trim();
+        if let (Some(name), Some(path)) = (address.get(..SPICE_SOCKET.len()), address.get(SPICE_SOCKET.len()..)) {
+            if name.eq_ignore_ascii_case(SPICE_SOCKET) {
+                return (Some(Protocol::Spice), path);
+            }
+        }
         for p in Self::ALL.iter().copied().filter(|p| *p != Protocol::Rdp) {
             let n = p.name().len();
             if address.len() >= n + 3 && address.is_char_boundary(n) && address[..n].eq_ignore_ascii_case(p.name()) && address[n..].starts_with("://") {
@@ -117,7 +131,8 @@ impl Protocol {
     /// VNC's address is RFC 7869's without its user name and parameters, which aren't
     /// read: `host`, `host:port` or `[v6]:port`, with or without `vnc://` before it. The
     /// number after the colon is a port, not a display number as some viewers take it.
-    /// `server port` replaces it, as for RDP.
+    /// `server port` replaces it, as for RDP. SPICE's may be a socket's path
+    /// ([`crate::Address::socket`]).
     pub fn target(self, f: &crate::RdpFile) -> Option<crate::Address> {
         match self {
             // An address that begins with another protocol's name isn't RDP's.
@@ -129,6 +144,11 @@ impl Protocol {
                 let (named, rest) = Self::of_address(f.get_str("full address")?);
                 if named.is_some_and(|p| p != self) {
                     return None;
+                }
+                // (A path as it is: any character may be in a file's name but these.)
+                if self == Protocol::Spice && rest.starts_with('/') {
+                    let is = rest.len() > 1 && !rest.ends_with('/') && !rest.chars().any(char::is_control);
+                    return is.then(|| crate::Address { host: rest.to_string(), port: self.default_port() });
                 }
                 let rest = rest.strip_suffix('/').unwrap_or(rest);
                 if rest.contains(['/', '?', '#', '@']) || rest.chars().any(char::is_whitespace) {
@@ -168,6 +188,9 @@ impl Protocol {
         if self == Protocol::Rdp {
             return address.to_string();
         }
+        if address.socket() {
+            return format!("{SPICE_SOCKET}{}", address.host);
+        }
         let host = if address.host.contains(':') { format!("[{}]", address.host) } else { address.host.clone() };
         match address.port == self.default_port() {
             true => format!("{}://{host}", self.name()),
@@ -177,8 +200,11 @@ impl Protocol {
 
     /// Where `address` is, for people (a window's title, a list): the computer, and the
     /// port when it isn't this protocol's usual one. No protocol's name: what shows it
-    /// says which beside it.
+    /// says which beside it. A ticket is named by its machine ([`crate::Address::ticket`]).
     pub fn place(self, address: &crate::Address) -> String {
+        if let Some(machine) = address.ticket() {
+            return machine;
+        }
         match (address.port == self.default_port(), address.host.contains(':')) {
             (true, _) => address.host.clone(),
             (false, true) => format!("[{}]:{}", address.host, address.port),
@@ -193,6 +219,7 @@ impl Protocol {
         let typed = typed.trim();
         match (self, Self::of_address(typed).0) {
             (Protocol::Rdp, _) | (_, Some(_)) => typed.to_string(),
+            (Protocol::Spice, None) if typed.starts_with('/') => format!("{SPICE_SOCKET}{typed}"),
             (other, None) => format!("{}://{typed}", other.name()),
         }
     }
@@ -202,7 +229,7 @@ impl Protocol {
     pub fn extension(self) -> &'static str {
         match self {
             Protocol::Rdp => "rdp",
-            Protocol::Vnc => EXTENSION,
+            Protocol::Vnc | Protocol::Spice => EXTENSION,
         }
     }
 
@@ -495,6 +522,14 @@ const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget:
 const EVERY: &[Protocol] = Protocol::ALL;
 /// A row of VNC's own.
 const VNC: &[Protocol] = &[Protocol::Vnc];
+/// A row of SPICE's own.
+const SPICE: &[Protocol] = &[Protocol::Spice];
+/// A row of those that take this computer's microphone and devices: VNC has no way for
+/// them.
+const DEVICES: &[Protocol] = &[Protocol::Rdp, Protocol::Spice];
+
+/// A row of those that an SSH tunnel can take: RDP has its gateway.
+const TUNNELLED: &[Protocol] = &[Protocol::Vnc, Protocol::Spice];
 
 const ON: Default = Default::Int(1);
 
@@ -544,7 +579,10 @@ const VNC_QUALITY: &[(i64, &str)] = &[
 const VNC_COMPRESSION: &[(i64, &str)] =
     &[(10, "The server's own"), (0, "0 (none)"), (1, "1 (the fastest)"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9 (the smallest)")];
 const VNC_ENCODING: &[(&str, &str)] = &[("", "Automatic"), ("tight", "Tight"), ("zrle", "ZRLE"), ("hextile", "Hextile"), ("raw", "Raw"), ("h264", "H.264")];
+const SPICE_COMPRESSION: &[(&str, &str)] = &[("", "The server's own"), ("off", "None"), ("lz4", "LZ4"), ("lz", "LZ"), ("glz", "GLZ"), ("quic", "QUIC"), ("auto_lz", "LZ, and QUIC for photos"), ("auto_glz", "GLZ, and QUIC for photos")];
+const SPICE_CODEC: &[(&str, &str)] = &[("", "The server's own"), ("mjpeg", "MJPEG"), ("vp8", "VP8"), ("vp9", "VP9"), ("h264", "H.264"), ("h265", "H.265")];
 const VNC_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it"), (2, "Require it, with a server that shows who it is")];
+const SPICE_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it")];
 const LOG_LEVEL: &[(&str, &str)] = &[("", "FreeRDP's default"), ("trace", "Trace"), ("debug", "Debug"), ("info", "Info"), ("warn", "Warnings"), ("error", "Errors"), ("fatal", "Fatal errors"), ("off", "Off")];
 
 /// Every setting, page by page.
@@ -588,7 +626,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc statistics", page: Page::Display, section: "Connection bar", label: "Show statistics on connect", help: "The statistics overlay (Ctrl+Alt+Shift+F12)", option: Some("--stats"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     // Local Resources.
     Setting { key: "audiomode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio playback", help: "Play the remote computer's sound here, on the remote computer, or not at all", widget: Widget::Choice(AUDIO), protocols: EVERY, ..BASE },
-    Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), ..BASE },
+    Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), protocols: DEVICES, ..BASE },
     Setting { key: "audioqualitymode", page: Page::LocalResources, section: "Remote audio", label: "Audio quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(AUDIO_QUALITY), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "audiooutputdevice", page: Page::LocalResources, section: "Remote audio", label: "Playback device", help: "The local device the remote sound plays on", applies: Applies::Ignored("plays on the default output; choose it in the desktop's sound settings"), advanced: true, ..S },
     Setting { key: "audioinputdevice", page: Page::LocalResources, section: "Remote audio", label: "Recording device", help: "The local microphone the remote computer records from", applies: Applies::Ignored("records from the default input; choose it in the desktop's sound settings"), advanced: true, ..S },
@@ -609,10 +647,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "disableclipboardredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect the clipboard (old key)", help: "An old key that turns clipboard sharing off", applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     Setting { key: "redirectsmartcards", page: Page::LocalResources, section: "Local devices and resources", label: "Smart cards", help: "Use smart cards in this computer's readers on the remote computer", default: ON, trust: Trust::Redirection(Redirection::SmartCards), ..BASE },
     Setting { key: "redirectwebauthn", page: Page::LocalResources, section: "Local devices and resources", label: "Security keys (WebAuthn)", help: "Use this computer's security keys and passkeys on the remote computer", default: ON, trust: Trust::Redirection(Redirection::WebAuthn), ..BASE },
-    Setting { key: "drivestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Drives", help: "Folders to share, or all drives", widget: Widget::Devices(DeviceKind::Drives), trust: Trust::Redirection(Redirection::Drives), ..S },
-    Setting { key: "redirectdrives", page: Page::LocalResources, section: "Local devices and resources", label: "All drives (old key)", help: "An old key that shares every drive", trust: Trust::Redirection(Redirection::Drives), advanced: true, ..BASE },
+    Setting { key: "drivestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Drives", help: "Folders to share, or all drives", widget: Widget::Devices(DeviceKind::Drives), trust: Trust::Redirection(Redirection::Drives), protocols: DEVICES, ..S },
+    Setting { key: "redirectdrives", page: Page::LocalResources, section: "Local devices and resources", label: "All drives (old key)", help: "An old key that shares every drive", trust: Trust::Redirection(Redirection::Drives), advanced: true, protocols: DEVICES, ..BASE },
     Setting { key: "camerastoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Cameras", help: "Cameras the remote computer can use", widget: Widget::Devices(DeviceKind::Cameras), applies: Applies::Rustytsc, trust: Trust::Redirection(Redirection::Cameras), ..S },
-    Setting { key: "usbdevicestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "USB devices", help: "USB devices handed over to the remote computer", widget: Widget::Devices(DeviceKind::Usb), applies: Applies::Rustytsc, trust: Trust::Redirection(Redirection::Usb), ..S },
+    Setting { key: "usbdevicestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "USB devices", help: "USB devices handed over to the remote computer", widget: Widget::Devices(DeviceKind::Usb), applies: Applies::Rustytsc, trust: Trust::Redirection(Redirection::Usb), protocols: DEVICES, ..S },
     Setting { key: "devicestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Plug and Play devices", help: "Media players and other Plug and Play devices", widget: Widget::Devices(DeviceKind::PlugAndPlay), trust: Trust::Redirection(Redirection::PlugAndPlay), advanced: true, ..S },
     Setting { key: "redirectcomports", page: Page::LocalResources, section: "Local devices and resources", label: "Serial ports", help: "Serial ports the remote computer can use", applies: Applies::Ignored("serial ports can't be shared yet"), trust: Trust::Redirection(Redirection::SerialPorts), ..BASE },
     Setting { key: "redirectposdevices", page: Page::LocalResources, section: "Local devices and resources", label: "Point of Service devices", help: "Barcode scanners, receipt printers and other point-of-sale devices", applies: Applies::Ignored("Point of Service devices can't be shared yet"), trust: Trust::Redirection(Redirection::PointOfService), advanced: true, ..BASE },
@@ -641,6 +679,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "vnc local cursor", page: Page::Experience, section: "Picture", label: "Draw the pointer on this computer", help: "It follows the mouse at once, in the remote pointer's shape", default: ON, needs: &[Need::Off("vnc view only")], protocols: VNC, ..BASE },
     Setting { key: "vnc compression", page: Page::Experience, section: "Picture", label: "Compression", help: "How hard the server packs what it sends", default: Default::Int(10), widget: Widget::Choice(VNC_COMPRESSION), advanced: true, protocols: VNC, ..BASE },
     Setting { key: "vnc encoding", page: Page::Experience, section: "Picture", label: "Encoding", help: "The way of sending the picture asked for first", widget: Widget::Words(VNC_ENCODING), advanced: true, protocols: VNC, ..S },
+    Setting { key: "spice compression", page: Page::Experience, section: "Picture", label: "Compression", help: "How the server packs still pictures", widget: Widget::Words(SPICE_COMPRESSION), advanced: true, protocols: SPICE, ..S },
+    Setting { key: "spice video codec", page: Page::Experience, section: "Picture", label: "Video", help: "How the server packs video", widget: Widget::Words(SPICE_CODEC), advanced: true, protocols: SPICE, ..S },
     Setting { key: "autoreconnection enabled", page: Page::Experience, section: "Connection", label: "Reconnect if the connection is dropped", help: "Try to reconnect after a network break", default: ON, applies: Applies::Rustytsc, protocols: EVERY, ..BASE },
     Setting { key: "autoreconnect max retries", page: Page::Experience, section: "Connection", label: "Reconnect attempts", help: "How many times to try before giving up", default: Default::Int(20), widget: Widget::Number { min: 1, max: 1000, unit: "" }, applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("autoreconnection enabled")], protocols: EVERY, ..BASE },
     Setting { key: "enableworkspacereconnect", page: Page::Experience, section: "Connection", label: "Workspace reconnect", help: "Reconnect the RemoteApp programs of a workspace together", applies: Applies::Ignored("RD Web workspaces aren't supported yet"), advanced: true, ..BASE },
@@ -688,6 +728,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc sharpen", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Sharpen", help: "How much a window enlarged there is sharpened; 0 for not at all", widget: Widget::Number { min: 0, max: 100, unit: "%" }, option: Some("--sharpen"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     // Security.
     Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
+    Setting { key: "spice security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(SPICE_SECURITY), protocols: SPICE, ..BASE },
+    Setting { key: "spice ca", page: Page::Security, section: "Sign-in", label: "Certificate authority", help: "Whose certificates the server may show", widget: Widget::Hidden, applies: Applies::Rustytsc, protocols: SPICE, ..S },
+    Setting { key: "spice host subject", page: Page::Security, section: "Sign-in", label: "Certificate subject", help: "Whom the server's certificate must be for, instead of the computer's name", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },
     Setting { key: "enablecredsspsupport", page: Page::Security, section: "Sign-in", label: "Network Level Authentication (CredSSP)", help: "Sign in before the session starts (Network Level Authentication)", default: ON, trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "negotiate security layer", page: Page::Security, section: "Sign-in", label: "Security layer", help: "Agree on the protection with the computer, or start with the strongest one turned on", default: ON, widget: Widget::Choice(SECURITY_LAYER), trust: Trust::Trusted, advanced: true, ..BASE },
@@ -709,6 +752,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "signature", page: Page::Security, section: "Signature", label: "Signature", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
+    Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: TUNNELLED, ..S },
+    Setting { key: "rustytsc ssh helper", page: Page::Network, section: "Proxy", label: "Speed up through the SSH computer (experimental)", help: "Runs a small script there while you are connected; it needs bash", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: SPICE, ..BASE },
+    Setting { key: "spice proxy", page: Page::Network, section: "Proxy", label: "Proxy", help: "Such as http://proxmox.example:3128", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "rustytsc tcp only", page: Page::Network, section: "Transport", label: "TCP only", help: "Decline the server's UDP transport", option: Some("--tcp-only"), applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "rustytsc connect timeout", page: Page::Network, section: "Transport", label: "Connect timeout", help: "How long to wait for the computer to answer", default: Default::Int(15000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpConnectTimeout"), advanced: true, ..BASE },
     Setting { key: "rustytsc ack timeout", page: Page::Network, section: "Transport", label: "Acknowledgement timeout", help: "How long unacknowledged data may wait before the connection counts as lost", default: Default::Int(9000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpAckTimeout"), advanced: true, ..BASE },
@@ -739,7 +785,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc frame acknowledge", page: Page::Codecs, section: "Codecs", label: "Frames in flight", help: "How many frames the server may send ahead of what is shown; 0 for no limit", default: Default::Int(2), widget: Widget::Number { min: 0, max: 30, unit: "" }, applies: Applies::FreeRdp("FrameAcknowledge"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc suppress output", page: Page::Codecs, section: "Codecs", label: "Pause drawing while minimized", help: "Tell the computer to stop drawing while the window is minimized or hidden, or its tab isn't shown", default: ON, applies: Applies::FreeRdp("SuppressOutput"), advanced: true, ..BASE },
     // Diagnostics.
-    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
+    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, spice, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc log level", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log level", help: "How much FreeRDP writes to the log", widget: Widget::Words(LOG_LEVEL), option: Some("--log-level"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc log filter", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log filter", help: "Such as com.freerdp.channels.rdpsnd.*:DEBUG", option: Some("--log-filter"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc log file", page: Page::Diagnostics, section: "Logging", label: "Log file", help: "Instead of the session's log", widget: Widget::Path, option: Some("--log-file"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
@@ -756,6 +802,9 @@ const STEERS: &[&str] = &[
     "alternate shell",
     "shell working directory",
     "kdcproxyname",
+    "spice proxy",
+    "spice ca",
+    "spice host subject",
 ];
 
 /// Whether `key` says where a connection goes, which way (a gateway, a proxy, a broker's
@@ -851,6 +900,7 @@ mod tests {
             "rustytsc kerberos start time",
             "rustytsc kerberos renewable lifetime",
             "vnc security",
+            "spice security",
             "enablerdsaadauth",
             "targetisaadjoined",
             "restricted administrative mode",
@@ -965,8 +1015,10 @@ mod tests {
         // RDP's alternate address names no protocol.
         assert_eq!(of("full address:s:host\nalternate full address:s:vnc://other\n"), Protocol::Rdp);
         // A protocol we don't have: shown as RDP's, and said so that nothing connects.
-        let f = RdpFile::parse_str("rustytsc protocol:s:spice\nfull address:s:host\n");
-        assert_eq!((Protocol::of_file(&f), Protocol::unknown(&f)), (Protocol::Rdp, Some("spice")));
+        let f = RdpFile::parse_str("rustytsc protocol:s:ssh\nfull address:s:host\n");
+        assert_eq!((Protocol::of_file(&f), Protocol::unknown(&f)), (Protocol::Rdp, Some("ssh")));
+        assert_eq!(of("full address:s:spice://host\n"), Protocol::Spice);
+        assert_eq!(of("rustytsc protocol:s:spice\nfull address:s:host\n"), Protocol::Spice);
         assert_eq!(Protocol::unknown(&RdpFile::parse_str("rustytsc protocol:s:Vnc\n")), None);
         assert_eq!(Protocol::unknown(&RdpFile::parse_str("full address:s:host\n")), None);
         for p in Protocol::ALL {
@@ -1005,6 +1057,24 @@ mod tests {
             assert_eq!(vnc(&format!("full address:s:{bad}\n")), None, "{bad}");
         }
         assert_eq!(vnc(""), None);
+        // SPICE's reads as VNC's does; an address of the other's isn't its own.
+        let spice = |text: &str| Protocol::Spice.target(&RdpFile::parse_str(text));
+        assert_eq!(spice("full address:s:spice://host\n"), a("host", 5900));
+        assert_eq!(spice("full address:s:spice://[fe80::1]:5930\n"), a("fe80::1", 5930));
+        for bad in ["spice://", "vnc://host", "spice://host:5930?tls-port=1", "spice://me@host"] {
+            assert_eq!(spice(&format!("rustytsc protocol:s:spice\nfull address:s:{bad}\n")), None, "{bad}");
+        }
+        // A socket's path, with the protocol said either way; no other protocol has them.
+        for (text, path) in [("full address:s:spice+unix:///run/user/1000/a b.sock\n", "/run/user/1000/a b.sock"), ("full address:s:SPICE+UNIX:///Run/x:1\n", "/Run/x:1"), ("rustytsc protocol:s:spice\nfull address:s:/run/x\nserver port:i:0\n", "/run/x")] {
+            assert_eq!(spice(text), a(path, 5900), "{text}");
+            assert_eq!(Protocol::of_file(&RdpFile::parse_str(text)), Protocol::Spice);
+        }
+        for bad in ["spice+unix://", "spice+unix:///", "spice+unix:///run/", "spice+unix://host", "spice+unix://run/x", "/run/\u{7}x"] {
+            assert_eq!(spice(&format!("rustytsc protocol:s:spice\nfull address:s:{bad}\n")).filter(crate::Address::socket), None, "{bad}");
+        }
+        assert_eq!(vnc("full address:s:/run/x\n"), None);
+        assert_eq!(Protocol::Spice.address(&a("/run/x", 5900).unwrap()), "spice+unix:///run/x");
+        assert_eq!((Protocol::Spice.named("/run/x"), Protocol::Spice.place(&a("/run/x", 5900).unwrap())), ("spice+unix:///run/x".into(), "/run/x".into()));
         // RDP's alternate address isn't VNC's.
         assert_eq!(vnc("full address:s:vnc://host\nalternate full address:s:other\n"), a("host", 5900));
         // RDP's is rdpfile's own reading, but for an address that is another protocol's.
@@ -1056,6 +1126,7 @@ mod tests {
             match p {
                 Protocol::Rdp => &["Protocol::Rdp", "freerdp", "RdpEvent", "RdpCommand", "Event::Rdp", "crate::bridge", "crate::gateway"],
                 Protocol::Vnc => &["Protocol::Vnc", "rfb::", "crate::vnc"],
+                Protocol::Spice => &["Protocol::Spice", "spice::", "crate::spice"],
             }
         }
         /// The interface's code, from `crates`.

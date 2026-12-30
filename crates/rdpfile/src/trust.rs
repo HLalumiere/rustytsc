@@ -98,11 +98,13 @@ impl Redirection {
     }
 
     /// Whether `protocol` has this redirection at all: a file asks only for what its
-    /// protocol could give. (VNC shares the clipboard and nothing else.)
+    /// protocol could give. (VNC shares the clipboard and nothing else;
+    /// SPICE no more than the microphone yet: docs/PROTOCOLS-PLAN.md, S4.)
     pub fn offered_by(self, protocol: Protocol) -> bool {
         match protocol {
             Protocol::Rdp => true,
             Protocol::Vnc => self == Self::Clipboard,
+            Protocol::Spice => matches!(self, Self::Clipboard | Self::Microphone | Self::Drives | Self::Usb),
         }
     }
 
@@ -248,6 +250,16 @@ pub struct Assessment {
     pub gateway: Option<String>,
     pub kdc_proxy: Option<String>,
     pub remote_app: Option<String>,
+    /// The proxy the connection goes through (`spice proxy`).
+    pub proxy: Option<String>,
+    /// The SSH computer it names, which only the user's own files may have used.
+    pub tunnel: Option<String>,
+    /// The file brings the authority the server's certificate is checked with: that check
+    /// says no more than the file does.
+    pub brings_authority: bool,
+    /// Whom the server's certificate may be for instead of the computer (`spice host
+    /// subject`): the file says who answers for it.
+    pub subject: Option<String>,
     /// What the file's signature says ([`crate::sign::check`]). Only a valid signature
     /// from a trusted certificate names a publisher; redirections stay subject to the
     /// user's choice either way, as in mstsc.
@@ -317,6 +329,7 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
     let protocol = Protocol::of_file(file);
     let rdp = protocol == Protocol::Rdp;
     let redirections = requested(file);
+    let spice = |key: &str| file.get_str(key).map(str::to_string).filter(|v| protocol == Protocol::Spice && !v.trim().is_empty());
     // RDP's reading of the address knows nothing of another protocol's.
     let target = if rdp { c.target.clone() } else { protocol.target(file) };
     Assessment {
@@ -327,6 +340,10 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
         gateway: c.gateway.hostname.clone().filter(|_| rdp),
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
+        proxy: spice("spice proxy"),
+        tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !rdp && !v.trim().is_empty()),
+        brings_authority: spice("spice ca").is_some(),
+        subject: spice("spice host subject"),
         signature,
         disables_certificate_check: rdp && c.security.authentication_level == 0,
         scopes: redirections.iter().filter_map(|r| Some((*r, r.scope(file)?))).collect(),
@@ -401,6 +418,7 @@ impl std::fmt::Display for Assessment {
         // than RDP is named, with its port always: RDP's is the one left unsaid.
         let show = |a: &Address| match self.protocol {
             Protocol::Rdp => a.to_string(),
+            other if a.ticket().is_some() => format!("{} ({})", other.place(a), other.label()),
             other if a.host.contains(':') => format!("[{}]:{} ({})", a.host, a.port, other.label()),
             other => format!("{}:{} ({})", a.host, a.port, other.label()),
         };
@@ -413,6 +431,12 @@ impl std::fmt::Display for Assessment {
         lines.extend(self.gateway.as_ref().map(|g| format!("Gateway: {g}")));
         lines.extend(self.kdc_proxy.as_ref().map(|k| format!("KDC proxy: {k}")));
         lines.extend(self.remote_app.as_ref().map(|a| format!("RemoteApp: {a}")));
+        lines.extend(self.proxy.as_ref().map(|p| format!("Through the proxy: {p}")));
+        lines.extend(self.tunnel.as_ref().map(|t| format!("SSH tunnel, not used from this file: {t}")));
+        if self.brings_authority {
+            lines.push("Certificate: checked with an authority this file names".into());
+        }
+        lines.extend(self.subject.as_ref().map(|s| format!("Certificate: for {s} instead of the computer's name")));
         lines.push(match &self.signature {
             Signature::Unsigned => "Publisher: unknown".into(),
             Signature::Unverified => "Publisher: signed (not verified)".into(),
@@ -446,6 +470,18 @@ mod tests {
 drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate shell:s:x\n";
 
     #[test]
+    fn a_files_proxy_and_authority_are_said() {
+        let text = |protocol: &str| assess(&RdpFile::parse_str(&format!("rustytsc protocol:s:{protocol}\nfull address:s:h\nspice proxy:s:http://p:3128\nspice ca:s:x\nspice host subject:s:CN=evil.example\n"))).to_string();
+        let said = text("spice");
+        assert!(said.contains("Through the proxy: http://p:3128\nCertificate: checked with an authority this file names\nCertificate: for CN=evil.example instead of the computer's name\n"), "{said}");
+        assert!(!text("vnc").contains("roxy") && !text("vnc").contains("evil.example"));
+        // An SSH computer is never gone to on a file's word, and that is said.
+        let file = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:localhost\nrustytsc ssh tunnel:s:x@evil.example\n");
+        assert!(assess(&file).to_string().contains("SSH tunnel, not used from this file: x@evil.example\n"));
+        assert!(restrict(&file, &[]).get("rustytsc ssh tunnel").is_none());
+    }
+
+    #[test]
     fn a_file_asks_only_for_what_its_protocol_has() {
         // RDP's keys in a VNC file ask for nothing: VNC has the clipboard, and no more.
         let vnc = RdpFile::parse_str(&format!("{ROGUE}gatewayhostname:s:gw.example\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:x\n").replace("attacker.example", "vnc://attacker.example:5901"));
@@ -461,6 +497,12 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         quiet.set_int("redirectclipboard", 0);
         assert!(assess(&quiet).redirections.is_empty());
         assert!(Redirection::ALL.into_iter().all(|r| r.offered_by(Protocol::Rdp)));
+        // The microphone is asked about where the protocol takes it: SPICE does, VNC doesn't.
+        for (address, asked) in [("h", true), ("spice://h", true), ("vnc://h", false)] {
+            let file = RdpFile::parse_str(&format!("full address:s:{address}\naudiocapturemode:i:1\nredirectclipboard:i:0\n"));
+            assert_eq!(assess(&file).redirections.contains(&Redirection::Microphone), asked, "{address}");
+            assert!(!Redirection::Microphone.requested_by(&restrict(&file, &[])), "{address}");
+        }
         // "No sign-in will do" is for a file of one's own to say: someone else's loses
         // it, here and on its way into the directory. What it says of itself stays.
         let theirs = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:host\nvnc allow none:i:1\nvnc view only:i:1\nvnc security:i:2\nvnc quality:i:4\n");
