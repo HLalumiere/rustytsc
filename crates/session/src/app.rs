@@ -76,6 +76,8 @@ mod shortcuts;
 mod testpanel;
 
 /// evdev codes used for local shortcuts and pointer buttons.
+const KEY_TAB: u32 = 15;
+const KEY_RIGHT_ALT: u32 = 100;
 const KEY_ENTER: u32 = 28;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
@@ -1637,6 +1639,13 @@ impl App {
             }
             return;
         }
+        if down && evdev == KEY_TAB && self.rail.is_some() && !self.shortcuts_wanted() && altgr_held(&self.pressed, &self.swallowed) {
+            // Desktops keep Alt+Tab, but not AltGr+Tab, which is Alt+Tab to Windows: its
+            // window switcher has no place among a program's windows here. (An AltGr kept
+            // here counts too: a Tab by itself isn't what was meant.)
+            self.swallow(evdev);
+            return;
+        }
         // With local text, the keysym says what a press types, after any dead key.
         let mut composed = None;
         if down && self.local_text && keysym != 0 {
@@ -2234,6 +2243,11 @@ fn printable_text(mods: &Modifiers, text: Option<&str>) -> bool {
 /// type something else, which goes as text.)
 fn is_space(evdev: u32, text: Option<&str>) -> bool {
     evdev == KEY_SPACE && text == Some(" ")
+}
+
+/// AltGr is held: on the server (`pressed`), or only here (`swallowed`).
+fn altgr_held(pressed: &HashSet<u32>, swallowed: &HashSet<u32>) -> bool {
+    pressed.contains(&keymap::ALT_GR) || swallowed.contains(&KEY_RIGHT_ALT)
 }
 
 /// How far a frame's scrolling turns the wheel, in 120ths of a notch (Wayland's sign:
@@ -2892,6 +2906,14 @@ mod tests {
         use super::{picks_a_character, Keysym};
         assert!(picks_a_character(Keysym::ISO_Level3_Shift));
         assert!(![Keysym::Alt_L, Keysym::Alt_R, Keysym::Shift_L, Keysym::Control_R].into_iter().any(picks_a_character));
+    }
+
+    #[test]
+    fn altgr_is_held_whether_the_server_has_it_or_not() {
+        use super::{altgr_held, keymap, HashSet, KEY_RIGHT_ALT, KEY_TAB};
+        let none = HashSet::new();
+        assert!(altgr_held(&HashSet::from([keymap::ALT_GR]), &none) && altgr_held(&none, &HashSet::from([KEY_RIGHT_ALT])));
+        assert!(!altgr_held(&HashSet::from([0x38]), &HashSet::from([KEY_TAB])), "the left Alt isn't it");
     }
 
     #[test]
