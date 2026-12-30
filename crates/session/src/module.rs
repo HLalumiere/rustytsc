@@ -3,13 +3,15 @@
 //! The shared start (`run` in main.rs) reads the file, asks what must be asked, opens
 //! the windows and runs the loop, the same for every protocol. What is one protocol's
 //! own (its library, its settings, its connection) is behind [`Module`], made by that
-//! protocol's glue: RDP's is [`crate::bridge`], VNC's [`crate::vnc`]. Those two files,
+//! protocol's glue: RDP's is [`crate::bridge`], VNC's [`crate::vnc`], SPICE's
+//! [`crate::spice`]. Those files,
 //! this one and main.rs are where the session names a protocol.
 
 use std::sync::Arc;
 
 use rdpfile::catalog::Protocol;
 use rdpfile::{RdpConfig, RdpFile};
+use remote::{Capabilities, ClipboardEvent};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
@@ -43,19 +45,27 @@ pub trait Module {
 }
 
 /// What must hold before anything else is done with `protocol`: RDP's library is the
-/// one this binary was built for.
+/// one this binary was built for, SPICE's is installed.
 pub fn check(protocol: Protocol) -> Result<(), String> {
     match protocol {
         Protocol::Rdp => freerdp::check_library(),
         Protocol::Vnc => Ok(()),
+        Protocol::Spice => ::spice::available().map(drop),
     }
 }
 
-/// The drives an untrusted `file` would share here, for the consent question: RDP's
-/// alone shares any.
+/// What `--capabilities` says of the libraries a protocol loads when it runs, which a
+/// package may leave out: a name, whether it is there, and its version or why not.
+pub fn capabilities() -> Vec<(&'static str, bool, String)> {
+    let found = ::spice::available();
+    vec![(Protocol::Spice.name(), found.is_ok(), found.map_or_else(|why| crate::prompt::clean(&why, false), |version| format!("spice-client-glib {version}")))]
+}
+
+/// The drives an untrusted `file` would share here, for the consent question. VNC shares
+/// none.
 pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {
     match protocol {
-        Protocol::Rdp => freerdp::drives_for_untrusted(file),
+        Protocol::Rdp | Protocol::Spice => freerdp::drives_for_untrusted(file),
         Protocol::Vnc => None,
     }
 }
@@ -67,6 +77,7 @@ pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<Str
     match protocol {
         Protocol::Rdp => Vec::new(),
         Protocol::Vnc => crate::vnc::notes(opts, file),
+        Protocol::Spice => crate::spice::notes(file),
     }
 }
 
@@ -76,7 +87,7 @@ pub fn config(protocol: Protocol, cfg: RdpConfig) -> RdpConfig {
     match protocol {
         Protocol::Rdp => cfg,
         // No single programs in windows of their own.
-        Protocol::Vnc => RdpConfig { remote_app: None, ..cfg },
+        Protocol::Vnc | Protocol::Spice => RdpConfig { remote_app: None, ..cfg },
     }
 }
 
@@ -87,7 +98,29 @@ pub fn prepare(protocol: Protocol, opts: &cli::Options, file: Option<&RdpFile>, 
     Ok(match protocol {
         Protocol::Rdp => Box::new(crate::bridge::prepare(opts, file, cfg, width, height)?),
         Protocol::Vnc => Box::new(crate::vnc::prepare(opts, file)?),
+        Protocol::Spice => Box::new(crate::spice::prepare(opts, file)?),
     })
+}
+
+/// What `caps` holds, in words, for a module's trace.
+pub fn can(caps: Capabilities) -> String {
+    let named = [(caps.resize, "take a new size"), (caps.monitors, "take several monitors"), (caps.rich_clipboard, "copy more than text")];
+    let on: Vec<&str> = named.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+    if on.is_empty() {
+        "the picture, the keyboard and the mouse".into()
+    } else {
+        on.join(", ")
+    }
+}
+
+/// What passed through the clipboard, in words, for a module's trace: never what it held.
+pub fn clipboard_in_words(ev: &ClipboardEvent<'_>) -> String {
+    match ev {
+        ClipboardEvent::Ready => "the clipboard is ready".into(),
+        ClipboardEvent::RemoteFormats(formats) => format!("the server's clipboard holds {} format(s): {:?}", formats.len(), formats.iter().map(|f| f.id).collect::<Vec<_>>()),
+        ClipboardEvent::RemoteData { format, data, .. } => format!("the server's clipboard in format {format}: {}", data.map_or("refused".into(), |d| format!("{} bytes", d.len()))),
+        ClipboardEvent::DataRequest { format } => format!("the server pastes: our clipboard is asked for in format {format}"),
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +144,7 @@ mod tests {
         assert_eq!(prepared(&["f.rdp", "/v:vnc://b.example:5902"], "full address:s:a.example\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5902));
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example:5901\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5900));
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "full address:s:vnc://a.example:5901\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3389));
+        assert_eq!(prepared(&["f.rdp"], "full address:s:spice://a.example:5930\n").unwrap(), (Protocol::Spice, "a.example".into(), 5930));
         // No computer: an empty name, for the shared start to report.
         assert_eq!(prepared(&["f.rdp"], "rustytsc protocol:s:vnc\n").unwrap().1, "");
     }
@@ -120,8 +154,16 @@ mod tests {
         let cfg = RdpFile::parse_str("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||calc\n").config();
         assert!(cfg.remote_app.is_some());
         assert!(config(Protocol::Rdp, cfg.clone()).remote_app.is_some());
-        assert!(config(Protocol::Vnc, cfg).remote_app.is_none());
+        assert!(config(Protocol::Vnc, cfg.clone()).remote_app.is_none());
+        assert!(config(Protocol::Spice, cfg).remote_app.is_none());
         let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
         assert!(drives(Protocol::Vnc, &shares).is_none());
+        assert!(drives(Protocol::Spice, &shares).is_some(), "the question names them");
+    }
+
+    #[test]
+    fn capabilities_in_words() {
+        assert_eq!(can(Capabilities::NONE), "the picture, the keyboard and the mouse");
+        assert_eq!(can(Capabilities { resize: true, rich_clipboard: true, ..Capabilities::NONE }), "take a new size, copy more than text");
     }
 }

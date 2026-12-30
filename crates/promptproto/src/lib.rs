@@ -368,6 +368,10 @@ pub enum ToLauncher {
     /// Before a RemoteApp session connects: can one that is open start the program? Asked
     /// once, after the file's consent and before anything is shown.
     Join { id: u32, join: Join },
+    /// `ssh` asks something while it makes a tunnel through `jump` (`text`: its own words,
+    /// cleaned): a password, a passphrase or a code, or `choice`, whether to go on (a
+    /// computer it doesn't know). `retry`: it asks the same again.
+    Ssh { id: u32, jump: String, text: String, choice: bool, retry: bool },
     Status(Status),
 }
 
@@ -384,6 +388,8 @@ pub enum ToSession {
     /// The primary monitor and each monitor's place (id, x, y); `None`: not now.
     Screens { id: u32, answer: Option<ScreensAnswer> },
     Join { id: u32, answer: JoinAnswer },
+    /// `None`: cancelled. (`yes` for a choice.)
+    Ssh { id: u32, answer: Option<Secret> },
     /// Whether to wait on for a computer that restarts.
     StillRestarting { id: u32, wait: bool },
 }
@@ -399,7 +405,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::StillRestarting { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::StillRestarting { id, .. } => *id,
         }
     }
 }
@@ -585,6 +591,7 @@ impl ToLauncher {
             Self::Consent { id, heading, summary, host, requested, preset, remember } => {
                 line_within(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
             }
+            Self::Ssh { id, jump, text, choice, retry } => line_within(&["ssh", &id.to_string(), jump, text, b(*choice), b(*retry)]),
             Self::Gateway { id, consent, text, ask } => line_within(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
             Self::Screens { id, places, choose, remember, primary, screens } => {
                 let head = ["screens".into(), id.to_string(), b(*places).into(), b(*choose).into(), b(*remember).into(), primary.to_string()];
@@ -680,6 +687,7 @@ impl ToLauncher {
                 summary: f.take(3),
                 host: f.take(4),
             },
+            ("ssh", 6) => Self::Ssh { id: f.num(1)?, choice: f.flag(4)?, retry: f.flag(5)?, jump: f.take(2), text: f.take(3) },
             ("gateway", 5) => Self::Gateway { id: f.num(1)?, consent: f.flag(2)?, ask: f.flag(4)?, text: f.take(3) },
             ("screens", n) if n > 6 && n % 3 == 0 => Self::Screens {
                 id: f.num(1)?,
@@ -740,6 +748,8 @@ impl ToSession {
             Self::Certificate { id, decision } => line(&["certificate", &id.to_string(), decision.name()]),
             Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
+            Self::Ssh { id, answer: None } => line(&["ssh", &id.to_string(), "0"]),
+            Self::Ssh { id, answer: Some(a) } => line(&["ssh", &id.to_string(), "1", a.as_str()]),
             Self::StillRestarting { id, wait } => line(&["still-restarting", &id.to_string(), b(*wait)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
             Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
@@ -770,6 +780,8 @@ impl ToSession {
             },
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
+            ("ssh", 3) if !f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: None },
+            ("ssh", 4) if f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: Some(Secret::new(f.take(3))) },
             ("still-restarting", 3) => Self::StillRestarting { id: f.num(1)?, wait: f.flag(2)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
             ("join", 4) => Self::Join {
@@ -978,6 +990,7 @@ mod tests {
                 preset: vec![],
                 remember: true,
             },
+            ToLauncher::Ssh { id: 11, jump: "ada@lab".into(), text: "Are you sure\n(yes/no)? ".into(), choice: true, retry: false },
             ToLauncher::Gateway { id: 5, consent: true, text: "Terms:\n\tbe nice \\o/".into(), ask: true },
             ToLauncher::Gateway { id: 0, consent: false, text: "Maintenance at 6".into(), ask: false },
             ToLauncher::Status(Status::Connecting { host: "h".into() }),

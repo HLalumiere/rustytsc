@@ -479,6 +479,8 @@ jobs:
           installed="$(dpkg-query -W -f '${Version}' rustytsc)"
           echo "$installed"
           test "${installed#*+}" = "$ID"
+          # What it recommends came with it: SPICE's library, loaded by name.
+          ldconfig -p | grep -F libspice-client-glib-2.0.so.8
           # (Ubuntu's container image leaves /usr/share/doc out when installing.)
           dpkg-deb -c ./*.deb | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
 
@@ -539,6 +541,8 @@ jobs:
           dnf install -y -q dist/*.rpm
           rustytsc-session --version
           rustytsc --version
+          # What it recommends came with it: SPICE's library, loaded by name.
+          ldconfig -p | grep -F libspice-client-glib-2.0.so.8
           # (Fedora's container image leaves documentation out when installing.)
           rpm -qlp dist/*.rpm | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -708,10 +712,13 @@ jobs:
           flatpak list --all --columns=application,branch,version,installation,runtime
           # The licenses of the libraries it bundles (license-files in the manifest).
           files="$(flatpak info --user --show-location io.github.hlalumiere.rustytsc)/files"
-          for module in cjson uriparser pcsc-lite libcbor libfido2 fuse3; do
+          for module in cjson uriparser pcsc-lite libcbor libfido2 fuse3 spice-protocol usbredir phodav spice-gtk; do
             [ -n "$(find "$files/share/licenses" -path "*/$module/*" -type f 2>/dev/null)" ] \
               || echo "::warning::The Flatpak has no license file of $module"
           done
+          # SPICE's library is in it, with all it needs: the session loads it by name.
+          flatpak run --command=python3 io.github.hlalumiere.rustytsc \
+            -c 'import ctypes; ctypes.CDLL("libspice-client-glib-2.0.so.8"); print("SPICE: its library loads")'
           for t in Xvfb xvfb-run dbus-daemon dbus-run-session python3 gdbus sway xdg-dbus-proxy bwrap; do
             echo "$t: $(command -v "$t" || echo none)"
           done

@@ -1,6 +1,6 @@
 [package]
 name = "audio"
-description = "Remote audio playback for rustytsc: adaptive jitter buffer, drift correction, PipeWire and PulseAudio output"
+description = "Remote audio playback for rustytsc: adaptive jitter buffer, drift correction, PipeWire and PulseAudio output; the microphone"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

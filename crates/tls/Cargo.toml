@@ -1,0 +1,17 @@
+[package]
+name = "tls"
+description = "TLS to a server whose certificate the user may judge, for the protocols that aren't FreeRDP's"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Certificates and servers for the tests of the crates that use this one.
+testing = []
+
+[dependencies]
+openssl = "0.10"
+thiserror.workspace = true

@@ -29,6 +29,9 @@ finish-args:
   # PulseAudio service; without it the session falls back to PulseAudio.
   - --filesystem=xdg-run/pipewire-0
   - --socket=pcsc
+  # The user's SSH agent, for "SSH tunnel": a key may be nowhere else. It signs in with the
+  # keys, and gives none away.
+  - --socket=ssh-auth
   - --socket=cups
   # Drives you share with the remote computer. A trade-off, kept on purpose: the whole
   # home folder is readable and writable, so the sandbox doesn't keep a compromised
@@ -149,6 +152,84 @@ modules:
         url: https://github.com/libfuse/libfuse.git
         tag: fuse-3.18.3
         commit: 3dbcfce64ba0dd529cec7b94305662e7901a991b
+
+  # SPICE: spice-client-glib, which the session loads when a connection needs it, and what
+  # that is made of. The archives are the releases' own; each holds what its git tag does.
+  - name: spice-protocol
+    buildsystem: meson
+    license-files: [COPYING]
+    sources:
+      - type: archive
+        url: https://www.spice-space.org/download/releases/spice-protocol-0.14.5.tar.xz
+        sha256: baf58449f6e89d19f475899ad5fb9196fdc46c03cc53233f4e39cf2978f9cff7
+
+  # USB devices.
+  - name: usbredir
+    buildsystem: meson
+    license-files: [COPYING, COPYING.LIB]
+    config-opts:
+      - -Dtools=disabled
+      - -Dtests=disabled
+    sources:
+      - type: archive
+        url: https://www.spice-space.org/download/usbredir/usbredir-0.15.0.tar.xz
+        sha256: 6dc2a380277688a068191245dac2ab7063a552999d8ac3ad8e841c10ff050961
+
+  # Shared folders.
+  - name: phodav
+    buildsystem: meson
+    license-files: [COPYING]
+    config-opts:
+      - -Davahi=disabled
+      - -Ddocs=disabled
+      - -Dintrospection=disabled
+    cleanup:
+      - /bin
+      - /lib/systemd
+      - /lib/udev
+      - /lib/sysusers.d
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/phodav/3.2/phodav-3.2.tar.xz
+        sha256: 93c993066ab3aebd5b539bab9d731eac43abbb750109c895f151ca3c74a5fc82
+
+  # The library without its GTK part. USB devices are opened as the user may open them: the
+  # helper that asks for the right (polkit) can't work from the sandbox.
+  - name: spice-gtk
+    buildsystem: meson
+    license-files: [COPYING]
+    build-options:
+      env:
+        # Its build writes code with it, and the SDK hasn't got it. Not installed.
+        PYTHONPATH: /run/build/spice-gtk/pyparsing
+    config-opts:
+      - -Dgtk=disabled
+      - -Dwayland-protocols=disabled
+      - -Degl=disabled
+      - -Dintrospection=disabled
+      - -Dvapi=disabled
+      - -Dgtk_doc=disabled
+      - -Dpolkit=disabled
+      - -Dlibcap-ng=disabled
+      - -Dsmartcard=disabled
+      - -Dwebdav=enabled
+      - -Dusbredir=enabled
+      - -Dlz4=enabled
+      - -Dsasl=enabled
+      - -Dopus=enabled
+      - -Dusb-ids-path=/usr/share/hwdata/usb.ids
+    cleanup:
+      - /bin
+      - /share/locale
+    sources:
+      - type: archive
+        url: https://www.spice-space.org/download/gtk/spice-gtk-0.43.tar.xz
+        sha256: cee26e5b2d22909f35b40a94398d1e863ca3962ee46494ca97aab206abc3203b
+      - type: git
+        url: https://github.com/pyparsing/pyparsing.git
+        tag: pyparsing_3.1.2
+        commit: 7d4bda2743ebc04f68d2594bc4fffc70cd65848f
+        dest: pyparsing
 
   - name: rustytsc
     buildsystem: simple

@@ -99,6 +99,9 @@ pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filt
     import_file(dir, &mut Levels::default(), parent, path, filter)
 }
 
+/// The computer a connection goes through by SSH: only the user's own files may name one.
+const TUNNEL: &str = "rustytsc ssh tunnel";
+
 fn import_file(dir: &mut Directory, levels: &mut Levels, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
     let bytes = crate::read_capped(path, MAX_RDP_FILE, "a connection file")?;
     let read = rdpfile::foreign::read(path, &bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
@@ -116,9 +119,15 @@ fn import_file(dir: &mut Directory, levels: &mut Levels, parent: NodeId, path: &
     }
     let stem = read.name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
     let id = add_named(dir, levels, group, &stem, &kept)?;
-    if !read.left_out.is_empty() {
+    // Without its tunnel the computer may be out of reach, or a different one: that is said.
+    let mut left_out: Vec<String> = read.left_out.iter().map(|s| s.to_string()).collect();
+    let (Kept::Own(now) | Kept::Foreign(now)) = &kept;
+    if let Some(tunnel) = read.file.get_str(TUNNEL).filter(|t| !t.trim().is_empty() && now.get_str(TUNNEL).is_none()) {
+        left_out.push(format!("SSH tunnel ({})", rdpfile::one_line(tunnel)));
+    }
+    if !left_out.is_empty() {
         let from = path.file_name().unwrap_or_default().to_string_lossy();
-        dir.get_mut(id).expect("just added").notes = format!("Not brought over from {from}: {}.", read.left_out.join("; "));
+        dir.get_mut(id).expect("just added").notes = format!("Not brought over from {from}: {}.", left_out.join("; "));
     }
     Ok(id)
 }
@@ -1932,6 +1941,15 @@ mod tests {
         assert!(n.server.as_ref().is_some_and(|c| c.password.is_empty()));
         assert!(n.notes.starts_with("Not brought over from group_rdp_shop.remmina: ") && n.notes.contains("certificate") && n.notes.contains("password"), "{}", n.notes);
         assert!(d.get(lab).unwrap().notes.is_empty() && d.get(own).unwrap().notes.is_empty());
+        // Someone else's file never brings an SSH tunnel, and its note says so. One's own
+        // keeps it, with nothing to say.
+        fs::write(t.join("far.rustytsc"), "rustytsc protocol:s:vnc\nfull address:s:far.example.com\nrustytsc ssh tunnel:s:me@gate.example.com\n").unwrap();
+        let far = import_rdp(&mut d, root, &t.join("far.rustytsc"), &foreign).unwrap();
+        assert_eq!(d.get(far).unwrap().notes, "Not brought over from far.rustytsc: SSH tunnel (me@gate.example.com).");
+        assert_eq!(resolve::to_rdp(&d, far).get_str("rustytsc ssh tunnel"), None);
+        let far = import_rdp(&mut d, root, &t.join("far.rustytsc"), &|_, f| Kept::Own(f.clone())).unwrap();
+        assert!(d.get(far).unwrap().notes.is_empty());
+        assert_eq!(resolve::to_rdp(&d, far).get_str("rustytsc ssh tunnel"), Some("me@gate.example.com"));
         // One file alone, and one that is no connection.
         let one = import_rdp(&mut d, root, &top.join("wall.vnc"), &foreign).unwrap();
         assert_eq!(d.path(one), "wall");
