@@ -125,12 +125,12 @@ fn switches(o: &cli::Options) -> Vec<(&'static str, String)> {
         // Logging, the app's own, and the test runner's.
         debug: _, log_level: _, log_filter: _, log_file: _, host_tab: _, credentials_fd: _, prompt_fd: _, host_fd: _, test_fd: _, logoff_after: _,
         from_elsewhere, admin, fullscreen, width, height, public, span, multimon, prompt, restricted_admin, remote_guard, location, cert_fingerprints,
-        tcp_only, audio_latency, audio_delay, audio_backend, renderer, enlarge_filter, sharpen, decoder, copy_video, stats, test_drop, test_decoder_fail,
+        tcp_only, audio_latency, audio_delay, audio_backend, renderer, enlarge_filter, sharpen, decoder, copy_video, plain_windows, stats, test_drop, test_decoder_fail,
     } = o;
     let mut out = Vec::new();
     let on = [
         ("--from-elsewhere", from_elsewhere), ("/admin", admin), ("/f", fullscreen), ("/public", public), ("/span", span), ("/multimon", multimon), ("/prompt", prompt),
-        ("/restrictedAdmin", restricted_admin), ("/remoteGuard", remote_guard), ("--tcp-only", tcp_only), ("--copy-video", copy_video), ("--stats", stats),
+        ("/restrictedAdmin", restricted_admin), ("/remoteGuard", remote_guard), ("--tcp-only", tcp_only), ("--copy-video", copy_video), ("--stats", stats), ("--plain-windows", plain_windows),
         ("--test-decoder-fail", test_decoder_fail),
     ];
     out.extend(on.into_iter().filter(|(_, v)| **v).map(|(k, _)| (k, "1".to_string())));
@@ -257,6 +257,7 @@ mod tests {
             (&["--location=1,2"], ""),
             (&["--cert-fingerprint=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ""),
             (&["--sharpen=20"], ""),
+            (&["--plain-windows"], ""),
             (&["--set=redirectprinters:i:0"], ""),
             (&[], "drivestoredirect:s:*\n"),
             (&[], "redirectclipboard:i:0\n"),

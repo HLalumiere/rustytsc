@@ -37,6 +37,7 @@
 #        size given here is taken while its style has lost the frame for a moment; one
 #        restored in two orders isn't sent to its place at the size of a minimized one; a
 #        dialog told of without its caption has a window of its own.
+#   plain  (with scale) --plain-windows: neither the outline nor the account's name is drawn.
 #   scale  a window taken to a screen at 125 % beside a larger one at 100 % is drawn anew by
 #          the server at that scale, and back, with no frame of another size between; one
 #          whose program doesn't follow is drawn at the
@@ -182,7 +183,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
     [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
-    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19)
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -1352,7 +1353,32 @@ scaled() {
     tell gone "rail letters 100"
     expect "scale: a connection saved with the RAVU filter opens, and is enlarged with the crisp one" settled 3 as_sent 200
     expect "scale, a filter that is gone: no panic" no_panic gone
+    kill "${PID[gone]}"; ended gone 6
+    # The outline and the account's name are drawn over the server's border, or aren't.
+    swaymsg focus output HEADLESS-1 > /dev/null
+    session marked --app=notepad --debug=rail
+    opens marked && expect "plain windows: not asked for, a window has its outline and the account's name" settled 3 marked marked
+    kill "${PID[marked]}"; ended marked 6
+    session plain --app=notepad --debug=rail --plain-windows
+    opens plain && expect "plain windows: the picture is the server's to its very edges, with no name over it" settled 5 unmarked plain
+    expect "plain windows: no panic" no_panic plain
 }
+
+# marked NAME, unmarked NAME: this client's outline is on the window's edges and the account's
+# name at its top, or neither is: the edges and the inside have the server's colours.
+edges() {
+    local id x y w h i on=0 off=0
+    read -r id x y w h _ <<< "$(window "$1" "Untitled - Notepad")"
+    [ -n "${h:-}" ] && grim -o HEADLESS-1 -t ppm "$W/shot.ppm" || return 1
+    for i in "$x $((y + h / 2))" "$((x + w - 1)) $((y + h / 2))" "$((x + 40)) $y" "$((x + 40)) $((y + h - 1))"; do
+        near 183060 $i && off=$((off + 1)); near 3866B3 $i && on=$((on + 1))
+    done
+    NAMED=
+    $PIX "$W/shot.ppm" far $((x + 20)) $((y + 10)) $((x + w - 20)) $((y + 24)) 48 96 192 30 100 > /dev/null && NAMED=1
+    EDGES="$on $off"
+}
+marked() { edges "$1" && [ "$EDGES" = "4 0" ] && [ -n "$NAMED" ]; }
+unmarked() { edges "$1" && [ "$EDGES" = "0 4" ] && [ -z "$NAMED" ]; }
 
 # --- The run -----------------------------------------------------------------------------------
 GPU=1
@@ -1396,7 +1422,7 @@ done
 if [ -n "$GPU" ] && want together; then serve together --gfx --rail; serve alone --gfx --rail; echo "--- together"; together; fi
 # Alone, at the end: it changes the screen.
 if [ -n "$GPU" ] && want farm; then serve app --gfx --rail; serve app2 --gfx --rail; echo "--- farm_app"; farm_app; fi
-if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi
+if [ -n "$GPU" ] && want scale; then serve scale --gfx --rail; serve smooth --gfx --rail; serve gone --gfx --rail; serve marked --gfx --rail; serve plain --gfx --rail; serve follow --gfx --rail; echo "--- scale"; scaled; fi
 echo "--- $(( SECONDS - T0 )) s"
 if [ $FAILED = 0 ]; then echo "PASS (the logs: $W)"; else echo "FAIL (the logs: $W)"; fi
 if [ "$KEEP" = --keep ]; then
