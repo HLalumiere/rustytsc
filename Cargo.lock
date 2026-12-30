@@ -1308,6 +1308,7 @@ version = "1.10.2"
 dependencies = [
  "openssl",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -1604,6 +1605,7 @@ version = "1.10.2"
 dependencies = [
  "glib",
  "layout",
+ "libc",
  "openssl",
  "remote",
  "spice-sys",

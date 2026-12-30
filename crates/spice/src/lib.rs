@@ -17,25 +17,44 @@
 //! **TLS:** the server is reached once before the library connects ([`reach`]), to see
 //! whether its port has TLS and to have a certificate that doesn't verify judged by the
 //! handler. The library then takes that server's key, or a certificate that verifies for
-//! the host by itself, and nothing else, for each of the session's channels.
+//! the host by itself, and nothing else, for each of the session's channels. The way there
+//! ([`Way`]) may lead through an HTTP proxy, and name whose certificate is expected.
+//!
+//! **Several displays** make one desktop ([`displays`]): their pictures on one surface, and
+//! the pointer's place given to the one it is on.
 //!
 //! **The machine's agent** (spice-vdagent, a program in the guest) takes a new size for the
-//! desktop and shares the clipboard. It comes with the guest's system and goes with it:
+//! desktop, or a layout of several displays, and shares the clipboard. It comes with the guest's system and goes with it:
 //! [`Handler::capabilities`] says each time what the connection can do now.
+//!
+//! **Sound:** the machine's comes as [`Sound`], for the session to play; it says how long
+//! until it is heard, and the library shows video that much later. The microphone is asked
+//! for by [`Handler::record`] while a program in the machine records, and sent through the
+//! [`Microphone`] given with it. Neither channel is opened unless [`Options`] say so.
+//!
+//! **Brought back** ([`Reconnect`]): a session whose connection broke, or gave no sign of
+//! life ([`link`]), connects and signs in again, a few times over
+//! ([`Handler::reconnecting`], [`Handler::reconnected`]). Not one the server closed: the
+//! machine was shut down, or another viewer took it.
 //!
 //! **The server is not trusted:** each size and pointer the library passes on is checked
 //! against the surface before memory is read by it.
 
 mod clipboard;
 mod damage;
+mod displays;
 mod input;
+mod link;
 mod pixels;
 mod reach;
 mod session;
+mod sound;
 
 pub use tls::Certificate;
 
-pub use session::{Handler, Options, Session, SessionHandle, AHEAD, MAX_PIXELS, MAX_SIDE};
+pub use reach::Way;
+pub use session::{Handler, Microphone, Options, Reconnect, Session, SessionHandle, AHEAD, MAX_PIXELS, MAX_SIDE};
+pub use sound::{Format, Sound};
 
 /// Whether SPICE can be used here: spice-client-glib's version, or what to install.
 pub fn available() -> Result<String, String> {

@@ -11,8 +11,9 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::os::fd::BorrowedFd;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,16 +22,19 @@ use glib::prelude::*;
 use glib::translate::{from_glib_full, ToGlibPtr};
 use glib::{ControlFlow, MainContext, MainLoop, Object, Priority, Value};
 use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, GfxOp, InputEvent, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
-use spice_sys::{agent, channel, event, mouse, DisplayPrimary, Library};
+use spice_sys::{agent, channel, event, mouse, DisplayPrimary, Library, MonitorConfig};
 use spice_sys::clipboard::{BMP, COPIED, NONE, PNG, UTF8_TEXT};
 use tls::Certificate;
 use zeroize::Zeroizing;
 
 use crate::clipboard::{format_of, from_agent, to_agent, type_of};
 use crate::damage::Damage;
+use crate::displays::{self, Desktop, Shown};
 use crate::input::{Input, Step};
+use crate::link::{self, Ended, Link};
 use crate::pixels::{self, Format};
-use crate::reach::{reach, Reached, Unreached};
+use crate::reach::{reach, Reached, Unreached, Way};
+use crate::sound::{self, Sound};
 
 /// Frames that may wait to be shown before the next is copied.
 pub const AHEAD: usize = 3;
@@ -39,6 +43,8 @@ pub const MAX_SIDE: u32 = 16384;
 pub const MAX_PIXELS: u64 = 8192 * 8192;
 /// The largest pointer shape taken, each way.
 const MAX_SHAPE: i32 = 1024;
+/// Displays are numbered below this, as the channels' numbers are.
+const MOST: i32 = displays::MOST as i32;
 /// The surface the picture is on.
 const SURFACE: u16 = 0;
 /// The most the clipboard carries at once, either way (what the session takes).
@@ -49,6 +55,17 @@ const MAX_WANTED: usize = 64;
 const TICK: Duration = Duration::from_millis(500);
 /// How long the library gets to end its channels.
 const ENDING: Duration = Duration::from_secs(2);
+/// Within this, a server that closes one connection has closed them all.
+const SETTLES: Duration = Duration::from_millis(100);
+/// How long a picture may stand still while the machine's displays change one by one.
+const HOLD: Duration = Duration::from_millis(500);
+/// How long the displays that are on may take to their new sizes before others come on.
+const FIRST: Duration = Duration::from_millis(700);
+/// How long the machine may take to lay its displays out as asked, before it is said not to.
+const LAYOUT_ANSWER: Duration = Duration::from_millis(2500);
+/// How long the agent may take to be heard again on a new connection, before what it
+/// could do is said to be gone.
+const GRACE: Duration = Duration::from_secs(3);
 
 /// Where a connection goes, and how.
 #[derive(Debug, Clone)]
@@ -56,12 +73,42 @@ pub struct Options {
     pub host: String,
     /// A port with TLS or without it: the server's answer says which it is.
     pub port: u16,
+    /// The server as messages name it.
+    pub place: String,
+    pub way: Way,
     /// Without TLS there is no session.
     pub encrypted_only: bool,
     /// The clipboard is shared, both ways.
     pub clipboard: bool,
+    /// The machine's sound is played here.
+    pub sound: bool,
+    /// The machine may hear this computer's microphone.
+    pub microphone: bool,
     /// How long the server may take to answer, and then to show its first picture.
     pub patience: Duration,
+    /// Whether a session whose connection broke is brought back, and how.
+    pub reconnect: Option<Reconnect>,
+    /// The session is for several monitors. Else a machine whose agent can switch its
+    /// further displays off shows its first one alone.
+    pub several: bool,
+}
+
+/// How a session whose connection broke is brought back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reconnect {
+    /// The most new connections tried, one after the other, before the session ends with
+    /// what the last one failed on. Counted anew after one that brought it back for good:
+    /// with a picture, and for `pause` at the least.
+    pub attempts: u32,
+    /// The wait before each attempt but the first, which is made at once.
+    pub pause: Duration,
+}
+
+impl Default for Reconnect {
+    /// Twenty attempts three seconds apart, as every protocol's session has.
+    fn default() -> Self {
+        Self { attempts: 20, pause: Duration::from_secs(3) }
+    }
 }
 
 /// What a session hears of its connection, all of it on the connection's thread.
@@ -79,6 +126,11 @@ pub trait Handler: Send + 'static {
     fn connected(&mut self, width: u32, height: u32);
     /// The desktop has a new size; the frame that follows makes its surface.
     fn desktop_resized(&mut self, _width: u32, _height: u32) {}
+    /// The parts of the desktop that are the machine's displays; the frame that follows
+    /// has them so.
+    fn screens(&mut self, _screens: Vec<Rect>) {}
+    /// The displays have the layout asked for last, or won't.
+    fn layout_answer(&mut self, _taken: bool) {}
     /// Steps for the GPU. One with an id is to be acknowledged once it is on screen.
     fn frame(&mut self, frame: GfxFrame);
     fn pointer(&mut self, _update: PointerUpdate<'_>) {}
@@ -90,8 +142,23 @@ pub trait Handler: Send + 'static {
     fn capabilities(&mut self, _caps: Capabilities) {}
     /// The clipboard: formats are Windows', text UTF-16.
     fn clipboard(&mut self, _ev: ClipboardEvent<'_>) {}
+    /// The machine's sound. The answer to [`Sound::Data`] is how long until it is heard, in
+    /// milliseconds; to the others, nothing.
+    fn sound(&mut self, _sound: Sound<'_>) -> u32 {
+        0
+    }
+    /// A program in the machine records: the microphone's sound, in this format, is for
+    /// `to`, until this is called again; with `None`, it records no more.
+    fn record(&mut self, _to: Option<(sound::Format, Microphone)>) {}
     /// Something of the server's that isn't used, for the log.
     fn note(&mut self, _what: &str) {}
+    /// The connection broke (`why`, as the session's end would have said it), and a new one
+    /// is about to be tried: the `attempt`th of `most`. Nothing of the old one is valid
+    /// from here on. The questions of a first connection come again, then
+    /// [`reconnected`](Self::reconnected), or this again, or the end.
+    fn reconnecting(&mut self, _attempt: u32, _most: u32, _why: &str) {}
+    /// The session is back: the desktop's size, and the frames follow as the first time.
+    fn reconnected(&mut self, _width: u32, _height: u32) {}
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: EndReason);
 }
@@ -101,12 +168,16 @@ enum Command {
     Ack(u32),
     Show(bool),
     Resize(u32, u32),
+    /// A display at each of these places.
+    Layout(Vec<Rect>),
     /// Our clipboard holds these.
     Offer(Vec<ClipFormat>),
     /// The machine's clipboard is wanted in this format.
     Request(u32),
     /// Our clipboard's data, as was asked.
     Respond(Option<Vec<u8>>),
+    /// The microphone's samples, for the recording of that number.
+    Recorded(u64, Vec<i16>),
     Disconnect,
 }
 
@@ -116,6 +187,40 @@ struct Shared {
     stats: Mutex<Stats>,
     /// A [`poke`] for the commands is on its way.
     poked: AtomicBool,
+    /// Samples of the microphone's on their way to the connection's thread.
+    recorded: AtomicUsize,
+}
+
+/// Have the commands seen to, unless that is on its way already.
+fn call(shared: &Shared) {
+    if !shared.poked.swap(true, Ordering::AcqRel) {
+        poke_soon();
+    }
+}
+
+/// Where the microphone's sound goes while the machine records.
+pub struct Microphone {
+    tx: mpsc::Sender<Command>,
+    shared: Arc<Shared>,
+    /// Which recording this is for.
+    number: u64,
+    /// The most samples that may wait.
+    room: usize,
+}
+
+impl Microphone {
+    /// Interleaved samples, whole frames. False once the connection is gone. (Dropped when
+    /// too many wait; those of a recording that is over go nowhere.)
+    pub fn send(&self, samples: Vec<i16>) -> bool {
+        let count = samples.len();
+        if self.shared.recorded.fetch_add(count, Ordering::AcqRel) + count > self.room {
+            self.shared.recorded.fetch_sub(count, Ordering::AcqRel);
+            return true;
+        }
+        let sent = self.tx.send(Command::Recorded(self.number, samples)).is_ok();
+        call(&self.shared);
+        sent
+    }
 }
 
 pub struct Session;
@@ -128,7 +233,7 @@ impl Session {
         let library = spice_sys::library()?;
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel();
-        let theirs = shared.clone();
+        let theirs = (tx.clone(), shared.clone());
         let thread = std::thread::Builder::new().name("spice".into()).spawn(move || run(library, options, handler, rx, theirs)).map_err(|e| e.to_string())?;
         Ok(SessionHandle { tx, shared, thread: Some(thread) })
     }
@@ -146,15 +251,8 @@ impl SessionHandle {
         if self.tx.send(command).is_err() {
             return false;
         }
-        if !self.shared.poked.swap(true, Ordering::AcqRel) {
-            poke_soon();
-        }
+        call(&self.shared);
         true
-    }
-
-    /// For a call nothing is done on: whether the session still runs.
-    fn alive(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
@@ -178,8 +276,12 @@ impl remote::Backend for SessionHandle {
     fn resize_desktop(&self, width: u32, height: u32) -> bool {
         self.queue(Command::Resize(width, height))
     }
-    fn send_layout(&self, _: &layout::Layout) -> bool {
-        self.alive()
+    /// The machine's displays are numbered as ours lie, from left to right, for a guest
+    /// that puts them so by itself.
+    fn send_layout(&self, layout: &layout::Layout) -> bool {
+        let mut places: Vec<Rect> = layout.monitors.iter().map(|m| Rect { x: m.left, y: m.top, width: m.width(), height: m.height() }).collect();
+        places.sort_by_key(|r| (r.x, r.y));
+        self.queue(Command::Layout(places))
     }
     fn ack_frame(&self, frame_id: u32) -> bool {
         self.queue(Command::Ack(frame_id))
@@ -232,14 +334,14 @@ fn poke_soon() {
 }
 
 /// The connection's thread.
-fn run<H: Handler>(library: &'static Library, options: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
+fn run<H: Handler>(library: &'static Library, options: Options, mut handler: H, rx: mpsc::Receiver<Command>, (tx, shared): (mpsc::Sender<Command>, Arc<Shared>)) {
     let context = MainContext::default();
     let Ok(_ours) = context.acquire() else {
         return handler.disconnected(EndReason::Error("another connection of this process is SPICE's already".into()));
     };
     // SAFETY: a new object, whose one reference is ours; this thread runs the context.
     let session: Object = unsafe { from_glib_full((library.session_new)()) };
-    let driver = Rc::new(Driver { library, options, session, main_loop: MainLoop::new(None, false), handler: RefCell::new(handler), rx, shared, state: RefCell::default() });
+    let driver = Rc::new(Driver { library, options, session, main_loop: MainLoop::new(None, false), handler: RefCell::new(handler), tx, rx, shared, state: RefCell::default() });
     let weak = Rc::downgrade(&driver);
     TURN.set(Some(Rc::new(move || on(&weak, Driver::turn))));
     glib::timeout_add_full(TICK, Priority::DEFAULT, || if poke() { ControlFlow::Continue } else { ControlFlow::Break });
@@ -255,6 +357,14 @@ fn run<H: Handler>(library: &'static Library, options: Options, mut handler: H, 
         context.iteration(false);
     }
     driver.handler.borrow_mut().disconnected(reason);
+}
+
+/// How loud the machine wants a sound channel, left and right.
+fn volume(channel: &Object) -> (u16, u16) {
+    let (volumes, count) = (channel.property::<spice_sys::Pointer>("volume").cast::<u16>(), channel.property::<u32>("nchannels"));
+    // SAFETY: the channel's own array, as many as it says, read at once.
+    let volumes = if volumes.is_null() || !volumes.is_aligned() { [].as_slice() } else { unsafe { std::slice::from_raw_parts(volumes, count.min(2) as usize) } };
+    sound::loudness(volumes, channel.property::<bool>("mute"))
 }
 
 /// These flags, by their names, as `object`'s property has them.
@@ -278,6 +388,8 @@ struct Driver<H: Handler> {
     session: Object,
     main_loop: MainLoop,
     handler: RefCell<H>,
+    /// For the [`Microphone`]s given out.
+    tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
     /// Never borrowed across a call into the library, which may signal from within it.
@@ -290,21 +402,62 @@ struct State {
     reaching: Option<mpsc::Receiver<Result<Reached, Unreached>>>,
     /// The library was told to connect: it says when it is done.
     begun: bool,
+    /// The session was there once: its first picture.
+    back: bool,
+    /// When this connection's first picture came.
+    since: Option<Instant>,
+    /// The attempts made to bring it back since it last was there for good.
+    attempts: u32,
+    /// The next one is due.
+    again: Option<Instant>,
+    /// The library is still ending the channels of the connection that broke.
+    parting: bool,
+    /// The channels' connections.
+    links: Vec<(Object, Link)>,
     /// Every channel there is, for its counter.
     channels: Vec<Object>,
     main: Option<Object>,
-    display: Option<Object>,
     inputs: Option<Object>,
+    /// The display channels, by number.
+    displays: Vec<Display>,
+    /// What they make, as our surface has it.
+    desktop: Desktop,
+    /// Where each of the machine's displays was asked to be, last.
+    asked: Vec<Rect>,
+    /// That was asked while the agent wasn't there: it hears of it when it is.
+    unsent: bool,
+    /// It was asked since the picture was last put together.
+    arrange: bool,
+    /// The first so many of them are asked for already; the others are once those have
+    /// their sizes, or then.
+    begun_with: Option<(usize, Instant)>,
+    /// By when the displays are to be so, and whether that is the whole layout asked for.
+    answer: Option<(Instant, bool)>,
+    /// The picture stands still until they are, or until then.
+    hold: Option<Instant>,
+    /// When a display that shows was first seen to have no picture.
+    absent: Option<Instant>,
+    /// Until then, a new connection's agent isn't missed.
+    grace: Option<Instant>,
+    /// The cursor channel whose shape shows.
+    pointer: i32,
     /// What the machine's agent can do ([`agent`]); 0 while there is none.
     agent: u32,
+    /// The machine's sound comes.
+    sound: bool,
+    /// What the handler knows the connection can do.
+    told: Option<Capabilities>,
+    /// The format of the machine's sound while it plays.
+    playing: Option<sound::Format>,
+    /// How loud it is to be, as last said.
+    volume: Option<(u16, u16)>,
+    /// How long until its sound is heard, as last said.
+    delay_ms: u32,
+    record: Record,
     clip: Clip,
+    /// The session was told that the clipboard is shared.
+    clip_ready: bool,
     input: Input,
-    /// What changed of the picture since it was last copied.
-    damage: Damage,
-    /// The picture's size, as our surface has it.
-    size: (i32, i32),
-    /// The surface is to be made anew with the next frame.
-    fresh: bool,
     /// Frames sent and not on screen yet.
     unshown: VecDeque<u32>,
     next_frame: u32,
@@ -312,7 +465,7 @@ struct State {
     hidden: bool,
     /// The mouse's kind, as the handler knows it.
     told_relative: bool,
-    /// The first picture was there.
+    /// This connection's first picture was there.
     connected: bool,
     /// The main channel is open: the server took us in.
     opened: bool,
@@ -326,6 +479,58 @@ struct State {
     /// Bytes of channels that are gone.
     bytes_before: u64,
     updates: u64,
+}
+
+/// A display channel.
+struct Display {
+    number: i32,
+    channel: Object,
+    /// Its surface's size, as last copied.
+    surface: (i32, i32),
+    /// The surface is another one, or its displays are.
+    fresh: bool,
+    /// What changed of it since it was last copied.
+    damage: Damage,
+    /// The parts of it that are displays, by number.
+    monitors: Vec<(i32, Rect)>,
+}
+
+/// A display channel's surface, as the library has it.
+struct Picture<'a> {
+    number: i32,
+    width: i32,
+    height: i32,
+    stride: usize,
+    format: Format,
+    data: &'a [u8],
+}
+
+/// The displays a channel says its surface shows.
+fn monitors(channel: &Object) -> Vec<(i32, Rect)> {
+    let value = channel.property_value("monitors");
+    if !value.type_().is_a(glib::Type::BOXED) {
+        return Vec::new();
+    }
+    // SAFETY: a GArray of the library's own struct, or null; `value` holds it.
+    let all = unsafe {
+        let array = glib::gobject_ffi::g_value_get_boxed(value.to_glib_none().0).cast::<glib::ffi::GArray>();
+        if array.is_null() || (*array).data.is_null() {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts((*array).data.cast::<MonitorConfig>(), (*array).len as usize)
+    };
+    let number = |v: u32| i32::try_from(v).ok();
+    all.iter().filter(|m| m.surface_id == 0 && m.id < MOST as u32).filter_map(|m| Some((number(m.id)?, Rect { x: number(m.x)?, y: number(m.y)?, width: number(m.width)?, height: number(m.height)? }))).collect()
+}
+
+/// The microphone.
+#[derive(Default)]
+struct Record {
+    channel: Option<Object>,
+    /// Counts the recordings.
+    number: u64,
+    /// The format of the one that goes on.
+    format: Option<sound::Format>,
 }
 
 /// The clipboard, between the session and the agent.
@@ -353,13 +558,15 @@ impl<H: Handler> Driver<H> {
         let s = &self.session;
         s.set_property("host", &self.options.host);
         // (Empty, not null: that would be the environment's SPICE_PROXY.)
-        s.set_property("proxy", "");
+        let proxy = self.options.way.proxy.as_ref().map(|(host, port)| if host.contains(':') { format!("http://[{host}]:{port}") } else { format!("http://{host}:{port}") });
+        s.set_property("proxy", proxy.unwrap_or_default());
         // Nothing of this machine's is offered but what is asked for here: no folder
-        // (~/Public by default), no smart card, no USB device. Sound comes with S2.
+        // (~/Public by default), no smart card, no USB device. Sound is only passed on: the
+        // library plays and records none unless its own player is made.
         s.set_property("shared-dir", None::<&str>);
         s.set_property("enable-smartcard", false);
         s.set_property("enable-usbredir", false);
-        s.set_property("enable-audio", false);
+        s.set_property("enable-audio", self.options.sound || self.options.microphone);
         // The picture in memory, not as the GPU's buffer (a local server's).
         s.set_property("gl-scanout", false);
         self.signal(s, "channel-new", |d, v| d.channel_new(&v[1].get::<Object>().expect("a channel")));
@@ -367,8 +574,15 @@ impl<H: Handler> Driver<H> {
         self.signal(s, "disconnected", |d, _| {
             if d.state.borrow().end.is_some() {
                 d.main_loop.quit();
+            } else if std::mem::take(&mut d.state.borrow_mut().parting) {
+                poke_soon();
             }
         });
+        self.go();
+    }
+
+    /// Reach the server, for the first connection or another.
+    fn go(&self) {
         let (tx, rx) = mpsc::channel();
         {
             let mut s = self.state.borrow_mut();
@@ -376,9 +590,9 @@ impl<H: Handler> Driver<H> {
             s.deadline = Some(Instant::now() + self.options.patience);
         }
         // (Left to itself should the session end before: it has the same patience.)
-        let Options { host, port, patience, .. } = self.options.clone();
+        let Options { host, port, way, patience, .. } = self.options.clone();
         let reaching = std::thread::Builder::new().name("spice-reach".into()).spawn(move || {
-            let _ = tx.send(reach(&host, port, patience));
+            let _ = tx.send(reach(&host, port, &way, patience));
             poke_soon();
         });
         if let Err(e) = reaching {
@@ -393,9 +607,18 @@ impl<H: Handler> Driver<H> {
         let place = self.place();
         let found = match found {
             Ok(found) => found,
-            Err(Unreached::Connect(why)) => return self.end(EndReason::Error(format!("can't connect to {place}: {why}"))),
-            Err(Unreached::Silent) => return self.end(self.silent()),
-            Err(Unreached::Tls(why)) => return self.end(EndReason::Error(format!("no encrypted connection to {place}: {why}"))),
+            Err(Unreached::Connect(why)) if self.options.way.proxy.is_some() => {
+                let (host, port) = self.options.way.proxy.as_ref().expect("just seen");
+                return self.fail(format!("can't connect to the proxy {host}:{port}: {why}"));
+            }
+            Err(Unreached::Connect(why)) => return self.fail(format!("can't connect to {place}: {why}")),
+            // (It says who may pass, and will say it again: a ticket of Proxmox's grows stale.)
+            Err(Unreached::Proxy(why)) if ["401", "403", "407"].iter().any(|code| why.starts_with(code)) => {
+                return self.end(EndReason::Error(format!("the proxy didn't connect to {place}: {why}")));
+            }
+            Err(Unreached::Proxy(why)) => return self.fail(format!("the proxy didn't connect to {place}: {why}")),
+            Err(Unreached::Silent) => return self.fail(self.silent()),
+            Err(Unreached::Tls(why)) => return self.fail(format!("no encrypted connection to {place}: {why}")),
         };
         let port = self.options.port.to_string();
         let goes_on = match found {
@@ -403,15 +626,30 @@ impl<H: Handler> Driver<H> {
                 return self.end(EndReason::Error(format!("{place} has no encryption (TLS) on this port, and this connection requires it")));
             }
             Reached::Plain => {
+                self.session.set_property("tls-port", None::<&str>);
                 self.session.set_property("port", port);
                 self.handler.borrow_mut().reached(false)
             }
             Reached::Tls { doubtful, public_key } => {
                 // Only this port, so that no channel goes without TLS. What the library
                 // takes there: this key, or a certificate that verifies for the host.
+                self.session.set_property("port", None::<&str>);
                 self.session.set_property("tls-port", port);
                 self.session.set_property("pubkey", glib::ByteArray::from(&public_key[..]));
-                let Some(verify) = flags(&self.session, "verify", &["pubkey", "hostname"]) else {
+                // Another authority or name than the usual is the library's to check too, as
+                // it was ours: it reads the authority only where it checks a name.
+                let way = &self.options.way;
+                if !way.authorities.is_empty() {
+                    self.session.set_property("ca", glib::ByteArray::from(&tls::to_pem(&way.authorities)[..]));
+                }
+                let checks = match &way.subject {
+                    Some(subject) => {
+                        self.session.set_property("cert-subject", subject);
+                        ["pubkey", "subject"]
+                    }
+                    None => ["pubkey", "hostname"],
+                };
+                let Some(verify) = flags(&self.session, "verify", &checks) else {
                     return self.end(EndReason::Error("the SPICE library doesn't check certificates as expected".into()));
                 };
                 self.session.set_property_from_value("verify", &verify);
@@ -433,8 +671,8 @@ impl<H: Handler> Driver<H> {
         }
     }
 
-    fn silent(&self) -> EndReason {
-        EndReason::Error(format!("{} didn't answer in {} s", self.place(), self.options.patience.as_secs()))
+    fn silent(&self) -> String {
+        format!("{} didn't answer in {} s", self.place(), self.options.patience.as_secs())
     }
 
     /// `f` for each of `object`'s `signal`s, with the object and the signal's own values.
@@ -487,9 +725,100 @@ impl<H: Handler> Driver<H> {
         unsafe { (self.library.session_disconnect)(self.session.to_glib_none().0) };
     }
 
-    fn place(&self) -> String {
-        let Options { host, port, .. } = &self.options;
-        if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+    /// The connection broke, or a new one didn't come about: another is tried, if the
+    /// session was there before and may be brought back, or it ends with this.
+    fn fail(&self, why: String) {
+        let attempt = {
+            let mut s = self.state.borrow_mut();
+            if s.end.is_some() || s.parting {
+                return;
+            }
+            self.options.reconnect.filter(|_| s.back).and_then(|p| {
+                if s.since.take().is_some_and(|at| at.elapsed() >= p.pause) {
+                    s.attempts = 0;
+                }
+                s.attempts += 1;
+                (s.attempts <= p.attempts).then_some((s.attempts, p))
+            })
+        };
+        let Some((attempt, policy)) = attempt else { return self.end(EndReason::Error(why)) };
+        self.leave();
+        self.handler.borrow_mut().reconnecting(attempt, policy.attempts, &why);
+        let begun = {
+            let mut s = self.state.borrow_mut();
+            let now = Instant::now();
+            s.again = Some(if attempt == 1 { now } else { now + policy.pause });
+            let begun = std::mem::take(&mut s.begun);
+            s.parting = begun;
+            s.deadline = begun.then(|| now + ENDING);
+            begun
+        };
+        if begun {
+            // SAFETY: as in `connect`.
+            unsafe { (self.library.session_disconnect)(self.session.to_glib_none().0) };
+        }
+        poke_soon();
+    }
+
+    /// Nothing of this connection is left: the handler is told what goes with it. What
+    /// stays is the session's: its counters, and whether its picture is on screen.
+    fn leave(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            (s.agent, s.sound) = (0, false);
+            // (The next connection's agent hears it again.)
+            s.unsent = !s.asked.is_empty();
+        }
+        self.clipboard_shared();
+        self.plays(None);
+        self.records(None);
+        // (Its next connection signs in anew, with nothing kept here meanwhile.)
+        self.session.set_property("password", None::<&str>);
+        let gone = {
+            let mut s = self.state.borrow_mut();
+            let s = &mut *s;
+            s.bytes_before += s.channels.iter().map(read).sum::<u64>();
+            (s.connected, s.opened, s.ask, s.gave) = (false, false, false, false);
+            (s.reaching, s.volume, s.delay_ms) = (None, None, 0);
+            s.input = Input::default();
+            s.unshown.clear();
+            (s.absent, s.hold, s.grace, s.begun_with, s.pointer) = (None, None, None, None, 0);
+            (std::mem::take(&mut s.channels), std::mem::take(&mut s.links), s.main.take(), std::mem::take(&mut s.displays), s.inputs.take(), s.record.channel.take())
+        };
+        // (Let go of once nothing is borrowed.)
+        drop(gone);
+    }
+
+    /// How this connection's channels ended, by their sockets.
+    fn ended(&self) -> Ended {
+        let ended = || link::together(self.state.borrow().links.iter().map(|(_, link)| link.ended()));
+        match ended() {
+            // A server that goes away may reset one and close the others right after.
+            Ended::Broke => {
+                std::thread::sleep(SETTLES);
+                ended()
+            }
+            other => other,
+        }
+    }
+
+    /// Watch the socket the library has for this channel now.
+    fn watch(&self, c: &Object) {
+        let fd = c.property::<Option<Object>>("socket").map_or(-1, |socket| socket.property::<i32>("fd"));
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: the library's open socket, which this thread alone closes.
+        let link = Link::new(unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut s = self.state.borrow_mut();
+        s.links.retain(|(o, _)| o != c);
+        if let Ok(link) = link {
+            s.links.push((c.clone(), link));
+        }
+    }
+
+    fn place(&self) -> &str {
+        &self.options.place
     }
 
     /// What is due.
@@ -499,14 +828,16 @@ impl<H: Handler> Driver<H> {
         self.count();
         let late = self.state.borrow_mut().deadline.take_if(|at| Instant::now() >= *at).is_some();
         if late {
-            let (ending, opened) = {
-                let s = self.state.borrow();
-                (s.end.is_some(), s.opened)
+            let (ending, parting, opened) = {
+                let mut s = self.state.borrow_mut();
+                (s.end.is_some(), std::mem::take(&mut s.parting), s.opened)
             };
             match (ending, opened) {
                 (true, _) => return self.main_loop.quit(),
-                (false, true) => self.end(EndReason::Error(format!("{} shows no picture", self.place()))),
-                (false, false) => self.end(self.silent()),
+                // (The library didn't say that it was done: it is left to it.)
+                _ if parting => {}
+                (false, true) => self.fail(format!("{} shows no picture", self.place())),
+                (false, false) => self.fail(self.silent()),
             }
         }
         let found = {
@@ -526,10 +857,24 @@ impl<H: Handler> Driver<H> {
         if let Some(found) = found {
             self.reached(found);
         }
+        let again = {
+            let mut s = self.state.borrow_mut();
+            let parting = s.parting || s.end.is_some();
+            s.again.take_if(|at| !parting && Instant::now() >= *at).is_some()
+        };
+        if again {
+            self.go();
+        }
         if std::mem::take(&mut self.state.borrow_mut().ask) {
             self.ask();
         }
         self.copy();
+        self.go_on();
+        self.answered();
+        let missed = self.state.borrow_mut().grace.take_if(|until| Instant::now() >= *until).is_some();
+        if missed {
+            self.can();
+        }
         // (Once the picture is there: a server begins with motion, and changes to places as
         // soon as it hears that we have them.)
         let told = {
@@ -554,6 +899,10 @@ impl<H: Handler> Driver<H> {
             Command::Input(ev) => {
                 let (steps, inputs) = {
                     let mut s = self.state.borrow_mut();
+                    // (Typed into a picture that stands still: not for the next connection.)
+                    if s.back && !s.connected {
+                        return;
+                    }
                     (s.input.steps(ev), s.inputs.clone())
                 };
                 if let Some(inputs) = inputs {
@@ -568,10 +917,15 @@ impl<H: Handler> Driver<H> {
                 }
             }
             Command::Show(shown) => self.state.borrow_mut().hidden = !shown,
-            Command::Resize(width, height) => self.resize(width, height),
+            // (Not while a layout is waited for: the window it is for makes way for that one's,
+            // or asks again once the machine hasn't taken it.)
+            Command::Resize(..) if self.state.borrow().answer.is_some() => {}
+            Command::Resize(width, height) => self.lay_out(vec![Rect { x: 0, y: 0, width: width.min(MAX_SIDE) as i32, height: height.min(MAX_SIDE) as i32 }]),
+            Command::Layout(places) => self.layout(places),
             Command::Offer(formats) => self.offer(formats),
             Command::Request(format) => self.request(format),
             Command::Respond(data) => self.respond(data),
+            Command::Recorded(number, samples) => self.recorded(number, samples),
             Command::Disconnect => self.end(EndReason::Local),
         }
     }
@@ -584,24 +938,58 @@ impl<H: Handler> Driver<H> {
 
     /// The agent came, went, or said what it can do.
     fn agent_changed(&self) {
-        let (had, has) = {
+        // (The first picture may wait for it.)
+        poke_soon();
+        {
             let mut s = self.state.borrow_mut();
             // (Said from the first picture on, when the session has its window.)
             let Some(main) = s.main.clone().filter(|_| s.connected) else { return };
-            let has = if main.property::<bool>("agent-connected") { main.property::<i32>("agent-caps-0") as u32 } else { 0 };
-            (std::mem::replace(&mut s.agent, has), has)
+            s.agent = if main.property::<bool>("agent-connected") { main.property::<i32>("agent-caps-0") as u32 } else { 0 };
+        }
+        self.can();
+    }
+
+    /// Say what the connection can do, where that has changed.
+    fn can(&self) {
+        let (had, has) = {
+            let mut s = self.state.borrow_mut();
+            if !s.connected {
+                return;
+            }
+            let lays_out = s.agent & agent::MONITORS_CONFIG != 0;
+            let has = Capabilities {
+                resize: lays_out,
+                monitors: lays_out,
+                rich_clipboard: self.options.clipboard && s.agent & agent::CLIPBOARD_BY_DEMAND != 0,
+                sound: s.sound,
+                ..Capabilities::NONE
+            };
+            // (On a new connection the agent is heard a moment after the picture: what it
+            // could do before isn't gone.)
+            let had = s.told.unwrap_or(Capabilities::NONE);
+            let has = if s.grace.is_some() { Capabilities::from_bits(had.bits() | has.bits()) } else { has };
+            (s.told.replace(has).unwrap_or(Capabilities::NONE), has)
         };
-        let caps = |agent: u32| Capabilities {
-            resize: agent & agent::MONITORS_CONFIG != 0,
-            rich_clipboard: self.options.clipboard && agent & agent::CLIPBOARD_BY_DEMAND != 0,
-            ..Capabilities::NONE
+        if had != has {
+            self.handler.borrow_mut().capabilities(has);
+        }
+        self.clipboard_shared();
+    }
+
+    /// The clipboard is shared from now on, or no longer, as the agent is there.
+    fn clipboard_shared(&self) {
+        let (was, is) = {
+            let mut s = self.state.borrow_mut();
+            let is = self.options.clipboard && s.connected && s.agent & agent::CLIPBOARD_BY_DEMAND != 0;
+            (std::mem::replace(&mut s.clip_ready, is), is)
         };
         let mut handler = self.handler.borrow_mut();
-        if caps(had) != caps(has) {
-            handler.capabilities(caps(has));
-        }
-        match (caps(had).rich_clipboard, caps(has).rich_clipboard) {
-            (false, true) => handler.clipboard(ClipboardEvent::Ready),
+        match (was, is) {
+            (false, true) => {
+                // (The session forgets what it was asked before this.)
+                self.state.borrow_mut().clip.questioned = None;
+                handler.clipboard(ClipboardEvent::Ready);
+            }
             (true, false) => {
                 let (asked, list) = {
                     let mut s = self.state.borrow_mut();
@@ -620,17 +1008,114 @@ impl<H: Handler> Driver<H> {
         }
     }
 
-    /// The machine's first display is to have this size.
-    fn resize(&self, width: u32, height: u32) {
-        let Some(main) = self.agent(agent::MONITORS_CONFIG) else { return };
-        let side = |v: u32| v.clamp(1, MAX_SIDE) as i32;
-        let (l, c) = (self.library, main.to_glib_none().0);
-        // SAFETY: the main channel, held by `main`.
-        unsafe {
-            (l.main_update_display_enabled)(c, 0, 1, 0);
-            (l.main_update_display)(c, 0, 0, 0, side(width), side(height), 0);
-            (l.main_send_monitor_config)(c);
+    /// Our monitors, left to right, are to have a display of the machine's each.
+    fn layout(&self, mut places: Vec<Rect>) {
+        let (there, wanted) = (self.displays(), places.len());
+        if there < wanted {
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            self.handler.borrow_mut().note(&format!("the machine has {there} display{} for {wanted} monitors", s(there)));
+            if there == 1 {
+                // (Nothing to lay out: the one takes its window's size.)
+                return self.handler.borrow_mut().layout_answer(false);
+            }
+            places.truncate(there);
         }
+        self.lay_out(places);
+        self.state.borrow_mut().answer = Some((Instant::now() + LAYOUT_ANSWER, there >= wanted));
+        poke_soon();
+    }
+
+    /// How many displays the machine can have: a device's each, or one device's outputs.
+    fn displays(&self) -> usize {
+        let one = {
+            let s = self.state.borrow();
+            match &s.displays[..] {
+                [one] => one.channel.clone(),
+                all => return all.len().max(1),
+            }
+        };
+        (one.property::<u32>("monitors-max") as usize).clamp(1, displays::MOST)
+    }
+
+    /// The machine's displays are to be these, and the others off.
+    fn lay_out(&self, places: Vec<Rect>) {
+        {
+            let mut s = self.state.borrow_mut();
+            // Several change one after the other.
+            let several = places.len() > 1 || s.desktop.heads.len() > 1;
+            let now = Instant::now();
+            s.hold = several.then(|| now + HOLD);
+            (s.asked, s.answer, s.arrange) = (displays::from_zero(places), None, true);
+            // KDE lets a display that is on keep its size when another comes on, and puts
+            // that one beside it as it is then: so those that are on have theirs first.
+            let on = s.desktop.heads.len();
+            s.begun_with = (0 < on && on < s.asked.len() && !s.desktop.is(&s.asked[..on])).then(|| (on, now + FIRST));
+        }
+        self.tell_layout();
+    }
+
+    /// The agent hears what it wasn't told yet. And once those that were on have their
+    /// sizes, or had their time, the others are asked for.
+    fn go_on(&self) {
+        let unsent = {
+            let s = self.state.borrow();
+            s.unsent && s.connected && s.agent & agent::MONITORS_CONFIG != 0
+        };
+        if unsent {
+            self.tell_layout();
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            let Some((on, by)) = s.begun_with else { return };
+            let sized = s.desktop.heads.len() >= on && s.desktop.heads.iter().zip(&s.asked).all(|(h, r)| (h.from.width, h.from.height) == (r.width, r.height));
+            let now = Instant::now();
+            if !sized && now < by {
+                return;
+            }
+            (s.begun_with, s.hold) = (None, Some(now + HOLD));
+        }
+        self.tell_layout();
+    }
+
+    /// Tell the agent what was asked for last, or once it is there.
+    fn tell_layout(&self) {
+        let agent = self.agent(agent::MONITORS_CONFIG);
+        let asked = {
+            let mut s = self.state.borrow_mut();
+            s.unsent = agent.is_none();
+            let first = s.begun_with.map_or(s.asked.len(), |(on, _)| on);
+            s.asked[..first].to_vec()
+        };
+        let Some(main) = agent else { return };
+        let (l, c) = (self.library, main.to_glib_none().0);
+        for number in 0..displays::MOST {
+            let place = asked.get(number);
+            // SAFETY: the main channel, held by `main`.
+            unsafe {
+                (l.main_update_display_enabled)(c, number as i32, i32::from(place.is_some()), 0);
+                if let Some(r) = place {
+                    (l.main_update_display)(c, number as i32, r.x, r.y, r.width.max(1), r.height.max(1), 0);
+                }
+            }
+        }
+        // SAFETY: as above.
+        unsafe { (l.main_send_monitor_config)(c) };
+    }
+
+    /// Say whether the displays are as asked, once they are or have had their time.
+    fn answered(&self) {
+        let taken = {
+            let mut s = self.state.borrow_mut();
+            let Some((by, whole)) = s.answer.filter(|_| s.connected) else { return };
+            let is = s.desktop.is(&s.asked);
+            // (Off screen, nothing is seen of them.)
+            if !is && (s.hidden || Instant::now() < by) {
+                return;
+            }
+            s.answer = None;
+            is && whole
+        };
+        self.handler.borrow_mut().layout_answer(taken);
     }
 
     /// Our clipboard holds `formats` from now on. What was asked of the last one gets no
@@ -742,8 +1227,29 @@ impl<H: Handler> Driver<H> {
         }
     }
 
+    /// A place in the desktop as the machine takes it: on which display, and where there.
+    /// Without the agent it is for a tablet, whose places are the whole surface's.
+    fn place_of(&self, x: i32, y: i32) -> (i32, i32, i32) {
+        let s = self.state.borrow();
+        let whole = s.displays.first().map_or((0, 0), |d| d.surface);
+        if s.agent & agent::MOUSE_STATE != 0 || s.desktop.width == 0 || s.desktop.height == 0 {
+            return s.desktop.at(x, y).unwrap_or((0, x, y));
+        }
+        let part = |at: i32, of: i32, all: i32| (i64::from(at) * i64::from(of) / i64::from(all)) as i32;
+        (0, part(x, whole.0, s.desktop.width), part(y, whole.1, s.desktop.height))
+    }
+
     fn step(&self, inputs: &Object, step: Step) {
         let (l, c) = (self.library, inputs.to_glib_none().0);
+        let mut display = 0;
+        let step = match step {
+            Step::Position { x, y, held } => {
+                let (number, x, y) = self.place_of(x, y);
+                display = number;
+                Step::Position { x, y, held }
+            }
+            step => step,
+        };
         // SAFETY: the inputs channel, held by `inputs`. One that isn't open yet, or no
         // longer, ignores the call.
         unsafe {
@@ -751,7 +1257,7 @@ impl<H: Handler> Driver<H> {
                 Step::Key { scancode, down: true } => (l.inputs_key_press)(c, scancode),
                 Step::Key { scancode, down: false } => (l.inputs_key_release)(c, scancode),
                 Step::Locks(on) => (l.inputs_set_key_locks)(c, on),
-                Step::Position { x, y, held } => (l.inputs_position)(c, x, y, 0, held),
+                Step::Position { x, y, held } => (l.inputs_position)(c, x, y, display, held),
                 Step::Motion { dx, dy, held } => (l.inputs_motion)(c, dx, dy, held),
                 Step::Button { button, down: true, held } => (l.inputs_button_press)(c, button, held),
                 Step::Button { button, down: false, held } => (l.inputs_button_release)(c, button, held),
@@ -784,6 +1290,8 @@ impl<H: Handler> Driver<H> {
                     poke_soon();
                 });
                 c.set_property("max-clipboard", MAX_CLIPBOARD);
+                // (Where the displays lie is ours to say, not to be put side by side.)
+                c.set_property("disable-display-align", true);
                 self.signal(c, "main-agent-update", |d, _| d.agent_changed());
                 let number = |v: &Value| v.get::<u32>().expect("a number");
                 self.signal_taken(c, "main-clipboard-selection-grab", move |d, v| {
@@ -823,25 +1331,71 @@ impl<H: Handler> Driver<H> {
                 });
                 self.state.borrow_mut().main = Some(c.clone());
             }
-            (channel::DISPLAY, 0) => {
-                self.signal(c, "display-primary-create", |d, _| d.changed(None));
-                self.signal(c, "display-mark", |d, _| d.changed(None));
-                self.signal(c, "display-invalidate", |d, v| {
+            (channel::DISPLAY, 0..MOST) if !self.state.borrow().displays.iter().any(|d| d.number == id) => {
+                for what in ["display-primary-create", "display-primary-destroy", "display-mark"] {
+                    self.signal(c, what, move |d, _| d.changed(id, None));
+                }
+                self.signal(c, "display-invalidate", move |d, v| {
                     let [x, y, width, height] = [1, 2, 3, 4].map(|i| v[i].get::<i32>().expect("a number"));
-                    d.changed(Some(Rect { x, y, width, height }));
+                    d.changed(id, Some(Rect { x, y, width, height }));
                 });
-                self.state.borrow_mut().display = Some(c.clone());
+                self.signal(c, "notify::monitors", move |d, v| {
+                    let monitors = monitors(&v[0].get::<Object>().expect("a channel"));
+                    if let Some(display) = d.state.borrow_mut().displays.iter_mut().find(|d| d.number == id) {
+                        display.monitors = monitors;
+                    }
+                    d.changed(id, None);
+                });
+                let mut s = self.state.borrow_mut();
+                s.displays.push(Display { number: id, channel: c.clone(), surface: (0, 0), fresh: true, damage: Damage::default(), monitors: Vec::new() });
+                s.displays.sort_by_key(|d| d.number);
             }
             (channel::INPUTS, 0) => self.state.borrow_mut().inputs = Some(c.clone()),
-            (channel::CURSOR, 0) => {
-                self.signal(c, "cursor-set", |d, v| {
+            (channel::CURSOR, 0..MOST) => {
+                self.signal(c, "cursor-set", move |d, v| {
                     let [width, height, x, y] = [1, 2, 3, 4].map(|i| v[i].get::<i32>().expect("a number"));
-                    d.shape(width, height, (x, y), v[5].get::<spice_sys::Pointer>().expect("a pointer"));
+                    d.state.borrow_mut().pointer = id;
+                    d.shape(id, width, height, (x, y), v[5].get::<spice_sys::Pointer>().expect("a pointer"));
                 });
-                self.signal(c, "cursor-hide", |d, _| d.handler.borrow_mut().pointer(PointerUpdate::Hidden));
-                self.signal(c, "cursor-reset", |d, _| d.handler.borrow_mut().pointer(PointerUpdate::Default));
+                // (The pointer goes from one display to another: what the one it left says
+                // of it no longer counts.)
+                self.signal(c, "cursor-hide", move |d, _| d.no_shape(id, PointerUpdate::Hidden));
+                self.signal(c, "cursor-reset", move |d, _| d.no_shape(id, PointerUpdate::Default));
             }
-            (channel::DISPLAY, _) => return self.handler.borrow_mut().note(&format!("the machine's display {} isn't shown", id.saturating_add(1))),
+            (channel::PLAYBACK, 0) if self.options.sound => {
+                self.signal(c, "playback-start", |d, v| {
+                    let [format, channels, rate] = [1, 2, 3].map(|i| v[i].get::<i32>().expect("a number"));
+                    d.plays(sound::Format::of(format, channels, rate));
+                });
+                self.signal(c, "playback-data", |d, v| {
+                    let (data, bytes) = (v[1].get::<spice_sys::Pointer>().expect("a pointer"), v[2].get::<i32>().expect("a number"));
+                    d.heard(data.cast(), usize::try_from(bytes).unwrap_or(0) / 2);
+                });
+                self.signal(c, "playback-stop", |d, _| d.plays(None));
+                self.signal(c, "playback-get-delay", |d, v| {
+                    let (c, delay) = (v[0].get::<Object>().expect("a channel"), d.state.borrow().delay_ms);
+                    // SAFETY: a channel of our session, held by `c`.
+                    unsafe { (d.library.playback_set_delay)(c.to_glib_none().0, delay) };
+                });
+                for what in ["notify::volume", "notify::mute"] {
+                    self.signal(c, what, |d, v| {
+                        let now = volume(&v[0].get::<Object>().expect("a channel"));
+                        // (A machine says it more often than it changes.)
+                        if d.state.borrow_mut().volume.replace(now) != Some(now) {
+                            d.handler.borrow_mut().sound(Sound::Volume(now.0, now.1));
+                        }
+                    });
+                }
+            }
+            (channel::RECORD, 0) if self.options.microphone => {
+                self.signal(c, "record-start", |d, v| {
+                    let [format, channels, rate] = [1, 2, 3].map(|i| v[i].get::<i32>().expect("a number"));
+                    d.records(sound::Format::of(format, channels, rate));
+                });
+                self.signal(c, "record-stop", |d, _| d.records(None));
+                self.state.borrow_mut().record.channel = Some(c.clone());
+            }
+            (channel::DISPLAY, MOST..) => return self.handler.borrow_mut().note(&format!("the machine's display {} isn't shown", id.saturating_add(1))),
             _ => return,
         }
         self.state.borrow_mut().channels.push(c.clone());
@@ -867,21 +1421,34 @@ impl<H: Handler> Driver<H> {
             if at.is_some() {
                 s.bytes_before += bytes;
             }
-            (at.map(|i| s.channels.swap_remove(i)), s.main.take_if(|o| o == c), s.display.take_if(|o| o == c), s.inputs.take_if(|o| o == c))
+            (at.map(|i| s.channels.swap_remove(i)), s.main.take_if(|o| o == c), s.displays.extract_if(.., |d| d.channel == *c).collect::<Vec<_>>(), s.inputs.take_if(|o| o == c), s.record.channel.take_if(|o| o == c), s.links.extract_if(.., |(o, _)| o == c).collect::<Vec<_>>())
         };
     }
 
     fn channel_event(&self, c: &Object, kind: i32, said: i32) {
         let main = kind == channel::MAIN;
-        if self.state.borrow().end.is_some() {
-            return;
+        {
+            let s = self.state.borrow();
+            // (Or it is one of a connection that was left.)
+            if s.end.is_some() || !s.channels.contains(c) {
+                return;
+            }
+        }
+        if said == event::OPENED {
+            self.watch(c);
         }
         // SAFETY: the channel's own error, or null, read at once.
         let why = unsafe {
             let error = (self.library.channel_get_error)(c.to_glib_none().0);
             if error.is_null() { String::new() } else { spice_sys::text((*error).message) }
         };
-        let with = |what: String| EndReason::Error(if why.is_empty() { what } else { format!("{what}: {why}") });
+        let with = |what: String| if why.is_empty() { what } else { format!("{what}: {why}") };
+        let lost = match kind {
+            channel::CURSOR => Some("the pointer's shapes no longer come"),
+            channel::PLAYBACK => Some("the machine's sound no longer comes"),
+            channel::RECORD => Some("the machine no longer hears the microphone"),
+            _ => None,
+        };
         match said {
             event::OPENED if main => {
                 let mut s = self.state.borrow_mut();
@@ -895,30 +1462,53 @@ impl<H: Handler> Driver<H> {
                 drop(s);
                 poke_soon();
             }
+            event::OPENED if kind == channel::PLAYBACK => {
+                self.state.borrow_mut().sound = true;
+                self.can();
+            }
             event::OPENED | event::SWITCHING => {}
-            // The pointer's shapes are all that is lost. (Closed, it goes with the others.)
-            event::CLOSED if kind == channel::CURSOR => {}
-            _ if kind == channel::CURSOR => self.handler.borrow_mut().note("the pointer's shapes no longer come"),
-            event::CLOSED => self.end(EndReason::Server { note: Some("the server closed the connection".into()), unexpected: true }),
-            event::ERROR_CONNECT => self.end(with(format!("can't connect to {}", self.place()))),
+            // What isn't the picture or the keyboard is all that is lost. (Closed, it goes
+            // with the others.)
+            event::CLOSED if lost.is_some() => {}
+            _ if lost.is_some() => {
+                self.handler.borrow_mut().note(lost.unwrap_or_default());
+                if kind == channel::PLAYBACK {
+                    self.state.borrow_mut().sound = false;
+                    self.can();
+                }
+            }
+            event::CLOSED => {
+                let (back, connected) = {
+                    let s = self.state.borrow();
+                    (s.back, s.connected)
+                };
+                match self.ended() {
+                    Ended::Broke => self.fail(format!("the connection to {} broke", self.place())),
+                    // (One that is starting, or on its way out: it may be there yet.)
+                    _ if back && !connected => self.fail(format!("{} closed the connection", self.place())),
+                    _ => self.end(EndReason::Server { note: Some("the server closed the connection".into()), unexpected: true }),
+                }
+            }
+            event::ERROR_CONNECT => self.fail(with(format!("can't connect to {}", self.place()))),
             // (It answered in TLS a moment ago, or it wouldn't have been tried.)
-            event::ERROR_TLS => self.end(with(format!("no encrypted connection to {}: its certificate isn't the one it showed first, or doesn't come with those that signed it", self.place()))),
-            event::ERROR_LINK if !main => self.end(with(format!("{} refused a part of the session", self.place()))),
-            event::ERROR_LINK => self.end(with(format!("{} doesn't answer as a SPICE server does", self.place()))),
-            event::ERROR_AUTH => self.end(with(format!("{} refused a part of the session", self.place()))),
-            _ => self.end(with(format!("the connection to {} broke", self.place()))),
+            event::ERROR_TLS => self.fail(with(format!("no encrypted connection to {}: its certificate isn't the one it showed first, or doesn't come with those that signed it", self.place()))),
+            event::ERROR_LINK if !main => self.fail(with(format!("{} refused a part of the session", self.place()))),
+            event::ERROR_LINK => self.fail(with(format!("{} doesn't answer as a SPICE server does", self.place()))),
+            event::ERROR_AUTH => self.end(EndReason::Error(with(format!("{} refused a part of the session", self.place())))),
+            _ => self.fail(with(format!("the connection to {} broke", self.place()))),
         }
     }
 
     /// The picture changed: this part of it, or all.
-    fn changed(&self, part: Option<Rect>) {
+    fn changed(&self, number: i32, part: Option<Rect>) {
         {
             let mut s = self.state.borrow_mut();
             s.updates += 1;
+            let Some(d) = s.displays.iter_mut().find(|d| d.number == number) else { return };
             match part {
-                Some(r) => s.damage.add(r.x, r.y, r.width, r.height),
+                Some(r) => d.damage.add(r.x, r.y, r.width, r.height),
                 // Its size is seen as it is copied.
-                None => s.fresh = true,
+                None => d.fresh = true,
             }
         }
         // One turn for all that the library reads now.
@@ -929,80 +1519,141 @@ impl<H: Handler> Driver<H> {
 
     /// Copy what changed, as a frame, unless enough wait to be shown already.
     fn copy(&self) {
-        let (display, fresh) = {
+        let channels: Vec<(i32, Object)> = {
             let s = self.state.borrow();
-            if s.hidden || s.unshown.len() >= AHEAD || !s.fresh && s.damage.is_empty() {
+            if s.hidden || s.unshown.len() >= AHEAD || !(s.arrange || s.displays.iter().any(|d| d.fresh || !d.damage.is_empty())) {
                 return;
             }
-            let Some(display) = s.display.clone() else { return };
-            (display, s.fresh)
+            s.displays.iter().map(|d| (d.number, d.channel.clone())).collect()
         };
-        let mut p = DisplayPrimary { format: 0, width: 0, height: 0, stride: 0, shmid: 0, data: std::ptr::null_mut(), marked: 0 };
-        // SAFETY: the display channel, held by `display`; `p` is the struct it fills.
-        // (None between two pictures; the next one's signal brings us back.)
-        if unsafe { (self.library.display_get_primary)(display.to_glib_none().0, 0, &mut p) } == 0 || p.data.is_null() || p.marked == 0 {
+        let refused = |why: String| self.end(EndReason::Error(format!("{} sent a picture that can't be shown: {why}", self.place())));
+        let mut pictures = Vec::new();
+        for (number, channel) in &channels {
+            // SAFETY: nothing below lets the library run while the pictures are in use.
+            match unsafe { self.picture(*number, channel) } {
+                Ok(picture) => pictures.extend(picture),
+                Err(why) => return refused(why),
+            }
+        }
+
+        let (desktop, waits) = {
+            let mut s = self.state.borrow_mut();
+            let shown: Vec<Shown> = pictures.iter().map(|p| Shown { channel: p.number, surface: (p.width, p.height), monitors: s.displays.iter().find(|d| d.number == p.number).map_or(Vec::new(), |d| d.monitors.clone()) }).collect();
+            let desktop = Desktop::of(&shown, &s.asked);
+            // (Left on by a session on several monitors, say. An agent has a moment to say
+            // whether it can switch them off, before the first picture, and hears of it after.)
+            let one = !self.options.several && s.asked.is_empty() && desktop.heads.len() > 1;
+            let agent = s.main.as_ref().filter(|m| one && m.property::<bool>("agent-connected")).map(|m| m.property::<i32>("agent-caps-0") as u32);
+            match (agent, desktop.heads.first()) {
+                (Some(can), Some(first)) if can & agent::MONITORS_CONFIG != 0 => {
+                    (s.asked, s.unsent) = (vec![Rect { x: 0, y: 0, ..first.from }], true);
+                    (Desktop::of(&shown, &s.asked), false)
+                }
+                (can, _) => (desktop, can == Some(0) || s.connected && shown.iter().any(|d| d.unsettled() && s.desktop.heads.iter().any(|h| h.channel == d.channel))),
+            }
+        };
+        let (width, height) = (desktop.width as u32, desktop.height as u32);
+        if width == 0 || height == 0 {
             return;
         }
-        let refused = |why: String| self.end(EndReason::Error(format!("{} sent a picture that can't be shown: {why}", self.place())));
-        let (Ok(width), Ok(height), Ok(stride)) = (u32::try_from(p.width), u32::try_from(p.height), usize::try_from(p.stride)) else {
-            return refused(format!("{}x{}, {} bytes a row", p.width, p.height, p.stride));
-        };
-        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return refused(format!("{width}x{height}"));
+        if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
+            return refused(format!("{} displays, {width}x{height} in all", desktop.heads.len()));
         }
-        let Some(format) = Format::of(p.format).filter(|f| stride >= width as usize * f.bytes()) else {
-            return refused(format!("format {}, {stride} bytes a row of {width} pixels", p.format));
-        };
-        let Some(length) = stride.checked_mul(height as usize).filter(|l| isize::try_from(*l).is_ok()) else { return refused(format!("{stride} bytes a row")) };
-        // SAFETY: the surface the library allocated for these sizes, whole rows of it. It
-        // is freed and written on this thread alone, by calls of the main context, and
-        // nothing below makes one while `data` is in use.
-        let data = unsafe { std::slice::from_raw_parts(p.data, length) };
-
-        let (rects, new, first, id) = {
+        let (resized, new, first, back, id, mut damage) = {
             let mut s = self.state.borrow_mut();
             let s = &mut *s;
-            let new = s.size != (p.width, p.height) || !s.connected;
-            if new || fresh {
-                s.size = (p.width, p.height);
-                s.input.resized(p.width, p.height);
-                s.damage = Damage::new(p.width, p.height);
-                s.damage.all();
-                s.fresh = false;
+            let now = Instant::now();
+            // The first display's picture comes first, and one that changes is without for a
+            // moment. (The next turn looks again.)
+            let has = |channel: i32| pictures.iter().any(|p| p.number == channel);
+            let there = !waits && if s.connected { s.desktop.heads.iter().all(|h| has(h.channel)) } else { has(0) };
+            if there {
+                s.absent = None;
+            } else if now < *s.absent.get_or_insert(now) + HOLD {
+                return;
             }
+            let changes = desktop != s.desktop;
+            if changes && s.hold.is_some_and(|until| now < until) && !desktop.is(&s.asked) {
+                // (What is asked for first is there: on with the others.)
+                if let Some((_, by)) = s.begun_with.as_mut().filter(|(on, by)| now < *by && desktop.is(&s.asked[..*on])) {
+                    *by = now;
+                    poke_soon();
+                }
+                return;
+            }
+            if changes || s.hold.is_some_and(|until| now >= until) {
+                s.hold = None;
+            }
+            s.arrange = s.hold.is_some();
+            let new = changes || !s.connected;
+            let resized = (desktop.width, desktop.height) != (s.desktop.width, s.desktop.height);
+            for d in &mut s.displays {
+                let Some(p) = pictures.iter().find(|p| p.number == d.number) else {
+                    d.fresh = false;
+                    continue;
+                };
+                if new || d.fresh || d.surface != (p.width, p.height) {
+                    (d.surface, d.fresh) = ((p.width, p.height), false);
+                    d.damage = Damage::new(p.width, p.height);
+                    d.damage.all();
+                }
+            }
+            s.input.resized(desktop.width, desktop.height);
+            s.desktop = desktop.clone();
             let first = !std::mem::replace(&mut s.connected, true);
+            let back = s.back;
             if first {
                 s.deadline = None;
+                (s.back, s.since) = (true, Some(now));
+                s.grace = back.then(|| now + GRACE);
+            }
+            let damage: Vec<(i32, Vec<Rect>)> = s.displays.iter_mut().map(|d| (d.number, d.damage.take())).collect();
+            // (What changed may be no display's part.)
+            if !new && !damage.iter().any(|(number, rects)| rects.iter().any(|r| desktop.parts(*number, *r).next().is_some())) {
+                return;
             }
             let id = s.next_frame;
             s.next_frame = id.wrapping_add(1);
             s.unshown.push_back(id);
-            (s.damage.take(), new, first, id)
+            (resized, new, first, back, id, damage)
         };
+        let all = Rect { x: 0, y: 0, width: desktop.width, height: desktop.height };
         let mut handler = self.handler.borrow_mut();
-        if first {
+        if first && back {
+            handler.reconnected(width, height);
+        } else if first {
             handler.connected(width, height);
-        } else if new {
+        } else if resized {
             handler.desktop_resized(width, height);
         }
         let started = Some(Instant::now());
-        let whole = rects == [Rect { x: 0, y: 0, width: p.width, height: p.height }];
         let mut ops = Vec::new();
         if new {
+            handler.screens(desktop.screens());
             ops.push(GfxOp::Reset { width, height });
             ops.push(GfxOp::Create { id: SURFACE, width, height, alpha: false });
             ops.push(GfxOp::Map { id: SURFACE, x: 0, y: 0, width, height, target: (width, height) });
-        }
-        let mut held = 0;
-        for rect in rects.iter().flat_map(bands) {
-            let Some(bgra) = pixels::copy(data, format, stride, &rect) else { continue };
-            // A part of a frame too large to queue as one.
-            if held + bgra.len() > MAX_BATCH_BYTES {
-                handler.frame(GfxFrame { ops: std::mem::take(&mut ops), frame_id: None, started: None, whole: false });
-                held = 0;
+            if !desktop.full() {
+                ops.push(GfxOp::Fill { id: SURFACE, rects: vec![all], bgra: [0, 0, 0, 0xff] });
             }
-            held += bgra.len();
-            ops.push(GfxOp::Upload { id: SURFACE, rect, bgra });
+        }
+        // (With a new surface all of it is drawn, by the last frame of this copy.)
+        let (mut held, mut whole) = (0, new);
+        for p in &pictures {
+            let rects = damage.iter_mut().find(|(number, _)| *number == p.number).map(|(_, rects)| std::mem::take(rects)).unwrap_or_default();
+            for (part, dx, dy) in rects.into_iter().flat_map(|r| desktop.parts(p.number, r)) {
+                whole |= Rect { x: part.x + dx, y: part.y + dy, ..part } == all;
+                for from in bands(&part) {
+                    let Some(bgra) = pixels::copy(p.data, p.format, p.stride, &from) else { continue };
+                    // A part of a frame too large to queue as one.
+                    if held + bgra.len() > MAX_BATCH_BYTES {
+                        handler.frame(GfxFrame { ops: std::mem::take(&mut ops), frame_id: None, started: None, whole: false });
+                        held = 0;
+                    }
+                    held += bgra.len();
+                    ops.push(GfxOp::Upload { id: SURFACE, rect: Rect { x: from.x + dx, y: from.y + dy, ..from }, bgra });
+                }
+            }
         }
         handler.frame(GfxFrame { ops, frame_id: Some(id), started, whole });
         drop(handler);
@@ -1012,7 +1663,42 @@ impl<H: Handler> Driver<H> {
         }
     }
 
-    fn shape(&self, width: i32, height: i32, hotspot: (i32, i32), rgba: spice_sys::Pointer) {
+    /// What `channel` shows now, if anything; why it can't be shown.
+    ///
+    /// # Safety
+    /// The library may not run while the picture is in use: it frees the surface and draws
+    /// into it, on this thread alone, by calls of the main context.
+    unsafe fn picture<'a>(&self, number: i32, channel: &'a Object) -> Result<Option<Picture<'a>>, String> {
+        let mut p = DisplayPrimary { format: 0, width: 0, height: 0, stride: 0, shmid: 0, data: std::ptr::null_mut(), marked: 0 };
+        // SAFETY: a display channel, held by `channel`; `p` is the struct it fills.
+        // (None between two pictures; the next one's signal brings us back.)
+        if unsafe { (self.library.display_get_primary)(channel.to_glib_none().0, 0, &mut p) } == 0 || p.data.is_null() || p.marked == 0 {
+            return Ok(None);
+        }
+        let (Ok(width), Ok(height), Ok(stride)) = (u32::try_from(p.width), u32::try_from(p.height), usize::try_from(p.stride)) else {
+            return Err(format!("{}x{}, {} bytes a row", p.width, p.height, p.stride));
+        };
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
+            return Err(format!("{width}x{height}"));
+        }
+        let Some(format) = Format::of(p.format).filter(|f| stride >= width as usize * f.bytes()) else {
+            return Err(format!("format {}, {stride} bytes a row of {width} pixels", p.format));
+        };
+        let Some(length) = stride.checked_mul(height as usize).filter(|l| isize::try_from(*l).is_ok()) else { return Err(format!("{stride} bytes a row")) };
+        // SAFETY: the surface the library allocated for these sizes, whole rows of it.
+        let data = unsafe { std::slice::from_raw_parts(p.data, length) };
+        Ok(Some(Picture { number, width: p.width, height: p.height, stride, format, data }))
+    }
+
+    /// The machine's pointer has no shape on this display.
+    fn no_shape(&self, number: i32, instead: PointerUpdate<'_>) {
+        let shows = self.state.borrow().pointer == number;
+        if shows {
+            self.handler.borrow_mut().pointer(instead);
+        }
+    }
+
+    fn shape(&self, number: i32, width: i32, height: i32, hotspot: (i32, i32), rgba: spice_sys::Pointer) {
         let mut handler = self.handler.borrow_mut();
         // None: a kind of shape the library doesn't draw.
         if rgba.is_null() {
@@ -1028,15 +1714,70 @@ impl<H: Handler> Driver<H> {
         let inside = |v: i32, side: u32| (v.max(0) as u32).min(side - 1);
         // One shape is all we keep: the library has the server's cache of them.
         let image = PointerImage { width, height, hotspot_x: inside(hotspot.0, width), hotspot_y: inside(hotspot.1, height), bgra: &bgra, source: PointerSource { width, height, xor_bpp: 32, xor_len: length as u32, and_len: 0 } };
-        handler.pointer(PointerUpdate::New { id: 0, image });
-        handler.pointer(PointerUpdate::Set { id: 0 });
+        let id = number as _;
+        handler.pointer(PointerUpdate::New { id, image });
+        handler.pointer(PointerUpdate::Set { id });
+    }
+
+    /// The machine's sound begins, in this format, or ends.
+    fn plays(&self, format: Option<sound::Format>) {
+        let before = std::mem::replace(&mut self.state.borrow_mut().playing, format);
+        let mut handler = self.handler.borrow_mut();
+        match format {
+            Some(format) => drop(handler.sound(Sound::Begin(format))),
+            None if before.is_some() => drop(handler.sound(Sound::End)),
+            None => {}
+        }
+    }
+
+    /// `count` samples of the machine's.
+    fn heard(&self, data: *const i16, count: usize) {
+        let Some(format) = self.state.borrow().playing else { return };
+        let count = format.whole(count);
+        if count == 0 || data.is_null() || !data.is_aligned() {
+            return;
+        }
+        // SAFETY: the library's samples, as many as it says or fewer, good for this call.
+        let samples = unsafe { std::slice::from_raw_parts(data, count) };
+        let delay = self.handler.borrow_mut().sound(Sound::Data(samples));
+        self.state.borrow_mut().delay_ms = delay;
+    }
+
+    /// A program in the machine records in this format, or no longer does.
+    fn records(&self, format: Option<sound::Format>) {
+        let (before, number) = {
+            let mut s = self.state.borrow_mut();
+            s.record.number += 1;
+            (std::mem::replace(&mut s.record.format, format), s.record.number)
+        };
+        let to = format.map(|f| {
+            let room = f.rate as usize * usize::from(f.channels) * sound::MAX_WAITING_MS / 1000;
+            (f, Microphone { tx: self.tx.clone(), shared: self.shared.clone(), number, room })
+        });
+        if to.is_some() || before.is_some() {
+            self.handler.borrow_mut().record(to);
+        }
+    }
+
+    /// The microphone's samples: to the machine, as loud as it wants them.
+    fn recorded(&self, number: u64, mut samples: Vec<i16>) {
+        self.shared.recorded.fetch_sub(samples.len(), Ordering::AcqRel);
+        let (channel, format) = {
+            let s = self.state.borrow();
+            let Some((channel, format)) = s.record.channel.clone().zip(s.record.format).filter(|_| s.record.number == number) else { return };
+            (channel, format)
+        };
+        sound::scale(&mut samples, format.channels, volume(&channel));
+        // SAFETY: the record channel, held by `channel`; the samples are copied or encoded
+        // before it returns.
+        unsafe { (self.library.record_send_data)(channel.to_glib_none().0, samples.as_mut_ptr().cast(), std::mem::size_of_val(&samples[..]), 0) };
     }
 
     /// The overlay's counters.
     fn count(&self) {
         let s = self.state.borrow();
         let bytes_in = s.bytes_before + s.channels.iter().map(read).sum::<u64>();
-        let gfx_bytes = s.display.as_ref().map_or(0, read);
+        let gfx_bytes = s.displays.iter().map(|d| read(&d.channel)).sum();
         *self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner) = Stats { bytes_in, gfx_commands: s.updates, gfx_bytes, codec: "SPICE", transport: "TCP", ..Stats::default() };
     }
 }
@@ -1111,7 +1852,7 @@ mod tests {
     fn session(port: u16, encrypted_only: bool, trusts: bool) -> (EndReason, Vec<String>) {
         let (ends, rx) = mpsc::channel();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let options = Options { host: "127.0.0.1".into(), port, encrypted_only, clipboard: true, patience: Duration::from_secs(1) };
+        let options = Options { host: "127.0.0.1".into(), port, place: format!("127.0.0.1:{port}"), way: Way::default(), encrypted_only, clipboard: true, sound: true, microphone: true, patience: Duration::from_secs(1), reconnect: None, several: true };
         let session = Session::connect(options, Ends { ends, trusts, heard: heard.clone() }).unwrap();
         let end = rx.recv_timeout(Duration::from_secs(10)).expect("an end");
         Box::new(session).join_it();
@@ -1240,7 +1981,7 @@ mod tests {
 
         // Called off while the server is being reached: at once.
         let (ends, rx) = mpsc::channel();
-        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), encrypted_only: false, clipboard: true, patience: Duration::from_secs(9) };
+        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), place: String::new(), way: Way::default(), encrypted_only: false, clipboard: true, sound: false, microphone: false, patience: Duration::from_secs(9), reconnect: None, several: true };
         let started = Instant::now();
         let session = Session::connect(options, Ends { ends, trusts: true, heard: Arc::default() }).unwrap();
         remote::Backend::disconnect(&session);

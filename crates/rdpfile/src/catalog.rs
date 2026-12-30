@@ -182,8 +182,11 @@ impl Protocol {
 
     /// Where `address` is, for people (a window's title, a list): the computer, and the
     /// port when it isn't this protocol's usual one. No protocol's name: what shows it
-    /// says which beside it.
+    /// says which beside it. A ticket is named by its machine ([`crate::Address::ticket`]).
     pub fn place(self, address: &crate::Address) -> String {
+        if let Some(machine) = address.ticket() {
+            return machine;
+        }
         match (address.port == self.default_port(), address.host.contains(':')) {
             (true, _) => address.host.clone(),
             (false, true) => format!("[{}]:{}", address.host, address.port),
@@ -502,6 +505,8 @@ const EVERY: &[Protocol] = Protocol::ALL;
 const VNC: &[Protocol] = &[Protocol::Vnc];
 /// A row of SPICE's own.
 const SPICE: &[Protocol] = &[Protocol::Spice];
+/// A row of those that take this computer's microphone: VNC has no way for it.
+const RECORDS: &[Protocol] = &[Protocol::Rdp, Protocol::Spice];
 
 const ON: Default = Default::Int(1);
 
@@ -596,7 +601,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc statistics", page: Page::Display, section: "Connection bar", label: "Show statistics on connect", help: "The statistics overlay (Ctrl+Alt+Shift+F12)", option: Some("--stats"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     // Local Resources.
     Setting { key: "audiomode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio playback", help: "Play the remote computer's sound here, on the remote computer, or not at all", widget: Widget::Choice(AUDIO), protocols: EVERY, ..BASE },
-    Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), ..BASE },
+    Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), protocols: RECORDS, ..BASE },
     Setting { key: "audioqualitymode", page: Page::LocalResources, section: "Remote audio", label: "Audio quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(AUDIO_QUALITY), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "audiooutputdevice", page: Page::LocalResources, section: "Remote audio", label: "Playback device", help: "The local device the remote sound plays on", applies: Applies::Ignored("plays on the default output; choose it in the desktop's sound settings"), advanced: true, ..S },
     Setting { key: "audioinputdevice", page: Page::LocalResources, section: "Remote audio", label: "Recording device", help: "The local microphone the remote computer records from", applies: Applies::Ignored("records from the default input; choose it in the desktop's sound settings"), advanced: true, ..S },
@@ -696,6 +701,8 @@ pub const SETTINGS: &[Setting] = &[
     // Security.
     Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
     Setting { key: "spice security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(SPICE_SECURITY), protocols: SPICE, ..BASE },
+    Setting { key: "spice ca", page: Page::Security, section: "Sign-in", label: "Certificate authority", help: "Whose certificates the server may show", widget: Widget::Hidden, applies: Applies::Rustytsc, protocols: SPICE, ..S },
+    Setting { key: "spice host subject", page: Page::Security, section: "Sign-in", label: "Certificate subject", help: "Whom the server's certificate must be for, instead of the computer's name", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },
     Setting { key: "enablecredsspsupport", page: Page::Security, section: "Sign-in", label: "Network Level Authentication (CredSSP)", help: "Sign in before the session starts (Network Level Authentication)", default: ON, trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "negotiate security layer", page: Page::Security, section: "Sign-in", label: "Security layer", help: "Agree on the protection with the computer, or start with the strongest one turned on", default: ON, widget: Widget::Choice(SECURITY_LAYER), trust: Trust::Trusted, advanced: true, ..BASE },
@@ -717,6 +724,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "signature", page: Page::Security, section: "Signature", label: "Signature", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
+    Setting { key: "spice proxy", page: Page::Network, section: "Proxy", label: "Proxy", help: "Such as http://proxmox.example:3128", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "rustytsc tcp only", page: Page::Network, section: "Transport", label: "TCP only", help: "Decline the server's UDP transport", option: Some("--tcp-only"), applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "rustytsc connect timeout", page: Page::Network, section: "Transport", label: "Connect timeout", help: "How long to wait for the computer to answer", default: Default::Int(15000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpConnectTimeout"), advanced: true, ..BASE },
     Setting { key: "rustytsc ack timeout", page: Page::Network, section: "Transport", label: "Acknowledgement timeout", help: "How long unacknowledged data may wait before the connection counts as lost", default: Default::Int(9000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpAckTimeout"), advanced: true, ..BASE },
@@ -764,6 +772,9 @@ const STEERS: &[&str] = &[
     "alternate shell",
     "shell working directory",
     "kdcproxyname",
+    "spice proxy",
+    "spice ca",
+    "spice host subject",
 ];
 
 /// Whether `key` says where a connection goes, which way (a gateway, a proxy, a broker's

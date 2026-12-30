@@ -66,6 +66,8 @@ quick-xml = "0.43"
 sctk-adwaita = "0.12"
 
 [dev-dependencies]
+# Certificates for the tests.
+tls = { path = "../tls", features = ["testing"] }
 # The streams recorded from real VNC servers, and the crate's own drawing of them, to
 # hold the picture without the GPU against (desktop.rs).
 rfb = { path = "../rfb", features = ["testserver"] }

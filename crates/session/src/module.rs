@@ -91,7 +91,7 @@ pub fn prepare(protocol: Protocol, opts: &cli::Options, file: Option<&RdpFile>, 
     Ok(match protocol {
         Protocol::Rdp => Box::new(crate::bridge::prepare(opts, file, cfg, width, height)?),
         Protocol::Vnc => Box::new(crate::vnc::prepare(opts, file)?),
-        Protocol::Spice => Box::new(crate::spice::prepare(opts, file)),
+        Protocol::Spice => Box::new(crate::spice::prepare(opts, file)?),
     })
 }
 

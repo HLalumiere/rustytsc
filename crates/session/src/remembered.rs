@@ -40,6 +40,11 @@ impl Place {
     /// stored on one line (control characters: nothing is remembered for those).
     pub fn of(a: &Assessment, starts: String) -> Option<Self> {
         let t = a.target.as_ref()?;
+        // An answer is about a computer: the way the file takes to it, and how the computer
+        // is known, are the file's own here, and another file's may differ.
+        if a.proxy.is_some() || a.brings_authority {
+            return None;
+        }
         // An IPv6 host is always bracketed, its port after it unless 3389, so
         // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 (`[fd00::5:3390]`) are two
         // places. Older builds kept IPv6 places unbracketed, as `fd00::5:3390` for either

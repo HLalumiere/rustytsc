@@ -18,6 +18,8 @@ spice-sys = { path = "../spice-sys" }
 tls = { path = "../tls" }
 # The library is GObject's: its properties, signals and main loop.
 glib = "0.22"
+# The connections' own options and state.
+libc = "0.2"
 zeroize.workspace = true
 
 [dev-dependencies]

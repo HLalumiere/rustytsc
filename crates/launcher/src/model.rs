@@ -449,6 +449,10 @@ pub fn pick_computer(f: &mut RdpFile, text: &str) {
 /// What the recent computers keep for `f`: the Computer field's text, in a form that
 /// says the protocol, so picking it later picks that too.
 pub fn recent_name(f: &RdpFile) -> Option<String> {
+    // (A ticket is no computer: it is stale before anyone could pick it.)
+    if Protocol::of_file(f).target(f).is_some_and(|a| a.ticket().is_some()) {
+        return None;
+    }
     let typed = f.get_str("full address").map(str::trim).filter(|t| !t.is_empty())?;
     Some(Protocol::of_file(f).named(typed))
 }
@@ -783,6 +787,10 @@ mod tests {
         assert_eq!(recent_name(&f), Some(format!("{scheme}host")));
         assert_eq!(recent_name(&RdpFile::parse_str("full address:s: pc:3390 \n")).as_deref(), Some("pc:3390"));
         assert_eq!(recent_name(&RdpFile::new()), None);
+        // Nor what is no computer's name but a ticket, good for one connection.
+        let last = Protocol::ALL[Protocol::ALL.len() - 1];
+        let ticket = RdpFile::parse_str(&format!("full address:s:{}://[pvespiceproxy:6b347ed0:100:pve:61000::ab]:61000\n", last.name()));
+        assert_eq!((recent_name(&ticket), computer(&ticket).as_deref()), (None, Some("machine 100 on pve")));
         pick_computer(&mut f, "pc:3390");
         assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (first, Some("pc:3390")));
         pick_computer(&mut f, &format!("{scheme}host"));

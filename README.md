@@ -20,8 +20,8 @@ everything around them is rustytsc as it runs.</sub>
   - a search, drag and drop, and sessions in tabs or windows of their own;
   - everything kept in one encrypted file (AES-256-GCM), unlocked by your desktop keyring
     or a password;
-  - imported from folders of `.rdp` files, VNC viewers' `.vnc` files and Remmina
-    profiles, and exported with a password.
+  - imported from folders of `.rdp` files, VNC viewers' `.vnc` files, virt-viewer's `.vv`
+    files and Remmina profiles, and exported with a password.
 - **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
   - H.264 video is decoded by NVDEC or VA-API and drawn straight from the decoder's

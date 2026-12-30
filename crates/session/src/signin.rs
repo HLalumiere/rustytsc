@@ -64,6 +64,10 @@ pub struct SignIn {
     pub port: u16,
     /// Nothing is kept on this machine (`/public`): no keyring, no remembered server.
     pub public: bool,
+    /// Someone else's file says whose certificates to trust here: that a server shows
+    /// one says only that the file sent us there, so no saved password goes to it, and
+    /// none is saved for it.
+    pub vouched_by_file: bool,
     /// Ask even when a password is saved (`/prompt`); saving is still offered.
     pub always_prompt: bool,
     /// `--cert-fingerprint` was given: `only` names the certificates and keys to
@@ -126,6 +130,7 @@ impl SignIn {
             host: String::new(),
             port: protocol.default_port(),
             public: false,
+            vouched_by_file: false,
             always_prompt: false,
             pinned: false,
             only: Vec::new(),
@@ -152,6 +157,9 @@ impl SignIn {
 
     /// The server as the questions name it: its port too, unless it is the protocol's own.
     pub fn place(&self) -> String {
+        if let Some(machine) = (rdpfile::Address { host: self.host.clone(), port: self.port }).ticket() {
+            return machine;
+        }
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         if self.port == self.protocol.default_port() {
             host
@@ -281,10 +289,13 @@ impl SignIn {
     /// saved one (once a connection made or made again), else typed, with the offer to
     /// remember it.
     pub fn credentials(&mut self, name: bool) -> Option<Credentials> {
-        let target = if self.public { None } else { Target::at(Kind::of(self.protocol), &self.host, self.port) };
+        let place = if self.public { None } else { Target::at(Kind::of(self.protocol), &self.host, self.port) };
+        // (What is held for this session alone goes back to whom it was given to, the file's
+        // server too: only a saved password isn't for that one.)
+        let target = place.clone().filter(|_| !self.vouched_by_file);
         // Asked again: what was given was turned down.
         self.to_hold = None;
-        let hold = |c: &Credentials| c.password.as_ref().filter(|_| target.is_some()).map(|p| keyring::Saved { user: c.username.clone().unwrap_or_default(), password: p.clone() });
+        let hold = |c: &Credentials| c.password.as_ref().filter(|_| place.is_some()).map(|p| keyring::Saved { user: c.username.clone().unwrap_or_default(), password: p.clone() });
         if let Some(c) = prompt::from_runner() {
             self.given = true;
             self.typed = true;
@@ -293,11 +304,13 @@ impl SignIn {
         }
         if self.public && !std::mem::replace(&mut self.said_unavailable, true) {
             eprintln!("keyring: not used (/public)");
+        } else if self.vouched_by_file {
+            eprintln!("keyring: not used (the connection file says whose certificates to trust)");
         }
-        if self.back && self.refused == 0 && target.is_some() && self.held().is_some() && !self.may_send() {
+        if self.back && self.refused == 0 && place.is_some() && self.held().is_some() && !self.may_send() {
             return None;
         }
-        if let (true, 0, Some(t), Some(saved)) = (self.back, self.refused, &target, self.held().as_ref().and_then(keyring::Held::read)) {
+        if let (true, 0, Some(t), Some(saved)) = (self.back, self.refused, &place, self.held().as_ref().and_then(keyring::Held::read)) {
             eprintln!("keyring: signing in again to {} with the password held for this session", t.describe());
             let username = Some(saved.user.clone()).filter(|u| name && !u.is_empty());
             return Some(Credentials { username, domain: None, password: Some(saved.password.clone()) });

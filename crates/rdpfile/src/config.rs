@@ -70,6 +70,19 @@ impl Address {
         }
     }
 
+    /// The virtual machine a ticket of Proxmox's stands for, in words ("machine 100 on
+    /// pve"), when that is what `host` is: its `.vv` files name no computer but give this
+    /// to the proxy they name, which knows by it where to connect
+    /// (`pvespiceproxy:TIME:MACHINE:NODE[:PORT]::SIGNATURE`, PVE's `assemble_spice_ticket`).
+    /// It is good for 40 seconds, so nothing is kept under such a name.
+    pub fn ticket(&self) -> Option<String> {
+        let (named, _) = self.host.strip_prefix("pvespiceproxy:")?.split_once("::")?;
+        let mut parts = named.split(':');
+        let (_, machine, node) = (parts.next()?, parts.next()?, parts.next()?);
+        let plain = |s: &str, ok: fn(&u8) -> bool| !s.is_empty() && s.len() <= 63 && s.as_bytes().iter().all(ok);
+        (plain(machine, u8::is_ascii_digit) && plain(node, |b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')).then(|| format!("machine {machine} on {node}"))
+    }
+
     /// `host` at `port`, unless it names no computer.
     fn named(host: &str, port: u16) -> Option<Self> {
         (!host.trim().is_empty()).then(|| Self { host: host.to_string(), port })

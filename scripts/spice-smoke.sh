@@ -26,22 +26,48 @@
 #             --cert-fingerprint names, or doesn't; "Require it" and a port without TLS; a
 #             server that keeps a channel out of TLS gets none of it; a saved password
 #             isn't sent without TLS unless the user goes on;
+#   proxy     as a file from Proxmox says it (its .vv): a ticket where the computer's name
+#             goes, an HTTP proxy that knows by it where to connect and reads it from the
+#             Host line, and a certificate from the file's own authority, for the file's
+#             subject: every channel goes that way, and nobody is asked; a server with
+#             another subject is asked about; a ticket the proxy refuses says why;
 #   agent     the agent of a real system (spice-vdagentd and spice-vdagent, run here with
 #             an X server of their own, the machine only passing their bytes on:
 #             tests/smoke/ses-agent.S): its desktop takes the window's new size;
 #             text and a picture copied on either side are pasted on the other, each
 #             side's line ends its own; with "Clipboard" off nothing goes either way;
-#   ends      nobody listening, and a machine that goes away: each says so.
+#   sound     a machine with a sound card (tests/smoke/ses-sound.S): its tone is heard at
+#             the run's own sink, steady, until it stops; its volume turned down is quieter
+#             there; the microphone is never opened unless the file asks for it, and then
+#             only while the machine records: a tone it hears arrives in the machine;
+#             "Do not play" plays nothing;
+#   ends      nobody listening, and a machine that goes away: each says so;
+#   back      a connection that breaks is made again: the window and the log say so, the
+#             attempts go on until the server is there, and it is signed in to with nobody
+#             asked, neither for the password nor about the certificate; what was typed
+#             meanwhile isn't replayed, and keys arrive again; a network on which nothing
+#             comes any more is noticed (in a network of the case's own, where the kernel
+#             lets a user have one); a connection that the server closes ends the session, and so
+#             does another viewer that takes the machine; so does a break with the setting
+#             off, or after as many attempts as the file says;
+#   displays  a machine with two displays (tests/smoke/ses-displays.S): with "Use all my
+#             monitors" each is full screen on one of two monitors here; once it has an
+#             agent (as above), that is told of our two monitors, and since this machine's
+#             displays don't follow, they stay as they are; a click on the second monitor
+#             arrives on the second display; a monitor less switches the second off, and
+#             back on. In one window both are side by side without an agent, and with one
+#             the first is alone.
 #
 # Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
 #   Build first: scripts/cargo.sh build -p rustytsc-session.
 #   Logs in /tmp/rt-spice-smoke/CASE (SMOKE_DIR). Needs QEMU with its SPICE module
 #   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib, gcc and openssl; the
-#   case agent also spice-vdagent, Xvnc, xrandr, wl-clipboard and Python with GTK 4.
+#   case agent also spice-vdagent, Xvnc, xrandr, wl-clipboard and Python with GTK 4, sound
+#   PipeWire with WirePlumber, pipewire-pulse and pw-cat.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
-ALL="console shm tablet ticket tls trust agent ends"
+ALL="console shm tablet ticket tls trust agent ends proxy sound back displays"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim openssl; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
     [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
@@ -52,7 +78,10 @@ if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     trap 'kill "${pids[@]}" 2> /dev/null; wait; exit 130' INT TERM HUP
     for c in "$@"; do
         [[ " $ALL " == *" $c "* ]] || { echo "spice-smoke: no case $c ($ALL)"; exit 2; }
-        bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$c" > "$BASE/$c.out" 2>&1 &
+        # (A network that can be taken away.)
+        own=()
+        [ "$c" = back ] && unshare -Un --map-current-user --keep-caps ip link set lo up 2> /dev/null && own=(env OWN_NETWORK=1 unshare -Un --map-current-user --keep-caps)
+        "${own[@]}" bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$c" > "$BASE/$c.out" 2>&1 &
         pids+=($!)
     done
     rc=0
@@ -168,7 +197,7 @@ gone() {
     kill -0 "$SPID" 2> /dev/null && { fail "still running 10 s after $2"; kill "$SPID"; return 1; }
     wait "$SPID"; rc=$?
     [ "$rc" = "$1" ] && pass "ended after $2 (exit $rc)" || fail "exit $rc after $2, not $1"
-    grep -aqE "panicked|CRITICAL" "$LOG" && fail "in the log: $(grep -a -m1 -E 'panicked|CRITICAL' "$LOG")"
+    grep -aqE "panicked|${GRAVE-CRITICAL}" "$LOG" && fail "in the log: $(grep -a -m1 -E "panicked|${GRAVE-CRITICAL}" "$LOG")"
 }
 close_window() { swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1; gone 0 "closing the window"; }
 
@@ -283,7 +312,7 @@ sys.exit(not (abs(x - 180) <= 2 and abs(y - 300) <= 2))' > "$W/place" \
 on_terminal() {
     LOG=$W/$1.log
     shift
-    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 40 "$@" -- "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice &
+    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "${PTY_SECS:-40}" "$@" -- "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice &
     SPID=$!
 }
 case_ticket() {
@@ -397,7 +426,9 @@ case_trust() {
         if [ $i = none ] || [ $i = cursor ]; then
             window && close_window
         else
-            gone 1 "a server that wants its $i channel without TLS"
+            # (On a busy machine spice-client-glib 0.42 complains of itself, one time in
+            # five, when a server cuts a channel off: measured 2026-12-29.)
+            GRAVE=panicked gone 1 "a server that wants its $i channel without TLS"
         fi
         kill "$RELAY_PID" 2> /dev/null; wait "$RELAY_PID" 2> /dev/null
         [ "$(grep -c "^tls" "$W/relay-$i")" -ge 3 ] && ! grep -q "^clear" "$W/relay-$i" && pass "$(grep -c "^tls" "$W/relay-$i") connections (without TLS wanted for: $i), each inside TLS" || { fail "connections with $i to be without TLS:"; cat "$W/relay-$i"; }
@@ -448,6 +479,27 @@ sum() { sha256sum | cut -c1-16; }
 # ours still, which may hold the same).
 our_sum() { timeout -k 1 5 wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" && timeout -k 1 8 wl-paste -n "$@" 2> /dev/null | sum; }
 their_sum() { theirs get "$@" | sum; }
+# x_server: the machine's own X server, for its agent.
+x_server() {
+    exec 8> "$W/x-display"
+    Xvnc -displayfd 8 -SecurityTypes None -rfbport $(( PORT + 300 )) -interface 127.0.0.1 -geometry 800x600 -nolisten tcp > "$W/x.log" 2>&1 &
+    GUEST_PIDS="${GUEST_PIDS:-} $!"
+    exec 8>&-
+    until_line "$W/x-display" "^[0-9]+$" 10 || { fail "no X server for the agent"; tail -3 "$W/x.log"; return 1; }
+    XD=$(cat "$W/x-display")
+}
+# agent_up: the agent of a real system, at the machine's serial port.
+agent_up() {
+    local i
+    # (No sound card for it: it sets the volume it is told, and here that would be ours.)
+    : > "$W/uinput"
+    PATH=$PATH:/usr/sbin ALSA_CONFIG_PATH=/dev/null spice-vdagentd -x -d -d -f -X -u "$W/uinput" -s "$W/port" -S "$W/agentd" > "$W/vdagentd.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    for i in $(seq 30); do [ -S "$W/agentd" ] && break; sleep 0.1; done
+    ALSA_CONFIG_PATH=/dev/null on_x spice-vdagent -x -d -s "$W/port" -S "$W/agentd" > "$W/vdagent.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    until_line "$W/vdagentd.log" "guest xorg resolution" 5 || { fail "the agent didn't start"; tail -3 "$W/vdagentd.log"; return 1; }
+}
 case_agent() {
     local tool theirs
     for tool in spice-vdagentd spice-vdagent Xvnc xrandr wl-copy wl-paste; do
@@ -489,24 +541,12 @@ PY
     sector ses-agent || return
     bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
         -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"
-    exec 8> "$W/x-display"
-    Xvnc -displayfd 8 -SecurityTypes None -rfbport $(( PORT + 300 )) -interface 127.0.0.1 -geometry 800x600 -nolisten tcp > "$W/x.log" 2>&1 &
-    GUEST_PIDS=$!
-    exec 8>&-
-    until_line "$W/x-display" "^[0-9]+$" 10 || { fail "no X server for the agent"; tail -3 "$W/x.log"; return; }
-    XD=$(cat "$W/x-display")
+    x_server || return
     # First without the agent: nothing is asked of a machine that has none.
     session || return
     grep -aq "the connection can:" "$LOG" && fail "without an agent the connection says that it can do more" || pass "without an agent there is only the picture, the keyboard and the mouse"
-    # (No sound card for it: it sets the volume it is told, and here that would be ours.)
-    : > "$W/uinput"
-    PATH=$PATH:/usr/sbin ALSA_CONFIG_PATH=/dev/null spice-vdagentd -x -d -d -f -X -u "$W/uinput" -s "$W/port" -S "$W/agentd" > "$W/vdagentd.log" 2>&1 &
-    GUEST_PIDS="$GUEST_PIDS $!"
-    for i in $(seq 30); do [ -S "$W/agentd" ] && break; sleep 0.1; done
-    ALSA_CONFIG_PATH=/dev/null on_x spice-vdagent -x -d -s "$W/port" -S "$W/agentd" > "$W/vdagent.log" 2>&1 &
-    GUEST_PIDS="$GUEST_PIDS $!"
-    until_line "$W/vdagentd.log" "guest xorg resolution" 5 || { fail "the agent didn't start"; tail -3 "$W/vdagentd.log"; return; }
-    log_says "the agent comes while the session runs, and with it what it can do" "the connection can: take a new size, copy more than text" 10
+    agent_up || return
+    log_says "the agent comes while the session runs, and with it what it can do" "the connection can: take a new size, take several monitors, copy more than text" 10
     # (The window has the size of the machine's display already, so nothing was asked. The
     # agent's screen isn't that display here, as it is in a real machine.)
     swaymsg "[app_id=\"$APP_ID\"] resize set 1000 700" > /dev/null
@@ -537,7 +577,7 @@ PY
     # The setting off.
     echo "redirectclipboard:i:0" >> "$W/vm.rustytsc"
     session || return
-    log_says "with the clipboard off, the agent still takes a size" "the connection can: take a new size$" 5
+    log_says "with the clipboard off, the agent still takes a size" "the connection can: take a new size, take several monitors$" 5
     printf 'kept here' | wl-copy
     sleep 1
     theirs="$(theirs get)"
@@ -545,6 +585,167 @@ PY
     sleep 2
     [ "$(ours)" = "kept here" ] && [ "$theirs" != "kept here" ] && ! grep -aq "clipboard" <(grep -a "spice: " "$LOG") && pass "and nothing copied on one side reaches the other" || { fail "the clipboard is shared: '$(ours)'"; grep -a clipboard "$LOG" | tail -3; }
     close_window
+}
+# node NAME SUBJECT: a certificate for SUBJECT (openssl's /O=…) from the authority in ca/.
+node() {
+    mkdir "$W/$1"
+    openssl req -newkey rsa:2048 -nodes -subj "$2" -keyout "$W/$1/server-key.pem" -out "$W/$1/req.pem" 2> /dev/null \
+        && openssl x509 -req -in "$W/$1/req.pem" -CA "$W/ca/server-cert.pem" -CAkey "$W/ca/server-key.pem" -CAcreateserial -days 2 -out "$W/$1/server-cert.pem" 2> /dev/null \
+        || { fail "openssl made no certificate"; return 1; }
+    cp "$W/ca/server-cert.pem" "$W/$1/ca-cert.pem"
+}
+case_proxy() {
+    local ticket=pvespiceproxy:6b347ed0:100:pve:61000::00112233445566778899aabbccddeeff00112233 i n
+    identity ca && node one "/OU=PVE Cluster Node/O=Proxmox Virtual Environment/CN=node.test" && node two "/CN=other.test" || return
+    cat > "$W/proxy.py" <<'PY'
+# proxy.py PORT TO TICKET: connects who names TICKET in the Host line to TO, as Proxmox's.
+import socket, sys, threading
+listener = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+def copy(a, b):
+    try:
+        while data := a.recv(65536):
+            b.sendall(data)
+    except OSError:
+        pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def serve(client):
+    asked = b""
+    while not asked.endswith(b"\r\n\r\n"):
+        more = client.recv(1)
+        if not more: return
+        asked += more
+    lines = asked.decode().split("\r\n")
+    host = [l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("host:")]
+    good = lines[0].startswith("CONNECT ") and host == [sys.argv[3] + ":61000"]
+    print("connected" if good else "refused", flush=True)
+    if not good:
+        client.sendall(b"HTTP/1.0 401 invalid ticket\r\nContent-Length: 14\r\n\r\ninvalid ticket"); client.close(); return
+    server = socket.create_connection(("127.0.0.1", int(sys.argv[2])))
+    client.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+    threading.Thread(target=copy, args=(server, client), daemon=True).start()
+    copy(client, server)
+while True:
+    threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+PY
+    python3 "$W/proxy.py" $(( PORT + 100 )) "$PORT" "$ticket" > "$W/proxy.out" 2>&1 &
+    PROXY_PID=$!
+    for i in $(seq 50); do ss -ltn | grep -q ":$(( PORT + 100 )) " && break; sleep 0.1; done
+    from_proxmox() {
+        printf 'full address:s:spice://[%s]:61000\nspice proxy:s:http://127.0.0.1:%s\nspice ca:s:%s\nspice host subject:s:%s\nspice security:i:1\nscreen mode id:i:1\n' \
+            "$1" $(( PORT + 100 )) "$(awk '{ printf "%s\\n", $0 }' "$W/ca/server-cert.pem")" "OU=PVE Cluster Node,O=Proxmox Virtual Environment,CN=node.test" > "$W/vm.rustytsc"
+    }
+    from_proxmox "$ticket"
+    with_tls one disable-ticketing=on || { kill "$PROXY_PID"; return; }
+    if session; then
+        pass "a machine behind a proxy, its certificate from the file's authority: nobody is asked"
+        log_says "it is named for the machine" "connecting to machine 100 on pve" 1
+        grep -aq "doesn't verify\|chain verification" "$LOG" && fail "the certificate is said not to verify" || pass "nothing is said against the certificate"
+        n=$(grep -c connected "$W/proxy.out")
+        [ "$n" -ge 5 ] && ! grep -q refused "$W/proxy.out" && pass "every channel goes through the proxy ($n connections)" || fail "through the proxy: $(sort "$W/proxy.out" | uniq -c | tr '\n' ' ')"
+        G=$(mark "$SERIAL")
+        kb +30 -30
+        until_bytes k "1e 9e" "a key arrives"
+        close_window
+    fi
+    from_proxmox "${ticket%3}4"
+    LOG=$W/stale.log
+    setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    gone 1 "a ticket the proxy refuses"
+    log_says "and says why" "didn't connect to machine 100 on pve: 401 invalid ticket. A file from Proxmox works for about half a minute" 1
+    stop_machine
+    from_proxmox "$ticket"
+    with_tls two disable-ticketing=on || { kill "$PROXY_PID"; return; }
+    on_terminal other --answer "Connect anyway" n
+    gone 1 "no to a certificate of the authority's for another subject"
+    log_says "which is said" "it is for CN=other.test, not for OU=PVE Cluster Node" 1
+    kill "$PROXY_PID"
+}
+# heard WHAT WANT HZ [ARGS...]: what reaches the run's own sink in the next second and a half
+# (tests/smoke/tone.py's WANT).
+heard() {
+    local out what=$1
+    timeout -s INT 2 pw-record --target smoke-sink -P '{ stream.capture.sink=true }' --rate 48000 --channels 2 --format s16 "$W/heard.wav" >> "$W/record.log" 2>&1
+    out=$(python3 "$ROOT/tests/smoke/tone.py" "$W/heard.wav" --want "$2" --hz "$3" --skip-ms 500 --level 300 "${@:4}" 2>&1) && pass "$what ($out)" || fail "$what ($out)"
+    LEVEL=$(sed -n 's/.*level \(-*[0-9]*\).*/\1/p' <<< "$out")
+}
+case_sound() {
+    local tool full at size
+    for tool in pipewire wireplumber pipewire-pulse pw-record pw-play; do
+        command -v "$tool" > /dev/null || { echo "SKIP: sound ($tool is missing)"; return; }
+    done
+    [ "${PULSE_SINK:-}" = smoke-sink ] && [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { fail "no PipeWire of the run's own"; return; }
+    [[ "$(qemu-system-x86_64 -audiodev help 2>&1)" == *spice* ]] || { echo "SKIP: sound (this QEMU has none for SPICE)"; return; }
+    SERIAL=$W/serial
+    # What it hears is what the sink plays.
+    export PULSE_SOURCE=smoke-sink.monitor
+    sound_machine() {
+        rm -f "$SERIAL"
+        bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-sound.img,if=floppy" -serial "file:$SERIAL" -audiodev spice,id=card -device AC97,audiodev=card -spice "$1"
+        until_line "$SERIAL" "^ready" 20 || { fail "the guest didn't come up"; tail -3 "$TRACE"; return 1; }
+    }
+    sector ses-sound && sound_machine "$OPEN" && session || return
+    heard "nothing is heard of a machine that plays nothing" none 1000
+    kb +2 -2
+    log_says "it plays" "sound: the machine plays, at 48000 Hz, 2 channel" 5
+    log_says "through the session's player" "^audio: 48000 Hz, 2 channel\(s\), buffer up to 150 ms, through" 5
+    sleep 1
+    heard "its tone is heard, steady" steady 1000
+    full=$LEVEL
+    kb +3 -3
+    log_says "its volume is turned down" "sound: the machine's volume, of 65535: [0-9]{4} left" 5
+    sleep 0.5
+    heard "the tone goes on" steady 1000
+    [ -n "$LEVEL" ] && [ "$LEVEL" -le $(( full - 15 )) ] && [ "$LEVEL" -ge $(( full - 22 )) ] && pass "and is quieter ($full, now $LEVEL dBFS)" || fail "its level: $full, now $LEVEL dBFS"
+    kb +2 -2
+    log_says "it stops" "sound: the machine has stopped playing" 5
+    sleep 0.5
+    heard "nothing is heard any more" none 1000
+    kb +4 -4
+    sleep 1
+    grep -aqE "machine records|the microphone is on" "$LOG" && fail "the microphone was opened, which the file doesn't ask for" || pass "it records, and gets no microphone, which the file doesn't ask for"
+    kb +4 -4
+    close_window
+    # The microphone.
+    echo "audiocapturemode:i:1" >> "$W/vm.rustytsc"
+    session || return
+    python3 - "$W/tone.wav" <<'PY'
+import math, struct, sys, wave
+w = wave.open(sys.argv[1], "wb"); w.setparams((2, 2, 48000, 0, "NONE", ""))
+w.writeframes(b"".join(struct.pack("<hh", *[int(8000 * math.sin(2 * math.pi * 440 * n / 48000))] * 2) for n in range(48000 * 12)))
+PY
+    pw-play --target smoke-sink "$W/tone.wav" & GUEST_PIDS="${GUEST_PIDS:-} $!"
+    sleep 1
+    grep -aq "the microphone is on" "$LOG" && fail "the microphone is on, and nothing records" || pass "the microphone is off until the machine records"
+    kb +4 -4
+    log_says "the machine records" "sound: the machine records, at 48000 Hz, 2 channel" 5
+    log_says "the microphone is on" "audio: the microphone is on" 5
+    sleep 1
+    at=$(stat -c %s "$SERIAL")
+    sleep 2
+    size=$(stat -c %s "$SERIAL")
+    kb +4 -4
+    log_says "it stops recording" "sound: the machine has stopped recording" 5
+    log_says "and the microphone is off" "audio: the microphone is off" 5
+    python3 - "$SERIAL" "$at" "$size" "$W/recorded.wav" <<'PY'
+import struct, sys, wave
+data = open(sys.argv[1], "rb").read()[int(sys.argv[2]):int(sys.argv[3])]
+w = wave.open(sys.argv[4], "wb"); w.setparams((1, 2, 6000, 0, "NONE", ""))
+w.writeframes(b"".join(struct.pack("<h", (b - 256 if b > 127 else b) * 256) for b in data))
+PY
+    out=$(python3 "$ROOT/tests/smoke/tone.py" "$W/recorded.wav" --want steady --hz 440 2>&1) && pass "what it heard arrived in the machine, steady ($out)" || fail "in the machine ($out)"
+    close_window
+    # Not to be played: its sound isn't asked for.
+    echo "audiomode:i:2" >> "$W/vm.rustytsc"
+    session || return
+    kb +2 -2
+    sleep 1
+    grep -aqE "machine plays|^audio: 48000" "$LOG" && fail "\"Do not play\" plays" || pass "with \"Do not play\" nothing is asked for"
+    kb +2 -2
+    close_window
+    stop_machine
 }
 case_ends() {
     LOG=$W/nobody.log
@@ -558,6 +759,177 @@ case_ends() {
     gone 0 "the machine went away"
     grep -aq "shapes no longer come" "$LOG" && fail "the pointer's channel is said to have failed"
 }
+# relay WORD: tell the relay, and wait until it is done.
+relay() { local m; m=$(mark "$W/relay.log"); echo "$1" >&8; until_line "$W/relay.log" "^$1" 5 "$m" || fail "the relay didn't $1"; }
+attempts() { since "$LOG" "${1:-0}" | grep -ac "^reconnecting: attempt"; }
+case_back() {
+    local rp=$(( PORT + 100 )) m n notice pix="python3 $ROOT/tests/smoke/pix.py"
+    [ -n "${OWN_NETWORK:-}" ] && { ip link set lo up || { fail "no network of its own"; return; }; }
+    identity one || return
+    # (A password of this test's own.)
+    with_tls one password-secret=ticket -object secret,id=ticket,data=smoke-right || return
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" "$rp" "$PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    RELAY_PID=$!
+    exec 8> "$W/relay-in"
+    until_line "$W/relay.log" "^listening" 5 || { fail "no relay"; return; }
+    printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:1\n' "$rp" > "$W/vm.rustytsc"
+    # The certificate is accepted for this once, and the password typed and not saved.
+    PTY_SECS=80 on_terminal broken --answer "Connect anyway" y --answer "Password:" smoke-right --answer "Remember" n
+    window || return
+    notice="$(( WX + WW / 2 - 200 )) $(( WY + WH / 2 - 20 )) $(( WX + WW / 2 - 60 )) $(( WY + WH / 2 + 20 ))"
+    G=$(mark "$SERIAL")
+    kb +30 -30
+    until_bytes k "1e 9e" "a key arrives before"
+    relay break
+    log_says "a connection that breaks is said to, and another tried" "^reconnecting: attempt 1 of 20" 3
+    log_says "with the reason" "^spice: the connection to 127.0.0.1:$rp broke" 1
+    G=$(mark "$SERIAL")
+    kb +30 -30
+    log_says "then another, the server not being there" "^reconnecting: attempt 2 of 20" 3
+    log_says "for that reason" "^spice: can't connect to 127.0.0.1:$rp" 1
+    grim -t ppm "$W/notice.ppm"
+    $pix "$W/notice.ppm" far $notice 0 0 0 12 1500 > /dev/null && pass "the window says that it is reconnecting" || fail "no notice in the window ($notice): notice.ppm"
+    relay back
+    log_says "the session is back once the server is" "^reconnected" 8
+    log_says "with the machine's screen" "spice: back: a desktop of 720x400" 1
+    [ "$(grep -aciE "^tty: .*(connect anyway|password)" "$LOG")" = "$(sed '/^reconnecting: attempt 1/,$d' "$LOG" | grep -aciE "^tty: .*(connect anyway|password)")" ] \
+        && until_line "$LOG" "keyring: signing in again to .* with the password held for this session" 1 && pass "signed in again with nobody asked" || { fail "the second sign-in"; since "$LOG" 0 | grep -aE "^tty: |keyring" | tail -5; }
+    sleep 1
+    kb +48 -48
+    until_bytes k "30 b0" "keys arrive again, without what was typed meanwhile"
+    grim -t ppm "$W/back.ppm"
+    $pix "$W/back.ppm" near $notice 0 0 0 6 0.99 > /dev/null && pass "the notice is gone, and the picture there" || fail "the picture after coming back: back.ppm"
+    if [ -n "${OWN_NETWORK:-}" ]; then
+        m=$(mark "$LOG")
+        ip link set lo down
+        log_says "a network on which nothing comes is noticed" "^reconnecting: attempt 1 of 20" 15 "$m"
+        sleep 1
+        ip link set lo up
+        log_says "and the session is back when the network is" "^reconnected" 8 "$m"
+        sleep 1
+        G=$(mark "$SERIAL")
+        kb +48 -48
+        until_bytes k "30 b0" "with its keyboard"
+    else
+        echo "SKIP: a network on which nothing comes any more: this kernel gives a user none of their own"
+    fi
+    m=$(mark "$LOG")
+    relay cut
+    log_says "a connection that was closed is the server's end" "ended: Server" 5 "$m"
+    [ "$(attempts "$m")" = 0 ] && pass "and isn't made again" || fail "it was made again"
+    gone 0 "the server closed the connection"
+    grep -aq smoke-right <(grep -av "^tty: " "$W"/*.log) && fail "the password is in a log" || pass "the password is in no log of ours"
+    # As the file says.
+    stop_machine
+    machine -spice "$OPEN" || return
+    # Another viewer takes the machine, with the pointer moving: it isn't taken back.
+    printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:1\n' "$PORT" > "$W/vm.rustytsc"
+    session || return
+    local first=$SPID
+    LOG=$W/second.log
+    setsid timeout 40 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    until_line "$LOG" "signed in to the remote computer" 20 && pass "another viewer takes the machine" || { fail "the second viewer"; tail -4 "$LOG"; }
+    sleep 4
+    kill -0 "$first" 2> /dev/null && { fail "the first session goes on"; kill "$first"; } || pass "the first session ends"
+    [ "$(grep -ac "^reconnecting" "$W/session.log")" = 0 ] && kill -0 "$SPID" 2> /dev/null && pass "and doesn't take it back" || { fail "it was taken back"; grep -a "^spice\|^reconn\|ended" "$W/session.log" "$LOG" | tail -6; }
+    close_window
+    for n in 0 2; do
+        relay back
+        printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:1\nautoreconnection enabled:i:%s\nautoreconnect max retries:i:2\n' "$rp" "$(( n > 0 ))" > "$W/vm.rustytsc"
+        session || return
+        relay break
+        gone 1 "the connection broke, with $n attempts allowed"
+        [ "$(attempts)" = "$n" ] && pass "after $n attempts" || fail "$(attempts) attempts, not $n"
+    done
+    kill "$RELAY_PID"; RELAY_PID=
+}
+near() { python3 "$ROOT/tests/smoke/pix.py" "$W/$2.ppm" near $3 $4 6 0.99 > /dev/null && pass "$1" || fail "$1: not so in $2.ppm at $3"; }
+case_displays() {
+    local tool red="208 48 32" green="32 160 64"
+    for tool in spice-vdagentd spice-vdagent Xvnc xrandr; do
+        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: a machine with two displays ($tool is missing)"; return; }
+    done
+    source "$ROOT/tests/smoke/outputs.sh"
+    sector ses-displays || return
+    bare -machine pc,accel=kvm:tcg -device secondary-vga -drive "format=raw,file=$W/ses-displays.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
+        -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"
+    x_server || return
+    sleep 1
+    # In one window.
+    session || return
+    log_says "a machine with two displays is one desktop" "spice: the machine's displays: 800x500 at 0,0; 1024x600 at 800,0" 3
+    # (The window grows with it.)
+    sleep 0.7; box
+    DW=1824 DH=600
+    grim -t ppm "$W/window.ppm"
+    near "the first at the left" window "$(at 20 20) $(at 780 480)" "$red"
+    near "the second beside it" window "$(at 820 20) $(at 1800 580)" "$green"
+    near "and nothing below the lower one" window "$(at 20 520) $(at 780 590)" "0 0 0"
+    close_window
+    # On two monitors.
+    smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0 || { fail "no second monitor"; return; }
+    printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:2\nuse multimon:i:1\ndisplayconnectionbar:i:0\n' "$PORT" > "$W/vm.rustytsc"
+    session || return
+    log_says "on two monitors, each display is on one" "monitors: .*each of its screens is on one of 2 monitor.s. here: 800x500 at 0,0; 1024x600 at 800,0" 4
+    grep -aq "monitors: asking" "$LOG" && fail "a machine without an agent was asked for a layout" || pass "and nothing is asked of a machine without an agent"
+    wait_wins 2 "\|1\|" 5 "$APP_ID" && pass "full screen" || fail "the windows: $(wins_out "$APP_ID" | tr '\n' ' ')"
+    sleep 1
+    smoke_shot one HEADLESS-1 1
+    smoke_shot two "$OUT2" 1
+    near "the first shows the first display" one "10 10 1590 990" "$red"
+    near "the second the second" two "10 10 1270 790" "$green"
+    two_outputs || { fail "the X server took no second output"; return; }
+    agent_up || return
+    log_says "with its agent, the machine is asked for our layout" "monitors: asking the server for 2 monitor.s., 2880x1000 in all" 8
+    comes "which its agent sets there" "1280x800+1600+0 1600x1000+0+0" two_there
+    log_says "displays that don't follow stay as they are" "monitors: the server didn't take our layout; its desktop stays as it is" 5
+    wait_wins 2 "\|1\|" 5 "$APP_ID" && pass "each on its monitor still" || fail "the windows now: $(wins_out "$APP_ID" | tr '\n' ' ')"
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 2240 400 272 1
+    until_line "$W/vdagentd.log" "mouse-event: mon 1 512x300" 3 && pass "a click in the middle of the second monitor is in the middle of the second display" \
+        || { fail "where the agent has the pointer:"; grep "mouse-event" "$W/vdagentd.log" | tail -2; }
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 800 500 272 1
+    until_line "$W/vdagentd.log" "mouse-event: mon 0 400x250" 3 && pass "and one on the first on the first" \
+        || { fail "where the agent has the pointer:"; grep "mouse-event" "$W/vdagentd.log" | tail -2; }
+    M=$(mark "$LOG")
+    smoke_unplug OUT2
+    log_says "with one monitor left, the machine is asked for one display" "monitors changed: 1 monitor|asking the server for 1 monitor" 5
+    log_says "the other isn't shown any longer" "spice: the machine's displays: 800x500 at 0,0$" 3 "$M"
+    wait_wins 1 "^HEADLESS-1\\|" 5 "$APP_ID" && pass "in one window" || fail "the windows then: $(wins_out "$APP_ID" | tr '\n' ' ')"
+    comes "and the machine has one" "1600x1000+0+0" two_there
+    M=$(mark "$LOG")
+    smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0 || fail "the second monitor didn't come back"
+    log_says "with the monitor back, both displays are" "spice: the machine's displays: 800x500 at 0,0; 1024x600 at 800,0" 5 "$M"
+    wait_wins 2 "\\|1\\|" 8 "$APP_ID" && pass "on two monitors" || fail "the windows then: $(wins_out "$APP_ID" | tr '\n' ' ')"
+    close_window
+    # In one window again, the machine having an agent now.
+    smoke_unplug OUT2
+    printf 'full address:s:spice://127.0.0.1:%s\n' "$PORT" > "$W/vm.rustytsc"
+    session || return
+    log_says "a session in one window shows the first display alone, as the agent can switch the other off" "the connection can: take a new size, take several monitors" 5
+    grep -aq "displays: 800x500 at 0,0; " "$LOG" && fail "both were shown" || pass "from its first picture on"
+    close_window
+}
+# two_outputs: the X server gets a second one, as from a VNC viewer that asks for it.
+two_outputs() {
+    timeout 5 python3 -I - $(( PORT + 300 )) <<'PY'
+import socket, struct, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+def get(n):
+    d = b""
+    while len(d) < n:
+        d += s.recv(n - len(d)) or sys.exit("closed")
+    return d
+get(12); s.sendall(b"RFB 003.008\n"); get(get(1)[0]); s.sendall(b"\1"); get(4)
+s.sendall(b"\1"); get(struct.unpack(">20xI", get(24))[0])
+s.sendall(struct.pack(">BxHi", 2, 1, -308))
+s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 1, 1)); time.sleep(0.5)
+s.sendall(struct.pack(">BxHHBx", 251, 1824, 600, 2) + struct.pack(">IHHHHI", 1, 0, 0, 800, 500, 0) + struct.pack(">IHHHHI", 2, 800, 0, 1024, 600, 0)); time.sleep(0.5)
+PY
+    [ "$(two_there | wc -w)" = 2 ]
+}
+two_there() { on_x xrandr 2> /dev/null | grep ' connected' | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+' | sort | tr '\n' ' ' | sed 's/ $//'; }
 "case_$CASE"
 stop_machine
 echo "spice-smoke: done"

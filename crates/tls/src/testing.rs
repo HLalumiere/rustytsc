@@ -43,6 +43,11 @@ impl Identity {
         Self { certificate: b.build().to_der().expect("DER"), key: key.private_key_to_pkcs8().expect("DER") }
     }
 
+    /// The certificate, PEM.
+    pub fn pem(&self) -> Vec<u8> {
+        openssl::x509::X509::from_der(&self.certificate).and_then(|c| c.to_pem()).expect("PEM")
+    }
+
     /// A certificate for `name` that only its own key vouches for.
     pub fn self_signed(name: &str) -> Self {
         Self::make(name, None, false)

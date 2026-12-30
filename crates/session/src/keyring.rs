@@ -85,7 +85,13 @@ impl Target {
 
     /// "the remote computer host.example", for messages (the host cleaned for a terminal).
     pub fn describe(&self) -> String {
-        format!("the {} {}", self.kind.label(), crate::prompt::clean(&self.host, false))
+        format!("the {} {}", self.kind.label(), crate::prompt::clean(&self.shown(), false))
+    }
+
+    /// The host, or the machine that a ticket of Proxmox's stands for: nobody is shown one.
+    fn shown(&self) -> String {
+        let host = self.host.strip_prefix('[').unwrap_or(&self.host).to_string();
+        rdpfile::Address { host, port: 0 }.ticket().unwrap_or_else(|| self.host.clone())
     }
 }
 
@@ -358,7 +364,7 @@ mod held {
         let mut secret = Vec::with_capacity(password.len() + 1);
         secret.extend_from_slice(password.as_bytes());
         secret.push(0);
-        let label = CString::new(format!("Remote Desktop: a running session to {} (until it ends)", place.host)).unwrap_or_default();
+        let label = CString::new(format!("Remote Desktop: a running session to {} (until it ends)", place.shown())).unwrap_or_default();
         let res = lib.hold(name, &account, &label, &secret);
         secret.zeroize();
         res
@@ -943,6 +949,8 @@ mod tests {
     fn a_service_on_its_own_port_is_kept_with_the_port() {
         let t = Target::at(Kind::Vnc, " Host.Example. ", 5901).unwrap();
         assert_eq!((t.host.as_str(), t.describe().as_str()), ("host.example:5901", "the VNC server host.example:5901"));
+        let t = Target::at(Kind::Spice, "pvespiceproxy:6b34:100:pve:61000::54f47d", 61000).unwrap();
+        assert_eq!(t.describe(), "the SPICE server machine 100 on pve");
         assert_eq!(Target::at(Kind::Vnc, "FE80::1", 5900).unwrap().host, "[fe80::1]:5900");
         // Two ports of one machine are two desktops, and none of them is RDP's entry.
         assert_ne!(Target::at(Kind::Vnc, "h", 5900), Target::at(Kind::Vnc, "h", 5901));

@@ -9,12 +9,14 @@ ways (each PORT to its own). A line on its standard input is a command, answered
 on its output:
     cut    every connection is closed, and PORT listens no more (a client's next try is
            refused, as by a computer that restarts): "cut N" (the connections closed)
+    break  the same, but each connection is reset, as one that breaks on the way: "break N"
     back   PORT listens again: "back"
 It says "listening" once it does, and ends with its standard input. Stopped (SIGSTOP), it is
 a connection that stands still: new ones are taken by the kernel and never answered.
 """
 import selectors
 import socket
+import struct
 import sys
 
 
@@ -53,7 +55,10 @@ def main():
                 if not words:
                     return
                 for word in words:
-                    if word == b"cut" and listeners:
+                    if word in (b"cut", b"break") and listeners:
+                        if word == b"break":
+                            for one in pairs:
+                                one.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                         for one in listeners:
                             sel.unregister(one)
                             one.close()
@@ -61,7 +66,7 @@ def main():
                         n = len(pairs) // 2
                         while pairs:
                             close(next(iter(pairs)))
-                        print(f"cut {n}", flush=True)
+                        print(f"{word.decode()} {n}", flush=True)
                     elif word == b"back" and not listeners:
                         listeners = listen()
                         print("back", flush=True)

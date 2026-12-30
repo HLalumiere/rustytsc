@@ -2446,7 +2446,7 @@ on a thread of its own, as FreeRDP runs on its own.
 
 **Progress (2026-12-29, branch `spice`):** the module is built,
 the packages' part isn't.
-- **`crates/spice-sys`** declares the twenty-one functions used, by hand, and nothing is needed
+- **`crates/spice-sys`** declares the two dozen functions used, by hand, and nothing is needed
   to build: the rest of the library is GObject's properties and signals, which the `glib`
   crate reaches by name. **`crates/spice`** runs it: `Session::connect`, a `Handler`, and
   a `SessionHandle` that is the `Backend`.
@@ -2483,14 +2483,11 @@ session with a virtual machine's screen, keyboard, mouse and password.
 - **Input:** keys by scancode, Pause, the locks, the wheel, five buttons; the mouse as a
   place or as motion, whichever the machine takes, with the pointer locked by Ctrl+Alt+M.
 - **Password:** three tries, saved and held in the keyring as VNC's are (below).
-- **Left of S2:** the CA and the host subject from a `.vv` file (S3's rows), several monitors, sound both ways, a machine's further
-  displays (the log says that they aren't shown), Proxmox's proxy, reconnecting. The
-  dialog already offers SPICE, and with it the rows every protocol has, some of which do
-  nothing for SPICE yet (sound, monitors, reconnecting): not to be released
-  before they do, or are hidden.
+- **Left of S2:** nothing. (The rows every protocol has all do something for SPICE since
+  several monitors were built, below.)
 - **Checks:** unit tests, and `scripts/spice-smoke.sh` against a real QEMU with the
-  one-sector guest (30 s). **Not tried:** a guest with a system in it, so neither the
-  pointer's shapes, QXL's drawing nor video; Proxmox, libvirt, another computer.
+  one-sector guest (30 s). A guest with a system in it: below, with the agent. **Not tried:**
+  another computer.
 
 **Progress (2026-12-29, the same branch), TLS and saved passwords:**
 - **The port says whether it has TLS:** `spice://host:port` takes either kind. The server is
@@ -2531,9 +2528,122 @@ session with a virtual machine's screen, keyboard, mouse and password.
 - **Checks:** unit tests of the conversions, and `spice-smoke.sh`'s `agent`: the real
   spice-vdagent 0.23, run on this side with an X server of its own, behind a guest of one
   sector that passes its bytes on (`tests/smoke/ses-agent.S`; some 36 KB a second).
-- **Not tried:** a guest with a system in it, so not whether its display and picture follow
-  the size asked for (the check reads the agent's X screen, which isn't the machine's display
-  there); the agent going away during a session; Windows' agent; more than 200 KB at once.
+- **With a real system in the machine** (2026-12-29: Ubuntu 26.04's kernel and programs in
+  QEMU here, GNOME Shell 50 on Wayland, the packaged agent): the picture, moving ones too,
+  the pointer's shapes, clicks and typing; text and a picture both ways, 20 MB to the machine
+  in some 3 s and 10 MB from it in under 1 s; the agent stopped and started again during the
+  session. Nothing had to be changed.
+- **Whether the desktop follows the window is the guest's to do:**
+
+  | The machine's graphics | GNOME 50 on Wayland | Plasma 6.6 on Wayland | X with no desktop on it |
+  | --- | --- | --- | --- |
+  | virtio | follows | follows | only when told (`xrandr --auto`) |
+  | QXL | stays; remote-viewer gets no more | follows | only when told |
+  | plain VGA | stays, though its agent is asked | stays | follows |
+
+  With virtio and QXL the server gives the size to the graphics card, not to the agent. A
+  desktop that stays is scaled to the window.
+- **Plasma's clipboard manager waits for a copy only so long:** with a debug build, which
+  takes half a second to convert 10 MB, text over some 4 to 10 MB copied here came out empty there
+  (the guest's agent then hangs on to a transfer nobody reads). A release build is as quick
+  as remote-viewer is: 60 MB arrives. So the conversion's speed matters: measure it in a
+  release build when it is changed.
+- **libvirt** (12.0, its system service, 2026-12-29): a machine with virt-install's own
+  defaults (virtio graphics, the port chosen by libvirt, sound, USB redirection), at the
+  address `virsh domdisplay` gives: all of the above works, but for one thing seen in the guest:
+  its agent at times said "out of memory allocating clipboard buffer" for 10 MB copied there,
+  and the paste here gets nothing.
+- **A machine with 3D acceleration** (`gl=on`) shows no picture through a port, in rustytsc
+  ("shows no picture") or in remote-viewer (QEMU 10.2): it takes the local socket, S3's
+  `spice+unix`, and the GL scanout.
+- **Proxmox:** S3's `.vv` files, below.
+- **Not tried:** a Windows guest and its agent, another computer.
+
+**Progress (2026-12-29, the same branch), sound and the microphone:**
+- **The machine's sound** plays through the player RDP and VNC use (`session::sound::Output`
+  over `crates/audio`), by the same rows: "Remote audio", "Audio buffer", "Sound delay". With
+  "Play on remote computer" or "Do not play" its channel isn't opened. The library decodes
+  (Opus), and is told how long until sound is heard, so that it shows video streams as late.
+- **The machine's volume** is ours to apply: QEMU leaves it to a client. Its scale is a volume
+  control's, the amplitude its cube, as virt-viewer has it: the same machine measured equally
+  loud in both (-10.1 and -28.9 dBFS).
+- **The microphone** ("Remote audio recording", off by default, asked about for a file from
+  elsewhere) is open only while a program in the machine records. `audio::Recorder` records
+  through PulseAudio's API, which PipeWire desktops serve, as FreeRDP does for RDP.
+- **A sound channel that fails** is said in the log, and the session goes on without it.
+- **Tried in the GNOME guest,** with an Intel HDA card and PipeWire there: a tone heard with
+  no gap, the desktop's volume and mute followed, a tone recorded there with no gap; and the
+  same with Proxmox's own sound device (`ich9-intel-hda`), through its proxy. A clip
+  that flashes and beeps at once: the sound came 94 ms after the picture with video as a
+  stream, 189 ms as plain drawing (the measuring's own delay in both); virt-viewer 108 and
+  212.
+- **Checks:** unit tests, and `spice-smoke.sh`'s case `sound`: a one-sector guest with a sound
+  card (`tests/smoke/ses-sound.S`) that plays a tone, turns it down, and sends back what it
+  records.
+- **Not there:** the least delay a server may ask for (`min-latency`, for its video's bit
+  rate). **Not tried:** a real sound card and microphone here, Windows as the guest,
+  a slow network.
+
+**Progress (2026-12-30, the same branch), reconnecting:** by VNC's rules and settings
+("Reconnect if the connection is dropped", "Reconnect attempts"), told in the same words.
+- **A broken connection is told from a closed one** by the channels' own sockets
+  (`crates/spice/src/link.rs`): the library says "closed" of both. A session is brought
+  back after a reset or a silence; one that the server closed has ended (the machine was
+  shut down, or another viewer took it), and isn't made again. If a server closes one
+  channel and resets another, it closed them.
+- **A dead link** is noticed after nine seconds, by TCP's keepalive on each channel: the
+  library waits for ever. A machine that stands still while its computer answers isn't
+  noticed: SPICE's client has nothing to ask it.
+- **The same library session connects again,** at once, then every three seconds. The
+  server is reached first as for a first connection, so a certificate accepted before isn't
+  asked about, and another one is. The password is the one held in the keyring; the library
+  keeps none between connections. A password that came with a file which names its own
+  authority is held for the session too now, though never saved.
+- **What comes back:** the picture, the keyboard and mouse, and with the agent the window's
+  size (the one it has by then) and the clipboard (what was copied meanwhile); sound that
+  still plays there, and the microphone. What was typed meanwhile isn't replayed.
+- **Proxmox:** a ticket is good for 40 seconds, so only an early break is made good. Later
+  the proxy refuses it, which ends the session at once, with the advice to get a new file.
+  (An answer of 401, 403 or 407 from any proxy is final.)
+- **Checked:** `scripts/spice-smoke.sh back`: a reset through a relay, a network that goes
+  silent (in a network namespace, which needs no root here), another viewer, and the
+  settings; with TLS and a password. GNOME in a real guest whose network goes away for some
+  fifteen seconds, on virtio and QXL (where GNOME doesn't take the window's size, with or
+  without a break), with a tone playing there, and with a program there recording;
+  Proxmox VE with a fresh ticket and a stale one.
+- **Not checked:** a real network that goes away, a machine that moves to another host.
+
+**Progress (2026-12-30, the same branch), several monitors:** "Use all my monitors",
+"Monitors to use" and "Span the monitors" work as for RDP and VNC, by the app's own code.
+- **A machine's displays are one desktop** (`crates/spice/src/displays.rs`), whether each is
+  a channel of its own (virtio graphics; several QXL cards, as Windows guests have) or a
+  part of one channel's picture (one QXL card, as Linux guests have).
+- **With the agent** the machine gets our monitors as its displays. They are numbered from
+  left to right, since guests lay them out in that order: the agent has no way to say where
+  they lie. So monitors one above the other show right, but in the guest they are side by side.
+  Those already on get their size first, then the others are switched on: Plasma keeps the
+  old size, and overlaps them, otherwise.
+- **Without it,** or where the machine doesn't take the layout within 2.5 s, its own
+  displays go each on one of our monitors. With fewer displays than monitors the first
+  monitors are used, and the log says so.
+- **A display asked off isn't shown any longer,** whatever the server sends for it: QEMU
+  goes on with a black picture of the same size and doesn't tell. The guest needs some
+  four seconds to move its windows over.
+- **A session on one monitor** shows the first display alone where the agent can switch the
+  others off (left on by an earlier session, say), and all of them side by side where not.
+- **Reconnecting** brings back all of them, or those that are wanted by then.
+- **How a machine gets several displays** is its owner's setting: `max_outputs` of QEMU's
+  virtio or QXL card, "heads" in libvirt, Proxmox's "SPICE dual monitor".
+- **Checked:** `scripts/spice-smoke.sh displays` (a one-sector guest with two graphics
+  cards, a real agent). GNOME and Plasma in a real guest, on virtio and on one QXL card
+  with two outputs: two monitors, spanning, a monitor unplugged and back, a window
+  afterwards; on virtio with GNOME also three monitors for two displays and a network that
+  goes away; GNOME with two QXL cards, which keeps its own sizes there. Proxmox VE with
+  its dual-monitor setting, through its proxy: two monitors, and one unplugged.
+- **Known:** the library sometimes logs "decode: assertion 'image != NULL' failed" as the
+  displays change right after connecting (2 of 18 such sessions with Plasma, none of 18
+  with GNOME). The picture was right each time; the cause isn't known.
+- **Not tried:** Windows as the guest, X11 desktops, more than two displays.
 
 ### S3. SPICE connections (weight 2)
 
@@ -2545,6 +2655,36 @@ session with a virtual machine's screen, keyboard, mouse and password.
   Remmina's SPICE entries imported.
 - An `ssh` jump (`ssh -W`), shared with VNC's V6 if that came first, for libvirt over
   SSH as virt-manager does.
+
+**Progress (2026-12-29, the same branch): `.vv` files, and Proxmox with them.** Opened from
+the file manager or as `rustytsc FILE`, a `.vv` file connects after the question every file
+from elsewhere gets, which names its proxy and says when it brings its own certificate
+authority. For SPICE and for VNC (without a proxy).
+- **The file** becomes ours: `spice proxy`, `spice ca` (the PEM, on one line, no row in the
+  dialog), `spice host subject`. A window unless it says `fullscreen=1`, as in virt-viewer.
+- **Its password** never goes into a file or a command line: the app keeps it in memory and
+  gives it once, when the session asks. A file with `delete-this-file=1` is deleted once its
+  session has started, as virt-viewer does, and isn't imported or opened in the dialog:
+  it is good for one connection.
+- **Proxmox's "computer" is a ticket** (`pvespiceproxy:TIME:MACHINE:NODE:PORT::SIGNATURE`),
+  good for 40 s, the password for 30. People see "machine 100 on pve"; it is in no list of
+  recent computers. A stale one says to get a new file. Its proxy reads the ticket from the
+  Host line of the CONNECT, not from the CONNECT itself.
+- **The certificate** is checked with the file's authority alone, and against its subject
+  instead of the host's name; one that fails is asked about, as elsewhere. Where the
+  authority is someone else's file's, no saved password is used and none is saved, and
+  "Don't ask me again" isn't offered: the file could name any computer and vouch for
+  whoever answers.
+- **Tried with Proxmox VE 9.3.1** in a virtual machine here, one node: a machine without a system, and the
+  GNOME guest above inside it, on VirtIO graphics (all of the guest's checks pass, its size
+  too) and on QXL (all but GNOME's size, as everywhere). The file came from the API call
+  the SPICE button makes (`pvesh create .../spiceproxy`), not from a browser.
+- **Checks:** `spice-smoke.sh`'s case `proxy` (a proxy that wants the ticket as Proxmox's
+  does), `launcher-smoke.sh`'s V3 and V4.
+- **Not tried:** a cluster, where the proxy passes the connection on to another node; a node
+  with a certificate of the user's own; oVirt's files; a file from a browser's download.
+- **Left of S3:** `spice+unix`, `spice://` links from other programs, Remmina's SPICE
+  entries, SSH, the rows for the codec and compression.
 
 ### S4. SPICE redirection (weight 2)
 

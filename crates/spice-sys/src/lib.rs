@@ -7,7 +7,7 @@
 //! Most of its interface is GObject's own (properties and signals, which `glib` reaches
 //! by name, checking their types as it goes). Only what has no such form is a function
 //! here. The signatures and values are those of spice-gtk 0.42's `channel-display.h`,
-//! `channel-inputs.h` and `spice-session.c`, and spice-protocol's `enums.h`; the library
+//! `channel-inputs.h`, `channel-playback.h`, `channel-record.h` and `spice-session.c`, and spice-protocol's `enums.h`; the library
 //! has kept its ABI (`libspice-client-glib-2.0.so.8`) since 2012.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -36,11 +36,17 @@ pub mod channel {
     pub const DISPLAY: i32 = 2;
     pub const INPUTS: i32 = 3;
     pub const CURSOR: i32 = 4;
+    /// The machine's sound.
+    pub const PLAYBACK: i32 = 5;
+    /// This computer's microphone.
+    pub const RECORD: i32 = 6;
 }
 
 /// What the machine's agent can do: a bit each in the main channel's `agent-caps-0`
 /// (`VD_AGENT_CAP_…`).
 pub mod agent {
+    /// It takes where the pointer is, and on which display.
+    pub const MOUSE_STATE: u32 = 1;
     /// It takes the monitors' sizes.
     pub const MONITORS_CONFIG: u32 = 1 << 1;
     /// Its clipboard says what it holds, and gives it when asked.
@@ -165,6 +171,10 @@ library! {
     main_clipboard_request: c"spice_main_channel_clipboard_selection_request", fn(*mut GObject, c_uint, u32);
     /// Ours, as the machine asked for it: which selection, the type, the bytes (copied).
     main_clipboard_notify: c"spice_main_channel_clipboard_selection_notify", fn(*mut GObject, c_uint, u32, *const u8, usize);
+    /// How long until what came last is heard, in milliseconds: video waits as long.
+    playback_set_delay: c"spice_playback_channel_set_delay", fn(*mut GObject, u32);
+    /// The microphone's samples (copied), their bytes, and a time that nothing reads.
+    record_send_data: c"spice_record_channel_send_data", fn(*mut GObject, *mut c_void, usize, u32);
     /// Bit 0 scroll, 1 num, 2 caps lock.
     inputs_set_key_locks: c"spice_inputs_channel_set_key_locks", fn(*mut GObject, c_uint);
 }
@@ -193,6 +203,18 @@ pub unsafe fn text(s: *const c_char) -> String {
     }
     // SAFETY: as the caller says.
     unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+}
+
+/// `SpiceDisplayMonitorConfig`: a display that a channel's surface shows.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorConfig {
+    pub id: c_uint,
+    pub surface_id: c_uint,
+    pub x: c_uint,
+    pub y: c_uint,
+    pub width: c_uint,
+    pub height: c_uint,
 }
 
 /// A pointer as GObject's signals carry it.
