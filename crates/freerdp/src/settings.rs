@@ -453,7 +453,7 @@ impl SettingsRef {
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
         // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
         // user's profile instead of adding ours, so the server's culture decides how keys
-        // are interpreted. Keys are sent as scancodes, which carry no layout.
+        // are interpreted. A file can request another layout for keys sent as scancodes.
         self.set_u32(U::FreeRDP_KeyboardLayout, 0)?;
         self.set_string(S::FreeRDP_ClientProductId, Some("rustytsc"))?;
         // RemoteApp: window icons up to 96 pixels (TS_RAIL_CLIENTSTATUS_HIGH_DPI_ICONS_
@@ -1163,6 +1163,15 @@ redirectsmartcards:i:1\nredirectclipboard:i:1\nredirectprinters:i:1\nredirectweb
         s.set_u32(U::FreeRDP_ConnectionType, sys::CONNECTION_TYPE_WAN).unwrap();
         assert!(!s.classic_on_lan().unwrap());
         assert_eq!(s.get_u32(U::FreeRDP_ConnectionType), sys::CONNECTION_TYPE_WAN);
+    }
+
+    #[test]
+    fn requested_layout_applies_even_with_local_text() {
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        let file = rdpfile::RdpFile::parse_str("full address:s:h\nrustytsc keyboard layout:i:1034\nrustytsc local text:i:1\n");
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(s.get_u32(U::FreeRDP_KeyboardLayout), 0x040a);
     }
 
     #[test]

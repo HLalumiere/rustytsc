@@ -19,7 +19,8 @@
 #        and let go when the window loses the keyboard;
 #   E1   every kind of key reaches the server as its scancode (extended keys, Pause,
 #        Ctrl+Break, Shift); keys held when focus leaves are released there, nothing
-#        repeats or is pressed again on return, nothing sticks;
+#        repeats or is pressed again on return, nothing sticks; with local text, a
+#        character as Unicode while Ctrl+A and Enter stay scancodes;
 #   E2   lock keys set or cleared while another window has focus reach the server on
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
@@ -967,6 +968,22 @@ case_E5() {
     nothing_held "E5: no key left down" "$m"
 }
 
+case_E1_unicode() {
+    local m
+    smoke_rdp "$W/unicode.rdp" "screen mode id:i:1" "rustytsc local text:i:1"
+    start_session unicode "$W/unicode.rdp" /w:1600 /h:900 || return
+    focus_session
+    kb m0 l0 s300
+    m=$(server_mark)
+    kb +30 -30 +29 m4 +30 -30 m0 -29 +28 -28 s300
+    printf '%s\n' "unicode 0000 0061" "unicode 8000 0061" \
+        "key 0000 001D" "key 0000 001E" "key 8000 001E" "key 8000 001D" \
+        "key 0000 001C" "key 8000 001C" > "$W/unicode.want"
+    settled 5 events_are "$W/unicode.want" "$m" key unicode
+    same "E1: local text sends a as Unicode, Ctrl+A and Enter as keys" "$W/unicode.want"
+    end_session 0
+}
+
 # The shared session first, then the cases with sessions of their own.
 for c in E3 E1 E2 E5; do
     run "$c" || continue
@@ -978,6 +995,7 @@ for c in E3 E1 E2 E5; do
     "case_$c"
 done
 [ -n "${INPUT_UP:-}" ] && end_session 0
+run E1 && case_E1_unicode
 for c in E6 E6T R5 G6 B5; do
     run "$c" || continue
     echo "--- $c"

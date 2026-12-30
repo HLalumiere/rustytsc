@@ -239,6 +239,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | E1 keyboard, mouse, pointer | session `windowed-desktop` | Type in Notepad (AltGr, dead keys); back and forward buttons; the pointer over text, edges, links; Ctrl+Alt+M on a page that takes the mouse (mdn.github.io/dom-examples/pointer-lock) | The server's layout makes the right characters, nothing sticks; shapes as on Windows, no lag; the pointer locked while the page has it | `mouse cursor channel: open` | |
+| E1 layout check | Manual: save and reopen a desktop and a Notepad RemoteApp connection, local and remote layouts different | In Local Resources → Keyboard try 0, then a different Windows layout ID (1034 for Spanish), reconnecting each time. Enable local text and retry in a tab, a window and RemoteApp. Type symbols, Shift and AltGr, hold a letter (including on KDE), try Ctrl+A, Alt+F, arrows and Enter. Change focus and return. | Defaults keep the remote layout. Windows receives the requested layout on a fresh session. With local text, characters follow the local layout, repeat stops on release, shortcuts and navigation still work. Turning off advanced Unicode input disables local text without losing the choice. | | |
 
 ### F. Clipboard
 | Id | Setup | You do | Pass when | Auto | Requires |

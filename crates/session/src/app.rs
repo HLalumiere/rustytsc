@@ -368,6 +368,8 @@ pub struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer<()>>,
     mods: Modifiers,
+    /// Send printable text in the local layout, including repeats.
+    pub local_text: bool,
     /// Scancodes currently held down on the server, released if focus is lost.
     pressed: HashSet<u32>,
     /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
@@ -583,6 +585,7 @@ impl App {
             keyboard: None,
             pointer: None,
             mods: Modifiers::default(),
+            local_text: false,
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
             alt_alone: false,
@@ -1584,9 +1587,8 @@ impl App {
     /// locally, as in mstsc. Pause without Ctrl uses FreeRDP's pause sequence. A key with no
     /// scancode that still produced `text` (keyboard-specific symbol keys) is sent as Unicode.
     ///
-    /// Keys go to the server as physical positions, so the remote session's own keyboard
-    /// layout and IME turn them into characters; the local layout and any local IME
-    /// (this client doesn't use text-input) play no part. `keysym` goes with each: what
+    /// By default keys go as physical positions, so the remote session's own keyboard
+    /// layout and IME turn them into characters. `keysym` goes with each: what
     /// the key types in the local layout as it is now (its level, its group; a dead key
     /// as the dead key it is, uncomposed), or 0 where nobody knows. A protocol that names
     /// keys by what they type goes by that, and the server makes characters of dead keys.
@@ -1629,7 +1631,10 @@ impl App {
             }
             return;
         }
-        let Some(sc) = keymap::scancode(evdev) else {
+        let unicode = down && self.local_text && printable_text(&self.mods, text);
+        let Some(sc) = keymap::scancode(evdev).filter(|_| !unicode) else {
+            // Each repeat supplies its own text. Nothing goes into `pressed`, so
+            // the physical release (even with different modifiers) has no key to lift.
             if let (true, Some(t)) = (down, text) {
                 for code in t.encode_utf16() {
                     self.send(InputEvent::Unicode { code, down: true });
@@ -2181,6 +2186,12 @@ impl KeyboardHandler for App {
         let enter = std::mem::take(&mut self.sync_locks);
         self.send_locks(enter);
     }
+}
+
+/// Shift and level selectors such as AltGr can make text. A shortcut can also
+/// carry printable text, and Enter, Tab and Backspace can carry control characters.
+fn printable_text(mods: &Modifiers, text: Option<&str>) -> bool {
+    !mods.ctrl && !mods.alt && !mods.logo && text.is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
 }
 
 /// How far a frame's scrolling turns the wheel, in 120ths of a notch (Wayland's sign:
@@ -2779,6 +2790,26 @@ mod tests {
         assert!(!waits_for_frame(true, false, Some(drawn), soon));
         assert!(!waits_for_frame(true, true, None, soon));
         assert!(!waits_for_frame(true, true, Some(drawn), drawn + RESIZE_FRAME_WAIT));
+    }
+
+    #[test]
+    fn local_text_leaves_shortcuts_and_control_keys_alone() {
+        use super::{printable_text, Modifiers};
+        let mut mods = Modifiers::default();
+        assert!(printable_text(&mods, Some("ñ🎉")));
+        for text in [None, Some(""), Some("\r"), Some("\t"), Some("\u{8}"), Some("\u{7f}")] {
+            assert!(!printable_text(&mods, text));
+        }
+        mods.shift = true;
+        assert!(printable_text(&mods, Some("A")));
+        mods.ctrl = true;
+        assert!(!printable_text(&mods, Some("C")));
+        mods.ctrl = false;
+        mods.alt = true;
+        assert!(!printable_text(&mods, Some("F")));
+        mods.alt = false;
+        mods.logo = true;
+        assert!(!printable_text(&mods, Some("E")));
     }
 
     #[test]
