@@ -1,0 +1,15 @@
+[package]
+name = "spice-sys"
+description = "Raw bindings to spice-client-glib, loaded when a SPICE connection is made"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# GObject's types, which the library's are. (glib itself is linked already: the session
+# has it for its notifications.)
+glib = "0.22"
+libloading = "0.8"

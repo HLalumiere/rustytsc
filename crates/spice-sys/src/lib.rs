@@ -1,0 +1,163 @@
+//! Raw bindings to spice-client-glib (spice-gtk's half without GTK, LGPL-2.1).
+//!
+//! The library is loaded at run time, as libsecret is: rustytsc starts without it, and
+//! only a SPICE connection says that it is missing. So nothing of it is needed to build
+//! either, and what is used of it is declared here by hand.
+//!
+//! Most of its interface is GObject's own (properties and signals, which `glib` reaches
+//! by name, checking their types as it goes). Only what has no such form is a function
+//! here. The signatures and values are those of spice-gtk 0.42's `channel-display.h`,
+//! `channel-inputs.h` and `spice-session.c`, and spice-protocol's `enums.h`; the library
+//! has kept its ABI (`libspice-client-glib-2.0.so.8`) since 2012.
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::sync::OnceLock;
+
+use glib::gobject_ffi::GObject;
+
+/// The library's file, by the name of its ABI.
+pub const SONAME: &str = "libspice-client-glib-2.0.so.8";
+
+/// `SpiceChannelEvent`: what a channel's `channel-event` signal says.
+pub mod event {
+    pub const OPENED: i32 = 10;
+    pub const SWITCHING: i32 = 11;
+    pub const CLOSED: i32 = 12;
+    pub const ERROR_CONNECT: i32 = 20;
+    pub const ERROR_TLS: i32 = 21;
+    pub const ERROR_LINK: i32 = 22;
+    pub const ERROR_AUTH: i32 = 23;
+    pub const ERROR_IO: i32 = 24;
+}
+
+/// A channel's kind (its `channel-type` property).
+pub mod channel {
+    pub const MAIN: i32 = 1;
+    pub const DISPLAY: i32 = 2;
+    pub const INPUTS: i32 = 3;
+    pub const CURSOR: i32 = 4;
+}
+
+/// `SpiceMouseMode`: the main channel's `mouse-mode` property.
+pub mod mouse {
+    /// The guest's mouse takes how far ours moved.
+    pub const SERVER: i32 = 1;
+    /// It takes where ours is (a tablet, or the guest's agent).
+    pub const CLIENT: i32 = 2;
+}
+
+/// `SpiceMouseButton`. A button's bit in a mask is `1 << (button - 1)`.
+pub mod button {
+    pub const LEFT: i32 = 1;
+    pub const MIDDLE: i32 = 2;
+    pub const RIGHT: i32 = 3;
+    /// The wheel, a step away from the user.
+    pub const UP: i32 = 4;
+    pub const DOWN: i32 = 5;
+    pub const SIDE: i32 = 6;
+    pub const EXTRA: i32 = 7;
+}
+
+/// `SpiceSurfaceFmt`: how a primary surface holds its pixels.
+pub mod surface {
+    pub const RGB555: i32 = 16;
+    pub const RGB565: i32 = 80;
+    pub const XRGB32: i32 = 32;
+    pub const ARGB32: i32 = 96;
+}
+
+/// `SpiceDisplayPrimary`: a display channel's picture. `data` is the library's, good
+/// until its thread's main loop runs again.
+#[repr(C)]
+pub struct DisplayPrimary {
+    pub format: c_int,
+    pub width: c_int,
+    pub height: c_int,
+    pub stride: c_int,
+    pub shmid: c_int,
+    pub data: *mut u8,
+    /// The server says the picture is one to show.
+    pub marked: c_int,
+}
+
+/// `GError`'s start, as `spice_channel_get_error` gives it.
+pub type GError = glib::ffi::GError;
+
+macro_rules! library {
+    ($($(#[$doc:meta])* $name:ident: $symbol:literal, fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        /// The library's functions. (Every channel is its GObject.) To be called on the
+        /// thread that runs GLib's default main context, and on no other.
+        pub struct Library {
+            $($(#[$doc])* pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            /// Never unloaded: GObject keeps the types it registers for good.
+            _library: libloading::Library,
+        }
+
+        impl Library {
+            fn open() -> Result<Self, String> {
+                // SAFETY: a system library with no more to its initialisation than any
+                // GObject library's, looked for where the system's loader looks.
+                let library = unsafe { libloading::Library::new(SONAME) }.map_err(|e| e.to_string())?;
+                Ok(Library {
+                    // SAFETY: each symbol has the signature its header gives it.
+                    $($name: unsafe { *library.get($symbol.to_bytes_with_nul()).map_err(|e| e.to_string())? },)*
+                    _library: library,
+                })
+            }
+        }
+    };
+}
+
+library! {
+    version: c"spice_util_get_version_string", fn() -> *const c_char;
+    session_new: c"spice_session_new", fn() -> *mut GObject;
+    /// Whether the connection began; how it goes, the channels say.
+    session_connect: c"spice_session_connect", fn(*mut GObject) -> c_int;
+    /// From an idle call later on; `disconnected` is the signal that it is done.
+    session_disconnect: c"spice_session_disconnect", fn(*mut GObject);
+    channel_connect: c"spice_channel_connect", fn(*mut GObject) -> c_int;
+    /// Why the channel failed, or null. The channel's own.
+    channel_get_error: c"spice_channel_get_error", fn(*mut GObject) -> *const GError;
+    /// False when there is no such surface.
+    display_get_primary: c"spice_display_channel_get_primary", fn(*mut GObject, u32, *mut DisplayPrimary) -> c_int;
+    /// Across, down, and the buttons held.
+    inputs_motion: c"spice_inputs_channel_motion", fn(*mut GObject, c_int, c_int, c_int);
+    /// Across, down, the display they are on, and the buttons held.
+    inputs_position: c"spice_inputs_channel_position", fn(*mut GObject, c_int, c_int, c_int, c_int);
+    inputs_button_press: c"spice_inputs_channel_button_press", fn(*mut GObject, c_int, c_int);
+    inputs_button_release: c"spice_inputs_channel_button_release", fn(*mut GObject, c_int, c_int);
+    /// An XT set 1 scancode, with 0x100 for one behind an 0xe0.
+    inputs_key_press: c"spice_inputs_channel_key_press", fn(*mut GObject, c_uint);
+    inputs_key_release: c"spice_inputs_channel_key_release", fn(*mut GObject, c_uint);
+    /// Bit 0 scroll, 1 num, 2 caps lock.
+    inputs_set_key_locks: c"spice_inputs_channel_set_key_locks", fn(*mut GObject, c_uint);
+}
+
+/// The library, loaded the first time it is asked for; else why it can't be.
+pub fn library() -> Result<&'static Library, &'static str> {
+    static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
+    LIBRARY.get_or_init(Library::open).as_ref().map_err(String::as_str)
+}
+
+impl Library {
+    /// The library's version ("0.42").
+    pub fn version(&self) -> String {
+        // SAFETY: a string that lives as long as the library, which is never unloaded.
+        unsafe { text((self.version)()) }
+    }
+}
+
+/// A C string's text, with what isn't UTF-8 replaced; empty for null.
+///
+/// # Safety
+/// `s` is null or points to a string that ends in a zero byte.
+pub unsafe fn text(s: *const c_char) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    // SAFETY: as the caller says.
+    unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+}
+
+/// A pointer as GObject's signals carry it.
+pub type Pointer = *mut c_void;

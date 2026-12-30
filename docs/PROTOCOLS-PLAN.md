@@ -2444,6 +2444,18 @@ on a thread of its own, as FreeRDP runs on its own.
   Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
   and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
 
+**Progress (2026-12-29, branch `claude/spice-integration-ab143b`):** the module is built,
+the packages' part isn't.
+- **`crates/spice-sys`** declares the fourteen functions used, by hand, and nothing is needed
+  to build: the rest of the library is GObject's properties and signals, which the `glib`
+  crate reaches by name. **`crates/spice`** runs it: `Session::connect`, a `Handler`, and
+  a `SessionHandle` that is the `Backend`.
+- **One connection in a process:** the library keeps its timers on GLib's default main
+  context, so the connection's thread runs that one. A second says so and ends.
+- **Nothing of this machine's is offered:** the library's own defaults share `~/Public`,
+  sound and USB devices; all are off until a setting asks for them.
+- **Left:** the packages' dependencies, the Flatpak's modules, the notices.
+
 ### S2. SPICE sessions (weight 3)
 
 - **Picture:** the display channel's primary surface is copied, rectangle by rectangle as
@@ -2461,6 +2473,27 @@ on a thread of its own, as FreeRDP runs on its own.
 - **Security:** TLS with the CA from the file or the system, and the host subject the
   `.vv` file names, through the certificate prompt; the ticket password through the
   password prompt; Proxmox's proxy (`spiceproxy`, an HTTP CONNECT).
+
+**Progress (2026-12-29, the same branch), the first part:** `spice://host:port` opens a
+session with a virtual machine's screen, keyboard, mouse and password.
+- **Picture:** changed rectangles are gathered, joined where they meet, and copied out a
+  frame at a time; with three frames not yet shown nothing is copied, and what changes
+  meanwhile is one later frame. Sizes change with the machine's screen. With and without
+  the GPU.
+- **Input:** keys by scancode, Pause, the locks, the wheel, five buttons; the mouse as a
+  place or as motion, whichever the machine takes, with the pointer locked by Ctrl+Alt+M.
+- **Password:** asked for each time, three tries, with the word that the connection isn't
+  encrypted. None is saved: VNC's rules for a server that isn't checked (`SignIn`, in
+  `session/src/vnc.rs`) are to be shared first.
+- **Left of S2:** TLS and its certificate prompt, the saved password, the agent's part (the
+  window's size, several monitors, the clipboard), sound both ways, a machine's further
+  displays (the log says that they aren't shown), Proxmox's proxy, reconnecting. The
+  dialog already offers SPICE, and with it the rows every protocol has, some of which do
+  nothing for SPICE yet (sound, the clipboard, monitors, reconnecting): not to be released
+  before they do, or are hidden.
+- **Checks:** unit tests, and `scripts/spice-smoke.sh` against a real QEMU with the
+  one-sector guest (12 s). **Not tried:** a guest with a system in it, so neither the
+  pointer's shapes, QXL's drawing nor video; Proxmox, libvirt, another computer.
 
 ### S3. SPICE connections (weight 2)
 

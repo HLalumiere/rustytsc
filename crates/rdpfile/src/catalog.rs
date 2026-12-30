@@ -29,6 +29,8 @@ pub enum Protocol {
     Rdp,
     /// RFB, the protocol of VNC.
     Vnc,
+    /// SPICE, the protocol of QEMU's virtual machines.
+    Spice,
 }
 
 /// The key that names a connection's protocol ([`Protocol::name`]). A file without it
@@ -49,13 +51,14 @@ impl std::default::Default for Protocol {
 
 impl Protocol {
     /// Those built in.
-    pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc];
+    pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc, Protocol::Spice];
 
     /// Its name in a file (`rustytsc protocol:s:vnc`) and before `://` in an address.
     pub fn name(self) -> &'static str {
         match self {
             Protocol::Rdp => "rdp",
             Protocol::Vnc => "vnc",
+            Protocol::Spice => "spice",
         }
     }
 
@@ -64,6 +67,7 @@ impl Protocol {
         match self {
             Protocol::Rdp => "RDP",
             Protocol::Vnc => "VNC",
+            Protocol::Spice => "SPICE",
         }
     }
 
@@ -76,7 +80,8 @@ impl Protocol {
     pub fn default_port(self) -> u16 {
         match self {
             Protocol::Rdp => crate::config::DEFAULT_PORT,
-            Protocol::Vnc => 5900,
+            // (SPICE has none registered: QEMU's displays, of either kind, count from here.)
+            Protocol::Vnc | Protocol::Spice => 5900,
         }
     }
 
@@ -202,7 +207,7 @@ impl Protocol {
     pub fn extension(self) -> &'static str {
         match self {
             Protocol::Rdp => "rdp",
-            Protocol::Vnc => EXTENSION,
+            Protocol::Vnc | Protocol::Spice => EXTENSION,
         }
     }
 
@@ -738,7 +743,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc frame acknowledge", page: Page::Codecs, section: "Codecs", label: "Frames in flight", help: "How many frames the server may send ahead of what is shown; 0 for no limit", default: Default::Int(2), widget: Widget::Number { min: 0, max: 30, unit: "" }, applies: Applies::FreeRdp("FrameAcknowledge"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc suppress output", page: Page::Codecs, section: "Codecs", label: "Pause drawing while minimized", help: "Tell the computer to stop drawing while the window is minimized or hidden, or its tab isn't shown", default: ON, applies: Applies::FreeRdp("SuppressOutput"), advanced: true, ..BASE },
     // Diagnostics.
-    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
+    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, spice, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc log level", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log level", help: "How much FreeRDP writes to the log", widget: Widget::Words(LOG_LEVEL), option: Some("--log-level"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc log filter", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log filter", help: "Such as com.freerdp.channels.rdpsnd.*:DEBUG", option: Some("--log-filter"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc log file", page: Page::Diagnostics, section: "Logging", label: "Log file", help: "Instead of the session's log", widget: Widget::Path, option: Some("--log-file"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
@@ -964,8 +969,10 @@ mod tests {
         // RDP's alternate address names no protocol.
         assert_eq!(of("full address:s:host\nalternate full address:s:vnc://other\n"), Protocol::Rdp);
         // A protocol we don't have: shown as RDP's, and said so that nothing connects.
-        let f = RdpFile::parse_str("rustytsc protocol:s:spice\nfull address:s:host\n");
-        assert_eq!((Protocol::of_file(&f), Protocol::unknown(&f)), (Protocol::Rdp, Some("spice")));
+        let f = RdpFile::parse_str("rustytsc protocol:s:ssh\nfull address:s:host\n");
+        assert_eq!((Protocol::of_file(&f), Protocol::unknown(&f)), (Protocol::Rdp, Some("ssh")));
+        assert_eq!(of("full address:s:spice://host\n"), Protocol::Spice);
+        assert_eq!(of("rustytsc protocol:s:spice\nfull address:s:host\n"), Protocol::Spice);
         assert_eq!(Protocol::unknown(&RdpFile::parse_str("rustytsc protocol:s:Vnc\n")), None);
         assert_eq!(Protocol::unknown(&RdpFile::parse_str("full address:s:host\n")), None);
         for p in Protocol::ALL {
@@ -1004,6 +1011,13 @@ mod tests {
             assert_eq!(vnc(&format!("full address:s:{bad}\n")), None, "{bad}");
         }
         assert_eq!(vnc(""), None);
+        // SPICE's reads as VNC's does; an address of the other's isn't its own.
+        let spice = |text: &str| Protocol::Spice.target(&RdpFile::parse_str(text));
+        assert_eq!(spice("full address:s:spice://host\n"), a("host", 5900));
+        assert_eq!(spice("full address:s:spice://[fe80::1]:5930\n"), a("fe80::1", 5930));
+        for bad in ["spice://", "vnc://host", "spice://host:5930?tls-port=1", "spice://me@host"] {
+            assert_eq!(spice(&format!("rustytsc protocol:s:spice\nfull address:s:{bad}\n")), None, "{bad}");
+        }
         // RDP's alternate address isn't VNC's.
         assert_eq!(vnc("full address:s:vnc://host\nalternate full address:s:other\n"), a("host", 5900));
         // RDP's is rdpfile's own reading, but for an address that is another protocol's.
@@ -1055,6 +1069,7 @@ mod tests {
             match p {
                 Protocol::Rdp => &["Protocol::Rdp", "freerdp", "RdpEvent", "RdpCommand", "Event::Rdp", "crate::bridge", "crate::gateway"],
                 Protocol::Vnc => &["Protocol::Vnc", "rfb::", "crate::vnc"],
+                Protocol::Spice => &["Protocol::Spice", "spice::", "crate::spice"],
             }
         }
         /// The interface's code, from `crates`.

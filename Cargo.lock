@@ -1449,6 +1449,7 @@ dependencies = [
  "rfb",
  "sctk-adwaita",
  "smithay-client-toolkit",
+ "spice",
  "wayland-backend",
  "wayland-client",
  "wayland-egl",
@@ -1593,6 +1594,25 @@ dependencies = [
  "wayland-scanner",
  "xkbcommon",
  "xkeysym",
+]
+
+[[package]]
+name = "spice"
+version = "1.10.2"
+dependencies = [
+ "glib",
+ "layout",
+ "remote",
+ "spice-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "spice-sys"
+version = "1.10.2"
+dependencies = [
+ "glib",
+ "libloading",
 ]
 
 [[package]]

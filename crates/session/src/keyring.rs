@@ -21,6 +21,8 @@ pub enum Kind {
     /// A VNC server: kept for its host and port together ([`Target::at`]), since each
     /// port of a machine is a desktop with a password of its own.
     Vnc,
+    /// A SPICE server: kept as a VNC server's is.
+    Spice,
 }
 
 impl Kind {
@@ -29,6 +31,7 @@ impl Kind {
             Kind::Server => c"server",
             Kind::Gateway => c"gateway",
             Kind::Vnc => c"vnc",
+            Kind::Spice => c"spice",
         }
     }
 
@@ -37,6 +40,7 @@ impl Kind {
             Kind::Server => "remote computer",
             Kind::Gateway => "gateway",
             Kind::Vnc => "VNC server",
+            Kind::Spice => "SPICE server",
         }
     }
 }

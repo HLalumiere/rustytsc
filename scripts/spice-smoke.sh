@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# Smoke test for SPICE sessions: rustytsc-session on a real QEMU's SPICE display, in a
+# headless sway, driven through a virtual keyboard and pointer. No remote computer, and no
+# system in the machine: it boots from one sector (tests/smoke/ses-boot.S), which writes
+# every byte of its keyboard and PS/2 mouse on the serial line and changes its screen's
+# size on two keys.
+#
+# What it checks (docs/PROTOCOLS-PLAN.md, S1 and S2), a case each:
+#   console   a connection named by its address (spice://) shows the machine's screen in a
+#             window of its size, and says it isn't encrypted; keys arrive as the keys they
+#             are, those of the extended set and Pause too; the machine's screen going from
+#             720x400 to 1024x768 and back, the desktop follows, edge to edge; without a
+#             tablet the machine's mouse goes as far as ours does, and with the pointer
+#             locked past the window's edge; the window closed ends the session (exit 0);
+#   shm       the same screen and its new size without the GPU (--renderer=shm);
+#   tablet    a machine that takes a place: the log doesn't say otherwise, and QEMU's
+#             trace has the click where the window was clicked, and the wheel;
+#   ticket    a password: a wrong one is asked for again and the right one gets in; three
+#             wrong ones end it, and why; no answer ends it; none of them is in the log;
+#   ends      nobody listening, and a machine that goes away: each says so.
+#
+# Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
+#   Build first: scripts/cargo.sh build -p rustytsc-session.
+#   Logs in /tmp/rt-spice-smoke/CASE (SMOKE_DIR). Needs QEMU with its SPICE module
+#   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib and gcc.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
+ALL="console shm tablet ticket ends"
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
+    [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
+    [ $# = 0 ] && set -- $ALL
+    rm -rf "$BASE"
+    mkdir -m 700 "$BASE" || { echo "can't make $BASE afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
+    pids=()
+    trap 'kill "${pids[@]}" 2> /dev/null; wait; exit 130' INT TERM HUP
+    for c in "$@"; do
+        [[ " $ALL " == *" $c "* ]] || { echo "spice-smoke: no case $c ($ALL)"; exit 2; }
+        bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$c" > "$BASE/$c.out" 2>&1 &
+        pids+=($!)
+    done
+    rc=0
+    for i in "${!pids[@]}"; do
+        wait "${pids[$i]}" || rc=1
+        c=${*:$(( i + 1 )):1}
+        grep -aE "^(PASS|FAIL|SKIP):" "$BASE/$c.out" | sed "s/: /: $c: /"
+        grep -aq "^spice-smoke: done" "$BASE/$c.out" || { echo "FAIL: $c: it didn't run to its end"; tail -5 "$BASE/$c.out"; rc=1; }
+    done
+    [ "$rc" = 0 ] && echo "spice-smoke: all passed" || echo "spice-smoke: FAILED"
+    exit "$rc"
+fi
+
+CASE=$1
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
+W=$BASE/$CASE
+FAILED=0
+APP_ID=io.github.hlalumiere.rustytsc
+# A port for each case.
+PORT=5974
+for c in $ALL; do PORT=$(( PORT + 1 )); [ "$c" = "$CASE" ] && break; done
+source "$ROOT/tests/smoke/headless-sway.sh"
+source "$ROOT/tests/smoke/input.sh"
+pass() { echo "PASS: $*"; }
+fail() { echo "FAIL: $*"; FAILED=1; }
+[ -x "$BIN/rustytsc-session" ] || { echo "FAIL: the session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+mkdir -m 700 "$W" || exit 2
+
+stop_machine() { [ -n "${QEMU_PID:-}" ] && kill "$QEMU_PID" 2> /dev/null && wait "$QEMU_PID" 2> /dev/null; QEMU_PID=; }
+stop() {
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
+    kb_stop
+    drop_pointer
+    smoke_term "^$BIN/rustytsc-session "
+    smoke_kill KILL "^$BIN/rustytsc-session "
+    stop_machine
+    smoke_stop_sway
+}
+trap 'stop; exit 130' INT TERM HUP
+trap stop EXIT
+smoke_build_helpers && smoke_start_sway < /dev/null || { stop; exit 2; }
+smoke_watchdog 100
+kb_start || { echo "vk didn't start"; stop; exit 2; }
+keep_pointer
+swaymsg "for_window [app_id=\"$APP_ID\"] floating enable" > /dev/null
+cat > "$W/wins.py" <<'PY'
+import json, sys
+def walk(n):
+    if n.get("app_id") == sys.argv[1]:
+        r, w = n["rect"], n["window_rect"]
+        print("%d %d %d %d" % (r["x"] + w["x"], r["y"] + w["y"], w["width"], w["height"]))
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))
+PY
+box() { read -r WX WY WW WH <<< "$(swaymsg -t get_tree | python3 "$W/wins.py" "$APP_ID" | head -1)"; }
+# at X Y: the output's pixel for the desktop's (DW DH its size).
+DW=720 DH=400
+at() { echo "$(( WX + $1 * WW / DW )) $(( WY + $2 * WH / DH ))"; }
+mark() { wc -l < "$1" 2> /dev/null || echo 0; }
+since() { tail -n +"$(( $2 + 1 ))" "$1" | tr -d '\r'; }
+# until_line FILE ERE SECS [MARK]
+until_line() {
+    local i
+    for i in $(seq $(( $3 * 10 ))); do since "$1" "${4:-0}" 2> /dev/null | grep -aqE -- "$2" && return 0; sleep 0.1; done
+    return 1
+}
+# log_says WHAT ERE SECS [MARK]
+log_says() { if until_line "$LOG" "$2" "$3" "${4:-0}"; then pass "$1"; else fail "$1: no line like '$2'"; tail -4 "$LOG"; fi; }
+
+# bare ARGS...: a machine with nothing to boot, its firmware's text on its SPICE display at
+# $PORT. machine ARGS...: the one-sector guest's. Set SERIAL and TRACE.
+bare() {
+    SERIAL=$W/serial TRACE=$W/trace
+    timeout 90 qemu-system-x86_64 -nodefaults -m 32 -vga std -display none -monitor none -serial "file:$SERIAL" "$@" > "$TRACE" 2>&1 &
+    QEMU_PID=$!
+}
+machine() {
+    gcc -c -m32 "$ROOT/tests/smoke/ses-boot.S" -o "$W/boot.o" && ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$W/boot.o" -o "$W/boot.img" || { fail "the guest didn't build"; return 1; }
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/boot.img,if=floppy" "$@"
+    until_line "$SERIAL" "^ready" 20 || { fail "the guest didn't come up"; tail -3 "$TRACE"; return 1; }
+}
+OPEN="addr=127.0.0.1,port=$PORT,disable-ticketing=on"
+printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:1\n' "$PORT" > "$W/vm.rustytsc"
+# session ARGS...: a session with nobody to ask, and its window.
+session() {
+    LOG=$W/session.log
+    setsid timeout 80 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice "$@" < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    window
+}
+window() {
+    local i
+    until_line "$LOG" "signed in to the remote computer" 20 || { fail "no picture"; tail -5 "$LOG"; return 1; }
+    for i in $(seq 50); do box; [ -n "${WH:-}" ] && break; sleep 0.1; done
+    [ -n "${WH:-}" ] || { fail "no window"; return 1; }
+    sleep 1
+    box
+}
+# gone STATUS HOW
+gone() {
+    local i rc
+    for i in $(seq 100); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.1; done
+    kill -0 "$SPID" 2> /dev/null && { fail "still running 10 s after $2"; kill "$SPID"; return 1; }
+    wait "$SPID"; rc=$?
+    [ "$rc" = "$1" ] && pass "ended after $2 (exit $rc)" || fail "exit $rc after $2, not $1"
+    grep -aqE "panicked|CRITICAL" "$LOG" && fail "in the log: $(grep -a -m1 -E 'panicked|CRITICAL' "$LOG")"
+}
+close_window() { swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1; gone 0 "closing the window"; }
+
+# What the guest had since the mark G: bytes KIND (k, m).
+bytes() { since "$SERIAL" "$G" | awk -v k="$1" '$1 == k { printf "%s%s", s, $2; s = " " }'; }
+until_bytes() {
+    local i got=
+    for i in $(seq 30); do got=$(bytes "$1"); [ "$got" = "$2" ] && break; sleep 0.1; done
+    [ "$got" = "$2" ] && pass "$3 ($got)" || fail "$3: the machine got '$got', not '$2'"
+}
+# moved: how far its mouse went (reports of three bytes, up counted as more).
+moved() {
+    python3 -c '
+import sys
+b = [int(x, 16) for x in sys.argv[1].split()]
+x = y = 0
+for f, dx, dy in zip(b[::3], b[1::3], b[2::3]):
+    x += dx - (256 if f & 0x10 else 0)
+    y -= dy - (256 if f & 0x20 else 0)
+print(x, y)' "$(bytes m)"
+}
+rows_at() { python3 "$ROOT/tests/smoke/pix.py" "$W/large.ppm" find 0 0 "$SWAY_W" "$SWAY_H" $1 60; }
+# sizes: the guest's keys "1" (1024x768, green rows at the top and red at the bottom) and "2".
+sizes() {
+    local i top bottom before
+    kb +2 -2
+    log_says "the machine's screen becomes 1024x768, and the desktop with it" "spice: the desktop is now 1024x768" 5
+    for i in $(seq 20); do
+        sleep 0.2
+        # (All of it on the output, 1600x1000: a window keeps its corner as it grows.)
+        swaymsg "[app_id=\"$APP_ID\"] move position 100 100" > /dev/null
+        grim -t ppm "$W/large.ppm"
+        box
+        top=$(rows_at "0 255 0") bottom=$(rows_at "255 0 0")
+        [[ "$top" == "$WX $WY $(( WX + WW - 1 )) "* && "$bottom" == "$WX "*" $(( WX + WW - 1 )) $(( WY + WH - 1 ))" ]] && break
+    done
+    [[ "$top" == "$WX $WY $(( WX + WW - 1 )) "* && "$bottom" == "$WX "*" $(( WX + WW - 1 )) $(( WY + WH - 1 ))" ]] \
+        && pass "all of it shows, edge to edge of the ${WW}x$WH window" || fail "1024x768 in the window at $WX,$WY ${WW}x$WH: top rows at '$top', bottom ones at '$bottom'"
+    before=$(mark "$LOG")
+    kb +3 -3
+    log_says "and 720x400 again" "spice: the desktop is now 720x400" 5 "$before"
+}
+
+case_console() {
+    local before i
+    machine -spice "$OPEN" && session || return
+    [ "$WW $WH" = "720 400" ] && pass "the machine's text screen, 720x400, in a window of its size" || fail "a window of ${WW}x$WH"
+    grim -t ppm "$W/text.ppm"
+    python3 "$ROOT/tests/smoke/pix.py" "$W/text.ppm" far $(at 0 0) $(at 719 399) 0 0 0 100 100 && pass "with the firmware's text on it" || fail "the screen is black"
+    swaymsg -t get_tree | grep -q '"name": "Not encrypted - ' && pass "the title says that it isn't encrypted" || fail "the title doesn't say that it isn't encrypted"
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at 360 200) 272 0
+    sleep 0.5
+    G=$(mark "$SERIAL")
+    kb +30 -30 +42 +31 -31 -42 +97 -97 +103 -103 +86 -86
+    until_bytes k "1e 9e 2a 1f 9f aa e0 1d e0 9d e0 48 e0 c8 56 d6" "each key arrives as the key it is"
+    G=$(mark "$SERIAL")
+    kb +119 -119
+    until_bytes k "e1 1d 45 e1 9d c5" "Pause too"
+    sizes
+    log_says "the log says that the mouse takes how far the pointer moved" "mouse takes how far the pointer moved, not where it is: Ctrl\+Alt\+M" 1
+    box
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at 360 200) 272 0
+    sleep 0.5
+    G=$(mark "$SERIAL")
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" "@$(at 360 200 | tr ' ' ,)" "~$(at 460 140 | tr ' ' ,),10,20" s200
+    sleep 0.5
+    [ "$(moved)" = "100 -60" ] && pass "its mouse moves as ours does (100 across, 60 up)" || fail "ours went 100 across and 60 up, the machine's $(moved)"
+    before=$(mark "$LOG")
+    kb +29 +56 m12 +50 -50 m0 -56 -29
+    log_says "Ctrl+Alt+M locks the pointer" "^relative mouse: locked, its motion goes as deltas" 5 "$before"
+    G=$(mark "$SERIAL")
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(for i in $(seq 30); do echo ">40,-20 s15"; done) c272 s200
+    sleep 0.5
+    [ "$(moved)" = "1200 -600" ] && pass "locked, it goes as far as ours, past the window's edge" || fail "locked, ours went 1200 across and 600 up, the machine's $(moved)"
+    bytes m | tr ' ' '\n' | awk 'NR % 3 == 1 && $1 ~ /[9b]$/ { n++ } END { exit !n }' && pass "and a click arrives" || fail "no button in the machine's reports"
+    kb +29 +56 m12 +50 -50 m0 -56 -29
+    close_window
+}
+case_shm() {
+    machine -spice "$OPEN" && session --renderer=shm || return
+    sizes
+    close_window
+}
+case_tablet() {
+    local before before2
+    # (No PS/2 controller: QEMU takes its mouse before a tablet no driver has asked for.)
+    bare -machine pc,accel=kvm:tcg,i8042=off -device qemu-xhci -device usb-tablet -trace input_event_abs -trace input_event_btn -spice "$OPEN"
+    sleep 2
+    session || return
+    before=$(mark "$TRACE")
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at 180 300) 272 1
+    # QEMU's places: 0 to 0x7fff over the screen's pixels.
+    until_line "$TRACE" "^input_event_btn .*left.*down 0" 5 "$before"
+    [ "$(since "$TRACE" "$before" | grep -a -c "^input_event_btn .*left")" = 2 ] && pass "a click arrives, its press and its release" || { fail "no click in QEMU's trace"; since "$TRACE" "$before" | grep -a btn; }
+    before2=$(mark "$TRACE")
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" "@$(at 180 300 | tr ' ' ,)" v1 s200
+    until_line "$TRACE" "^input_event_btn .*wheel-down.*down 0" 5 "$before2" && pass "a notch of the wheel too" || { fail "no wheel in QEMU's trace"; since "$TRACE" "$before2" | grep -a btn; }
+    since "$TRACE" "$before" | grep -a abs | python3 -c '
+import re, sys
+v = {}
+for line in sys.stdin:
+    m = re.search(r"axis (\w+).*value (0x[0-9a-f]+|\d+)", line)
+    if m: v[m[1]] = int(m[2], 0)
+x, y = v.get("x", -1) * 720 / 0x7fff, v.get("y", -1) * 400 / 0x7fff
+print("%.1f %.1f" % (x, y))
+sys.exit(not (abs(x - 180) <= 2 and abs(y - 300) <= 2))' > "$W/place" \
+        && pass "where the window was clicked ($(cat "$W/place"))" || { fail "clicked at 180 300, the machine has $(cat "$W/place")"; since "$TRACE" "$before" | tail -5; }
+    grep -aq "how far the pointer moved" "$LOG" && fail "the log says that the mouse takes motion"
+    close_window
+}
+# on_terminal NAME [--answer PROMPT REPLY]...
+on_terminal() {
+    LOG=$W/$1.log
+    shift
+    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 40 "$@" -- "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice &
+    SPID=$!
+}
+case_ticket() {
+    # (A password of this test's own.)
+    machine -object secret,id=ticket,data=smoke-right -spice "addr=127.0.0.1,port=$PORT,password-secret=ticket" || return
+    on_terminal right --answer "assword" smoke-wrong --answer "assword" smoke-right
+    window && pass "a wrong password is asked for again, and the right one gets in" || return
+    log_says "the wrong one is said" "^spice: the server didn't accept the password; asking again" 1
+    log_says "the question says that the connection isn't encrypted" "tty: .*not encrypted" 1
+    close_window
+    on_terminal wrong --answer "assword" smoke-w1 --answer "assword" smoke-w2 --answer "assword" smoke-w3
+    gone 1 "three wrong passwords"
+    log_says "and says why" "^Connection failed.*didn't accept the password|didn't accept the password$" 1
+    LOG=$W/nobody.log
+    setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    for _ in $(seq 100); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.1; done
+    kill -0 "$SPID" 2> /dev/null && fail "nobody to ask: still running" || pass "nobody to ask: it ends"
+    grep -aqE "smoke-(right)" <(grep -av "^tty: " "$W"/*.log) && fail "the password is in a log" || pass "the password is in no log of ours"
+}
+case_ends() {
+    LOG=$W/nobody.log
+    setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    gone 1 "nobody listening"
+    log_says "and says so" "can't connect to 127.0.0.1:$PORT" 1
+    machine -spice "$OPEN" && session || return
+    stop_machine
+    log_says "a machine that goes away is said to" "the server closed the connection|the connection to .* broke" 5
+    gone 0 "the machine went away"
+    grep -aq "shapes no longer come" "$LOG" && fail "the pointer's channel is said to have failed"
+}
+"case_$CASE"
+stop_machine
+echo "spice-smoke: done"
+exit "$FAILED"

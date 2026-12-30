@@ -3,7 +3,8 @@
 //! The shared start (`run` in main.rs) reads the file, asks what must be asked, opens
 //! the windows and runs the loop, the same for every protocol. What is one protocol's
 //! own (its library, its settings, its connection) is behind [`Module`], made by that
-//! protocol's glue: RDP's is [`crate::bridge`], VNC's [`crate::vnc`]. Those two files,
+//! protocol's glue: RDP's is [`crate::bridge`], VNC's [`crate::vnc`], SPICE's
+//! [`crate::spice`]. Those files,
 //! this one and main.rs are where the session names a protocol.
 
 use std::sync::Arc;
@@ -43,11 +44,12 @@ pub trait Module {
 }
 
 /// What must hold before anything else is done with `protocol`: RDP's library is the
-/// one this binary was built for.
+/// one this binary was built for, SPICE's is installed.
 pub fn check(protocol: Protocol) -> Result<(), String> {
     match protocol {
         Protocol::Rdp => freerdp::check_library(),
         Protocol::Vnc => Ok(()),
+        Protocol::Spice => ::spice::available().map(drop),
     }
 }
 
@@ -56,7 +58,7 @@ pub fn check(protocol: Protocol) -> Result<(), String> {
 pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {
     match protocol {
         Protocol::Rdp => freerdp::drives_for_untrusted(file),
-        Protocol::Vnc => None,
+        Protocol::Vnc | Protocol::Spice => None,
     }
 }
 
@@ -67,6 +69,7 @@ pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<Str
     match protocol {
         Protocol::Rdp => Vec::new(),
         Protocol::Vnc => crate::vnc::notes(opts, file),
+        Protocol::Spice => crate::spice::notes(),
     }
 }
 
@@ -76,7 +79,7 @@ pub fn config(protocol: Protocol, cfg: RdpConfig) -> RdpConfig {
     match protocol {
         Protocol::Rdp => cfg,
         // No single programs in windows of their own.
-        Protocol::Vnc => RdpConfig { remote_app: None, ..cfg },
+        Protocol::Vnc | Protocol::Spice => RdpConfig { remote_app: None, ..cfg },
     }
 }
 
@@ -87,6 +90,7 @@ pub fn prepare(protocol: Protocol, opts: &cli::Options, file: Option<&RdpFile>, 
     Ok(match protocol {
         Protocol::Rdp => Box::new(crate::bridge::prepare(opts, file, cfg, width, height)?),
         Protocol::Vnc => Box::new(crate::vnc::prepare(opts, file)?),
+        Protocol::Spice => Box::new(crate::spice::prepare(opts, file)),
     })
 }
 
@@ -111,6 +115,7 @@ mod tests {
         assert_eq!(prepared(&["f.rdp", "/v:vnc://b.example:5902"], "full address:s:a.example\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5902));
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example:5901\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5900));
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "full address:s:vnc://a.example:5901\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3389));
+        assert_eq!(prepared(&["f.rdp"], "full address:s:spice://a.example:5930\n").unwrap(), (Protocol::Spice, "a.example".into(), 5930));
         // No computer: an empty name, for the shared start to report.
         assert_eq!(prepared(&["f.rdp"], "rustytsc protocol:s:vnc\n").unwrap().1, "");
     }
@@ -120,7 +125,8 @@ mod tests {
         let cfg = RdpFile::parse_str("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||calc\n").config();
         assert!(cfg.remote_app.is_some());
         assert!(config(Protocol::Rdp, cfg.clone()).remote_app.is_some());
-        assert!(config(Protocol::Vnc, cfg).remote_app.is_none());
+        assert!(config(Protocol::Vnc, cfg.clone()).remote_app.is_none());
+        assert!(config(Protocol::Spice, cfg).remote_app.is_none());
         let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
         assert!(drives(Protocol::Vnc, &shares).is_none());
     }

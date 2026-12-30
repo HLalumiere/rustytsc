@@ -262,6 +262,7 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
     let protocol = match get("protocol").unwrap_or_default().to_ascii_uppercase().as_str() {
         "RDP" => Protocol::Rdp,
         "VNC" => Protocol::Vnc,
+        "SPICE" => return Err("it is a Remmina profile for SPICE, which rustytsc doesn't import yet".into()),
         "" => return Err("it names no protocol".into()),
         other => return Err(format!("it is a Remmina profile for {}, which rustytsc doesn't have", other.escape_default())),
     };
@@ -275,6 +276,7 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
             let a = Address::parse(server, protocol.default_port()).filter(|a| !a.host.is_empty() && !a.host.chars().any(|c| c.is_whitespace() || c.is_control())).ok_or_else(unreadable)?;
             f.set_str("full address", protocol.place(&a));
         }
+        Protocol::Spice => {}
         Protocol::Vnc => {
             if server.starts_with("unix://") {
                 return Err("it connects to a socket on this computer, which rustytsc doesn't do".into());
@@ -340,6 +342,8 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
                 left_out.push("its gateway's saved password");
             }
         }
+        // (Not read: above.)
+        Protocol::Spice => {}
         Protocol::Vnc => {
             if let Some(on) = flag("viewonly") {
                 f.set_int("vnc view only", i64::from(on));
