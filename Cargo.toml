@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/remote", "crates/rfb", "crates/spice-sys", "crates/spice", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto", "crates/bundle"]
+members = ["crates/remote", "crates/rfb", "crates/spice-sys", "crates/spice", "crates/tls", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto", "crates/bundle"]
 
 [workspace.package]
 version = "1.10.2"

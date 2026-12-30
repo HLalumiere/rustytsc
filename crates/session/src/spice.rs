@@ -1,20 +1,17 @@
 //! SPICE's glue: where the session meets the `spice` crate.
 //!
 //! [`prepare`] reads where the connection goes. [`Glue`] is the crate's handler: it runs
-//! on the connection's thread, asks for the password, and tells the Wayland thread what
-//! happened in the session's own terms ([`crate::events`]), as VNC's does.
+//! on the connection's thread, answers the sign-in's questions ([`SignIn`], whose rules
+//! are VNC's too), and tells the Wayland thread what happened in the session's own terms
+//! ([`crate::events`]), as VNC's does.
 //!
 //! What it has so far is the picture, the pointer, the keyboard and the mouse of a
-//! virtual machine's first display, over a connection that isn't encrypted
-//! (docs/PROTOCOLS-PLAN.md, S1 and S2's first part). A password is asked for each time:
-//! none is saved, held or taken from the keyring until the sign-in's rules for a server
-//! that isn't checked are shared with VNC's.
+//! virtual machine's first display (docs/PROTOCOLS-PLAN.md, S1 and S2's first parts).
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use promptproto::{AuthKind, Privacy};
 use rdpfile::catalog::Protocol;
 use rdpfile::{Address, RdpFile};
 use remote::{EndReason, GfxFrame, PointerUpdate};
@@ -24,7 +21,9 @@ use zeroize::Zeroizing;
 use crate::cli;
 use crate::events::{Event, Shared};
 use crate::module::Module;
+use crate::pins::{self, Open};
 use crate::prompt;
+use crate::signin::SignIn;
 
 /// How long the server may take to answer, and then to show a picture.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -39,20 +38,42 @@ macro_rules! trace {
 }
 
 /// `--check`'s lines on a SPICE connection's own settings ([`crate::module::notes`]).
-pub fn notes() -> Vec<String> {
-    vec!["Not encrypted: what is shown and typed can be read, and changed, on the way (SPICE over TLS isn't supported yet).".to_string()]
+pub fn notes(file: &RdpFile) -> Vec<String> {
+    if encrypted_only(file) {
+        return vec!["Encrypted only: a port without TLS isn't connected to.".to_string()];
+    }
+    Vec::new()
+}
+
+/// `spice security`: 0 connects to a port with TLS or without it, 1 only to one with it.
+/// (A number that is neither asks for the most, as VNC's does.)
+fn encrypted_only(file: &RdpFile) -> bool {
+    file.get_int("spice security").is_some_and(|v| v != 0)
 }
 
 /// A SPICE connection ready to start.
 pub struct Start {
     /// Where it goes; `None` when no computer was given.
     address: Option<Address>,
+    encrypted_only: bool,
+    sign_in: SignIn,
 }
 
 /// SPICE's connection from `file` and the switches (`/v:` replaces the file's address).
 pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Start {
     let named = crate::with_switches(opts, &file.cloned().unwrap_or_default());
-    Start { address: Protocol::Spice.target(&named) }
+    let address = Protocol::Spice.target(&named);
+    let new = SignIn::new(Protocol::Spice);
+    let sign_in = SignIn {
+        host: address.as_ref().map(|a| a.host.clone()).unwrap_or_default(),
+        port: address.as_ref().map_or(new.port, |a| a.port),
+        public: opts.public,
+        always_prompt: opts.prompt || named.get_int("prompt for credentials").is_some_and(|v| v != 0),
+        pinned: !opts.cert_fingerprints.is_empty(),
+        only: opts.cert_fingerprints.iter().filter_map(|f| pins::hex(f)).collect(),
+        ..new
+    };
+    Start { address, encrypted_only: encrypted_only(&named), sign_in }
 }
 
 impl Module for Start {
@@ -72,8 +93,8 @@ impl Module for Start {
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
         let Some(address) = self.address else { return Err("no remote computer given (full address or /v:)".into()) };
         trace!("spice-client-glib {}", ::spice::available()?);
-        let glue = Glue { shared, tx, shapes: Default::default(), place: Protocol::Spice.place(&address), refused: 0, given: false, why: None };
-        let options = ::spice::Options { host: address.host, port: address.port, patience: PATIENCE };
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
+        let options = ::spice::Options { host: address.host, port: address.port, encrypted_only: self.encrypted_only, patience: PATIENCE };
         Ok(Box::new(::spice::Session::connect(options, glue).map_err(|e| format!("session: {e}"))?))
     }
 }
@@ -84,71 +105,54 @@ struct Glue {
     tx: Sender<Event>,
     /// The server's pointer shape.
     shapes: crate::cursor::Shapes,
-    /// The server as the questions name it.
-    place: String,
-    /// Passwords the server turned down.
-    refused: u32,
-    /// The password came from the runner's pipe: it has no other to give.
-    given: bool,
-    /// Why the connection was given up, where the crate knows only that we did.
-    why: Option<String>,
+    sign_in: SignIn,
 }
 
 impl Glue {
-    /// Passwords the server may turn down before we stop asking (VNC's count).
-    const MAX_TRIES: u32 = 3;
-
     fn tell(&self, event: Event) {
         let _ = self.tx.send(event);
     }
 }
 
 impl ::spice::Handler for Glue {
-    /// Said in the log, in the password's question and by the window.
-    fn unencrypted(&mut self) {
-        eprintln!("spice: this session is not encrypted: what is shown and typed can be read, and changed, on the way");
-        self.tell(Event::Unencrypted);
+    /// What isn't encrypted is said in the log, in the password's question and by the window.
+    fn reached(&mut self, encrypted: bool) -> bool {
+        self.sign_in.reached();
+        if encrypted {
+            trace!("the port has TLS: every channel goes inside it");
+            return true;
+        }
+        if self.sign_in.says(Open::Plain) {
+            eprintln!("spice: this session is not encrypted: what is shown and typed can be read, and changed, on the way");
+            self.tell(Event::Unencrypted);
+        }
+        self.sign_in.unprotected(Open::Plain)
+    }
+
+    fn certificate(&mut self, certificate: &::spice::Certificate) -> bool {
+        let clean = |s: &str| prompt::clean(s, false);
+        trace!("the server's certificate doesn't verify ({}): sha256 {}", clean(&certificate.problem), clean(&certificate.fingerprint));
+        self.sign_in.certificate(certificate)
     }
 
     fn password(&mut self, retry: bool) -> Option<Zeroizing<String>> {
         if retry {
-            self.refused += 1;
-            let again = !self.given && self.refused < Self::MAX_TRIES;
+            let again = self.sign_in.again();
             eprintln!("spice: the server didn't accept the password{}", if again { "; asking again" } else { "" });
             if !again {
-                self.why = Some(format!("{} didn't accept the password", prompt::clean(&self.place, false)));
+                self.sign_in.why = Some(format!("{} didn't accept the password", prompt::clean(&self.sign_in.place(), false)));
                 return None;
             }
         } else {
             trace!("the server asks for a password");
         }
-        let answered = match prompt::from_runner() {
-            Some(c) => {
-                self.given = true;
-                Some(c)
-            }
-            None => {
-                let request = prompt::Request {
-                    kind: AuthKind::Password,
-                    host: Some(self.place.clone()),
-                    username: None,
-                    domain: None,
-                    retry,
-                    privacy: Privacy::Plain,
-                    redirected: None,
-                    accepted: false,
-                    allow_always: false,
-                    also_for: None,
-                };
-                prompt::credentials(&request, None).map(|a| a.credentials)
-            }
-        };
-        answered.and_then(|c| c.password.clone()).map(Zeroizing::new)
+        self.sign_in.credentials(false).and_then(|c| c.password.clone()).map(Zeroizing::new)
     }
 
     /// Tell the Wayland thread to create the window.
     fn connected(&mut self, width: u32, height: u32) {
         trace!("a desktop of {width}x{height}");
+        self.sign_in.signed_in();
         crate::launcher::status(promptproto::Status::Connected);
         self.tell(Event::Connected(width, height));
     }
@@ -186,11 +190,9 @@ impl ::spice::Handler for Glue {
 
     fn disconnected(&mut self, reason: EndReason) {
         trace!("ended: {} ({} frames)", prompt::clean(&format!("{reason:?}"), false), self.shared.frames.load(Ordering::Relaxed));
-        let reason = match self.why.take() {
-            // (Not where the question went away because the session is asked to end.)
-            Some(why) if reason == EndReason::Local && !crate::signals::cancelled() => EndReason::Error(why),
-            _ => reason,
-        };
+        // Before the window hears of it: the process may end on that word.
+        self.sign_in.ended();
+        let reason = self.sign_in.end(reason);
         self.tell(Event::Ended(reason));
     }
 }
@@ -209,5 +211,24 @@ mod tests {
         assert_eq!(start(&["f.rustytsc"], "full address:s:spice://vm.example:5930\n"), ("vm.example".into(), 5930));
         assert_eq!(start(&["f.rustytsc", "/v:spice://b.example"], "full address:s:spice://vm.example:5930\n"), ("b.example".into(), 5900));
         assert_eq!(start(&["f.rustytsc"], "rustytsc protocol:s:spice\n"), (String::new(), 5900));
+    }
+    #[test]
+    fn the_sign_in_is_set_up_from_the_file_and_the_switches() {
+        let start = |args: &[&str], text: &str| {
+            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            prepare(&o, Some(&RdpFile::parse_str(text)))
+        };
+        let s = start(&["f.rustytsc"], "full address:s:spice://vm.example:5931\n");
+        assert_eq!((s.sign_in.place().as_str(), s.sign_in.protocol), ("vm.example:5931", Protocol::Spice));
+        assert!(!s.encrypted_only && !s.sign_in.public && !s.sign_in.always_prompt && !s.sign_in.pinned);
+        let fingerprint = format!("--cert-fingerprint=sha256:{}", ["ab"; 32].join(":"));
+        let s = start(&["f.rustytsc", "/public", "/prompt", &fingerprint], "full address:s:spice://vm.example\n").sign_in;
+        assert!(s.public && s.always_prompt && s.pinned);
+        assert_eq!((s.port, s.only), (5900, vec!["ab".repeat(32)]));
+        // Any number but 0 requires TLS.
+        for (value, only) in [("0", false), ("1", true), ("2", true), ("7", true)] {
+            let text = format!("full address:s:spice://vm.example\nspice security:i:{value}\n");
+            assert_eq!((start(&["f.rustytsc"], &text).encrypted_only, notes(&RdpFile::parse_str(&text)).len()), (only, only as usize));
+        }
     }
 }

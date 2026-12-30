@@ -14,6 +14,12 @@ remote = { path = "../remote" }
 # Monitor layouts, protocol-free: what `remote::Backend::send_layout` takes.
 layout = { path = "../layout" }
 spice-sys = { path = "../spice-sys" }
+# A server's certificate is judged before the library connects.
+tls = { path = "../tls" }
 # The library is GObject's: its properties, signals and main loop.
 glib = "0.22"
 zeroize.workspace = true
+
+[dev-dependencies]
+tls = { path = "../tls", features = ["testing"] }
+openssl = "0.10"

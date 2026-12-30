@@ -500,6 +500,8 @@ const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget:
 const EVERY: &[Protocol] = Protocol::ALL;
 /// A row of VNC's own.
 const VNC: &[Protocol] = &[Protocol::Vnc];
+/// A row of SPICE's own.
+const SPICE: &[Protocol] = &[Protocol::Spice];
 
 const ON: Default = Default::Int(1);
 
@@ -550,6 +552,7 @@ const VNC_COMPRESSION: &[(i64, &str)] =
     &[(10, "The server's own"), (0, "0 (none)"), (1, "1 (the fastest)"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9 (the smallest)")];
 const VNC_ENCODING: &[(&str, &str)] = &[("", "Automatic"), ("tight", "Tight"), ("zrle", "ZRLE"), ("hextile", "Hextile"), ("raw", "Raw"), ("h264", "H.264")];
 const VNC_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it"), (2, "Require it, with a server that shows who it is")];
+const SPICE_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it")];
 const LOG_LEVEL: &[(&str, &str)] = &[("", "FreeRDP's default"), ("trace", "Trace"), ("debug", "Debug"), ("info", "Info"), ("warn", "Warnings"), ("error", "Errors"), ("fatal", "Fatal errors"), ("off", "Off")];
 
 /// Every setting, page by page.
@@ -692,6 +695,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc sharpen", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Sharpen", help: "How much a window enlarged there is sharpened; 0 for not at all", widget: Widget::Number { min: 0, max: 100, unit: "%" }, option: Some("--sharpen"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     // Security.
     Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
+    Setting { key: "spice security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(SPICE_SECURITY), protocols: SPICE, ..BASE },
     Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },
     Setting { key: "enablecredsspsupport", page: Page::Security, section: "Sign-in", label: "Network Level Authentication (CredSSP)", help: "Sign in before the session starts (Network Level Authentication)", default: ON, trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "negotiate security layer", page: Page::Security, section: "Sign-in", label: "Security layer", help: "Agree on the protection with the computer, or start with the strongest one turned on", default: ON, widget: Widget::Choice(SECURITY_LAYER), trust: Trust::Trusted, advanced: true, ..BASE },
@@ -855,6 +859,7 @@ mod tests {
             "rustytsc kerberos start time",
             "rustytsc kerberos renewable lifetime",
             "vnc security",
+            "spice security",
             "enablerdsaadauth",
             "targetisaadjoined",
             "restricted administrative mode",

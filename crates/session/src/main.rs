@@ -54,6 +54,7 @@ mod prompt;
 mod remembered;
 mod render;
 mod signals;
+mod signin;
 mod sound;
 mod testdrop;
 mod ui;
@@ -810,9 +811,8 @@ fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::T
             let server = given("alternate full address").or_else(|| given("full address"));
             [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
         }
-        // A VNC server's password is kept for its host and port together.
-        protocol @ Protocol::Vnc => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Vnc, &a.host, a.port)).into_iter().collect(),
-        protocol @ Protocol::Spice => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Spice, &a.host, a.port)).into_iter().collect(),
+        // These servers' passwords are kept for the host and port together.
+        protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::of(protocol), &a.host, a.port)).into_iter().collect(),
     }
 }
 

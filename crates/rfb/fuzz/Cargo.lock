@@ -251,6 +251,7 @@ dependencies = [
  "png",
  "remote",
  "thiserror",
+ "tls",
  "zeroize",
  "zune-jpeg",
 ]
@@ -304,6 +305,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tls"
+version = "1.10.2"
+dependencies = [
+ "openssl",
+ "thiserror",
 ]
 
 [[package]]

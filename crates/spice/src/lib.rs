@@ -14,13 +14,21 @@
 //! a frame at a time; while [`AHEAD`] frames wait to be shown nothing is copied, and what
 //! changes meanwhile is one later frame.
 //!
+//! **TLS:** the server is reached once before the library connects ([`reach`]), to see
+//! whether its port has TLS and to have a certificate that doesn't verify judged by the
+//! handler. The library then takes that server's key, or a certificate that verifies for
+//! the host by itself, and nothing else, for each of the session's channels.
+//!
 //! **The server is not trusted:** each size and pointer the library passes on is checked
 //! against the surface before memory is read by it.
 
 mod damage;
 mod input;
 mod pixels;
+mod reach;
 mod session;
+
+pub use tls::Certificate;
 
 pub use session::{Handler, Options, Session, SessionHandle, AHEAD, MAX_PIXELS, MAX_SIDE};
 

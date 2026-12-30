@@ -2,8 +2,7 @@
 //! stream in the middle of the handshake.
 use crate::error::{protocol, Error, Result};
 use crate::security::eax::{AesStream, Key};
-use openssl::ssl::{HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
-use openssl::x509::{X509VerifyResult, X509};
+use openssl::ssl::{HandshakeError, SslMethod, SslStream, SslVerifyMode};
 use std::io::{self, Read, Write};
 
 /// The stream under a connection.
@@ -61,24 +60,6 @@ impl<S: Read + Write> Read for TlsStream<S> {
         self.at += n;
         Ok(n)
     }
-}
-
-/// A server's certificate that OpenSSL didn't verify, for the user to judge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Certificate {
-    /// The name we connected to.
-    pub host: String,
-    /// The certificate itself, DER.
-    pub der: Vec<u8>,
-    pub common_name: String,
-    pub subject: String,
-    pub issuer: String,
-    /// Its SHA-256 fingerprint, as `aa:bb:…`.
-    pub fingerprint: String,
-    /// Why it didn't verify, in OpenSSL's words ("self-signed certificate").
-    pub problem: String,
-    /// It verifies but for another name than `host`.
-    pub mismatch: bool,
 }
 
 fn gone() -> io::Error {
@@ -145,18 +126,6 @@ fn said<S>(e: HandshakeError<S>) -> String {
     }
 }
 
-/// A name's one-line form.
-fn one_line(name: &openssl::x509::X509NameRef) -> String {
-    name.entries()
-        .map(|e| {
-            let key = e.object().nid().short_name().unwrap_or("?");
-            let value = e.data().to_string().unwrap_or_default();
-            format!("{key}={value}")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 impl<S: Read + Write> Stream<S> {
     /// The stream under the layers, while there is one.
     /// Bytes already taken off the stream and decrypted, not read yet.
@@ -206,46 +175,17 @@ impl<S: Read + Write> Stream<S> {
     /// checked against the system's authorities and `roots` (DER), and for `host`.
     /// Returns `None` when it verifies, else the certificate for the user to judge: the
     /// handshake completes either way, and nothing of ours has been sent through it yet.
-    pub(crate) fn start_tls(&mut self, host: &str, roots: &[Vec<u8>]) -> Result<Option<Certificate>> {
+    pub(crate) fn start_tls(&mut self, host: &str, roots: &[Vec<u8>]) -> Result<Option<::tls::Certificate>> {
         let Stream::Plain(plain) = std::mem::replace(self, Stream::Gone) else {
             return Err(Error::Tls("TLS was started twice".into()));
         };
-        let mut builder = tls(SslConnector::builder(SslMethod::tls_client()))?;
-        for der in roots {
-            let root = tls(X509::from_der(der))?;
-            tls(builder.cert_store_mut().add_cert(root))?;
-        }
-        // The chain is still checked, and the result kept: with it the user decides,
-        // where OpenSSL alone would only end the handshake.
-        builder.set_verify(SslVerifyMode::NONE);
-        let config = tls(tls(builder.build().configure())?.into_ssl(host))?;
-        let stream = config.connect(plain).map_err(failed)?;
-        let verified = stream.ssl().verify_result();
-        let found = match stream.ssl().peer_certificate() {
-            Some(_) if verified == X509VerifyResult::OK => None,
-            Some(cert) => {
-                let digest = tls(cert.digest(openssl::hash::MessageDigest::sha256()))?;
-                let common_name = cert
-                    .subject_name()
-                    .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-                    .next()
-                    .and_then(|e| e.data().to_string().ok())
-                    .unwrap_or_default();
-                Some(Certificate {
-                    host: host.to_owned(),
-                    der: tls(cert.to_der())?,
-                    common_name,
-                    subject: one_line(cert.subject_name()),
-                    issuer: one_line(cert.issuer_name()),
-                    fingerprint: digest.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
-                    problem: verified.error_string().to_owned(),
-                    mismatch: matches!(verified.as_raw(), 62 | 64),
-                })
-            }
-            None => return Err(Error::Tls("the server showed no certificate".into())),
-        };
-        *self = Stream::Tls(Box::new(TlsStream::new(stream)));
-        Ok(found)
+        let connected = ::tls::connect(plain, host, roots).map_err(|e| match e {
+            // (Its socket ran out of patience.)
+            ::tls::Error::Silent => Error::Io(io::ErrorKind::WouldBlock.into()),
+            ::tls::Error::Failed(why) => Error::Tls(why),
+        })?;
+        *self = Stream::Tls(Box::new(TlsStream::new(connected.stream)));
+        Ok(connected.doubtful)
     }
 
     /// Start TLS as its client with a server that shows no certificate (VeNCrypt's TLS

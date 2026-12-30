@@ -2,7 +2,8 @@
 //! we take, strongest first, and each one's exchange.
 use crate::error::{protocol, Error, Result};
 use crate::handshake::{Options, Require};
-use crate::stream::{Certificate, Stream};
+use crate::stream::Stream;
+use ::tls::Certificate;
 use crate::wire::Wire;
 use remote::Credentials;
 use std::io::{Read, Write};

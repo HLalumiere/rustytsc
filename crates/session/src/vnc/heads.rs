@@ -909,7 +909,7 @@ mod tests {
             let shared = Shared::for_tests();
             let joint = Joint::new(shared.clone(), tx.clone(), 2, own_tablets);
             let all = Heads::new(joint.clone());
-            let glue = |i| super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in: Default::default(), sound: None, head: Some(joint.head(i)) };
+            let glue = |i| super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in: crate::signin::SignIn::new(rdpfile::catalog::Protocol::Vnc), sound: None, head: Some(joint.head(i)) };
             let options = rfb::Options { allow_none: true, ..rfb::Options::default() };
             let (second, its) = (glue(1), options.clone());
             joint.then(Box::new(move || rfb::Session::start(right, its, second)));
@@ -1014,7 +1014,7 @@ mod tests {
         });
         let (done, answers) = mpsc::channel();
         for i in 0..2 {
-            let sign_in = super::super::SignIn { host: "heads-a.example".into(), port: 5901 + i as u16, public: true, ..Default::default() };
+            let sign_in = crate::signin::SignIn { host: "heads-a.example".into(), port: 5901 + i as u16, public: true, ..crate::signin::SignIn::new(rdpfile::catalog::Protocol::Vnc) };
             let mut glue = super::super::Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i)) };
             let done = done.clone();
             std::thread::spawn(move || done.send(glue.credentials(rfb::security::VNC_AUTHENTICATION, false).is_none()));

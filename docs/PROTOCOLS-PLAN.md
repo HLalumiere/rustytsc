@@ -2444,7 +2444,7 @@ on a thread of its own, as FreeRDP runs on its own.
   Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
   and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
 
-**Progress (2026-12-29, branch `claude/spice-integration-ab143b`):** the module is built,
+**Progress (2026-12-29, branch `spice`):** the module is built,
 the packages' part isn't.
 - **`crates/spice-sys`** declares the fourteen functions used, by hand, and nothing is needed
   to build: the rest of the library is GObject's properties and signals, which the `glib`
@@ -2482,18 +2482,41 @@ session with a virtual machine's screen, keyboard, mouse and password.
   the GPU.
 - **Input:** keys by scancode, Pause, the locks, the wheel, five buttons; the mouse as a
   place or as motion, whichever the machine takes, with the pointer locked by Ctrl+Alt+M.
-- **Password:** asked for each time, three tries, with the word that the connection isn't
-  encrypted. None is saved: VNC's rules for a server that isn't checked (`SignIn`, in
-  `session/src/vnc.rs`) are to be shared first.
-- **Left of S2:** TLS and its certificate prompt, the saved password, the agent's part (the
+- **Password:** three tries, saved and held in the keyring as VNC's are (below).
+- **Left of S2:** the CA and the host subject from a `.vv` file (S3's rows), the agent's part (the
   window's size, several monitors, the clipboard), sound both ways, a machine's further
   displays (the log says that they aren't shown), Proxmox's proxy, reconnecting. The
   dialog already offers SPICE, and with it the rows every protocol has, some of which do
   nothing for SPICE yet (sound, the clipboard, monitors, reconnecting): not to be released
   before they do, or are hidden.
 - **Checks:** unit tests, and `scripts/spice-smoke.sh` against a real QEMU with the
-  one-sector guest (12 s). **Not tried:** a guest with a system in it, so neither the
+  one-sector guest (30 s). **Not tried:** a guest with a system in it, so neither the
   pointer's shapes, QXL's drawing nor video; Proxmox, libvirt, another computer.
+
+**Progress (2026-12-29, the same branch), TLS and saved passwords:**
+- **The port says whether it has TLS:** `spice://host:port` takes either kind. The server is
+  reached once before the library connects (`crates/spice/src/reach.rs`): a port that
+  answers in TLS is used with TLS alone, for every channel; one that answers otherwise is
+  used as it is, and said not to be encrypted. A failed TLS handshake is an error, never a
+  reason to go on without. `spice security` ("Encryption", as VNC's) can require TLS.
+- **The certificate** is checked against the system's authorities and the host's name. One
+  that doesn't verify is the user's to judge, as VNC's is: remembered with "always", a
+  warning when it has changed, `--cert-fingerprint`. The library is then held to that
+  certificate's public key, or to one that verifies for the host by itself (its `verify`
+  as `pubkey+hostname`), so a server put in its place later gets nothing.
+- **Shared with VNC, not written twice:** the sign-in's rules are `session/src/signin.rs`
+  now, with their tests, for both; the handshake that leaves a certificate to the user is
+  `crates/tls`, for `rfb` and `spice`.
+- **A server that wants a channel without TLS** (QEMU's `plaintext-channel`) isn't given it:
+  without the display or the inputs the session ends, without the cursor it goes on.
+- **Doesn't work:** a certificate the user accepts, signed by an intermediate authority that
+  is sent without its unknown root: the library refuses the chain whatever the key. The
+  error says so; the root among the system's authorities helps.
+- **Not looked at:** a machine that migrates to another host during a session, which the
+  server tells the library to follow.
+- **Checks:** unit tests against the real library with servers that change their certificate
+  between the two connections; `spice-smoke.sh`'s `tls` and `trust`, the second through a
+  relay that sees each connection begin with TLS.
 
 ### S3. SPICE connections (weight 2)
 

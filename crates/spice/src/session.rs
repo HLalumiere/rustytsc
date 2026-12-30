@@ -22,11 +22,13 @@ use glib::translate::{from_glib_full, ToGlibPtr};
 use glib::{ControlFlow, MainContext, MainLoop, Object, Priority, Value};
 use remote::{Capabilities, ClipFormat, EndReason, GfxFrame, GfxOp, InputEvent, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
 use spice_sys::{channel, event, mouse, DisplayPrimary, Library};
+use tls::Certificate;
 use zeroize::Zeroizing;
 
 use crate::damage::Damage;
 use crate::input::{Input, Step};
 use crate::pixels::{self, Format};
+use crate::reach::{reach, Reached, Unreached};
 
 /// Frames that may wait to be shown before the next is copied.
 pub const AHEAD: usize = 3;
@@ -46,16 +48,22 @@ const ENDING: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub struct Options {
     pub host: String,
+    /// A port with TLS or without it: the server's answer says which it is.
     pub port: u16,
+    /// Without TLS there is no session.
+    pub encrypted_only: bool,
     /// How long the server may take to answer, and then to show its first picture.
     pub patience: Duration,
 }
 
 /// What a session hears of its connection, all of it on the connection's thread.
 pub trait Handler: Send + 'static {
-    /// The connection has no encryption but for the password: said once, before anything
-    /// is sent.
-    fn unencrypted(&mut self) {}
+    /// The server is there. Its connections are inside TLS (`encrypted`), or have no
+    /// encryption but for the password. Said once, before anything is sent: whether to
+    /// go on.
+    fn reached(&mut self, encrypted: bool) -> bool;
+    /// The server's certificate doesn't verify: whether to go on with it.
+    fn certificate(&mut self, certificate: &Certificate) -> bool;
     /// The server wants a password (a "ticket"), or another than the last (`retry`).
     /// `None` gives up. The thread waits meanwhile; no connection is open.
     fn password(&mut self, retry: bool) -> Option<Zeroizing<String>>;
@@ -230,6 +238,12 @@ fn run<H: Handler>(library: &'static Library, options: Options, mut handler: H, 
     driver.handler.borrow_mut().disconnected(reason);
 }
 
+/// These flags, by their names, as `object`'s property has them.
+fn flags(object: &Object, property: &str, names: &[&str]) -> Option<Value> {
+    let class = glib::FlagsClass::with_type(object.find_property(property)?.value_type())?;
+    names.iter().fold(class.builder(), |b, name| b.set_by_nick(name)).build()
+}
+
 /// `f` on the driver, if there still is one. A panic ends the session: it must not reach
 /// the library, whose code called us.
 fn on<H: Handler>(driver: &Weak<Driver<H>>, f: impl FnOnce(&Rc<Driver<H>>)) {
@@ -253,6 +267,10 @@ struct Driver<H: Handler> {
 
 #[derive(Default)]
 struct State {
+    /// The server is being reached, on a thread of its own: what it finds.
+    reaching: Option<mpsc::Receiver<Result<Reached, Unreached>>>,
+    /// The library was told to connect: it says when it is done.
+    begun: bool,
     /// Every channel there is, for its counter.
     channels: Vec<Object>,
     display: Option<Object>,
@@ -291,7 +309,8 @@ impl<H: Handler> Driver<H> {
     fn start(self: &Rc<Self>) {
         let s = &self.session;
         s.set_property("host", &self.options.host);
-        s.set_property("port", self.options.port.to_string());
+        // (Empty, not null: that would be the environment's SPICE_PROXY.)
+        s.set_property("proxy", "");
         // Nothing of this machine's is offered but what is asked for here: no folder
         // (~/Public by default), no smart card, no USB device. Sound comes with S2.
         s.set_property("shared-dir", None::<&str>);
@@ -307,8 +326,72 @@ impl<H: Handler> Driver<H> {
                 d.main_loop.quit();
             }
         });
-        self.handler.borrow_mut().unencrypted();
-        self.connect();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut s = self.state.borrow_mut();
+            s.reaching = Some(rx);
+            s.deadline = Some(Instant::now() + self.options.patience);
+        }
+        // (Left to itself should the session end before: it has the same patience.)
+        let Options { host, port, patience, .. } = self.options.clone();
+        let reaching = std::thread::Builder::new().name("spice-reach".into()).spawn(move || {
+            let _ = tx.send(reach(&host, port, patience));
+            poke_soon();
+        });
+        if let Err(e) = reaching {
+            self.end(EndReason::Error(e.to_string()));
+        }
+    }
+
+    /// The server was reached, or not: have what it is judged, and connect.
+    fn reached(&self, found: Result<Reached, Unreached>) {
+        // (The questions that follow take the time they take.)
+        self.state.borrow_mut().deadline = None;
+        let place = self.place();
+        let found = match found {
+            Ok(found) => found,
+            Err(Unreached::Connect(why)) => return self.end(EndReason::Error(format!("can't connect to {place}: {why}"))),
+            Err(Unreached::Silent) => return self.end(self.silent()),
+            Err(Unreached::Tls(why)) => return self.end(EndReason::Error(format!("no encrypted connection to {place}: {why}"))),
+        };
+        let port = self.options.port.to_string();
+        let goes_on = match found {
+            Reached::Plain if self.options.encrypted_only => {
+                return self.end(EndReason::Error(format!("{place} has no encryption (TLS) on this port, and this connection requires it")));
+            }
+            Reached::Plain => {
+                self.session.set_property("port", port);
+                self.handler.borrow_mut().reached(false)
+            }
+            Reached::Tls { doubtful, public_key } => {
+                // Only this port, so that no channel goes without TLS. What the library
+                // takes there: this key, or a certificate that verifies for the host.
+                self.session.set_property("tls-port", port);
+                self.session.set_property("pubkey", glib::ByteArray::from(&public_key[..]));
+                let Some(verify) = flags(&self.session, "verify", &["pubkey", "hostname"]) else {
+                    return self.end(EndReason::Error("the SPICE library doesn't check certificates as expected".into()));
+                };
+                self.session.set_property_from_value("verify", &verify);
+                let mut handler = self.handler.borrow_mut();
+                let goes_on = handler.reached(true);
+                if goes_on && !doubtful.is_none_or(|c| handler.certificate(&c)) {
+                    drop(handler);
+                    // (Unless the session was called off, which takes the question away.)
+                    self.commands();
+                    return self.end(EndReason::Error(format!("{place}'s certificate wasn't accepted")));
+                }
+                goes_on
+            }
+        };
+        if goes_on {
+            self.connect();
+        } else {
+            self.end(EndReason::Local);
+        }
+    }
+
+    fn silent(&self) -> EndReason {
+        EndReason::Error(format!("{} didn't answer in {} s", self.place(), self.options.patience.as_secs()))
     }
 
     /// `f` for each of `object`'s `signal`s, with the object and the signal's own values.
@@ -324,6 +407,7 @@ impl<H: Handler> Driver<H> {
         {
             let mut s = self.state.borrow_mut();
             s.opened = false;
+            s.begun = true;
             s.deadline = Some(Instant::now() + self.options.patience);
         }
         // SAFETY: our session, on the context's thread (as every call below).
@@ -342,6 +426,10 @@ impl<H: Handler> Driver<H> {
             }
             s.end = Some(reason);
             s.deadline = Some(Instant::now() + ENDING);
+            if !s.begun {
+                // (The loop may not run yet: a turn ends it.)
+                return poke_soon();
+            }
         }
         // SAFETY: as in `connect`.
         unsafe { (self.library.session_disconnect)(self.session.to_glib_none().0) };
@@ -355,9 +443,7 @@ impl<H: Handler> Driver<H> {
     /// What is due.
     fn turn(self: &Rc<Self>) {
         self.shared.poked.store(false, Ordering::Release);
-        while let Ok(command) = self.rx.try_recv() {
-            self.command(command);
-        }
+        self.commands();
         self.count();
         let late = self.state.borrow_mut().deadline.take_if(|at| Instant::now() >= *at).is_some();
         if late {
@@ -368,11 +454,25 @@ impl<H: Handler> Driver<H> {
             match (ending, opened) {
                 (true, _) => return self.main_loop.quit(),
                 (false, true) => self.end(EndReason::Error(format!("{} shows no picture", self.place()))),
-                (false, false) => self.end(EndReason::Error(format!("{} didn't answer in {} s", self.place(), self.options.patience.as_secs()))),
+                (false, false) => self.end(self.silent()),
             }
         }
-        if self.state.borrow().end.is_some() {
-            return;
+        let found = {
+            let mut s = self.state.borrow_mut();
+            if s.end.is_some() {
+                if !s.begun {
+                    self.main_loop.quit();
+                }
+                return;
+            }
+            let found = s.reaching.as_ref().and_then(|r| r.try_recv().ok());
+            if found.is_some() {
+                s.reaching = None;
+            }
+            found
+        };
+        if let Some(found) = found {
+            self.reached(found);
         }
         if std::mem::take(&mut self.state.borrow_mut().ask) {
             self.ask();
@@ -388,6 +488,12 @@ impl<H: Handler> Driver<H> {
         };
         if let Some(relative) = told {
             self.handler.borrow_mut().pointer_mode(relative);
+        }
+    }
+
+    fn commands(&self) {
+        while let Ok(command) = self.rx.try_recv() {
+            self.command(command);
         }
     }
 
@@ -532,7 +638,9 @@ impl<H: Handler> Driver<H> {
             _ if kind == channel::CURSOR => self.handler.borrow_mut().note("the pointer's shapes no longer come"),
             event::CLOSED => self.end(EndReason::Server { note: Some("the server closed the connection".into()), unexpected: true }),
             event::ERROR_CONNECT => self.end(with(format!("can't connect to {}", self.place()))),
-            event::ERROR_TLS => self.end(with(format!("no encrypted connection to {}", self.place()))),
+            // (It answered in TLS a moment ago, or it wouldn't have been tried.)
+            event::ERROR_TLS => self.end(with(format!("no encrypted connection to {}: its certificate isn't the one it showed first, or doesn't come with those that signed it", self.place()))),
+            event::ERROR_LINK if !main => self.end(with(format!("{} refused a part of the session", self.place()))),
             event::ERROR_LINK => self.end(with(format!("{} doesn't answer as a SPICE server does", self.place()))),
             event::ERROR_AUTH => self.end(with(format!("{} refused a part of the session", self.place()))),
             _ => self.end(with(format!("the connection to {} broke", self.place()))),
@@ -702,16 +810,123 @@ mod tests {
         }
     }
 
-    struct Ends(mpsc::Sender<EndReason>);
+    struct Ends {
+        ends: mpsc::Sender<EndReason>,
+        /// The answer to a certificate that doesn't verify.
+        trusts: bool,
+        /// What was heard before the end.
+        heard: Arc<Mutex<Vec<String>>>,
+    }
     impl Handler for Ends {
+        fn reached(&mut self, encrypted: bool) -> bool {
+            self.heard.lock().unwrap().push(if encrypted { "TLS" } else { "plain" }.into());
+            true
+        }
+        fn certificate(&mut self, c: &Certificate) -> bool {
+            self.heard.lock().unwrap().push(c.common_name.clone());
+            self.trusts
+        }
         fn password(&mut self, _: bool) -> Option<Zeroizing<String>> {
             None
         }
         fn connected(&mut self, _: u32, _: u32) {}
         fn frame(&mut self, _: GfxFrame) {}
         fn disconnected(&mut self, reason: EndReason) {
-            let _ = self.0.send(reason);
+            let _ = self.ends.send(reason);
         }
+    }
+
+    /// The library has one main context: the tests that use it take turns.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    /// A session with 127.0.0.1's `port` to its end: how it ended, and what it heard.
+    fn session(port: u16, encrypted_only: bool, trusts: bool) -> (EndReason, Vec<String>) {
+        let (ends, rx) = mpsc::channel();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let options = Options { host: "127.0.0.1".into(), port, encrypted_only, patience: Duration::from_secs(1) };
+        let session = Session::connect(options, Ends { ends, trusts, heard: heard.clone() }).unwrap();
+        let end = rx.recv_timeout(Duration::from_secs(10)).expect("an end");
+        Box::new(session).join_it();
+        let heard = heard.lock().unwrap().clone();
+        (end, heard)
+    }
+
+    /// A TLS server that shows each of `acceptors` in turn, a connection each, and hangs up
+    /// once it has the client's first four bytes: how each connection began.
+    fn shows(acceptors: Vec<openssl::ssl::SslAcceptor>) -> (u16, JoinHandle<Vec<Option<[u8; 4]>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = std::thread::spawn(move || {
+            let mut began = Vec::new();
+            for acceptor in acceptors {
+                let (s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut first = [0; 4];
+                began.push(acceptor.accept(s).ok().and_then(|mut s| s.read_exact(&mut first).ok()).map(|()| first));
+            }
+            began
+        });
+        (port, serving)
+    }
+
+    /// The library sends its first message (`REDQ`) to the server that was judged, and to
+    /// no other: whatever comes with an impostor's certificate.
+    #[test]
+    fn a_session_goes_only_to_the_certificate_that_was_judged() {
+        use tls::testing::Identity;
+        if crate::available().is_err() {
+            return;
+        }
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let lone = Identity::self_signed("vm.test");
+        let (signed, root) = Identity::with_authority("vm.test");
+        let named = |name: &str| vec!["TLS".to_string(), name.to_string()];
+        // Nobody vouches for it, and the user does: by itself, and with the authority that
+        // signed it sent along or left out.
+        for (what, first, then) in [
+            ("self-signed", lone.acceptor(), lone.acceptor()),
+            ("its authority sent along", signed.acceptor_with(&[&root]), signed.acceptor_with(&[&root])),
+            ("its authority left out", signed.acceptor(), signed.acceptor()),
+        ] {
+            let (port, serving) = shows(vec![first, then]);
+            let (_, heard) = session(port, true, true);
+            assert_eq!(heard, named("vm.test"), "{what}");
+            // (Nothing is sent on the connection that only looks.)
+            assert_eq!(serving.join().unwrap(), [None, Some(*b"REDQ")], "{what}");
+        }
+        // Another key than the one judged, though the name and the authority are the same.
+        let again = Identity::make("vm.test", Some(&root), false);
+        for (what, first, then) in [
+            ("another self-signed one", lone.acceptor(), Identity::self_signed("vm.test").acceptor()),
+            ("another of the same authority's", signed.acceptor_with(&[&root]), again.acceptor_with(&[&root])),
+            ("one that nobody signed", signed.acceptor_with(&[&root]), lone.acceptor()),
+        ] {
+            let (port, serving) = shows(vec![first, then]);
+            let (end, _) = session(port, false, true);
+            assert!(matches!(&end, EndReason::Error(e) if e.starts_with(&format!("no encrypted connection to 127.0.0.1:{port}"))), "{what}: {end:?}");
+            assert_eq!(serving.join().unwrap(), [None, None], "{what}");
+        }
+        // The user says no: the library never connects.
+        let (port, serving) = shows(vec![lone.acceptor()]);
+        assert_eq!(session(port, false, false), (EndReason::Error(format!("127.0.0.1:{port}'s certificate wasn't accepted")), named("vm.test")));
+        assert_eq!(serving.join().unwrap(), [None]);
+    }
+
+    /// A server that speaks TLS and can't agree on it isn't one without encryption.
+    #[test]
+    fn a_failed_handshake_isnt_taken_for_a_plain_port() {
+        if crate::available().is_err() {
+            return;
+        }
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        // (No certificate: the handshake ends in an alert.)
+        let empty = openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls_server()).unwrap().build();
+        let (port, serving) = shows(vec![empty]);
+        let (end, heard) = session(port, false, true);
+        assert!(matches!(&end, EndReason::Error(e) if e.starts_with("no encrypted connection to")), "{end:?}");
+        assert!(heard.is_empty(), "{heard:?}");
+        serving.join().unwrap();
     }
 
     /// A port nobody listens on, one that says nothing, one that isn't SPICE's, and a
@@ -722,37 +937,47 @@ mod tests {
             return;
         }
         use std::io::Write;
-        let (tx, rx) = mpsc::channel();
-        let connect = |port| {
-            let options = Options { host: "127.0.0.1".into(), port, patience: Duration::from_secs(1) };
-            Session::connect(options, Ends(tx.clone())).unwrap()
-        };
-        let ended = || rx.recv_timeout(Duration::from_secs(10)).expect("an end");
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let refused = connect(free);
-        assert!(matches!(ended(), EndReason::Error(e) if e.starts_with(&format!("can't connect to 127.0.0.1:{free}"))));
-        Box::new(refused).join_it();
+        let (end, heard) = session(free, false, true);
+        assert!(matches!(&end, EndReason::Error(e) if e.starts_with(&format!("can't connect to 127.0.0.1:{free}: "))), "{end:?}");
+        assert!(heard.is_empty());
 
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let session = connect(silent.local_addr().unwrap().port());
-        assert!(matches!(ended(), EndReason::Error(e) if e.contains("didn't answer in 1 s")));
-        Box::new(session).join_it();
+        let (end, _) = session(silent.local_addr().unwrap().port(), false, true);
+        assert!(matches!(&end, EndReason::Error(e) if e.contains("didn't answer in 1 s")), "{end:?}");
 
-        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = other.local_addr().unwrap().port();
-        let speaks = std::thread::spawn(move || {
-            let (mut s, _) = other.accept().unwrap();
-            let _ = s.write_all(&[b"RFB 003.008\n".as_slice(), &[0; 64]].concat());
-            std::thread::sleep(Duration::from_millis(500));
-        });
-        let session = connect(port);
-        assert!(matches!(ended(), EndReason::Error(e) if e.contains("doesn't answer as a SPICE server does")));
-        speaks.join().unwrap();
-        Box::new(session).join_it();
+        // It is asked twice: whether it has TLS, and then as a SPICE server.
+        let other = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for s in listener.incoming() {
+                    let mut s = s.unwrap();
+                    std::thread::spawn(move || {
+                        let _ = s.write_all(&[b"RFB 003.008\n".as_slice(), &[0; 64]].concat());
+                        std::thread::sleep(Duration::from_millis(500));
+                    });
+                }
+            });
+            port
+        };
+        let (end, heard) = session(other(), false, true);
+        assert!(matches!(&end, EndReason::Error(e) if e.contains("doesn't answer as a SPICE server does")), "{end:?}");
+        assert_eq!(heard, ["plain"]);
+        // Nor is it asked the second time where TLS is required.
+        let (end, heard) = session(other(), true, true);
+        assert!(matches!(&end, EndReason::Error(e) if e.contains("has no encryption (TLS)")), "{end:?}");
+        assert!(heard.is_empty());
 
-        let session = connect(silent.local_addr().unwrap().port());
+        // Called off while the server is being reached: at once.
+        let (ends, rx) = mpsc::channel();
+        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), encrypted_only: false, patience: Duration::from_secs(9) };
+        let started = Instant::now();
+        let session = Session::connect(options, Ends { ends, trusts: true, heard: Arc::default() }).unwrap();
         remote::Backend::disconnect(&session);
-        assert_eq!(ended(), EndReason::Local);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(EndReason::Local));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         Box::new(session).join_it();
     }
 

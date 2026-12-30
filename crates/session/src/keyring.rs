@@ -11,6 +11,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use rdpfile::catalog::Protocol;
 use zeroize::Zeroize;
 
 /// What a set of credentials signs in to: mstsc keeps gateway and computer apart too.
@@ -26,6 +27,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// A server of `protocol`'s.
+    pub fn of(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Rdp => Kind::Server,
+            Protocol::Vnc => Kind::Vnc,
+            Protocol::Spice => Kind::Spice,
+        }
+    }
+
     fn attr(self) -> &'static CStr {
         match self {
             Kind::Server => c"server",

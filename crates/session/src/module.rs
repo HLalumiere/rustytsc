@@ -69,7 +69,7 @@ pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<Str
     match protocol {
         Protocol::Rdp => Vec::new(),
         Protocol::Vnc => crate::vnc::notes(opts, file),
-        Protocol::Spice => crate::spice::notes(),
+        Protocol::Spice => crate::spice::notes(file),
     }
 }
 

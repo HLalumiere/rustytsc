@@ -1358,6 +1358,7 @@ dependencies = [
  "png",
  "remote",
  "thiserror",
+ "tls",
  "zeroize",
  "zune-jpeg",
 ]
@@ -1450,6 +1451,7 @@ dependencies = [
  "sctk-adwaita",
  "smithay-client-toolkit",
  "spice",
+ "tls",
  "wayland-backend",
  "wayland-client",
  "wayland-egl",
@@ -1602,8 +1604,10 @@ version = "1.10.2"
 dependencies = [
  "glib",
  "layout",
+ "openssl",
  "remote",
  "spice-sys",
+ "tls",
  "zeroize",
 ]
 
@@ -1707,6 +1711,14 @@ dependencies = [
  "arrayref",
  "bytemuck",
  "strict-num",
+]
+
+[[package]]
+name = "tls"
+version = "1.10.2"
+dependencies = [
+ "openssl",
+ "thiserror",
 ]
 
 [[package]]

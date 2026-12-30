@@ -17,18 +17,27 @@
 #             trace has the click where the window was clicked, and the wheel;
 #   ticket    a password: a wrong one is asked for again and the right one gets in; three
 #             wrong ones end it, and why; no answer ends it; none of them is in the log;
+#   tls       a port with TLS and a certificate nobody vouches for: it is asked about, and
+#             with "always" not again; nothing says that the session isn't encrypted, and
+#             keys arrive; a typed password is remembered, and
+#             the next session signs in with nobody asked; another certificate on the same
+#             port is said to have changed, and so is a port that no longer has TLS;
+#   trust     a certificate that verifies is asked about by nobody; one that
+#             --cert-fingerprint names, or doesn't; "Require it" and a port without TLS; a
+#             server that keeps a channel out of TLS gets none of it; a saved password
+#             isn't sent without TLS unless the user goes on;
 #   ends      nobody listening, and a machine that goes away: each says so.
 #
 # Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
 #   Build first: scripts/cargo.sh build -p rustytsc-session.
 #   Logs in /tmp/rt-spice-smoke/CASE (SMOKE_DIR). Needs QEMU with its SPICE module
-#   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib and gcc.
+#   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib, gcc and openssl.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
-ALL="console shm tablet ticket ends"
+ALL="console shm tablet ticket tls trust ends"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
-    for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
+    for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim openssl; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
     [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
     [ $# = 0 ] && set -- $ALL
     rm -rf "$BASE"
@@ -75,6 +84,7 @@ stop() {
     drop_pointer
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
+    [ -n "${RELAY_PID:-}" ] && kill "$RELAY_PID" 2> /dev/null
     stop_machine
     smoke_stop_sway
 }
@@ -267,12 +277,12 @@ on_terminal() {
 case_ticket() {
     # (A password of this test's own.)
     machine -object secret,id=ticket,data=smoke-right -spice "addr=127.0.0.1,port=$PORT,password-secret=ticket" || return
-    on_terminal right --answer "assword" smoke-wrong --answer "assword" smoke-right
+    on_terminal right --answer "Password:" smoke-wrong --answer "Remember" n --answer "Password:" smoke-right --answer "Remember" n
     window && pass "a wrong password is asked for again, and the right one gets in" || return
     log_says "the wrong one is said" "^spice: the server didn't accept the password; asking again" 1
     log_says "the question says that the connection isn't encrypted" "tty: .*not encrypted" 1
     close_window
-    on_terminal wrong --answer "assword" smoke-w1 --answer "assword" smoke-w2 --answer "assword" smoke-w3
+    on_terminal wrong --answer "Password:" smoke-w1 --answer "Remember" n --answer "Password:" smoke-w2 --answer "Remember" n --answer "Password:" smoke-w3 --answer "Remember" n
     gone 1 "three wrong passwords"
     log_says "and says why" "^Connection failed.*didn't accept the password|didn't accept the password$" 1
     LOG=$W/nobody.log
@@ -281,6 +291,124 @@ case_ticket() {
     for _ in $(seq 100); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.1; done
     kill -0 "$SPID" 2> /dev/null && fail "nobody to ask: still running" || pass "nobody to ask: it ends"
     grep -aqE "smoke-(right)" <(grep -av "^tty: " "$W"/*.log) && fail "the password is in a log" || pass "the password is in no log of ours"
+}
+# identity NAME: a self-signed certificate for this machine, as QEMU wants it (NAME/).
+identity() {
+    mkdir "$W/$1"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=smoke.test" -addext "subjectAltName=DNS:smoke.test,IP:127.0.0.1" \
+        -keyout "$W/$1/server-key.pem" -out "$W/$1/server-cert.pem" 2> /dev/null || { fail "openssl made no certificate"; return 1; }
+    cp "$W/$1/server-cert.pem" "$W/$1/ca-cert.pem"
+}
+fingerprint() { openssl x509 -in "$W/$1/server-cert.pem" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'A-F' 'a-f'; }
+# with_tls NAME ARGS: a machine whose port has TLS, showing NAME's certificate.
+with_tls() { machine "${@:3}" -spice "addr=127.0.0.1,tls-port=$PORT,x509-dir=$W/$1,$2"; }
+SERVERS=$XDG_CONFIG_HOME/rustytsc/servers
+case_tls() {
+    identity one && identity two || return
+    local ticket="password-secret=ticket" secret="-object secret,id=ticket,data=smoke-right"
+    with_tls one "$ticket" $secret || return
+    on_terminal first --answer "Connect anyway" a --answer "Password:" smoke-right --answer "Remember this password" y
+    window && pass "a certificate nobody vouches for is asked about, and the password after it" || return
+    log_says "with its fingerprint" "tty: .*sha256: +$(fingerprint one)" 1
+    grep -aq "not encrypted" "$LOG" && fail "it is said not to be encrypted" || pass "nothing says that it isn't encrypted"
+    swaymsg -t get_tree | grep -q '"name": "Not encrypted - ' && fail "but the title does" || pass "nor does the title"
+    grep -qx "spice	127.0.0.1:$PORT	certificate	$(fingerprint one | tr -d :)" "$SERVERS" && pass "\"always\" is kept" || { fail "not kept"; cat "$SERVERS"; }
+    log_says "the password is saved" "keyring: saved the password for the SPICE server 127.0.0.1:$PORT" 5
+    G=$(mark "$SERIAL")
+    kb +30 -30
+    until_bytes k "1e 9e" "a key arrives, inside TLS"
+    close_window
+    session && pass "the next session asks nobody: the certificate is known, the password saved" || return
+    log_says "and says whose password it uses" "keyring: signing in to the SPICE server 127.0.0.1:$PORT with the saved password" 1
+    close_window
+    stop_machine
+    with_tls two "$ticket" $secret || return
+    on_terminal changed --answer "Connect anyway" n
+    gone 1 "no to another certificate on the same port"
+    log_says "which was said to have changed" "tty: .*certificate CHANGED" 1
+    grep -aq "with the saved password" "$LOG" && fail "the saved password was used" || pass "and got no password"
+    stop_machine
+    # The same port without TLS: someone may stand in for the server.
+    machine $secret -spice "addr=127.0.0.1,port=$PORT,$ticket" || return
+    on_terminal less --answer "Connect anyway" n
+    gone 1 "no to the same port without TLS"
+    log_says "which was said to have been better protected" "tty: .*better protected before" 1
+    grep -aq "with the saved password" "$LOG" && fail "the saved password was used" || pass "and got no password"
+}
+# A relay from the first port to the second, which says how each connection begins.
+cat > "$W/relay.py" <<'PY'
+import socket, sys, threading
+listener = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+print("ready", flush=True)
+def pump(a, b, first):
+    try:
+        while data := a.recv(65536):
+            if first:
+                print("tls" if data[0] == 0x16 else "clear", data[:4].hex(), flush=True)
+                first = False
+            b.sendall(data)
+    except OSError:
+        pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+while True:
+    ours, _ = listener.accept()
+    theirs = socket.create_connection(("127.0.0.1", int(sys.argv[2])))
+    threading.Thread(target=pump, args=(ours, theirs, True), daemon=True).start()
+    threading.Thread(target=pump, args=(theirs, ours, False), daemon=True).start()
+PY
+case_trust() {
+    identity one || return
+    with_tls one disable-ticketing=on || return
+    SSL_CERT_FILE=$W/one/server-cert.pem session && pass "a certificate that verifies is asked about by nobody" || return
+    log_says "it is inside TLS" "the port has TLS" 1
+    grep -aq "doesn't verify" "$LOG" && fail "it is said not to verify"
+    close_window
+    session --cert-fingerprint="$(fingerprint one)" && pass "nor is one that --cert-fingerprint names" || return
+    close_window
+    LOG=$W/other.log
+    setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice --cert-fingerprint="$(printf 'ab%.0s' $(seq 32))" < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    gone 1 "--cert-fingerprint naming another"
+    log_says "and says so" "isn't one --cert-fingerprint names" 1
+    stop_machine
+    # Every connection begins with TLS's hello, whichever channel the server wants without.
+    for i in none display inputs cursor; do
+        machine -spice "addr=127.0.0.1,port=$(( PORT + 100 )),tls-port=$(( PORT + 200 )),x509-dir=$W/one,disable-ticketing=on$([ $i = none ] || echo ",plaintext-channel=$i")" || return
+        python3 "$W/relay.py" "$PORT" $(( PORT + 200 )) > "$W/relay-$i" &
+        RELAY_PID=$!
+        until_line "$W/relay-$i" "^ready" 5
+        LOG=$W/mixed-$i.log
+        setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice --cert-fingerprint="$(fingerprint one)" < /dev/null > "$LOG" 2>&1 &
+        SPID=$!
+        if [ $i = none ] || [ $i = cursor ]; then
+            window && close_window
+        else
+            gone 1 "a server that wants its $i channel without TLS"
+        fi
+        kill "$RELAY_PID" 2> /dev/null; wait "$RELAY_PID" 2> /dev/null
+        [ "$(grep -c "^tls" "$W/relay-$i")" -ge 3 ] && ! grep -q "^clear" "$W/relay-$i" && pass "$(grep -c "^tls" "$W/relay-$i") connections (without TLS wanted for: $i), each inside TLS" || { fail "connections with $i to be without TLS:"; cat "$W/relay-$i"; }
+        stop_machine
+    done
+    machine -object secret,id=ticket,data=smoke-right -spice "addr=127.0.0.1,port=$PORT,password-secret=ticket" || return
+    cp "$W/vm.rustytsc" "$W/plain.rustytsc"
+    echo "spice security:i:1" >> "$W/vm.rustytsc"
+    LOG=$W/required.log
+    setsid timeout 30 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    gone 1 "a port without TLS where it is required"
+    log_says "and says so" "has no encryption \(TLS\) on this port" 1
+    mv "$W/plain.rustytsc" "$W/vm.rustytsc"
+    on_terminal save --answer "Password:" smoke-right --answer "Remember this password" y
+    window && log_says "a password typed without TLS can be saved" "keyring: saved the password" 5 || return
+    close_window
+    on_terminal unsaid --answer "Connect anyway" n
+    gone 1 "no to sending it again without TLS"
+    grep -aq "with the saved password" "$LOG" && fail "the saved password was sent" || pass "and it isn't sent"
+    on_terminal said --answer "Connect anyway" y
+    window && log_says "sent once the user goes on" "with the saved password" 1
+    close_window
 }
 case_ends() {
     LOG=$W/nobody.log
