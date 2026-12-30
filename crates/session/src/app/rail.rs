@@ -3441,11 +3441,13 @@ impl App {
                 match g.target(l.surface(), out.0, out.1) {
                     Ok(mut t) => {
                         // Remote windows are framed in the connection bar's blue, to tell
-                        // them from local ones (not their menus and other popups).
+                        // them from local ones (not their menus and other popups), unless the
+                        // user wants them plain.
                         t.set_scale(scale);
                         if matches!(l.role, Role::Toplevel(_)) {
-                            t.set_outline(Some(crate::ui::ACCENT));
-                            t.set_labelled(true);
+                            let marked = !crate::flags::plain_windows();
+                            t.set_outline(marked.then_some(crate::ui::ACCENT));
+                            t.set_labelled(marked);
                         } else {
                             // Menus' rounded corners and shadow come as black.
                             t.set_keyed(true);

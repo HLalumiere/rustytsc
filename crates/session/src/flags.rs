@@ -1,5 +1,6 @@
 //! Choices from the command line that code far from `main` needs: the renderer, how
-//! enlarged RemoteApp windows are drawn, and the `--debug` topics. Set once by `main`, before anything reads them.
+//! RemoteApp windows are enlarged and marked, and the `--debug` topics. Set once by `main`,
+//! before anything reads them.
 
 use std::sync::OnceLock;
 
@@ -9,6 +10,7 @@ use crate::render::{EnlargeFilter, SHARPEN};
 struct Flags {
     shm: bool,
     enlarging: (EnlargeFilter, u32),
+    plain_windows: bool,
     debug: Vec<String>,
 }
 
@@ -23,7 +25,7 @@ pub fn set(o: &Options) {
     if !added.is_empty() {
         eprintln!("RUSTYTSC_DEBUG adds the debug topics {}", added.join(", "));
     }
-    let _ = FLAGS.set(Flags { shm: o.renderer == Renderer::Shm, enlarging: enlarging_of(o), debug });
+    let _ = FLAGS.set(Flags { shm: o.renderer == Renderer::Shm, enlarging: enlarging_of(o), plain_windows: o.plain_windows, debug });
     elapsed(); // timestamps count from here
 }
 
@@ -64,6 +66,11 @@ pub fn enlarging() -> (EnlargeFilter, u32) {
 
 fn enlarging_of(o: &Options) -> (EnlargeFilter, u32) {
     (o.enlarge_filter, o.sharpen.unwrap_or(SHARPEN))
+}
+
+/// `--plain-windows`: nothing marks RemoteApp windows as the remote computer's.
+pub fn plain_windows() -> bool {
+    FLAGS.get().is_some_and(|f| f.plain_windows)
 }
 
 /// `--renderer=shm`: draw on the CPU.

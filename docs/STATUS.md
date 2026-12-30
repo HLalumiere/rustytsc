@@ -5,6 +5,10 @@
 ## Where it stands
 Main is at 1.10.2 (2026-12-29), the latest release and the seventeenth: Dependabot's updates (below). Before it came 1.0.0 and 1.0.2 (both 2026-12-21), 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it), 1.6.1 to 1.6.4, 1.7.0, 1.8.0 to 1.8.3, 1.8.6 (1.8.4 and 1.8.5 were its pre-releases), 1.9.0 (each RemoteApp window at its screen's own scale), 1.10.0 (several RemoteApp programs in one session) and 1.10.1 (Word's Find and Replace, a refused reconnect, FreeRDP 3.35.1). Versions are semantic: PLAN.md, "Versions". M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
+## RemoteApp windows without marks (2026-12-30)
+- **`rustytsc plain windows`** (`--plain-windows`, on the RemoteApp page, off by default): no blue outline and no account name over a program's windows. They tell a remote window from a local one, so a file from elsewhere can't turn them off. Programs share a session only if they agree on it.
+- **Checks:** `rail-smoke.sh`, `scale` part: with the marks the outline and the name are there, without them the edges are the server's pixels.
+
 ## Dependencies (2026-12-29, 1.10.2)
 Dependabot's #60 to #65, taken together: two of them don't build with our code as it was, and no CI runs for a pull request.
 - **`smithay-client-toolkit` 0.21, `sctk-adwaita` 0.12:** the seat is bound up to version 10 now. A wheel then says how far it turned in 120ths of a notch (`wheel_steps` in `app.rs`), a fine one in less than a notch at a time; and KWin repeats held keys itself, telling us not to (`repeat_key`). Held in a headless KWin, a key repeats as before; the title bar, in a headless GNOME, is as it was but for a bluer tint.

@@ -685,6 +685,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "workspace id", page: Page::RemoteApp, section: "Program", label: "Workspace", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
     Setting { key: "rustytsc enlarge filter", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Enlarge with", help: "How a window looks on a screen with a larger scale than Windows drew it at", default: Default::Str("crisp"), widget: Widget::Words(ENLARGE), option: Some("--enlarge-filter"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "rustytsc sharpen", page: Page::RemoteApp, section: "Screens with a larger scale", label: "Sharpen", help: "How much a window enlarged there is sharpened; 0 for not at all", widget: Widget::Number { min: 0, max: 100, unit: "%" }, option: Some("--sharpen"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "rustytsc plain windows", page: Page::RemoteApp, section: "Windows", label: "Without outline and account name", help: "Nothing is drawn over the program's windows to tell them from this computer's", option: Some("--plain-windows"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     // Security.
     Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
     Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },
@@ -883,7 +884,7 @@ mod tests {
     /// program's left in would keep every two programs apart.
     #[test]
     fn every_remoteapp_setting_is_the_programs_or_the_sessions() {
-        const SESSIONS: &[&str] = &["remoteapplicationmode", "disableremoteappcapscheck", "rustytsc enlarge filter", "rustytsc sharpen"];
+        const SESSIONS: &[&str] = &["remoteapplicationmode", "disableremoteappcapscheck", "rustytsc enlarge filter", "rustytsc sharpen", "rustytsc plain windows"];
         const IGNORED: &[&str] = &["remoteappmousemoveinject", "workspace id"];
         let of = |own: bool| page(Page::RemoteApp).map(|s| s.key).filter(move |k| may_differ_in_a_session(k) == own).collect::<Vec<_>>();
         assert_eq!(of(false), SESSIONS);
