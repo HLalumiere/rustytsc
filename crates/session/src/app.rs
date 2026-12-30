@@ -76,6 +76,7 @@ mod shortcuts;
 mod testpanel;
 
 /// evdev codes used for local shortcuts and pointer buttons.
+const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
@@ -1627,6 +1628,12 @@ impl App {
             if !down {
                 self.swallowed.remove(&evdev);
             }
+            return;
+        }
+        if down && evdev == KEY_TAB && self.rail.is_some() && !self.shortcuts_wanted() && self.pressed.contains(&keymap::ALT_GR) {
+            // Desktops keep Alt+Tab, but not AltGr+Tab, which is Alt+Tab to Windows: its
+            // window switcher has no place among a program's windows here.
+            self.swallow(evdev);
             return;
         }
         let Some(sc) = keymap::scancode(evdev) else {
