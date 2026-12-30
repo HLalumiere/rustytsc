@@ -15,7 +15,14 @@
 #        (no descriptor 9) and no answers, so a single request for them shows on the
 #        terminal;
 #   A14  the server logs the session off: "logged off", exit 0; disconnects it:
-#        "disconnected", exit 0; ends it with an error: "Connection failed", exit 1.
+#        "disconnected", exit 0; ends it with an error: "Connection failed", exit 1; shuts
+#        down or restarts: said so, exit 0.
+#   N    a computer that can't reach its domain (tests/smoke/no-logon-servers.py, in front
+#        of rt-server): the user is asked, and on a yes the same credentials go without NLA,
+#        asked for once; on a no nothing does, exit 0 (N5); not asked where its certificate
+#        isn't checked (N2), and no use where it insists on NLA (N3): said so, exit 1.
+#        N4: it restarts under a session, which waits for it and signs in again; N6: or is
+#        refused then, once.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
 # the live cases still run there.
 #
@@ -41,6 +48,7 @@ FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
 RT_PORT=${RT_PORT:-33892}
+FRONT_PORT=${FRONT_PORT:-33913}
 source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -64,6 +72,7 @@ stop() {
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "tests/smoke/pty-run\.py "
+    [ -n "${FRONT:-}" ] && kill "$FRONT" 2> /dev/null
     rt_stop_server
     smoke_stop_sway
 }
@@ -406,6 +415,129 @@ if want A14; then
         expect "A14c: not a logoff or a disconnect" not has_re "^The remote session was"
         after_end
     fi
+    # (With automatic reconnecting off: else it waits for the computer, N4.)
+    cp "$W/rt.rdp" "$W/rt.rdp.kept"
+    printf 'autoreconnection enabled:i:0\r\n' >> "$W/rt.rdp"
+    if server_ends A14d "errinfo 1A" "^rt-server: connection [0-9]+: errinfo 1A \(errinfo 0x0000001A\), close sent$"; then
+        gone 0 "the server's restart"
+        expect "A14d: 'The remote computer is restarting...'" has "The remote computer is restarting. Connect again in a few minutes."
+        expect "A14d: no failure" not has_re "^Connection failed"
+        after_end
+    fi
+    mv "$W/rt.rdp.kept" "$W/rt.rdp"
+    if server_ends A14e "errinfo 19" "^rt-server: connection [0-9]+: errinfo 19 \(errinfo 0x00000019\), close sent$"; then
+        gone 0 "the server's shutdown"
+        expect "A14e: 'The remote computer is shutting down.'" has "The remote computer is shutting down."
+        expect "A14e: no failure" not has_re "^Connection failed"
+        after_end
+    fi
+fi
+
+# --- N: a computer that can't reach its domain -------------------------------------------
+# front [--insist]: it stands in front of rt-server from now on, which takes TLS alone.
+front() {
+    [ -n "${FRONT:-}" ] && { kill "$FRONT"; wait "$FRONT" 2> /dev/null; }
+    python3 -I "$ROOT/tests/smoke/no-logon-servers.py" "$@" "$FRONT_PORT" "$RT_PORT" "$W/rt.crt" "$W/rt.key" "$RT_LIFETIME" > "$W/front.log" 2>&1 < /dev/null &
+    FRONT=$!
+    rt_wait "$W/front.log" "^front: listening" 5 || { fail "N: the stand-in didn't start: $(cat "$W/front.log")"; return 1; }
+}
+front_count() { grep -acF -- "$1" "$W/front.log"; }
+WITHOUT="Sign in without NLA?"
+UNREACHABLE="Connection failed: the remote computer can't reach its domain to check your account."
+if want N; then
+    rt_command "set nla off" "^rt-server: control: nla is off$" || fail "N: rt-server keeps NLA"
+    if front; then
+        session N "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
+        if signed_in; then
+            pass "N: signed in without NLA"
+            counted "N: asked once before that" 1 "$(asked_count "$WITHOUT")"
+            counted "N: after one try with it" 1 "$(front_count "no logon servers")"
+            counted "N: and one without" 1 "$(front_count "passed on")"
+            counted "N: no password asked for again" 0 "$(asked_count "$P")"
+            expect "N: the credentials went to the computer's own sign-in" srv_grep "^rt-server: connection [0-9]+: post-connect .*password=present"
+            expect "N: the log says why" has "can't reach its domain to check the account; trying its own sign-in, without NLA"
+            end_session
+        fi
+        no_panic
+        before=$(front_count "passed on")
+        session N5 "$RT_PASSWORD" --answer "$WITHOUT" n -- "/v:127.0.0.1:$FRONT_PORT"
+        gone 0 "the user's no" 20
+        counted "N5: asked once" 1 "$(asked_count "$WITHOUT")"
+        counted "N5: no connection without NLA" "$before" "$(front_count "passed on")"
+        expect "N5: and no failure" not has_re "^Connection failed"
+        no_panic
+        # Its certificate isn't checked ("connect and don't warn me"): it gets no password.
+        cp "$W/rt.rdp" "$W/rt.rdp.kept"
+        printf 'authentication level:i:0\r\n' >> "$W/rt.rdp"
+        before=$(front_count "passed on")
+        session N2 "$RT_PASSWORD" -- "/v:127.0.0.1:$FRONT_PORT"
+        gone 1 "no way to check the account" 20
+        expect "N2: says that the domain can't be reached" has "$UNREACHABLE"
+        counted "N2: and nobody is asked" 0 "$(asked_count "$WITHOUT")"
+        counted "N2: no connection without NLA" "$before" "$(front_count "passed on")"
+        counted "N2: no password asked for again" 0 "$(asked_count "$P")"
+        no_panic
+        mv "$W/rt.rdp.kept" "$W/rt.rdp"
+    fi
+    if front --insist; then
+        session N3 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
+        gone 1 "a computer that insists on NLA" 20
+        counted "N3: asked once" 1 "$(asked_count "$WITHOUT")"
+        counted "N3: tried once without NLA" 1 "$(front_count "refused: NLA required")"
+        expect "N3: says that the domain can't be reached" has "$UNREACHABLE"
+        counted "N3: no password asked for again" 0 "$(asked_count "$P")"
+        no_panic
+    fi
+    # The computer restarts, and comes back without its domain: waited for, and signed in
+    # again with what the session holds. Down is a port that takes no connection.
+    [ -n "${FRONT:-}" ] && { kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=; }
+    rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N: rt-server's NLA stays off"
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" "$FRONT_PORT" "$RT_PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    FRONT=$!
+    exec {RELAY_IN}> "$W/relay-in"
+    rt_wait "$W/relay.log" "^listening$" 5 || fail "N4: the relay didn't start"
+    session N4 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
+    if signed_in; then
+        sleep 1
+        rt_command "errinfo 1A" "errinfo 1A .*, close sent$" || fail "N4: the server didn't end it"
+        rt_wait "$LOG" "^restarting: waiting" 5 && pass "N4: waits for the computer" || fail "N4: doesn't wait"
+        sleep 4
+        expect "N4: no connection while it still answers" not has "the remote computer is back"
+        kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=
+        exec {RELAY_IN}>&-
+        rt_command "set nla off" "^rt-server: control: nla is off$" || fail "N4: rt-server keeps NLA"
+        sleep 4
+        expect "N4: nor while it is gone" not has "the remote computer is back"
+        front
+        rt_wait "$LOG" "^reconnected$" 15 && pass "N4: connected again" || fail "N4: not connected again: $(tail -3 "$LOG")"
+        counted "N4: asked once before one without" 1 "$(asked_count "$WITHOUT")"
+        counted "N4: after one try with NLA" 1 "$(front_count "no logon servers")"
+        counted "N4: and one without" 1 "$(front_count "passed on")"
+        counted "N4: no password asked for" 0 "$(asked_count "$P")"
+        end_session
+        no_panic
+    fi
+    # Back, it insists on NLA, and refuses the account for good: said, and not tried again
+    # and again.
+    [ -n "${FRONT:-}" ] && { kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=; }
+    if front; then
+        session N6 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
+        if signed_in; then
+            sleep 1
+            rt_command "errinfo 1A" "errinfo 1A .*, close sent$" || fail "N6: the server didn't end it"
+            rt_wait "$LOG" "^restarting: waiting" 5 || fail "N6: doesn't wait"
+            kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=
+            sleep 4
+            rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N6: rt-server's NLA stays off"
+            front --insist --locked
+            gone 1 "the refusal after the restart" 20
+            counted "N6: tried once without NLA, as before, and once with it" 2 "$(grep -acF "the remote computer is back; connecting" "$LOG")"
+            expect "N6: says why" has_re "^Connection failed"
+        fi
+        no_panic
+    fi
+    rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N: rt-server's NLA stays off"
 fi
 
 # rt-server itself: a command it doesn't know is said so, not taken as another; one that

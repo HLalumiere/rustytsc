@@ -114,6 +114,20 @@ pub fn notify(m: &ToLauncher) {
 /// to it. `None` without a launcher, or if it went away or answered nonsense: the caller
 /// treats that as a cancel (fail closed). Nor is anything asked once the session is ending.
 pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
+    ask_while(make, None)
+}
+
+/// How often [`ask_unless`] looks whether its question is moot.
+const MOOT_CHECK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// [`ask`], given up (`None`) once `moot` says that no answer is needed any more; one that
+/// comes all the same is skipped by the next question. Closing the dialog is the caller's to
+/// see to.
+pub fn ask_unless(make: impl FnOnce(u32) -> ToLauncher, moot: &mut dyn FnMut() -> bool) -> Option<ToSession> {
+    ask_while(make, Some(moot))
+}
+
+fn ask_while(make: impl FnOnce(u32) -> ToLauncher, mut moot: Option<&mut dyn FnMut() -> bool>) -> Option<ToSession> {
     let l = link()?;
     let mut reader = l.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // (Looked at now: another thread's question may have been waited for.)
@@ -127,6 +141,13 @@ pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
         return None;
     }
     loop {
+        if let Some(moot) = moot.as_mut() {
+            while !reader.has_line() && !crate::signals::ready_within(reader.get_ref().stream.as_raw_fd(), crate::signals::cancel_fd(), MOOT_CHECK) {
+                if moot() {
+                    return None;
+                }
+            }
+        }
         match reader.read_line() {
             Ok(Some(line)) => match ToSession::decode(&line) {
                 Some(a) if a.id() == id => return Some(a),
@@ -237,6 +258,31 @@ pub(crate) mod tests {
         let mut signal: &UnixStream = signal;
         signal.write_all(b"\x0f").unwrap();
         assert!(answers.read_line().is_err());
+    }
+
+    #[test]
+    fn a_question_that_is_moot_is_given_up() {
+        let _g = alone();
+        // (Another test's question may have failed for want of a launcher.)
+        status(Status::Connected);
+        // The first gets no answer: its dialog is still open.
+        let t = fake_launcher(|m| match m {
+            ToLauncher::StillRestarting { id: 1 } => None,
+            ToLauncher::StillRestarting { id } => Some(ToSession::StillRestarting { id: *id, wait: true }),
+            _ => None,
+        });
+        let question = |id| ToLauncher::StillRestarting { id };
+        let mut looks = 0;
+        let moot = &mut || {
+            looks += 1;
+            looks == 2
+        };
+        assert_eq!(ask_unless(question, moot), None);
+        assert_eq!(looks, 2);
+        assert!(!unasked(), "nobody failed to ask");
+        assert_eq!(ask_unless(question, &mut || false), Some(ToSession::StillRestarting { id: 2, wait: true }));
+        detach();
+        assert_eq!(t.join().unwrap().len(), 2);
     }
 
     #[test]

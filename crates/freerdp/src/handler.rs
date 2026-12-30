@@ -279,6 +279,30 @@ pub trait Handler: Send + 'static {
     /// Auto-reconnect succeeded: the session is back on a new connection, same desktop.
     fn reconnected(&mut self) {}
 
+    /// The remote computer restarts, and the session waits for it (session thread): told at
+    /// each change, about once a second, and before each connection tried once it is back,
+    /// which signs in as [`reconnecting`](Self::reconnecting)'s do.
+    /// [`reconnected`](Self::reconnected) follows if one succeeds.
+    fn restarting(&mut self, step: crate::Restarting) {
+        let _ = step;
+    }
+
+    /// It isn't back after [`PATIENCE`](crate::PATIENCE): whether to wait as long again.
+    /// `None`: nobody to ask. `back` tells whether it is back meanwhile, to be asked now and
+    /// then: the question is moot then, and whatever is returned, it is connected to.
+    fn still_restarting(&mut self, back: &mut dyn FnMut() -> bool) -> Option<bool> {
+        let _ = back;
+        None
+    }
+
+    /// `host` can't reach its domain to check the account by NLA (session thread): whether to
+    /// try its own sign-in, which gives it the password inside TLS alone, without NLA's proof
+    /// that it is the right computer. `false` ends the session as the local side's choice.
+    fn without_nla(&mut self, host: &str) -> bool {
+        let _ = host;
+        false
+    }
+
     /// The server sent the running session on to another computer, and the connection to
     /// it is up: a new one, as after [`reconnected`](Self::reconnected), but no
     /// [`reconnecting`](Self::reconnecting) came before. (A redirection before

@@ -53,6 +53,8 @@ struct Running {
     read_out: bool,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
+    /// "Please wait", while its computer restarts, or whether to wait on.
+    waiting: Option<prompts::Waiting>,
     /// Accounts from the connections directory, given when it first asks for each. Gone
     /// once it is connected, and when the directory is locked.
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
@@ -768,6 +770,7 @@ impl Launcher {
                 exit: None,
                 read_out: false,
                 dialogs: Vec::new(),
+                waiting: None,
                 provided: Vec::new(),
                 file_password: None,
                 node: None,
@@ -1758,7 +1761,21 @@ impl Launcher {
         if gone && !matches!(m, ToLauncher::Status(_)) {
             return eprintln!("session {id}: it has ended; its last question isn't shown");
         }
+        // Any other word of it: back, or asking something.
+        if !matches!(m, ToLauncher::Status(Status::Restarting(_))) {
+            let waited = self.sessions.borrow_mut().get_mut(&id).and_then(|r| r.waiting.take());
+            drop(waited);
+        }
         let dialog = match m {
+            ToLauncher::Status(Status::Restarting(step)) => return self.show_restarting(id, step),
+            ToLauncher::StillRestarting { id: q } => {
+                eprintln!("session {id}: its computer isn't back; asks whether to wait on");
+                return self.show_waiting(id, |host| prompts::Waiting::ask(q, host, reply));
+            }
+            ToLauncher::WithoutNla { id: q, host } => {
+                eprintln!("session {id}: asks whether to sign in without NLA");
+                prompts::without_nla(q, &host, reply)
+            }
             ToLauncher::Status(s) => {
                 let mut sessions = self.sessions.borrow_mut();
                 let Some(r) = sessions.get_mut(&id) else { return };
@@ -1781,6 +1798,8 @@ impl Launcher {
                         return;
                     }
                     Status::Reconnecting { attempt, max } => eprintln!("session {id}: reconnecting ({attempt} of {max})"),
+                    // (Shown above.)
+                    Status::Restarting(_) => {}
                     Status::Cancelled => {
                         r.cancelled = true;
                         eprintln!("session {id}: not connecting (the user declined)");
@@ -1860,6 +1879,40 @@ impl Launcher {
             }
         };
         self.present_question(id, dialog);
+    }
+
+    /// Say how far the restart of session `id`'s computer is, in a window with Cancel.
+    fn show_restarting(&self, id: u32, step: promptproto::Restart) {
+        // (Whether to wait on is answered by now, or moot.)
+        if let Some(r) = self.sessions.borrow().get(&id) {
+            if let Some(w) = r.waiting.as_ref().filter(|w| !w.asks()) {
+                return w.say(&step.text(&r.host));
+            }
+        }
+        let me = self.me.clone();
+        self.show_waiting(id, |host| {
+            eprintln!("session {id}: its computer restarts; waiting for it");
+            prompts::Waiting::new(&step.text(host), move || {
+                if let Some(l) = me.upgrade() {
+                    eprintln!("session {id}: no longer waited for (the user cancelled)");
+                    l.disconnect(id);
+                }
+            })
+        });
+    }
+
+    /// Show what `make` makes of the name of session `id`'s computer, in place of what was
+    /// shown of its restart.
+    fn show_waiting(&self, id: u32, make: impl FnOnce(&str) -> prompts::Waiting) {
+        let (dialog, before) = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(r) = sessions.get_mut(&id).filter(|r| !r.stopped && r.exit.is_none()) else { return };
+            let w = make(&r.host);
+            (w.dialog().clone(), r.waiting.replace(w))
+        };
+        // (Closed with the sessions free: closing calls back.)
+        drop(before);
+        prompts::present(&dialog, self.session_parent(id).as_ref());
     }
 
     /// Show session `id`'s question, which goes with it.
