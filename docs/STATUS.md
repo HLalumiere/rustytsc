@@ -307,6 +307,9 @@ Built, installed and run on Arch from `packaging/aur` (`scripts/aur.sh`, `script
 Thirteen smoke scripts were run there against the installed package (GTK 4.24, libadwaita 1.10, headless sway, no GPU): rt-server, session, gfx, clip, devices, reconnect, gateway, classic, prefs, consent, directory and launcher pass, the last two after fixes to the tests (a label GTK 4.24 names without its underscore; where a click went in Arch's font). In vnc all but RA2's sign-in passes: Arch's own Xvnc (1.16.2, nettle 4) can't load its RSA key, and TigerVNC's viewer gets the same.
 
 ## Left to do
+To build:
+- **RDP through an SSH tunnel** (asked for 2026-12-30), as VNC and SPICE connections have (`session/src/tunnel.rs`, `rustytsc ssh tunnel`); Remmina and KRDC have it. The certificate, saved credentials and Kerberos have to go by the computer's own name, not the tunnel's end here, and UDP can't go through it. Remmina's RDP profiles would then bring their tunnel, which the import names as left out now.
+
 RemoteApp, still to try (what can be is checked against our own test server):
 - **Several programs in one session (1.10.0):** K18 again, since the review's last fixes came after it and change when a shared session logs off; the question where settings differ; `--wait`; the programs started again after a reconnect to a new session; Office programs sharing a session; the programs' icons on GNOME, by a desktop entry. Scarpy19 was asked in #50 to try Office and WinApps on GNOME.
 - **Each screen's own scale (1.9.0):** the last review's fixes, with Word; old programs that know nothing of scales; GNOME and sway with real screens.
