@@ -57,19 +57,20 @@
 #             agent (as above), that is told of our two monitors, and since this machine's
 #             displays don't follow, they stay as they are; a click on the second monitor
 #             arrives on the second display; a monitor less switches the second off, and
-#             back on. In one window both are side by side without an agent, and with one
+#             back on; a break while the layout is on its way gives it its time again. In one window both are side by side without an agent, and with one
 #             the first is alone;
 #   folders   none is shared unless the file says so; a folder it names is listed, read and
 #             written from the machine, and nothing beside it (tests/smoke/webdav.py stands
 #             in for spice-webdavd); two are a folder each, and what is made for that goes
-#             with the session;
+#             with the session; the channel taken out of the machine leaves the session be;
 #   files     files copied here stay here until Ctrl+V or Shift+Insert is pressed in the
 #             session; then the machine's agent (as above) has them, once and as they are;
 #             not once something newer was copied in the machine; a folder is refused;
 #   socket    a machine's socket on this computer (spice+unix://), and one that isn't there;
 #   packing   the server is asked for the compression and the video codec the file names;
 #   tunnel    through a stand-in for ssh (tests/smoke/fake-ssh.py): its questions, a port
-#             without and with TLS and one nobody listens on, and a tunnel that breaks.
+#             without and with TLS and one nobody listens on, a tunnel that breaks, and an
+#             ssh that makes none.
 #
 # USB devices are tried by hand, with the library's own emulated one and nothing of this
 # computer's: crates/spice/src/session.rs, a_usb_device_is_handed_over.
@@ -608,6 +609,9 @@ case_tunnel() {
     grep -aq "localhost:1 (through ada@lab:2222): ada@lab:2222 can't connect to it: Connection refused" "$W/none.log" && pass "a port nobody listens on is said, and by whom" || fail "without a server: $(tail -2 "$W/none.log")"
     FAKE_SSH_PASSWORD=x timeout 20 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/nobody.log" 2>&1
     [ $? != 0 ] && ! grep -aq "signed in" "$W/nobody.log" && pass "with nobody to answer ssh, it ends" || fail "with nobody to answer: $(tail -2 "$W/nobody.log")"
+    # (In well under the time that would mean it waits for ever.)
+    FAKE_SSH_UNMADE=1 timeout 10 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/unmade.log" 2>&1
+    grep -aq "no SSH tunnel through ada@lab:2222: Could not request local forwarding" "$W/unmade.log" && pass "an ssh that makes no socket is said, and not waited for" || fail "without a socket: $(tail -2 "$W/unmade.log")"
     # Someone else's file: no ssh is started.
     : > "$FAKE_SSH_LOG"
     python3 "$ROOT/tests/smoke/pty-run.py" "$W/else.log" 20 --answer "Connect to" n -- "$BIN/rustytsc-session" "$W/vm.rustytsc"
@@ -795,6 +799,39 @@ case_folders() {
     [ -e "$W/b/other/new.txt" ] && pass "to the folder itself" || fail "new.txt isn't in the folder"
     close_window
     [ -e "$W/b/other/b.txt" ] && pass "the folders are as they were" || fail "a shared folder's file is gone"
+    # The channel alone goes: its device is taken out of the running machine.
+    stop_machine
+    bare -device virtio-serial -chardev spiceport,id=two,name=org.spice-space.webdav.0 -device virtserialport,chardev=two,id=port,name=org.spice-space.webdav.0 \
+        -qmp "unix:$W/qmp,server=on,wait=off" -spice "$OPEN"
+    sleep 1
+    session || return
+    M=$(mark "$LOG")
+    timeout 10 python3 -I - "$W/qmp" <<'PY' > "$W/qmp.log" 2>&1
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f = s.makefile("rw")
+f.readline()
+events = []
+def heard():
+    answer = json.loads(f.readline())
+    if "event" in answer:
+        events.append(answer["event"])
+    return answer
+def do(what, **arguments):
+    f.write(json.dumps({"execute": what, "arguments": arguments}) + "\n"); f.flush()
+    while "event" in (answer := heard()):
+        pass
+    print(answer)
+do("qmp_capabilities"); do("device_del", id="port")
+# (It goes a moment later, and its other end is busy until then.)
+while "DEVICE_DELETED" not in events:
+    heard()
+do("chardev-remove", id="two")
+PY
+    grep -q error "$W/qmp.log" && fail "the device stays: $(cat "$W/qmp.log")"
+    log_says "folders whose channel goes are said to be gone" "the machine no longer opens the shared folders" 5 "$M"
+    sleep 2
+    kill -0 "$SPID" 2> /dev/null && pass "and the session stays" || fail "the session ended with it: $(tail -1 "$LOG")"
+    close_window
 }
 # x_server: the machine's own X server, for its agent.
 x_server() {
@@ -1189,6 +1226,25 @@ case_displays() {
     log_says "with the monitor back, both displays are" "spice: the machine's displays: 800x500 at 0,0; 1024x600 at 800,0" 5 "$M"
     wait_wins 2 "\\|1\\|" 8 "$APP_ID" && pass "on two monitors" || fail "the windows then: $(wins_out "$APP_ID" | tr '\n' ' ')"
     close_window
+    # The connection breaks right after it was asked for the layout, and is back after that
+    # one's time is over: the machine has as long again.
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" $(( PORT + 100 )) "$PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    RELAY_PID=$!
+    exec 8> "$W/relay-in"
+    until_line "$W/relay.log" "^listening" 5 || { fail "no relay"; return; }
+    sed -i "s|:$PORT\$|:$(( PORT + 100 ))|" "$W/vm.rustytsc"
+    LOG=$W/session.log
+    setsid timeout 80 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file --debug=spice < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    until_line "$LOG" "monitors: asking the server for 2 monitor" 20 && echo break >&8 || fail "no layout was asked for: $(tail -2 "$LOG")"
+    until_line "$LOG" "attempt 2 of" 10; echo back >&8
+    log_says "a break while the layout is on its way" "^reconnected" 15
+    sleep 1.2
+    grep -aq "the displays aren't as asked" "$LOG" && fail "the layout was given up before the machine could take it" || pass "the machine has its time again for the layout"
+    log_says "and then it is told as before" "the displays aren't as asked" 5
+    close_window
+    kill "$RELAY_PID"; RELAY_PID=
     # In one window again, the machine having an agent now.
     smoke_unplug OUT2
     printf 'full address:s:spice://127.0.0.1:%s\n' "$PORT" > "$W/vm.rustytsc"

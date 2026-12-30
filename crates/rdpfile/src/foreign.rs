@@ -123,7 +123,8 @@ fn convert(kind: Kind, bytes: &[u8]) -> Result<Read, String> {
 }
 
 /// `key=value` lines, under `[sections]` or none: every program here writes those.
-/// Sections and keys are kept in lower case (they are read without regard to it).
+/// Sections and keys are kept in lower case (they are read without regard to it). A value
+/// has the spaces at its end still, which a password may ([`Ini::unescaped`]).
 struct Ini {
     entries: Vec<(String, String, String)>,
 }
@@ -132,14 +133,14 @@ impl Ini {
     fn parse(text: &str) -> Ini {
         let mut section = String::new();
         let mut entries = Vec::new();
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with(['#', ';']) {
+        for line in text.lines().map(str::trim_start) {
+            if line.trim_end().is_empty() || line.starts_with(['#', ';']) {
                 continue;
             }
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if let Some(name) = line.trim_end().strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = name.trim().to_ascii_lowercase();
             } else if let Some((k, v)) = line.split_once('=') {
-                entries.push((section.clone(), k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                entries.push((section.clone(), k.trim().to_ascii_lowercase(), v.trim_start().to_string()));
             }
             // Anything else (TigerVNC's header line) says nothing.
         }
@@ -148,12 +149,30 @@ impl Ini {
 
     /// The first value of `key` that isn't empty, in any section.
     fn get(&self, key: &str) -> Option<&str> {
-        self.entries.iter().find(|(_, k, v)| k == key && !v.is_empty()).map(|(_, _, v)| v.as_str())
+        self.entries.iter().find(|(_, k, v)| k == key && !v.trim_end().is_empty()).map(|(_, _, v)| v.trim_end())
     }
 
     /// The same in `section` alone.
     fn get_in(&self, section: &str, key: &str) -> Option<&str> {
-        self.entries.iter().find(|(s, k, v)| s == section && k == key && !v.is_empty()).map(|(_, _, v)| v.as_str())
+        self.entries.iter().find(|(s, k, v)| s == section && k == key && !v.trim_end().is_empty()).map(|(_, _, v)| v.trim_end())
+    }
+
+    /// The last value of `key` in `section`, if it isn't empty, as GLib reads a string of its
+    /// key files (virt-viewer's are those): `\s`, `\n`, `\t`, `\r` and `\\` stand for a
+    /// space, a line break, a tab, a return and a backslash, and every space at the end
+    /// counts. Another escape, which GLib refuses, stays as it is.
+    fn unescaped(&self, section: &str, key: &str) -> Option<Zeroizing<String>> {
+        let value = self.entries.iter().rev().find(|(s, k, _)| s == section && k == key).map(|(_, _, v)| v)?;
+        let mut out = Zeroizing::new(String::with_capacity(value.len()));
+        let mut rest = value.chars();
+        while let Some(c) = rest.next() {
+            let known = if c == '\\' { rest.clone().next().and_then(|e| [('s', ' '), ('n', '\n'), ('t', '\t'), ('r', '\r'), ('\\', '\\')].into_iter().find(|(k, _)| *k == e)) } else { None };
+            out.push(known.map_or(c, |(_, is)| is));
+            if known.is_some() {
+                rest.next();
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// `key` as yes or no: 1 and 0, and the words some of these programs write.
@@ -460,7 +479,8 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
 /// A `.vv` file, for SPICE or VNC. What it says of virt-viewer's own keys, menus and
 /// versions has no meaning here.
 fn from_virt_viewer(ini: &Ini) -> Result<Read, String> {
-    let get = |k: &str| ini.get_in("virt-viewer", k).and_then(one_line);
+    let whole = |k: &str| ini.unescaped("virt-viewer", k);
+    let get = |k: &str| whole(k).and_then(|v| one_line(&v).map(str::to_string));
     let port = |k: &str| get(k).and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0);
     if !ini.entries.iter().any(|(s, ..)| s == "virt-viewer") {
         return Err("it isn't a virt-viewer file (it has no [virt-viewer] section)".into());
@@ -473,7 +493,7 @@ fn from_virt_viewer(ini: &Ini) -> Result<Read, String> {
     };
     let host = get("host").ok_or("it names no computer")?;
     // (A name with a colon that is no IPv6 address: Proxmox's ticket, see `Address::ticket`.)
-    if host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '[' | ']')) {
+    if host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '\\')) {
         return Err(format!("its address can't be read ({})", host.escape_default()));
     }
     let mut f = RdpFile::new();
@@ -482,15 +502,19 @@ fn from_virt_viewer(ini: &Ini) -> Result<Read, String> {
     // With both ports, the one with TLS: every channel goes there.
     let encrypted = port("tls-port").filter(|_| protocol == Protocol::Spice);
     let port = encrypted.or_else(|| port("port")).ok_or("it names no port")?;
-    f.set_str("full address", protocol.address(&Address { host: host.to_string(), port }));
+    f.set_str("full address", protocol.address(&Address { host, port }));
     if protocol == Protocol::Spice {
         if encrypted.is_some() {
             f.set_int("spice security", 1);
         }
-        for (theirs, ours) in [("proxy", "spice proxy"), ("ca", "spice ca"), ("host-subject", "spice host subject")] {
+        for (theirs, ours) in [("proxy", "spice proxy"), ("host-subject", "spice host subject")] {
             if let Some(v) = get(theirs) {
                 f.set_str(ours, v);
             }
+        }
+        // (Many lines, and one of ours: their breaks are written as the file has them.)
+        if let Some(ca) = whole("ca").as_deref().and_then(|v| one_line(&v.replace('\r', "").replace('\n', "\\n")).map(str::to_string)) {
+            f.set_str("spice ca", ca);
         }
     } else {
         if let Some(user) = get("username") {
@@ -501,13 +525,14 @@ fn from_virt_viewer(ini: &Ini) -> Result<Read, String> {
         }
     }
     // (A window, where the file doesn't say.)
-    f.set_int("screen mode id", if get("fullscreen").and_then(flag) == Some(true) { 2 } else { 1 });
-    let title = get("title").map(str::to_string);
+    f.set_int("screen mode id", if get("fullscreen").as_deref().and_then(flag) == Some(true) { 2 } else { 1 });
+    let title = get("title");
     if let Some(title) = &title {
         f.set_str("rustytsc title", title.as_str());
     }
-    let password = get("password").map(|p| Password(Zeroizing::new(p.to_string())));
-    Ok(Read { name: title, left_out, password, once: get("delete-this-file").and_then(flag) == Some(true), ..Read::new(f) })
+    // (Whole: a space may be a part of it.)
+    let password = whole("password").filter(|p| !p.chars().any(char::is_control)).map(Password);
+    Ok(Read { name: title, left_out, password, once: get("delete-this-file").as_deref().and_then(flag) == Some(true), ..Read::new(f) })
 }
 
 #[cfg(test)]
@@ -755,6 +780,21 @@ password=0123456789\nproxy=http://pve.example:3128\nrelease-cursor=Ctrl+Alt+R\ns
         }
         // Nothing keeps it.
         assert!(read(vv, PROXMOX.as_bytes()).unwrap_err().contains("for one connection"));
+    }
+
+    /// As GLib.KeyFile reads the same lines (tried with 2.88's, 2026-12-30).
+    #[test]
+    fn a_virt_viewer_files_escapes_are_undone() {
+        let r = |text: &str| read_to_connect(Path::new("x.vv"), format!("[virt-viewer]\ntype=spice\nhost=h\nport=1\n{text}\n").as_bytes()).unwrap();
+        for (written, is) in [(r"a\\b", Some(r"a\b")), (r"\sx\sy ", Some(" x y ")), (r"a\\sb", Some(r"a\sb")), (r"a\qb", Some(r"a\qb")), (r"a\", Some(r"a\")), ("  x", Some("x")), ("a=b;c#", Some("a=b;c#")), (r"a\nb", None), ("", None)] {
+            assert_eq!(r(&format!("password={written}")).password.as_ref().map(|p| p.0.as_str()), is, "{written}");
+        }
+        // (The last line of a key counts.)
+        assert_eq!(r("password=one\npassword=two").password.unwrap().0.as_str(), "two");
+        // A comma that is part of a name, as the certificate's reader wants it.
+        assert_eq!(r(r"host-subject=O=Lab\\, Inc.,CN=node.example").file.get_str("spice host subject"), Some(r"O=Lab\, Inc.,CN=node.example"));
+        assert_eq!(r(r"ca=A\r\nB\n").file.get_str("spice ca"), Some(r"A\nB\n"));
+        assert_eq!(r(r"title=C:\\x ").name.as_deref(), Some(r"C:\x"));
     }
 
     #[test]

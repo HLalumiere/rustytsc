@@ -29,6 +29,9 @@ finish-args:
   # PulseAudio service; without it the session falls back to PulseAudio.
   - --filesystem=xdg-run/pipewire-0
   - --socket=pcsc
+  # The user's SSH agent, for "SSH tunnel": a key may be nowhere else. It signs in with the
+  # keys, and gives none away.
+  - --socket=ssh-auth
   - --socket=cups
   # Drives you share with the remote computer. A trade-off, kept on purpose: the whole
   # home folder is readable and writable, so the sandbox doesn't keep a compromised

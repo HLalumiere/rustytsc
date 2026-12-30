@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stands in for ssh: takes the arguments rustytsc gives it, asks through SSH_ASKPASS as ssh
 does (whether to go on where FAKE_SSH_NEW is set, then for the password FAKE_SSH_PASSWORD,
-three times at most), and leads its -L sockets to where they say. What it was told goes to
-FAKE_SSH_LOG."""
-import os, socket, subprocess, sys, threading
+three times at most), and leads its -L sockets to where they say (where FAKE_SSH_UNMADE is
+set it makes none, and stays). What it was told goes to FAKE_SSH_LOG."""
+import os, signal, socket, subprocess, sys, threading
 
 log = open(os.environ["FAKE_SSH_LOG"], "a", buffering=1)
 print("args", *sys.argv[1:], file=log)
@@ -52,6 +52,11 @@ def serve(listener, to):
             continue
         for pair in ((ours, theirs), (theirs, ours)):
             threading.Thread(target=copy, args=pair, daemon=True).start()
+
+if "FAKE_SSH_UNMADE" in os.environ:
+    # (As ssh does without ExitOnForwardFailure: it says so, and stays.)
+    say("Could not request local forwarding.")
+    signal.pause()
 
 args, threads = sys.argv[1:], []
 os.umask(0o177)

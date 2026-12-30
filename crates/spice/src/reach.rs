@@ -7,11 +7,11 @@
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use remote::NoTunnel;
 use tls::Certificate;
@@ -98,19 +98,35 @@ pub fn reach(host: &str, port: u16, way: &Way, patience: Duration) -> Result<Rea
     if host.starts_with('/') {
         return std::os::unix::net::UnixStream::connect(host).map(|_| Reached::Local).map_err(failed);
     }
-    let mut last = Unreached::Connect("the name has no address".into());
+    let until = Instant::now() + patience;
     let first = way.proxy.as_ref().map_or((host, port), |(host, port)| (host.as_str(), *port));
-    for address in first.to_socket_addrs().map_err(failed)? {
-        match TcpStream::connect_timeout(&address, patience) {
-            Ok(mut stream) => {
-                limit(&stream, patience)?;
-                if way.proxy.is_some() {
-                    ask_proxy(&mut stream, host, port)?;
-                }
-                let first = Rc::new(Cell::new(None));
-                return speaks(Heard { stream, first: first.clone() }, &first, host, way);
-            }
-            Err(e) => last = failed(e),
+    let addresses: Vec<_> = first.to_socket_addrs().map_err(failed)?.collect();
+    let mut stream = any(&addresses, until).map_err(failed)?;
+    // (One that took its time to be there still has some to answer: see [`longest`].)
+    limit(&stream, until.saturating_duration_since(Instant::now()).max(patience / 2))?;
+    if way.proxy.is_some() {
+        ask_proxy(&mut stream, host, port)?;
+    }
+    let first = Rc::new(Cell::new(None));
+    speaks(Heard { stream, first: first.clone() }, &first, host, way)
+}
+
+/// How long [`reach`] takes at the most with this patience, but for a server that answers
+/// by drops.
+pub fn longest(patience: Duration) -> Duration {
+    patience * 3 / 2
+}
+
+/// A connection to the first of a name's `addresses` that takes one. What is left until
+/// `until` is shared among those not tried yet: one may be dead without a word.
+fn any(addresses: &[SocketAddr], until: Instant) -> io::Result<TcpStream> {
+    let mut last = io::Error::other("the name has no address");
+    for (i, address) in addresses.iter().enumerate() {
+        let left = until.saturating_duration_since(Instant::now()) / (addresses.len() - i) as u32;
+        // (No time at all is an error of its own.)
+        match TcpStream::connect_timeout(address, left.max(Duration::from_millis(1))) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
         }
     }
     Err(last)
@@ -213,6 +229,26 @@ mod tests {
 
     fn through(port: u16, way: Way) -> Way {
         Way { proxy: Some(("127.0.0.1".into(), port)), ..way }
+    }
+
+    /// An address that drops what is sent to it, as a name's IPv6 one may, leaves time for
+    /// the next.
+    #[test]
+    fn a_dead_address_isnt_all_there_is() {
+        use std::os::fd::AsRawFd;
+        // (A listener whose queue is full answers nobody.)
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: our listening socket, given a shorter queue.
+        assert_eq!(unsafe { libc::listen(dead.as_raw_fd(), 0) }, 0);
+        let gone = dead.local_addr().unwrap();
+        let _fills = TcpStream::connect(gone).unwrap();
+        let alive = TcpListener::bind("127.0.0.1:0").unwrap();
+        let there = alive.local_addr().unwrap();
+        let started = Instant::now();
+        assert_eq!(any(&[gone, there], started + PATIENCE).unwrap().peer_addr().unwrap(), there);
+        assert!(started.elapsed() >= PATIENCE / 3 && started.elapsed() < PATIENCE, "{:?}", started.elapsed());
+        assert_eq!(any(&[gone], Instant::now() + PATIENCE).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(any(&[], Instant::now()).is_err());
     }
 
     #[test]

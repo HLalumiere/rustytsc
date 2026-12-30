@@ -42,7 +42,7 @@ impl Place {
         let t = a.target.as_ref()?;
         // An answer is about a computer: the way the file takes to it, and how the computer
         // is known, are the file's own here, and another file's may differ.
-        if a.proxy.is_some() || a.brings_authority {
+        if a.proxy.is_some() || a.brings_authority || a.subject.is_some() {
             return None;
         }
         // An IPv6 host is always bracketed, its port after it unless 3389, so
@@ -284,6 +284,11 @@ mod tests {
         // A VNC server is a place of its own, whatever its port, and never RDP's there.
         assert_eq!(place("full address:s:vnc://Host.Example\n").host, "vnc://host.example:5900");
         assert_eq!(place("full address:s:spice+unix:///run/VM.sock\n").host, "spice+unix:///run/VM.sock");
+        // Nothing is remembered for a file that says who may answer for the computer.
+        for says in ["spice proxy:s:http://p:3128", "spice ca:s:x", "spice host subject:s:CN=evil.example"] {
+            let of = |protocol: &str| Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str(&format!("full address:s:{protocol}://h\n{says}\n"))), String::new());
+            assert!(of("spice").is_none() && of("vnc").is_some(), "{says}");
+        }
         assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
         assert_eq!(place("full address:s:vnc://[FD00::5]:5901\n").host, "vnc://[fd00::5]:5901");
         assert_eq!(place("full address:s:h:5900\n").host, "h:5900");

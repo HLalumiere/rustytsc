@@ -34,7 +34,7 @@ use crate::folders::Served;
 use crate::input::{Input, Step};
 use crate::link::{self, Ended, Link};
 use crate::pixels::{self, Format};
-use crate::reach::{reach, Reached, Unreached, Way};
+use crate::reach::{longest, reach, Reached, Unreached, Way};
 use crate::paste::{self, Listed};
 use crate::pointers::{Pointers, Shows};
 use crate::usb;
@@ -61,6 +61,9 @@ const TICK: Duration = Duration::from_millis(500);
 const ENDING: Duration = Duration::from_secs(2);
 /// Within this, a server that closes one connection has closed them all.
 const SETTLES: Duration = Duration::from_millis(100);
+/// A channel the session can do without, and the session after it for this long: its end says
+/// nothing of how the others will.
+const ALONE: Duration = Duration::from_secs(1);
 /// How long a picture may stand still while the machine's displays change one by one.
 const HOLD: Duration = Duration::from_millis(500);
 /// How long the displays that are on may take to their new sizes before others come on.
@@ -445,6 +448,9 @@ struct State {
     parting: bool,
     /// The channels' connections.
     links: Vec<(Object, Link)>,
+    /// Channels that ended: by then the others have too, or it was this one's end alone, and
+    /// that is still to be said, or was.
+    alone: Vec<(Object, Instant, Option<&'static str>)>,
     /// Every channel there is, for its counter.
     channels: Vec<Object>,
     main: Option<Object>,
@@ -694,9 +700,10 @@ impl<H: Handler> Driver<H> {
             let mut s = self.state.borrow_mut();
             s.reaching = Some(rx);
             // (A tunnel has questions to ask, and its own patience.)
-            s.deadline = self.options.way.tunnel.is_none().then(|| Instant::now() + self.options.patience);
+            // (Else it says itself what kept it, before this.)
+            s.deadline = self.options.way.tunnel.is_none().then(|| Instant::now() + longest(self.options.patience) + TICK);
         }
-        // (Left to itself should the session end before: it has the same patience.)
+        // (Left to itself should the session end before.)
         let Options { host, port, way, patience, .. } = self.options.clone();
         let reaching = std::thread::Builder::new().name("spice-reach".into()).spawn(move || {
             let _ = tx.send(reach(&host, port, &way, patience));
@@ -917,7 +924,7 @@ impl<H: Handler> Driver<H> {
             s.input = Input::default();
             s.unshown.clear();
             (s.absent, s.hold, s.grace, s.begun_with, s.pointers) = (None, None, None, None, Pointers::default());
-            (std::mem::take(&mut s.channels), std::mem::take(&mut s.links), s.main.take(), std::mem::take(&mut s.displays), s.inputs.take(), s.record.channel.take())
+            (std::mem::take(&mut s.channels), std::mem::take(&mut s.links), std::mem::take(&mut s.alone), s.main.take(), std::mem::take(&mut s.displays), s.inputs.take(), s.record.channel.take())
         };
         // (Let go of once nothing is borrowed.)
         drop(gone);
@@ -962,6 +969,20 @@ impl<H: Handler> Driver<H> {
         self.shared.poked.store(false, Ordering::Release);
         self.commands();
         self.count();
+        // (Let go of once nothing is borrowed.)
+        let gone = {
+            let mut s = self.state.borrow_mut();
+            let (s, now) = (&mut *s, Instant::now());
+            let gone: Vec<_> = s.alone.extract_if(.., |(_, by, _)| s.end.is_none() && now >= *by).collect();
+            let links: Vec<_> = s.links.extract_if(.., |(o, _)| gone.iter().any(|(c, ..)| c == o)).collect();
+            (gone, links)
+        };
+        for (channel, _, unsaid) in &gone.0 {
+            if let Some(lost) = unsaid {
+                self.lost(channel.property("channel-type"), lost);
+            }
+        }
+        drop(gone);
         if let Some(served) = &mut self.state.borrow_mut().served {
             served.look();
         }
@@ -1725,8 +1746,16 @@ impl<H: Handler> Driver<H> {
             channel::CURSOR => Some("the pointer's shapes no longer come"),
             channel::PLAYBACK => Some("the machine's sound no longer comes"),
             channel::RECORD => Some("the machine no longer hears the microphone"),
+            channel::WEBDAV => Some("the machine no longer opens the shared folders"),
             _ => None,
         };
+        if lost.is_some() && !matches!(said, event::OPENED | event::SWITCHING) {
+            let mut s = self.state.borrow_mut();
+            // (An error is said at once, and its end may follow.)
+            if !s.alone.iter().any(|(o, ..)| o == c) {
+                s.alone.push((c.clone(), Instant::now() + ALONE, lost.filter(|_| said == event::CLOSED)));
+            }
+        }
         match said {
             event::OPENED if main => {
                 let mut s = self.state.borrow_mut();
@@ -1749,11 +1778,7 @@ impl<H: Handler> Driver<H> {
             // with the others.)
             event::CLOSED if lost.is_some() => {}
             _ if lost.is_some() => {
-                self.handler.borrow_mut().note(lost.unwrap_or_default());
-                if kind == channel::PLAYBACK {
-                    self.state.borrow_mut().sound = false;
-                    self.can();
-                }
+                self.lost(kind, lost.unwrap_or_default());
             }
             event::CLOSED => {
                 let (back, connected) = {
@@ -1774,6 +1799,15 @@ impl<H: Handler> Driver<H> {
             event::ERROR_LINK => self.fail(with(format!("{} doesn't answer as a SPICE server does", self.place()))),
             event::ERROR_AUTH => self.end(EndReason::Error(with(format!("{} refused a part of the session", self.place())))),
             _ => self.fail(with(format!("the connection to {} broke", self.place()))),
+        }
+    }
+
+    /// The session goes on without a channel of this kind.
+    fn lost(&self, kind: i32, what: &str) {
+        self.handler.borrow_mut().note(what);
+        if kind == channel::PLAYBACK {
+            self.state.borrow_mut().sound = false;
+            self.can();
         }
     }
 
@@ -1884,6 +1918,10 @@ impl<H: Handler> Driver<H> {
                 s.deadline = None;
                 (s.back, s.since) = (true, Some(now));
                 s.grace = back.then(|| now + GRACE);
+                // (What was asked of the last connection's agent, this one's hears now.)
+                if let Some((by, _)) = &mut s.answer {
+                    *by = now + LAYOUT_ANSWER;
+                }
             }
             let damage: Vec<(i32, Vec<Rect>)> = s.displays.iter_mut().map(|d| (d.number, d.damage.take())).collect();
             // (What changed may be no display's part.)

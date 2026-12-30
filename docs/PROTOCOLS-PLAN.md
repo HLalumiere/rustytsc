@@ -2691,10 +2691,12 @@ authority. For SPICE and for VNC (without a proxy).
   recent computers. A stale one says to get a new file. Its proxy reads the ticket from the
   Host line of the CONNECT, not from the CONNECT itself.
 - **The certificate** is checked with the file's authority alone, and against its subject
-  instead of the host's name; one that fails is asked about, as elsewhere. Where the
-  authority is someone else's file's, no saved password is used and none is saved, and
-  "Don't ask me again" isn't offered: the file could name any computer and vouch for
-  whoever answers.
+  instead of the host's name; one that fails is asked about, as elsewhere. Where someone
+  else's file names an authority, a subject or a proxy, the question says each, no saved
+  password is used and none is saved, and "Don't ask me again" isn't offered: the file
+  could name any computer and vouch for whoever answers.
+- **Its values are a GLib key file's:** `\\`, `\s` and the like are undone as GLib does,
+  so a password or a subject with a backslash is what virt-viewer reads.
 - **Tried with Proxmox VE 9.3.1** in a virtual machine here, one node: a machine without a system, and the
   GNOME guest above inside it, on VirtIO graphics (all of the guest's checks pass, its size
   too) and on QXL (all but GNOME's size, as everywhere). The file came from the API call
@@ -2732,7 +2734,7 @@ authority. For SPICE and for VNC (without a proxy).
   sockets in a private folder: no port listens here.
 - **ssh's questions** (a new computer, a password, a passphrase, a code) come in rustytsc's
   dialogs, or on the terminal. The answers aren't saved, so a tunnel made again asks again.
-  A key in the agent asks nothing.
+  A key in the agent asks nothing; the Flatpak is let to the agent for it.
 - **Only the user's own files** may name one. From a file of someone else's no ssh is
   started, the question before connecting says so, and an imported entry's note names it.
 - **Encryption:** where the SSH computer is the server's own (`localhost`, or a socket

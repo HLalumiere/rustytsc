@@ -69,9 +69,9 @@ pub struct SignIn {
     pub protected: bool,
     /// Nothing is kept on this machine (`/public`): no keyring, no remembered server.
     pub public: bool,
-    /// Someone else's file says whose certificates to trust here: that a server shows
-    /// one says only that the file sent us there, so no saved password goes to it, and
-    /// none is saved for it.
+    /// Someone else's file says who may answer for the server here: whose certificates to
+    /// trust, for whom, or the proxy to go through. That one does says only that the file
+    /// sent us there, so no saved password goes to it, and none is saved for it.
     pub vouched_by_file: bool,
     /// Ask even when a password is saved (`/prompt`); saving is still offered.
     pub always_prompt: bool,
@@ -318,7 +318,7 @@ impl SignIn {
         if self.public && !std::mem::replace(&mut self.said_unavailable, true) {
             eprintln!("keyring: not used (/public)");
         } else if self.vouched_by_file {
-            eprintln!("keyring: not used (the connection file says whose certificates to trust)");
+            eprintln!("keyring: not used (the connection file says who may answer for the computer)");
         }
         if self.back && self.refused == 0 && place.is_some() && self.held().is_some() && !self.may_send() {
             return None;

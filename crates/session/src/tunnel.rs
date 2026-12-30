@@ -28,6 +28,9 @@ pub const KEY: &str = "rustytsc ssh tunnel";
 /// Tells this program that `ssh` started it to ask something: the socket to ask on.
 const ASK: &str = "RUSTYTSC_SSH_ASK";
 
+/// How the name of a tunnel's folder begins.
+const FOLDER: &str = "rustytsc-ssh-";
+
 /// The longest question taken, and the most lines of `ssh`'s kept.
 const MAX_QUESTION: u64 = 16 << 10;
 const LINES: usize = 40;
@@ -119,8 +122,10 @@ impl Ssh {
     /// What `ssh` is told, for sockets in `folder`.
     fn arguments(&self, folder: &Path) -> Vec<OsString> {
         let mut all: Vec<OsString> = ["-N", "-T", "-a", "-x", "-S", "none"].map(Into::into).into();
-        // (Its own words are read, so they are to come; a link that died is noticed.)
-        for option in ["LogLevel=INFO", "RemoteCommand=none", "ConnectTimeout=15", "ServerAliveInterval=5", "ServerAliveCountMax=3"] {
+        // (Its own words are read, so they are to come; a link that died is noticed. And the
+        // user's settings for this computer may drop every forwarding, or send ssh off on its
+        // own.)
+        for option in ["LogLevel=INFO", "RemoteCommand=none", "ClearAllForwardings=no", "ForkAfterAuthentication=no", "ConnectTimeout=15", "ServerAliveInterval=5", "ServerAliveCountMax=3"] {
             all.extend(["-o".into(), option.into()]);
         }
         for port in &self.ports {
@@ -202,7 +207,8 @@ impl remote::Tunnel for Ssh {
         while !socket.exists() {
             let ended = {
                 let s = said(&now.said);
-                s.ended.then(|| s.why(&self.jump))
+                let unmade = s.unmade.as_ref().map(|why| NoTunnel::Failed(format!("no SSH tunnel through {}: {why}", self.jump)));
+                if s.ended { Some(s.why(&self.jump)) } else { unmade }
             };
             let why = if crate::signals::cancelled() { Some(NoTunnel::Cancelled) } else { ended };
             if let Some(why) = why {
@@ -268,6 +274,8 @@ struct Said {
     lines: VecDeque<String>,
     /// Why it couldn't take a stream to the server.
     unopened: Option<String>,
+    /// Why it couldn't make our sockets: it stays all the same.
+    unmade: Option<String>,
 }
 
 fn said(s: &Mutex<Said>) -> MutexGuard<'_, Said> {
@@ -284,6 +292,10 @@ impl Said {
         // "channel 2: open failed: connect failed: Connection refused"
         if let Some((_, why)) = line.split_once(": open failed: ") {
             self.unopened = Some(why.strip_prefix("connect failed: ").unwrap_or(why).to_string());
+        }
+        // "unix_listener: cannot bind to path /run/user/1000/...: No space left on device"
+        if self.unmade.is_none() && (line.starts_with("unix_listener: ") && line.contains(FOLDER) || line.contains("Could not request local forwarding")) {
+            self.unmade = Some(line.clone());
         }
         self.lines.push_back(line);
         if self.lines.len() > LINES {
@@ -440,7 +452,7 @@ impl Folder {
     fn new() -> std::io::Result<Self> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| std::io::Error::other("there is no XDG_RUNTIME_DIR"))?;
         for n in 0..100 {
-            let folder = runtime.join(format!("rustytsc-ssh-{}-{n}", std::process::id()));
+            let folder = runtime.join(format!("{FOLDER}{}-{n}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 made => return made.map(|()| Self(folder)),
@@ -488,6 +500,10 @@ mod tests {
         assert_eq!(told("ada@lab:2222", "localhost", &[5900, 5901]), "-L /r/5900:localhost:5900 -L /r/5901:localhost:5901 -p 2222 -l ada -- lab");
         assert_eq!(told("lab", "fd00::5", &[5900]), "-L /r/5900:[fd00::5]:5900 -- lab");
         assert_eq!(told("lab", "/run/vm.sock", &[5900]), "-L /r/5900:/run/vm.sock -- lab");
+        // The user's own settings may undo neither the sockets nor our hold on it.
+        let ssh = Ssh::new(Jump::parse("lab").unwrap(), "localhost", vec![5900]).unwrap();
+        let all = ssh.arguments(Path::new("/r"));
+        assert!(["ClearAllForwardings=no", "ForkAfterAuthentication=no"].iter().all(|o| all.windows(2).any(|w| w[0] == "-o" && w[1] == **o)));
         for bad in ["-x", "a:%h", "/run/a b", "/run/$x", "/run/a:b", "h;x", ""] {
             assert!(Ssh::new(Jump::parse("lab").unwrap(), bad, vec![1]).is_err(), "{bad}");
         }
@@ -511,6 +527,13 @@ mod tests {
         let mut s = Said::default();
         s.line("channel 2: open failed: connect failed: Connection refused");
         assert_eq!(s.unopened.as_deref(), Some("Connection refused"));
+        assert!(s.unmade.is_none());
+        s.line("bind [127.0.0.1]:8080: Address already in use");
+        s.line("unix_listener: cannot bind to path /home/me/x: No such file or directory");
+        assert!(s.unmade.is_none(), "one of the user's own");
+        s.line("unix_listener: cannot bind to path /run/user/1000/rustytsc-ssh-1-0/5900.x: No space left on device");
+        s.line("Could not request local forwarding.");
+        assert!(s.unmade.as_ref().is_some_and(|w| w.ends_with("No space left on device")));
         s.cancelled = true;
         assert_eq!(s.why(&Jump::parse("lab").unwrap()), NoTunnel::Cancelled);
     }

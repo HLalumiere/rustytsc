@@ -134,7 +134,8 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         through: jump,
         protected: ends_there,
         public: opts.public,
-        vouched_by_file: opts.file_from_elsewhere() && !way.authorities.is_empty(),
+        // (Each of them decides who may answer for the computer it names.)
+        vouched_by_file: opts.file_from_elsewhere() && (!way.authorities.is_empty() || way.subject.is_some() || way.proxy.is_some()),
         always_prompt: opts.prompt || named.get_int("prompt for credentials").is_some_and(|v| v != 0),
         pinned: !opts.cert_fingerprints.is_empty(),
         only: opts.cert_fingerprints.iter().filter_map(|f| pins::hex(f)).collect(),
@@ -553,8 +554,12 @@ mod tests {
             assert_eq!(got, is.map(|(h, p)| (h.to_string(), p)), "{given}");
         }
         assert!(start(&["f.rustytsc"], "spice ca:s:nonsense\n").is_err());
-        // Someone else's file with an authority of its own gets no saved password; the
-        // user's own does.
+        // Someone else's file that says who may answer for the computer, by an authority, a
+        // subject or a proxy, gets no saved password; the user's own does.
+        for says in ["spice proxy:s:http://p\n", "spice host subject:s:CN=evil.example\n"] {
+            assert!(start(&["f.rustytsc"], says).unwrap().sign_in.vouched_by_file, "{says}");
+            assert!(!start(&["--trust-file", "f.rustytsc"], says).unwrap().sign_in.vouched_by_file, "{says}");
+        }
         let ca = String::from_utf8(tls::testing::Identity::self_signed("ca.test").pem()).unwrap().replace('\n', "\\n");
         let text = format!("spice ca:s:{ca}\nspice host subject:s:CN=a.test\n");
         let elsewhere = start(&["f.rustytsc"], &text).unwrap();

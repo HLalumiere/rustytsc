@@ -257,6 +257,9 @@ pub struct Assessment {
     /// The file brings the authority the server's certificate is checked with: that check
     /// says no more than the file does.
     pub brings_authority: bool,
+    /// Whom the server's certificate may be for instead of the computer (`spice host
+    /// subject`): the file says who answers for it.
+    pub subject: Option<String>,
     /// What the file's signature says ([`crate::sign::check`]). Only a valid signature
     /// from a trusted certificate names a publisher; redirections stay subject to the
     /// user's choice either way, as in mstsc.
@@ -340,6 +343,7 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
         proxy: spice("spice proxy"),
         tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !rdp && !v.trim().is_empty()),
         brings_authority: spice("spice ca").is_some(),
+        subject: spice("spice host subject"),
         signature,
         disables_certificate_check: rdp && c.security.authentication_level == 0,
         scopes: redirections.iter().filter_map(|r| Some((*r, r.scope(file)?))).collect(),
@@ -432,6 +436,7 @@ impl std::fmt::Display for Assessment {
         if self.brings_authority {
             lines.push("Certificate: checked with an authority this file names".into());
         }
+        lines.extend(self.subject.as_ref().map(|s| format!("Certificate: for {s} instead of the computer's name")));
         lines.push(match &self.signature {
             Signature::Unsigned => "Publisher: unknown".into(),
             Signature::Unverified => "Publisher: signed (not verified)".into(),
@@ -466,10 +471,10 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
 
     #[test]
     fn a_files_proxy_and_authority_are_said() {
-        let text = |protocol: &str| assess(&RdpFile::parse_str(&format!("rustytsc protocol:s:{protocol}\nfull address:s:h\nspice proxy:s:http://p:3128\nspice ca:s:x\n"))).to_string();
+        let text = |protocol: &str| assess(&RdpFile::parse_str(&format!("rustytsc protocol:s:{protocol}\nfull address:s:h\nspice proxy:s:http://p:3128\nspice ca:s:x\nspice host subject:s:CN=evil.example\n"))).to_string();
         let said = text("spice");
-        assert!(said.contains("Through the proxy: http://p:3128\nCertificate: checked with an authority this file names\n"), "{said}");
-        assert!(!text("vnc").contains("roxy"));
+        assert!(said.contains("Through the proxy: http://p:3128\nCertificate: checked with an authority this file names\nCertificate: for CN=evil.example instead of the computer's name\n"), "{said}");
+        assert!(!text("vnc").contains("roxy") && !text("vnc").contains("evil.example"));
         // An SSH computer is never gone to on a file's word, and that is said.
         let file = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:localhost\nrustytsc ssh tunnel:s:x@evil.example\n");
         assert!(assess(&file).to_string().contains("SSH tunnel, not used from this file: x@evil.example\n"));
