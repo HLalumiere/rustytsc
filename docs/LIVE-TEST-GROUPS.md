@@ -35,7 +35,7 @@ The whole live test in run order: 66 groups, one connection each. **36 cases nee
 - Needs you, in order:
   1. **D2** A video with sound: smooth, in step, on the GPU
   2. **D1** Windows' desktop draws right and follows the window
-  3. **E1** Keyboard, mouse and pointer in Windows
+  3. **E1** Keyboard, mouse and pointer in Windows; repeat the layout check below the E1 row in LIVE-TESTS.md with a saved desktop and RemoteApp connection.
   4. **F1** Copy, paste and files with Windows' programs, music playing
   5. **J1** Print to a local printer
   6. **G6** The microphone and this computer's place, in Windows

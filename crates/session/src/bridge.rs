@@ -638,6 +638,10 @@ impl Handler for Bridge {
         }
     }
 
+    fn no_unicode_input(&mut self) {
+        let _ = self.tx.send(Event::NoUnicode);
+    }
+
     /// Tell the Wayland thread, which shows it over the desktop.
     fn reconnecting(&mut self, attempt: u32, max: u32) {
         // Each attempt is a sign-in of its own: asked as a first one is, with the saved

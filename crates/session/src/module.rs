@@ -86,8 +86,9 @@ pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<Str
 pub fn config(protocol: Protocol, cfg: RdpConfig) -> RdpConfig {
     match protocol {
         Protocol::Rdp => cfg,
-        // No single programs in windows of their own.
-        Protocol::Vnc | Protocol::Spice => RdpConfig { remote_app: None, ..cfg },
+        // No single programs in windows of their own; VNC's keys go by keysym, and SPICE has
+        // no way to send a character.
+        Protocol::Vnc | Protocol::Spice => RdpConfig { remote_app: None, local_text: false, ..cfg },
     }
 }
 
@@ -151,11 +152,13 @@ mod tests {
 
     #[test]
     fn a_protocol_has_only_its_own_of_the_file() {
-        let cfg = RdpFile::parse_str("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||calc\n").config();
-        assert!(cfg.remote_app.is_some());
-        assert!(config(Protocol::Rdp, cfg.clone()).remote_app.is_some());
-        assert!(config(Protocol::Vnc, cfg.clone()).remote_app.is_none());
-        assert!(config(Protocol::Spice, cfg).remote_app.is_none());
+        let cfg = RdpFile::parse_str("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||calc\nrustytsc local text:i:1\n").config();
+        let rdp = config(Protocol::Rdp, cfg.clone());
+        let vnc = config(Protocol::Vnc, cfg.clone());
+        let spice = config(Protocol::Spice, cfg);
+        assert!(rdp.remote_app.is_some() && rdp.local_text);
+        assert!(vnc.remote_app.is_none() && !vnc.local_text);
+        assert!(spice.remote_app.is_none() && !spice.local_text);
         let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
         assert!(drives(Protocol::Vnc, &shares).is_none());
         assert!(drives(Protocol::Spice, &shares).is_some(), "the question names them");

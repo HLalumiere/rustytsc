@@ -731,6 +731,24 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_settings_round_trip_together() {
+        let mut f = RdpFile::new();
+        let layout = field("rustytsc keyboard layout");
+        let text = field("rustytsc local text");
+        assert_eq!(layout.get(&f), Value::Number(0));
+        assert_eq!(text.get(&f), Value::Bool(false));
+        layout.set(&mut f, &Value::Number(1034));
+        text.set(&mut f, &Value::Bool(true));
+        let mut saved = RdpFile::parse_str(&f.to_text());
+        assert_eq!(layout.get(&saved), Value::Number(1034));
+        let setting = catalog::find("rustytsc local text").unwrap();
+        assert!(setting.needs_met(&saved) && saved.config().local_text);
+        field("rustytsc unicode input").set(&mut saved, &Value::Bool(false));
+        assert!(!setting.needs_met(&saved) && !saved.config().local_text);
+        assert_eq!(text.get(&saved), Value::Bool(true));
+    }
+
+    #[test]
     fn numbers_stay_in_range_and_words_match_any_case() {
         let mut f = RdpFile::parse_str("rustytsc audio latency:i:5000\nrustytsc renderer:s:SHM\n");
         assert_eq!(field("rustytsc audio latency").get(&f), Value::Number(150), "out of range reads as the default");

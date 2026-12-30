@@ -11,7 +11,8 @@
 #   K10  the server's window icons reach the session, big and small.
 #   K12  two windows of the program, each in its own window with its own picture; typing goes
 #        to the one with the focus; one closed, the other stays and takes typing.
-#   altgr  the Tab of AltGr+Tab isn't sent, a Tab by itself is (in farm's desktop, both are)
+#   altgr  the Tab of AltGr+Tab isn't sent, a Tab by itself is (in farm's desktop, both are);
+#        nor is it with local text, which keeps AltGr itself here
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
 #        window, and back in it the first key typed already goes there.
 #   silent  a server that doesn't say which window is active (#53): a click waits for that
@@ -184,7 +185,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
     [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
-    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21)
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21 [local]=127.0.0.22)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -327,6 +328,25 @@ altgr_tab() {
     kb +100 s50 +15 -15 s50 -100 s50 +15 -15 s50 +48 -48 s50
     heard "$1" "$m" "flags:0x8000 code:0x0030\)" 3 || return 1
     [ "$(times "$1" "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses "$1" "$m" 48) $(presses "$1" "$m" 15)" = "1 1 $2" ]
+}
+# With local text, on a keyboard with an AltGr: neither it nor its Tab is sent.
+local_tab() {
+    local m
+    session local --app=notepad --debug=rail "--set=rustytsc local text:i:1"
+    opens local || return
+    kb_stop
+    VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "altgr: the Spanish keyboard didn't start"; return; }
+    wm local "Untitled - Notepad" focus
+    sleep 0.5
+    m=$(smark local)
+    kb +100 m128 s50 +15 -15 s50 -100 m0 s50 +15 -15 s50 +28 -28 s50
+    expect "altgr, local text: the key after them arrives" heard local "$m" "flags:0x8000 code:0x001C\)" 3
+    expect "altgr, local text: AltGr and its Tab aren't sent, a Tab by itself is" \
+        [ "$(times local "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses local "$m" 15)" = "0 1" ]
+    kb_stop; kb_start || fail "altgr: the US keyboard didn't come back"
+    wm local "Untitled - Notepad" kill
+    expect "altgr, local text: the session ends" ended local 12
+    expect "altgr, local text: no panic" no_panic local
 }
 # held_tab NAME: a Tab held since before AltGr goes up there again.
 held_tab() {
@@ -1438,6 +1458,8 @@ for p in ${PARTS[@]+"${PARTS[@]}"}; do
     # A part that checked nothing failed too.
     grep -q "^PASS: " "$W/${p% *}.out" && ! grep -q "^FAIL: " "$W/${p% *}.out" || FAILED=1
 done
+# Alone, for the keyboard: another layout for a moment.
+if [ -n "$GPU" ] && want main; then serve local --gfx --rail; echo "--- local_tab"; local_tab; fi
 # Alone, for the keyboard: the app's questions are answered by it.
 if [ -n "$GPU" ] && want together; then serve together --gfx --rail; serve alone --gfx --rail; echo "--- together"; together; fi
 # Alone, at the end: it changes the screen.
