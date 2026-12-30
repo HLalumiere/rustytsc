@@ -21,6 +21,10 @@ use promptproto::{Join, JoinAnswer, ToSession};
 use super::{Launcher, Running};
 use crate::prompts;
 
+/// How long a desktop waits for the end of a session in its way, which takes 17 s where the
+/// server doesn't log it off when asked. Longer, something is stuck, and it connects.
+const DESKTOP_WAITS: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Where a session is with its own question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
@@ -54,6 +58,8 @@ pub struct Sharing {
     unused: bool,
     /// It was asked to end for a desktop, since then.
     makes_way: bool,
+    /// A desktop: how long it waits for another session is limited ([`DESKTOP_WAITS`]).
+    limited: bool,
 }
 
 /// A program of a session.
@@ -300,6 +306,9 @@ impl Launcher {
                 open.sort_by_key(|o| o.id);
                 choose(new, &open)
             };
+            if matches!(choice, Choice::Wait | Choice::MakeWay(_)) {
+                self.limit_wait(id, q);
+            }
             match choice {
                 Choice::Wait => eprintln!("session {id}: waits for another session to this computer"),
                 Choice::Connect => self.let_connect(id, q),
@@ -320,6 +329,22 @@ impl Launcher {
         if let Some((v, _)) = self.views.borrow().get(&to) {
             v.send(&ToHosted::MakeWay);
         }
+    }
+
+    /// If session `id` is a desktop, it connects after [`DESKTOP_WAITS`] whatever is in its way.
+    fn limit_wait(&self, id: u32, q: u32) {
+        let desktop = |r: &mut Running| r.sharing.join.as_ref().is_some_and(|j| j.program.is_empty()) && !std::mem::replace(&mut r.sharing.limited, true);
+        if self.with_session(id, desktop) != Some(true) {
+            return;
+        }
+        let me = self.me.clone();
+        gtk::glib::timeout_add_local_once(DESKTOP_WAITS, move || {
+            let Some(l) = me.upgrade() else { return };
+            if l.with_session(id, |r| r.sharing.stage == Stage::Waiting(q) && r.exit.is_none() && !r.stopped) == Some(true) {
+                eprintln!("session {id}: a desktop: waited {} s for another session to end; connecting", DESKTOP_WAITS.as_secs());
+                l.let_connect(id, q);
+            }
+        });
     }
 
     /// Session `id` has no window left, and waits for another program (`on`); or has one again.

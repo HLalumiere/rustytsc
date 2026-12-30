@@ -1293,6 +1293,8 @@ pub(crate) struct Rail {
     last_closed: bool,
     /// What the app was told of that (`ToApp::Unused`).
     told_unused: bool,
+    /// A desktop waits for the session's end, since then: no waiting for another program.
+    makes_way: bool,
     /// The program was started again, in a new session, and has shown nothing yet: the
     /// old session's windows going is no reason to log off.
     starting_again: bool,
@@ -1543,6 +1545,15 @@ impl Rail {
         self.other_screen && !self.logging_off && !self.backgrounded && (self.toplevels() > 0 || !self.shown_once)
     }
 
+    /// How long after the last window closed the session is logged off.
+    fn logoff_wait(&self) -> Duration {
+        if self.makes_way {
+            self.logoff_after.min(LOGOFF_AFTER)
+        } else {
+            self.logoff_after
+        }
+    }
+
     /// Whether the session waits for another program with no window left, if the app is to
     /// hear it: once each time it changes.
     fn unused_news(&mut self) -> Option<bool> {
@@ -1615,7 +1626,9 @@ impl Rail {
         let again = if again == Again::End && self.programs.awaits_window(std::time::Instant::now()) { Again::Start } else { again };
         match again {
             Again::Wait => self.back.iter_mut().for_each(|b| b.waiting = true),
-            Again::Start | Again::End => {}
+            Again::Start => {}
+            // It goes on for a while, for another program, which can be asked for.
+            Again::End => self.programs.settled(),
             Again::No => {
                 self.back = None;
                 self.programs.settled();
@@ -3547,6 +3560,7 @@ impl App {
                         rail.not_started = None;
                         rail.starting_again = false;
                         rail.last_closed = false;
+                        rail.makes_way = false;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -4042,7 +4056,7 @@ impl App {
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
     /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
-        if let Some(after) = self.rail.as_ref().map(|r| r.logoff_after) {
+        if let Some(after) = self.rail.as_ref().map(Rail::logoff_wait) {
             self.rail_log_off_after(after);
         }
     }
@@ -4051,8 +4065,9 @@ impl App {
     /// no other program, only as long as one never shared does (a program may be swapping its
     /// splash for its main window).
     pub(super) fn rail_make_way(&mut self) {
-        let Some(rail) = self.rail.as_ref().filter(|r| r.last_closed && r.toplevels() == 0 && !r.logging_off) else { return };
-        let after = rail.logoff_after.min(LOGOFF_AFTER);
+        let Some(rail) = self.rail.as_mut().filter(|r| r.last_closed && r.toplevels() == 0 && !r.logging_off) else { return };
+        rail.makes_way = true;
+        let after = rail.logoff_wait();
         eprintln!("remoteapp: a desktop is to open here: not waiting for another program");
         self.rail_log_off_after(after);
     }
@@ -4450,6 +4465,8 @@ mod tests {
             reconnected_to(&mut rail, &[]);
             assert_eq!(rail.hooked(session), then);
             assert!(!rail.unsettled(), "the session may be logged off");
+            rail.programs.ask_for_test(9);
+            assert!(rail.programs.asks_now(), "and may start another program until then");
         }
         // It is still there (it asks whether to save, say).
         let mut rail = asked(&[1], soon);
@@ -4513,6 +4530,17 @@ mod tests {
         rail.resync_end();
         rail.hooked(RailSession::Same);
         assert_eq!([1, 2].map(|id| rail.windows[&id].cloaked), [false, true]);
+    }
+
+    /// Another of the program's windows going meanwhile, hidden before, starts the wait anew.
+    #[test]
+    fn a_session_that_makes_way_waits_no_longer_again() {
+        let mut rail = Rail { logoff_after: LOGOFF_AFTER_SHARED, ..Rail::default() };
+        assert_eq!(rail.logoff_wait(), LOGOFF_AFTER_SHARED);
+        rail.makes_way = true;
+        assert_eq!(rail.logoff_wait(), LOGOFF_AFTER);
+        rail.logoff_after = Duration::ZERO;
+        assert_eq!(rail.logoff_wait(), Duration::ZERO);
     }
 
     #[test]

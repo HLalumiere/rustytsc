@@ -1035,7 +1035,8 @@ together() {
 
     # A desktop, right after the last window closed: the session, which would wait 30 s for
     # another program, ends first. (Windows would ask in it whether to let the desktop in, and
-    # sign both out if it logs off before.) With a window open, the desktop doesn't wait.
+    # sign both out if it logs off before.) With a window open, a desktop doesn't wait: tried
+    # first, and ended before its sign-in.
     l=$(lmark together)
     starts --app=notepad --logoff-after=30
     said together "asks for credentials" 20 "$l" || { fail "together: before a desktop: no question for the password"; dump together; return; }
@@ -1043,19 +1044,25 @@ together() {
     said together "session 1: connected" 20 "$l"
     is_session 1 "$l"
     need "together: a program, before a desktop" settled 8 shows together "Untitled - Notepad" || return
+    starts
+    expect "together: a desktop beside a program's window doesn't wait" said together "session 2: asks for credentials" 8 "$l"
+    expect "together: nor is that session to end" not said together "ends first" 0 "$l"
+    is_session 2 "$l" && kill -TERM "${SESSION[together]}"
+    said together "session 2: exited" 8 "$l" || fail "together: that desktop goes on"
+    l=$(lmark together)
     # (That server's windows outlive its connections: the ones from before are here too.)
     for p in Notepad Paint; do while wm together "Untitled - $p" kill; do sleep 0.5; done; done
     need "together: its windows closed, the session waits for another program" eval 'settled 8 count_is together 0 && sleep 1 && ! said together "session 1: exited" 0 "$l"' || return
     starts
-    need "together: a desktop has it end first" said together "session 2: a desktop: session 1, with no window left, ends first" 10 "$l" || return
+    need "together: a desktop has it end first" said together "session 3: a desktop: session 1, with no window left, ends first" 10 "$l" || return
     expect "together: it logs off" eval 'said together "session 1: exited \(status 0\)" 12 "$l" && said together "^The remote session was logged off\." 0 "$l"'
-    need "together: then the desktop asks for its password" said together "session 2: asks for credentials" 10 "$l" || return
-    expect "together: and not before" [ "$(tail -n +"$((l + 1))" "$W/together.log" | grep -anE 'session 1: exited|session 2: asks for credentials' | head -1 | grep -c 'exited')" = 1 ]
+    need "together: then the desktop asks for its password" said together "session 3: asks for credentials" 10 "$l" || return
+    expect "together: and not before" [ "$(tail -n +"$((l + 1))" "$W/together.log" | grep -anE 'session 1: exited|session 3: asks for credentials' | head -1 | grep -c 'exited')" = 1 ]
     password
-    expect "together: the desktop connects" said together "session 2: connected" 20 "$l"
+    expect "together: the desktop connects" said together "session 3: connected" 20 "$l"
     # (Full screen, it would keep the keyboard from what comes next.)
-    is_session 2 "$l" && kill -TERM "${SESSION[together]}"
-    expect "together: and ends when told to" said together "session 2: exited \(status 0\)" 8 "$l"
+    is_session 3 "$l" && kill -TERM "${SESSION[together]}"
+    expect "together: and ends when told to" said together "session 3: exited \(status 0\)" 8 "$l"
     smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
     unset 'SESSION[together]'
 
