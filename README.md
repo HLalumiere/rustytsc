@@ -147,25 +147,21 @@ Sources:
 
 ## Performance
 
-**RDP,** beside other clients on the same desktop (1280×720), as a share of one processor
-core. Each showed all 30 frames a second; rustytsc decodes and draws them on the graphics
-card, the others on the processor:
+**RDP,** beside other clients with the same Windows computer (1920×1080), the processor as a
+share of one core. Each showed the film's 30 frames a second, or very nearly; rustytsc decodes
+and draws them on the graphics card, the others on the processor:
 
 | | **rustytsc** | Remmina | xfreerdp [^xwl] |
 |---|---|---|---|
-| Processor, a film over the whole desktop | **4.0 %** | 30.7 % | 58.2 % |
-| Processor, text scrolling by | **4.7 %** | 36.0 % | 47.6 % |
-
-rustytsc against a Windows computer, the whole session (2560×1440 full screen unless it says
-otherwise):
-
-| | **rustytsc** |
-|---|---|
-| Full screen video, 30 frames a second | **4.1 %** |
-| Dragging a window without stopping, 60 frames a second | **7.5 %** |
-| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** |
-| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** |
-| A 2238×1313 tab repainted whole 60 times a second, app and session together | **6 to 7 %** |
+| Processor, a film over the whole desktop | **10.6 %** | 234 % | 52 % |
+| Processor, text scrolling by | **13.0 %** | 28 % | 51 % |
+| From a key to its picture during the film, half within | **37 ms** | 85 ms | 55 ms |
+| The same on a quiet desktop | **6 ms** | 8 ms | 10 ms |
+| Full screen video at 2560×1440 [^alone] | **4.1 %** | – | – |
+| Dragging a window without stopping at 2560×1440, 60 frames a second [^alone] | **7.5 %** | – | – |
+| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** | – | – |
+| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** | – | – |
+| A 2238×1313 tab repainted whole 60 times a second, app and session together [^alone] | **6 to 7 %** | – | – |
 
 **VNC,** beside other viewers on the same desktop, film and keys (1280×720), the processor
 again as a share of one core:
@@ -191,10 +187,12 @@ simulated connections: frames a second, and the time from a key to its picture, 
 
 Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti:
 - **RDP beside other clients:** rustytsc 1.12.0, Remmina 1.4.43 and xfreerdp 3.35.1, against
-  FreeRDP's shadow server on the same computer, not Windows; the middle of three runs.
-- **RDP against Windows:** 1.6.1, with a Windows computer on the local network, on KDE
-  Plasma; the 4K rows, the AMD one on the processor's own graphics, and the tab row on a
-  desktop without a screen.
+  Windows 11 24H2 in a virtual machine on the same computer, without a graphics card, with
+  Windows' settings for H.264 in full colour (AVC444) and for 60 frames a second turned on; the
+  middle of three runs.
+  rustytsc and xfreerdp each had one small change, to get back into a session left open there.
+- **RDP, rustytsc alone:** 1.6.1; the 4K rows, the AMD one on the processor's own graphics, and
+  the tab row on a desktop without a screen.
 - **VNC:** 1.6.2, against TigerVNC's server on the same computer.
 - **SPICE:** 1.11.0, against Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2, virtio
   graphics.
@@ -204,7 +202,8 @@ has every VNC figure. The scripts to run them yourself are `scripts/compare-rdp.
 `scripts/compare-vnc.sh`, `scripts/compare-spice.sh` and `scripts/profile-session.sh`.
 
 [^helper]: A small script that rustytsc can run on the computer of an SSH tunnel, off unless you turn it on: [what it does, and all of it](docs/SSH-HELPER.md).
-[^xwl]: With the part of Xwayland, which it needs on a Wayland desktop: about 3 %.
+[^xwl]: With the part of Xwayland, which it needs on a Wayland desktop: about 6 %.
+[^alone]: Measured for rustytsc only, in an earlier round with other pictures, the first two with another Windows computer on the local network: not to be compared with the rows above.
 [^4k]: A 3840×2160 desktop in a 1600×900 window, from our own test server: about 42 updates a second, each changing a small part.
 
 ## A note on how this is made
