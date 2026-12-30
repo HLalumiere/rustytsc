@@ -54,6 +54,13 @@ pub fn check(protocol: Protocol) -> Result<(), String> {
     }
 }
 
+/// What `--capabilities` says of the libraries a protocol loads when it runs, which a
+/// package may leave out: a name, whether it is there, and its version or why not.
+pub fn capabilities() -> Vec<(&'static str, bool, String)> {
+    let found = ::spice::available();
+    vec![(Protocol::Spice.name(), found.is_ok(), found.map_or_else(|why| crate::prompt::clean(&why, false), |version| format!("spice-client-glib {version}")))]
+}
+
 /// The drives an untrusted `file` would share here, for the consent question. VNC shares
 /// none.
 pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {

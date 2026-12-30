@@ -82,6 +82,8 @@
 #   PipeWire with WirePlumber, pipewire-pulse and pw-cat.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# (A machine or a viewer that crashes here leaves no core, and no notice on the desktop.)
+prlimit --core=1:1 --pid $$
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
 ALL="console shm tablet ticket tls trust agent ends proxy sound back displays pointers folders files socket packing tunnel"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
@@ -168,7 +170,16 @@ def walk(n):
         walk(c)
 walk(json.load(sys.stdin))
 PY
-box() { read -r WX WY WW WH <<< "$(swaymsg -t get_tree | python3 "$W/wins.py" "$APP_ID" | head -1)"; }
+# (Once it stands still: under load it is placed after it first shows.)
+box() {
+    local before=none now
+    for _ in $(seq 20); do
+        measure; now="$WX $WY $WW $WH"
+        [ "$now" = "$before" ] && return
+        before=$now; sleep 0.2
+    done
+}
+measure() { read -r WX WY WW WH <<< "$(swaymsg -t get_tree | python3 "$W/wins.py" "$APP_ID" | head -1)"; }
 # sector NAME: the guest of one sector tests/smoke/NAME.S, as the disk NAME.img.
 sector() { gcc -c -m32 "$ROOT/tests/smoke/$1.S" -o "$W/$1.o" && ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$W/$1.o" -o "$W/$1.img" || { fail "the guest didn't build"; return 1; }; }
 # at X Y: the output's pixel for the desktop's (DW DH its size).
@@ -209,7 +220,7 @@ session() {
 }
 window() {
     local i
-    until_line "$LOG" "signed in to the remote computer" 20 || { fail "no picture"; tail -5 "$LOG"; return 1; }
+    until_line "$LOG" "signed in to the remote computer" 30 || { fail "no picture"; tail -5 "$LOG"; return 1; }
     for i in $(seq 50); do box; [ -n "${WH:-}" ] && break; sleep 0.1; done
     [ -n "${WH:-}" ] || { fail "no window"; return 1; }
     sleep 1
@@ -307,7 +318,17 @@ case_console() {
     close_window
 }
 case_shm() {
+    # (GStreamer reads its plugins here the first time, on a disk so slow that it takes longer
+    # than a picture may: the machine isn't to be kept waiting by it.)
+    local scanner
+    scanner=$(ls "$(pkg-config --variable=pluginscannerdir gstreamer-1.0 2> /dev/null)"/gst-plugin-scanner /usr/lib/*/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner /usr/lib*/gstreamer-1.0/gst-plugin-scanner /usr/libexec/gstreamer-1.0/gst-plugin-scanner 2> /dev/null | head -1)
+    if [ -n "$scanner" ]; then
+        printf '#!/bin/bash\nsleep 11\nexec "%s" "$@"\n' "$scanner" > "$W/scanner"
+        chmod +x "$W/scanner"
+        export GST_PLUGIN_SCANNER=$W/scanner
+    fi
     machine -spice "$OPEN" && session --renderer=shm || return
+    unset GST_PLUGIN_SCANNER
     sizes
     close_window
 }
@@ -533,6 +554,22 @@ case_packing() {
     log_file_says "the server is asked for no compression" "[Ss]etting preferred compression to off"
     grep -aq "can't be asked" "$LOG" && fail "the server is said to have no choice: $(grep -a "can't be asked" "$LOG" | head -1)" || pass "and for the codec, without a complaint"
     close_window
+    stop_machine
+    # A machine that plays a film as we come (tests/compare/film.S, frames of noise): asked too
+    # early, the server crashes.
+    gcc -c -m32 "$ROOT/tests/compare/film.S" -o "$W/film.o" && ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$W/film.o" -o "$W/film.img" || { fail "the film didn't build"; return; }
+    head -c $(( 1280 * 720 * 4 * 8 )) /dev/urandom > "$W/film.raw"
+    export G_MESSAGES_DEBUG=Spice
+    bare -machine pc,accel=kvm:tcg -m 128 -drive "format=raw,file=$W/film.img,if=floppy" -device "loader,file=$W/film.raw,addr=0x1000000,force-raw=on" \
+        -device "loader,addr=0xfffff0,data=8,data-len=4" -spice "$OPEN,streaming-video=all"
+    unset G_MESSAGES_DEBUG
+    until_line "$TRACE" "display_channel_init_stream" 15 || { fail "the machine plays nothing as a video"; tail -3 "$TRACE"; return; }
+    session || { kill -0 "$QEMU_PID" 2> /dev/null || fail "the machine's QEMU crashed"; return; }
+    log_file_says "a machine that plays a film is asked as well" "Preferred video-codecs: gstreamer:vp8"
+    sleep 1
+    kill -0 "$QEMU_PID" 2> /dev/null && pass "and goes on" || fail "the machine's QEMU crashed"
+    close_window
+    rm -f "$W/film.raw"
 }
 ssh_stands_in() {
     mkdir -p "$W/bin" && ln -sf "$ROOT/tests/smoke/fake-ssh.py" "$W/bin/ssh"
@@ -745,16 +782,19 @@ case_folders() {
     [ "$(cat "$W/a/shared/back.txt" 2> /dev/null)" = "from the machine" ] && pass "which is here" || fail "back.txt here: $(ls "$W/a/shared")"
     [[ "$(dav get /../../b/other/b.txt)" =~ ^[45] ]] && pass "nothing beside the folder can be read" || fail "a file outside was read: $(dav get /../../b/other/b.txt)"
     close_window
-    sed -i "s|^drivestoredirect.*|drivestoredirect:s:$W/a/shared;more($W/b/other)|" "$W/vm.rustytsc"
+    # (libphodav follows no links since 3.1: with several, each is attached as it is.)
+    mkdir -p "$W/c/shared"; printf 'its twin' > "$W/c/shared/c.txt"
+    sed -i "s|^drivestoredirect.*|drivestoredirect:s:$W/a/shared;more($W/b/other);$W/c/shared|" "$W/vm.rustytsc"
     session || return
     log_says "with two folders" "the machine can open the shared folders" 5
-    comes "it has one for each" "more shared" eval 'dav list / | tr "\n" " " | sed "s/ $//"'
-    comes "with its files" "the other" dav get /more/b.txt
-    comes "which it writes too" "201" dav put /more/new.txt "x"
+    comes "it has one for each" "more shared shared (2)" eval 'dav list / | tr "\n" " " | sed "s/ $//"'
+    comes "with its files" "from here" dav get /shared/note.txt
+    comes "one of another name is in a folder of that name" "the other" dav get /more/other/b.txt
+    comes "as is a second of one name" "its twin" dav get "/shared (2)/shared/c.txt"
+    comes "it writes to them too" "201" dav put /more/other/new.txt "x"
     [ -e "$W/b/other/new.txt" ] && pass "to the folder itself" || fail "new.txt isn't in the folder"
     close_window
-    ls -d "${XDG_RUNTIME_DIR:-/none}"/rustytsc-folders-* > /dev/null 2>&1 && fail "the folder of links is left" || pass "nothing is left of it afterwards"
-    [ -e "$W/b/other/b.txt" ] && pass "but the folders" || fail "a shared folder's file is gone"
+    [ -e "$W/b/other/b.txt" ] && pass "the folders are as they were" || fail "a shared folder's file is gone"
 }
 # x_server: the machine's own X server, for its agent.
 x_server() {

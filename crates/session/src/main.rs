@@ -380,7 +380,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         return Ok(ExitCode::SUCCESS);
     }
     if opts.capabilities {
-        for (name, ok, why) in app.capabilities() {
+        for (name, ok, why) in app.capabilities().into_iter().chain(module::capabilities()) {
             println!("capability {name}: {} ({why})", if ok { "yes" } else { "no" });
         }
         return Ok(ExitCode::SUCCESS);

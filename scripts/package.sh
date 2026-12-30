@@ -116,11 +116,11 @@ for lib in "$stage"/usr/lib/rustytsc/*.so.3; do
     [ -z "$missing" ] || { echo "$(basename "$lib") was built without:$missing" >&2; exit 1; }
 done
 
-summary="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
+summary="Remote Desktop (RDP), VNC and SPICE client for Wayland, like Windows' mstsc"
 description="A connection dialog and .rdp files as mstsc has them, a connection manager
 with sessions in tabs, full screen across monitors, RemoteApp windows, GPU-drawn H.264,
 and redirection of sound, clipboard, drives, printers, cameras and USB devices.
-VNC servers too, in the same dialog, manager and windows."
+VNC servers and virtual machines (SPICE) too, in the same dialog, manager and windows."
 
 if [ "$deb" = 1 ]; then
     arch="$(dpkg --print-architecture)"
@@ -145,6 +145,9 @@ if [ "$deb" = 1 ]; then
     rm -rf "$work"
     # Loaded at run time (dlopen), so not among the libraries the programs name: libsecret
     # for saved passwords, and PipeWire's client for sound with less delay than PulseAudio's.
+    # And for SPICE, which says what is missing where they aren't: its library, GStreamer's
+    # plugins for the video a machine sends (MJPEG, VP8, VP9; H.264 also needs a parser that
+    # is in plugins-bad, and comes as pictures without it), and ssh for a tunnel.
     deps="$deps, libsecret-1-0"
     pkg="$out/deb"
     rm -rf "$pkg"
@@ -157,7 +160,8 @@ if [ "$deb" = 1 ]; then
         echo "Maintainer: HLalumiere <https://github.com/HLalumiere>"
         echo "Installed-Size: $(du -sk --exclude=DEBIAN "$pkg" | cut -f1)"
         echo "Depends: $deps"
-        echo "Recommends: gnome-keyring | kwalletmanager, libpipewire-0.3-0t64 | libpipewire-0.3-0"
+        echo "Recommends: gnome-keyring | kwalletmanager, libpipewire-0.3-0t64 | libpipewire-0.3-0, libspice-client-glib-2.0-8, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav, openssh-client"
+        echo "Suggests: gstreamer1.0-plugins-bad"
         echo "Section: net"
         echo "Priority: optional"
         echo "Homepage: https://github.com/HLalumiere/rustytsc"
@@ -186,6 +190,15 @@ Recommends:     (gnome-keyring or kf6-kwallet)
 # passwords, PipeWire's client for sound with less delay than PulseAudio's.
 Requires:       libsecret%{?_isa}
 Recommends:     pipewire-libs%{?_isa}
+# For SPICE, which says what is missing where they aren't: its library, GStreamer's
+# plugins for the video a machine sends (the graphics card's decoders are in bad-free),
+# and ssh for a tunnel.
+Recommends:     spice-glib%{?_isa}
+Recommends:     gstreamer1-plugins-base%{?_isa}
+Recommends:     gstreamer1-plugins-good%{?_isa}
+Recommends:     gstreamer1-plugin-libav%{?_isa}
+Recommends:     openssh-clients
+Suggests:       gstreamer1-plugins-bad-free%{?_isa}
 # The private FreeRDP isn't offered to other packages.
 %global __provides_exclude_from ^/usr/lib/rustytsc/.*\$
 %global __requires_exclude ^lib(freerdp|freerdp-client|winpr)3[.]so.*\$

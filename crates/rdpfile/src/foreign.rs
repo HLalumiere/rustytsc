@@ -399,6 +399,15 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
             }
             // (Off unless it says otherwise.)
             f.set_int("audiomode", if flag("enableaudio") == Some(true) { 0 } else { 2 });
+            // (The library's own numbers; 0 is the server's own way.)
+            for (theirs, ours, names) in [
+                ("imagecompression", "spice compression", &["off", "auto_glz", "auto_lz", "quic", "glz", "lz", "lz4"][..]),
+                ("videocodec", "spice video codec", &["mjpeg", "vp8", "h264", "vp9", "h265"][..]),
+            ] {
+                if let Some(name) = get(theirs).and_then(|n| n.parse::<usize>().ok()).and_then(|n| names.get(n.checked_sub(1)?)) {
+                    f.set_str(ours, *name);
+                }
+            }
             if get("cacert").is_some() {
                 left_out.push("its certificate authority's file (rustytsc asks about a certificate it can't check)");
             }
@@ -694,6 +703,14 @@ mod tests {
         let r = remmina("[remmina]\nprotocol=SPICE\nserver=unix:///run/vm.sock\n");
         assert_eq!(r.file.get_str("full address"), Some("spice+unix:///run/vm.sock"));
         assert_eq!((r.file.get_int("audiomode"), r.file.get("spice security").is_none()), (Some(2), true));
+        // As Remmina 1.4.43 wrote it, but for the names.
+        let r = remmina("[remmina]\nname=vm\nprotocol=SPICE\nviewonly=1\nssh_tunnel_server=jump.example\nssh_tunnel_enabled=1\ncacert=/ca.pem\ndisableclipboard=1\nenableaudio=1\nsharefolder=/srv/x\nvideocodec=3\nserver=vm.example:5900\nusetls=1\nimagecompression=4\n");
+        assert_eq!((r.file.get_str("spice compression"), r.file.get_str("spice video codec")), (Some("quic"), Some("h264")));
+        assert_eq!((r.file.get_str("rustytsc ssh tunnel"), r.left_out.len()), (Some("jump.example"), 3), "{:?}", r.left_out);
+        for (theirs, ours) in [("0", None), ("1", Some("off")), ("7", Some("lz4")), ("8", None), ("x", None)] {
+            let r = remmina(&format!("[remmina]\nprotocol=SPICE\nserver=h\nimagecompression={theirs}\n"));
+            assert_eq!(r.file.get_str("spice compression"), ours, "{theirs}");
+        }
     }
 
     #[test]

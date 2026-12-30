@@ -146,6 +146,41 @@ macro_rules! library {
     };
 }
 
+/// libphodav's part in shared folders: its virtual folders, one of which is at the top of the
+/// session's server (`webdav-server`, its `root-file`).
+#[derive(Clone, Copy)]
+pub struct Phodav {
+    /// A virtual folder at a path from the top one: the caller's reference.
+    pub new_dir: unsafe extern "C" fn(*mut GObject, *const c_char, *mut *mut GError) -> *mut GObject,
+    /// Puts a real folder into a virtual one, by its own name: whether that was free.
+    pub attach: unsafe extern "C" fn(*mut GObject, *mut gio::ffi::GFile) -> c_int,
+}
+
+impl Library {
+    /// Have GStreamer, which plays the machine's video and sound, read what plugins there are.
+    /// The library does it with the first display otherwise, and the connections it has begun
+    /// wait: moments, or many seconds the first time on a slow disk.
+    pub fn ready_media(&self) -> Result<(), String> {
+        type Init = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut GError) -> c_int;
+        // SAFETY: as in `open`; without arguments to read, and without wanting to know why not.
+        unsafe {
+            let init = self._library.get::<Init>(c"gst_init_check".to_bytes_with_nul()).map_err(|e| e.to_string())?;
+            (init(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0).then_some(()).ok_or_else(|| "it doesn't start".into())
+        }
+    }
+
+    /// The libphodav this library uses, whichever its version: found through it.
+    pub fn phodav(&self) -> Result<Phodav, String> {
+        // SAFETY: as in `open`: the signatures are its header's, since 2.5.
+        unsafe {
+            Ok(Phodav {
+                new_dir: *self._library.get(c"phodav_virtual_dir_new_dir".to_bytes_with_nul()).map_err(|e| e.to_string())?,
+                attach: *self._library.get(c"phodav_virtual_dir_attach_real_child".to_bytes_with_nul()).map_err(|e| e.to_string())?,
+            })
+        }
+    }
+}
+
 library! {
     version: c"spice_util_get_version_string", fn() -> *const c_char;
     session_new: c"spice_session_new", fn() -> *mut GObject;

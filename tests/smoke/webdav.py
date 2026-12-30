@@ -37,7 +37,19 @@ def request(method, body=b"", **headers):
         length = re.search(rb"(?i)content-length: *(\d+)", head)
         done = end and (len(rest) >= int(length[1]) if length else b"0\r\n\r\n" in rest or b"100 Continue" not in head and not re.search(rb"(?i)chunked", head))
         if done or (number == NUMBER and size == 0):
-            return int(head.split()[1]), rest
+            return int(head.split()[1]), whole(rest) if re.search(rb"(?i)chunked", head) else rest
+
+
+def whole(chunks):
+    """What came in chunks, as newer libraries send a file."""
+    body = b""
+    while chunks:
+        size, _, chunks = chunks.partition(b"\r\n")
+        n = int(size.split(b";")[0], 16)
+        if n == 0:
+            break
+        body, chunks = body + chunks[:n], chunks[n + 2:]
+    return body
 
 
 if what == "list":

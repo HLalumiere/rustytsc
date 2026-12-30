@@ -2439,21 +2439,42 @@ on a thread of its own, as FreeRDP runs on its own.
   implementing `Backend`, in the shape `freerdp` has.
 - The library is loaded at run time (`libloading`, as libsecret is): a build with SPICE
   still starts where spice-client-glib isn't installed, and SPICE says what is missing.
-- **Packages:** the .deb and .rpm depend on it (Ubuntu's `libspice-client-glib-2.0-8`,
+- **Packages:** the .deb and .rpm recommend it (Ubuntu's `libspice-client-glib-2.0-8`,
   Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
   and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
 
-**Progress (2026-12-29, branch `spice`):** the module is built,
-the packages' part isn't.
+**Progress (2026-12-30, branch `spice`):** the module is built, and the packages bring the
+library.
 - **`crates/spice-sys`** declares the two dozen functions used, by hand, and nothing is needed
   to build: the rest of the library is GObject's properties and signals, which the `glib`
   crate reaches by name. **`crates/spice`** runs it: `Session::connect`, a `Handler`, and
   a `SessionHandle` that is the `Backend`.
 - **One connection in a process:** the library keeps its timers on GLib's default main
   context, so the connection's thread runs that one. A second says so and ends.
+- **GStreamer reads its plugins before the library connects** (`ready_media`): under a second
+  the first time, but many on a slow disk. The library would do it with the first display,
+  while the 10 s for a picture run and the server waits; the session then ended with "shows
+  no picture", and QEMU crashed once as it was left (libspice-server 0.16.0).
 - **Nothing of this machine's is offered:** the library's own defaults share `~/Public`,
   sound and USB devices; all are off until a setting asks for them.
-- **Left:** the packages' dependencies, the Flatpak's modules, the notices.
+- **The .deb and .rpm recommend** the library, GStreamer's plugins for the video a machine
+  sends (base, good, libav) and ssh, and suggest the plugins ("bad")
+  with the parser that H.264 needs; without it such a video comes as pictures. apt and dnf install what is recommended; without it RDP and VNC are
+  whole, and SPICE says what is missing. On a bare Ubuntu 24.04 that is 231 MB to download
+  instead of 75. Arch's recipe names spice-gtk, gst-libav
+  and openssh as optional.
+- **The Flatpak builds it:** spice-protocol, usbredir, phodav and spice-gtk without GTK, each
+  licence with it. GStreamer, its decoders and ssh are the runtime's. No helper for USB
+  (polkit doesn't reach into the sandbox): only devices the user may open anyway.
+- **The AppImage uses the system's**, as it does FFmpeg: GStreamer's plugins are the
+  system's and must be of the library's own version. The system's libraries then sit beside
+  the session's, whose names are their own (`scripts/appimage.sh`).
+- **`rustytsc-session --capabilities`** has a line for it (`spice: yes (spice-client-glib
+  0.43)`), which the package tests read.
+- **Checked (2026-12-30), in clean containers:** the .deb on Ubuntu 24.04 and Debian 13, the
+  .rpm on Fedora 45, Arch's recipe, and the AppImage on all four (`appimage-test.sh`,
+  `aur-test.sh`). The smoke cases ran with the Flatpak's and the AppImage's own session; in
+  the Flatpak not those that need a password store, which the test desktop hasn't.
 
 ### S2. SPICE sessions (weight 3)
 
@@ -2692,8 +2713,8 @@ authority. For SPICE and for VNC (without a proxy).
   VNC's have: a link says where to connect and nothing more, and is asked about.
 - **Remmina's SPICE profiles** are imported: address or socket, TLS required, clipboard,
   sound. Its certificate file, folder, smart card, proxy and "view only" are named as left
-  out. Written from what its plugin's settings are called; not tried with a file that
-  Remmina wrote, whose SPICE plugin isn't installed here.
+  out. Its compression and video codec come over too. Tried with a file that Remmina 1.4.43
+  wrote.
 - **Checked:** `spice-smoke.sh`'s case `socket`, unit tests.
 - **Not tried:** a link clicked in a browser; a password on a socket; a machine with 3D acceleration on its socket;
   libvirt's machines without a listening port, which only libvirt itself can open.
@@ -2701,6 +2722,9 @@ authority. For SPICE and for VNC (without a proxy).
 **Progress (2026-12-30): compression, the video codec, and SSH (for VNC too).** S3 is done.
 - **"Compression" and "Video"** (Experience, advanced) ask the server, on each display
   as it opens. One that can't be asked says so in the log. Empty leaves it to the server.
+  They are asked once the display has a picture, not as its channel opens: libspice-server
+  0.16.0 crashes, and the machine with it, if it is asked for a codec before that while a
+  video plays (its process ends with a segmentation fault). Not reported to its makers.
 - **"SSH tunnel"** (Network, advanced; `user@computer:port`) takes a VNC or SPICE connection
   through another computer. The system's own `ssh` does it, with its settings, keys and
   known computers (`crates/session/src/tunnel.rs`, `crates/remote/src/tunnel.rs`). Not
@@ -2734,9 +2758,14 @@ authority. For SPICE and for VNC (without a proxy).
 **Progress (2026-12-30): folders, USB devices and pasted files.** The rows, the picker and
 the question for a file from elsewhere are RDP's.
 - **Folders:** the library serves one folder over WebDAV. One that is shared is served
-  itself; several are links in a private folder made in `$XDG_RUNTIME_DIR`, which goes with
-  the session. Without the setting the channel isn't opened. No port listens here. The
-  machine needs the channel `org.spice-space.webdav.0` and spice-webdavd.
+  itself; several are attached to the virtual folder at the top of its server, each under
+  its own name. One that is to have another name (`work(/srv/x)`, "Removable media", a
+  second `data`) is inside a folder of that name. A removable drive's folder comes once it
+  is there. (They were links in a private folder first: libphodav follows none since 3.1,
+  a security fix, and answered 403 in the Flatpak; Arch has that version too. A link
+  inside a shared folder can't be opened there either.) Without the setting the channel
+  isn't opened. No port listens here. The machine needs the channel
+  `org.spice-space.webdav.0` and spice-webdavd.
 - **USB devices:** each one plugged in is offered to the session, which says whether the
   machine gets it (by the device itself, not only its place, which another may have taken).
   The library takes it through its own helper, by the desktop's rules (polkit), so no udev
@@ -2750,12 +2779,13 @@ the question for a file from elsewhere are RDP's.
   doesn't count. An agent without a Downloads folder refuses, and the reason is shown.
 - **Checked:** `spice-smoke.sh`'s cases `folders` (a stand-in for spice-webdavd,
   `tests/smoke/webdav.py`) and `files` (the real agent). A real GNOME guest took two pasted
-  files, 30 MB, unchanged. USB with the library's emulated CD drive and QEMU, by a test run by
+  files, 30 MB, unchanged. The real spice-webdavd in that guest: lists, reads (40 MB,
+  unchanged) and writes, and the desktop mounts it. USB with the library's emulated CD drive and QEMU, by a test run by
   hand (`a_usb_device_is_handed_over`): handed over, and given back at the end.
 - **Known:** the library's WebDAV server, with a newer GLib than it was made for, writes
   "GFileInfo created without etag::value" to the log for each file. It answers all the same.
-- **Not tried:** a real USB device, and the desktop's question for it; spice-webdavd itself;
-  removable drives; Windows as the guest.
+- **Not tried:** a real USB device, and the desktop's question for it; removable
+  drives; Windows as the guest.
 
 ### S5. Tests, smoke and docs (weight 1)
 
@@ -2779,33 +2809,59 @@ auto-reconnect (done),
 
 **Progress (2026-12-30): decoding on the graphics card, and the comparison.** S6 is done, but
 for the dmabuf scanout.
-- **Decoding on the graphics card needs no code of ours:** the library plays video through
-  GStreamer, which ranks the card's decoders above its own since 1.24 (VA-API: H.264, H.265,
-  VP8, VP9; NVDEC: H.264, H.265). It takes `gstreamer1.0-plugins-bad` and the card's driver, a
-  matter for packaging. MJPEG, a server's usual choice, stays on the processor. **Not
-  tried:** the plugins aren't installed here.
+- **Decoding on the graphics card doesn't happen by itself on an NVIDIA card** (spice-gtk
+  0.42, libspice-server 0.16.0, GStreamer 1.28, an RTX 4070 Ti; Remmina the same with H.264).
+  The library plays video through GStreamer, which picks the card's decoders for a file. In a
+  session it passes them over:
+  - VP8 comes in 4:2:0, which the card takes, but the library announces it without its size,
+    and GStreamer only considers the card's decoders, which have limits, where that is known.
+  - H.264 and VP9 come in 4:4:4: the server converts the screen to whatever its encoder
+    takes, and that is the format that keeps coloured text sharp. In
+    these two codecs the card refuses it. (RDP's AVC444 isn't such a stream: it is two of
+    4:2:0, which we combine.)
+  - H.265 in 4:4:4 the card does decode, but this server sent MJPEG when asked for H.265. Its
+    library names only Intel's encoders for it (msdk, vaapi), not x265 or NVIDIA's; not tried
+    on a host with an Intel card.
+  - On plain VGA the server sends strips 32 pixels wide; the card takes 48 and up.
+  - MJPEG, the server's usual choice, the library decodes itself, on the processor.
+
+  For Intel cards the library has a way of its own, which names the decoder (read in its
+  source, not tried).
+- **It can be had for VP8** (a prototype, not built in): with the size added to what the
+  library announces, `nvvp8dec` decodes a real session's video, and the picture is right.
+  That alone saves nothing: the colours are still converted on the processor. By
+  `gst-launch-1.0`, processor time a frame, 240 frames, start-up included:
+
+    | VP8 | 1920x1080 | 3840x2160 |
+    |---|---|---|
+    | Decoded and converted by the processor | 3.1 ms | 6.8 ms |
+    | Decoded by the card, converted by the processor | 3.2 ms | 10.4 ms |
+    | Decoded by the card, converted by OpenGL, copied back | 3.7 ms | 3.7 ms |
+
+  The last row is mostly OpenGL's start, about the same at both sizes, so a longer video
+  gains more. Worth building it takes both parts: the size, and a video sink of ours that
+  converts on the card.
 - **`scripts/compare-spice.sh`** plays a film and answers keys in a one-sector machine
   (`tests/compare/film.S`), and measures each viewer as `compare-vnc.sh` does. 10 s a run,
   one run each, 1280×720, on this computer, drawn in shared memory:
 
-    | | rustytsc | remote-viewer 11.0 |
-    |---|---|---|
-    | Film as pictures: frames a second | 29.9 | 30.0 |
-    | Film: processor | 41.6 % | 45.8 % |
-    | Film: from a key to its picture, half within | 76 ms | 169 ms |
-    | Text: frames a second | 30.0 | 30.0 |
-    | Text: processor | 20.7 % | 32.7 % |
-    | Quiet: processor | 0.1 % | 0.5 % |
-    | Quiet: from a key to its picture, half within | 31 ms | 134 ms |
-    | Film at 10 Mbit/s: frames a second | 2.6 | 1.9 |
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | Film as pictures: frames a second | 29.9 | 30.1 | 30.1 |
+    | Film: processor | 39.8 % | 45.1 % | 43.5 % |
+    | Film: from a key to its picture, half within | 79 ms | 149 ms | 144 ms |
+    | Text: frames a second | 29.9 | 30.0 | 30.1 |
+    | Text: processor | 18.5 % | 27.1 % | 26.9 % |
+    | Quiet: processor | 0.1 % | 0.5 % | 0.5 % |
+    | Quiet: from a key to its picture, half within | 31 ms | 134 ms | 134 ms |
+    | Film at 10 Mbit/s: frames a second | 2.1 | 3.3 | 2.3 |
 
-  - Both use the same library, so what differs is the drawing and the waiting around it. At
-    10 Mbit/s both are poor: too few frames and keys to call one the better.
+  - All three use the same library, so what differs is the drawing and the waiting around it. At
+    10 Mbit/s all are poor: too few frames and keys to call one the better.
   - With OpenGL done by the processor (no graphics card) rustytsc takes twice the time for
     the film; `--renderer=shm` is the better choice on such a computer.
-  - **Remmina** isn't in it: its SPICE plugin isn't installed here. The script takes it along
-    where it is.
-- **Film sent as video isn't compared:** the results jump about for both viewers (5 to 30
+  - An earlier round without Remmina gave the same picture (film 41.6 and 45.8 %).
+- **Film sent as video isn't compared:** the results jump about for every viewer (5 to 30
   frames a second in the same run made again). The server turns to video for some connections
   only, and the library drops frames that come late, which it can't make up for when no
   sound plays.

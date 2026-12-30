@@ -23,7 +23,9 @@
 #           drops what comes late, and the server turns to video for some connections and
 #           not for others, so one run says 30 frames a second and the next 5, with any
 #           viewer. Look at what the server sent before comparing two
-#   h264    the same as H.264 (needs a QEMU that has video-codec, and GStreamer's H.264)
+#   h264    the same as H.264, for rustytsc and Remmina, which can ask for it: the server sends
+#           MJPEG to who doesn't, whatever its video-codec says, so remote-viewer is left out
+#           (needs GStreamer's H.264, with plugins-bad)
 #   text    a page of text scrolling by
 #   quiet   nothing moves: the processor time of a session that waits, then keys
 #   slow    the film as video, each channel through a link of KBIT (10000: 10 Mbit/s), with
@@ -55,6 +57,8 @@ while [ $# -gt 0 ]; do
 done
 case "$SECONDS_EACH$SLOW_KBIT" in *[!0-9]*) echo "--seconds and --slow take whole numbers"; exit 2 ;; esac
 [ "$SECONDS_EACH" -ge 8 ] && [ "$SECONDS_EACH" -le 60 ] || { echo "--seconds: 8 to 60"; exit 2; }
+# (A machine or a viewer that crashes here leaves no core, and no notice on the desktop.)
+prlimit --core=1:1 --pid $$
 [ -n "${RT_HEADLESS_DIR:-}" ] || exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "${ARGS[@]}"
 
 REL=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/release
@@ -129,7 +133,7 @@ now_ms() { date +%s%3N; }
 
 # run VIEWER RUN: a line of key=value in $OUT/results.txt.
 run() {
-    local viewer=$1 work=$2 port=$PORT film=video frames=256 keys=6 streaming=off codec= jpeg=auto where result
+    local viewer=$1 work=$2 port=$PORT film=video frames=256 keys=6 streaming=off ask= asked= jpeg=auto where result
     local ox oy scale ax ay c0 s0 b0 t0 c1 s1 b1 t1
     RUN=$OUT/$viewer-$work
     case "$work" in
@@ -137,7 +141,9 @@ run() {
         text) film=text keys=0 ;;
         quiet) frames=1 keys=15 ;;
         stream) streaming=all ;;
-        h264) streaming=all codec=",video-codec=gstreamer:h264" ;;
+        h264)
+            [ "$viewer" = remote-viewer ] && { echo "--- $viewer, $work: can't ask for H.264, left out"; return; }
+            streaming=all ask="spice video codec:s:h264\n" asked="videocodec=3\n" ;;
         slow) streaming=all port=$SLOW_PORT jpeg=never ;;
         *) echo "no run named $work"; return ;;
     esac
@@ -145,16 +151,18 @@ run() {
     qemu-system-x86_64 -nodefaults -machine pc,accel=kvm:tcg -m 1200 -vga std -display none -monitor none \
         -drive "format=raw,file=$W/film.img,if=floppy" -device "loader,file=$W/$film.raw,addr=0x1000000,force-raw=on" \
         -device "loader,addr=0xfffff0,data=$frames,data-len=4" \
-        -spice "addr=127.0.0.1,port=$PORT,disable-ticketing=on,streaming-video=$streaming,jpeg-wan-compression=$jpeg$codec" > "$RUN.qemu.log" 2>&1 &
+        -spice "addr=127.0.0.1,port=$PORT,disable-ticketing=on,streaming-video=$streaming,jpeg-wan-compression=$jpeg" > "$RUN.qemu.log" 2>&1 &
     QEMU=$!
     for _ in $(seq 50); do ss -Hltn "sport = :$PORT" | grep -q . && break; sleep 0.1; done
     sleep 2
     case "$viewer" in
         rustytsc)
-            printf "full address:s:spice://127.0.0.1:$port\nscreen mode id:i:1\n${COMPARE_SETTINGS:-}" > "$W/compare.rustytsc"
+            printf "full address:s:spice://127.0.0.1:$port\nscreen mode id:i:1\n$ask${COMPARE_SETTINGS:-}" > "$W/compare.rustytsc"
             "$REL/rustytsc-session" "$W/compare.rustytsc" --trust-file --renderer=shm ${COMPARE_SESSION_ARGS:-} < /dev/null > "$RUN.viewer.log" 2>&1 & ;;
         remote-viewer) remote-viewer "spice://127.0.0.1:$port" > "$RUN.viewer.log" 2>&1 & ;;
-        remmina) remmina -c "spice://127.0.0.1:$port" > "$RUN.viewer.log" 2>&1 & ;;
+        remmina)
+            printf "[remmina]\nname=compare\nprotocol=SPICE\nserver=127.0.0.1:$port\n$asked" > "$W/compare.remmina"
+            remmina -c "$W/compare.remmina" > "$RUN.viewer.log" 2>&1 & ;;
     esac
     VIEWER=$!
     if where=$("$W/watch" locate 2> "$RUN.watch.err"); then

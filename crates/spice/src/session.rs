@@ -457,7 +457,7 @@ struct State {
     usb: Option<Object>,
     /// The machine has a place for one.
     usb_places: usize,
-    /// The folder the library serves to the machine, for as long as the session runs.
+    /// The folders the library serves to the machine.
     served: Option<Served>,
     /// The display channels, by number.
     displays: Vec<Display>,
@@ -534,6 +534,8 @@ struct Display {
     damage: Damage,
     /// The parts of it that are displays, by number.
     monitors: Vec<(i32, Rect)>,
+    /// Its server was asked for the ways of packing the user chose.
+    asked: bool,
 }
 
 /// A display channel's surface, as the library has it.
@@ -639,12 +641,10 @@ impl<H: Handler> Driver<H> {
         // Nothing of this machine's is offered but what is asked for here: no folder
         // (~/Public by default), no smart card, no USB device. Sound is only passed on: the
         // library plays and records none unless its own player is made.
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute());
-        let served = Served::new(&self.options.folders, runtime.as_deref()).unwrap_or_else(|e| {
+        let served = Served::new(s, self.library.phodav(), &self.options.folders).unwrap_or_else(|e| {
             self.handler.borrow_mut().note(&format!("no folder is shared: {e}"));
             None
         });
-        s.set_property("shared-dir", served.as_ref().and_then(|s| s.root().to_str()));
         self.state.borrow_mut().served = served;
         s.set_property("enable-smartcard", false);
         s.set_property("enable-usbredir", self.options.usb);
@@ -823,6 +823,10 @@ impl<H: Handler> Driver<H> {
     }
 
     fn connect(&self) {
+        // (Before its time begins: a server left waiting gives up, and may crash at that.)
+        if let Err(why) = self.library.ready_media() {
+            self.handler.borrow_mut().note(&format!("no video from the machine: GStreamer: {why}"));
+        }
         {
             let mut s = self.state.borrow_mut();
             s.opened = false;
@@ -958,6 +962,9 @@ impl<H: Handler> Driver<H> {
         self.shared.poked.store(false, Ordering::Release);
         self.commands();
         self.count();
+        if let Some(served) = &mut self.state.borrow_mut().served {
+            served.look();
+        }
         let late = self.state.borrow_mut().deadline.take_if(|at| Instant::now() >= *at).is_some();
         if late {
             let (ending, parting, opened) = {
@@ -1587,6 +1594,13 @@ impl<H: Handler> Driver<H> {
                 self.state.borrow_mut().main = Some(c.clone());
             }
             (channel::DISPLAY, 0..MOST) if !self.state.borrow().displays.iter().any(|d| d.number == id) => {
+                // (Not when the channel opens: that is before its first message, and the server,
+                // libspice-server 0.16.0, crashes on it while it plays a video.)
+                self.signal(c, "display-primary-create", move |d, v| {
+                    if d.state.borrow_mut().displays.iter_mut().find(|d| d.number == id).is_some_and(|d| !std::mem::replace(&mut d.asked, true)) {
+                        d.prefer(&v[0].get::<Object>().expect("a channel"));
+                    }
+                });
                 for what in ["display-primary-create", "display-primary-destroy", "display-mark"] {
                     self.signal(c, what, move |d, _| d.changed(id, None));
                 }
@@ -1602,7 +1616,7 @@ impl<H: Handler> Driver<H> {
                     d.changed(id, None);
                 });
                 let mut s = self.state.borrow_mut();
-                s.displays.push(Display { number: id, channel: c.clone(), surface: (0, 0), fresh: true, damage: Damage::default(), monitors: Vec::new() });
+                s.displays.push(Display { number: id, channel: c.clone(), surface: (0, 0), fresh: true, damage: Damage::default(), monitors: Vec::new(), asked: false });
                 s.displays.sort_by_key(|d| d.number);
             }
             (channel::INPUTS, 0) => self.state.borrow_mut().inputs = Some(c.clone()),
@@ -1700,9 +1714,6 @@ impl<H: Handler> Driver<H> {
         }
         if said == event::OPENED {
             self.watch(c);
-            if kind == channel::DISPLAY {
-                self.prefer(c);
-            }
         }
         // SAFETY: the channel's own error, or null, read at once.
         let why = unsafe {
