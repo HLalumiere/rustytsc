@@ -11,6 +11,7 @@
 #   K10  the server's window icons reach the session, big and small.
 #   K12  two windows of the program, each in its own window with its own picture; typing goes
 #        to the one with the focus; one closed, the other stays and takes typing.
+#   altgr  the Tab of AltGr+Tab isn't sent, a Tab by itself is (in farm's desktop, both are)
 #   K8   in part: with the focus elsewhere here (an empty workspace) keys go to no remote
 #        window, and back in it the first key typed already goes there.
 #   silent  a server that doesn't say which window is active (#53): a click waits for that
@@ -318,6 +319,22 @@ whole() {
 # got it down since, that many times.
 typed() { kb "+$1" "-$1" s100; }
 presses() { times "$1" "$2" "keyboard event \(flags:0x0000 code:0x$(printf '%04X' "$3")\)"; }
+# altgr_tab NAME TABS: of AltGr+Tab, a Tab by itself and another key, the server hears AltGr
+# and that key once each, and TABS Tabs.
+altgr_tab() {
+    local m
+    m=$(smark "$1")
+    kb +100 s50 +15 -15 s50 -100 s50 +15 -15 s50 +48 -48 s50
+    heard "$1" "$m" "flags:0x8000 code:0x0030\)" 3 || return 1
+    [ "$(times "$1" "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses "$1" "$m" 48) $(presses "$1" "$m" 15)" = "1 1 $2" ]
+}
+# held_tab NAME: a Tab held since before AltGr goes up there again.
+held_tab() {
+    local m
+    m=$(smark "$1")
+    kb +15 s50 +100 s700 -15 s50 -100 s50 +48 -48 s50
+    heard "$1" "$m" "flags:0x8000 code:0x0030\\)" 3 && heard "$1" "$m" "keyboard event \\(flags:0x8000 code:0x000F\\)" 1
+}
 # goes_to NAME CODE ID: the key reaches the server, with its window ID the active one then.
 goes_to() {
     local m
@@ -376,6 +393,8 @@ main_windows() {
     expect "K12: a key typed in the second goes to it" settled 2 goes_to main 30 300
     wm main "Untitled - Notepad" focus
     expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
+    expect "altgr: AltGr+Tab doesn't open Windows' window switcher: a Tab by itself is all that is sent" altgr_tab main 1
+    expect "altgr: a Tab held since before AltGr is let go there" held_tab main
     [ "$BREAK" = deaf ] || silent
     m=$(smark main)
     swaymsg workspace 2 > /dev/null
@@ -1115,6 +1134,7 @@ farm() {
     swaymsg "[con_id=$id] resize set 900 600, focus" > /dev/null
     expect "farm: resized here, the first server's desktop is 900x600" heard farm "$m" "resized to 900x600" 5
     expect "farm: a key reaches the first server" settled 3 eval 'typed 36; [ "$(presses farm "$m" 36)" -ge 1 ]'
+    expect "farm: AltGr+Tab in a desktop is sent whole" altgr_tab farm 2
     m=$(smark farm); l=$(lmark farm)
     # One held as the server redirects, and one typed right after.
     kb +37 s50
