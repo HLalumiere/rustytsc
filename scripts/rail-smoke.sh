@@ -824,6 +824,7 @@ restore() {
     restarts off 3
     expect "restore off: the client disconnects" said off "no programs to start; disconnecting" 15
     expect "restore off: the session ends" ended off 5
+    expect "restore off: a notification says why" rt_wait "$W/notifications.log" "^notify .*weren't opened again" 3
     expect "restore off: no program or logoff command" [ "$(times off "$m" 'rail: exec "')" = 0 ]
 }
 # The user is signed out just as the connection breaks: Windows refuses the session's own

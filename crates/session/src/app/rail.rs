@@ -2205,6 +2205,7 @@ impl App {
         if rail.programs.is_empty() {
             rail.starting_again = false;
             eprintln!("remoteapp: no programs to start; disconnecting");
+            crate::notify::nothing_reopened();
             self.ended.get_or_insert(remote::EndReason::Local);
             self.tell_programs(over);
             return;

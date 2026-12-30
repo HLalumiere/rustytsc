@@ -215,6 +215,19 @@ pub fn program_hidden() {
     show(0, true, summary, body, None);
 }
 
+/// The notice when the connection came back to a new session and the connection's settings
+/// left no program to start in it: its summary and body.
+pub const NOTHING_REOPENED: (&str, &str) = (
+    "The remote programs weren't opened again",
+    "The connection came back to a new session, without the programs that were open, and this connection's settings left none to reopen. Start them again to go on.",
+);
+
+/// Show [`NOTHING_REOPENED`] (a banner, as [`program_hidden`]'s).
+pub fn nothing_reopened() {
+    let (summary, body) = NOTHING_REOPENED;
+    show(0, true, summary, body, None);
+}
+
 /// What the AppImage's user is told where there is no FFmpeg it can use: its summary and body.
 #[cfg(feature = "system-ffmpeg")]
 const WITHOUT_H264: (&str, &str) = (
