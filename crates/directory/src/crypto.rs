@@ -118,6 +118,16 @@ mod tests {
         assert_ne!(a, derive("hunter2", b"0123456789abcdef", Cost { t: 2, ..TEST_COST }).unwrap());
     }
 
+    /// What OpenSSL's own Argon2id gives, so a file saved with one version of the crate
+    /// opens with the next: `openssl kdf -keylen 32 -kdfopt pass:hunter2 -kdfopt
+    /// salt:0123456789abcdef -kdfopt memcost:1024 -kdfopt iter:3 -kdfopt lanes:1 ARGON2ID`.
+    #[test]
+    fn argon2id_known_answers() {
+        let key = |t, p| derive("hunter2", b"0123456789abcdef", Cost { m_kib: 1024, t, p }).unwrap().to_vec();
+        assert_eq!(key(3, 1), hex("9a8c558f12b99d39b4f28b24d32073da7697e95d4c863372c339890f58a6723c"));
+        assert_eq!(key(2, 4), hex("25ce68feea60dde5dbe360efa16494126777e5013e245ddecea13152c959c3ad"));
+    }
+
     #[test]
     fn costs_a_file_could_ask_for() {
         assert!(Cost::DEFAULT.is_sane());

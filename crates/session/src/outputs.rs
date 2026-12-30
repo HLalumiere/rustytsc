@@ -164,7 +164,7 @@ fn gnome_saved() -> Option<String> {
 fn saved_primary(xml: &str, here: &[(&str, i32, i32)]) -> Option<String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
-    let mut path: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
     // The arrangement being read: its monitors, and the logical monitor being read.
     let (mut monitors, mut primary): (Vec<(String, i32, i32)>, Option<String>) = Default::default();
     let (mut x, mut y, mut is_primary, mut connectors): (i32, i32, bool, Vec<String>) = Default::default();
@@ -173,35 +173,34 @@ fn saved_primary(xml: &str, here: &[(&str, i32, i32)]) -> Option<String> {
         match reader.read_event().ok()? {
             Event::Start(e) => {
                 match e.name().as_ref() {
-                    b"configuration" => (monitors, primary) = Default::default(),
-                    b"logicalmonitor" => (x, y, is_primary, connectors) = Default::default(),
+                    "configuration" => (monitors, primary) = Default::default(),
+                    "logicalmonitor" => (x, y, is_primary, connectors) = Default::default(),
                     _ => {}
                 }
-                path.push(e.name().as_ref().to_vec());
+                path.push(e.name().as_ref().to_string());
             }
             Event::Text(t) => {
-                let text = t.decode().ok()?;
-                let text = text.trim();
-                let parent = path.len().checked_sub(2).map(|i| path[i].as_slice());
-                match (parent, path.last().map(Vec::as_slice)) {
-                    (Some(b"logicalmonitor"), Some(b"x")) => x = text.parse().ok()?,
-                    (Some(b"logicalmonitor"), Some(b"y")) => y = text.parse().ok()?,
-                    (Some(b"logicalmonitor"), Some(b"primary")) => is_primary = text == "yes",
+                let text = t.trim();
+                let parent = path.len().checked_sub(2).map(|i| path[i].as_str());
+                match (parent, path.last().map(String::as_str)) {
+                    (Some("logicalmonitor"), Some("x")) => x = text.parse().ok()?,
+                    (Some("logicalmonitor"), Some("y")) => y = text.parse().ok()?,
+                    (Some("logicalmonitor"), Some("primary")) => is_primary = text == "yes",
                     // (Not a disabled monitor's, which is in no logical one.)
-                    (Some(b"monitorspec"), Some(b"connector")) if path.iter().any(|p| p == b"logicalmonitor") => connectors.push(text.to_string()),
+                    (Some("monitorspec"), Some("connector")) if path.iter().any(|p| p == "logicalmonitor") => connectors.push(text.to_string()),
                     _ => {}
                 }
             }
             Event::End(e) => {
                 path.pop();
                 match e.name().as_ref() {
-                    b"logicalmonitor" => {
+                    "logicalmonitor" => {
                         if is_primary {
                             primary = connectors.first().cloned();
                         }
                         monitors.extend(connectors.drain(..).map(|c| (c, x, y)));
                     }
-                    b"configuration" => {
+                    "configuration" => {
                         let same = monitors.len() == here.len() && here.iter().all(|h| monitors.iter().any(|(c, x, y)| (c.as_str(), *x, *y) == *h));
                         if let (true, Some(p)) = (same, primary.take()) {
                             if found.as_ref().is_some_and(|f| *f != p) {

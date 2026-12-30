@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use freerdp::{RailCommand, RailEvent, RailSession, RailWindow};
 use remote::Rect;
+use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
@@ -3491,7 +3492,7 @@ impl App {
             let opaque = matches!(l.role, Role::Toplevel(_)) && (blank || !g.window_alpha(u64::from(*id)));
             let logical = if l.viewport.is_some() { to_local(out, scale) } else { out };
             super::mark_opaque(compositor, &surface, t, opaque.then_some(logical));
-            surface.frame(qh, surface.clone());
+            surface.frame(qh, FrameCallbackData(surface.clone()));
             // While the compositor resizes it, and until the server has the new size, the
             // remote picture is shown unscaled against the edges not dragged.
             let drawn = if blank {

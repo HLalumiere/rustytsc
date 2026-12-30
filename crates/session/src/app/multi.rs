@@ -28,6 +28,7 @@
 use std::time::Duration;
 
 use remote::Rect;
+use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -894,7 +895,7 @@ impl App {
         }
         let surface = win.window.wl_surface();
         super::mark_opaque(compositor, surface, t, Some(win.size));
-        surface.frame(qh, surface.clone());
+        surface.frame(qh, FrameCallbackData(surface.clone()));
         // Only that part of the window goes to the compositor again.
         t.set_damage(&damage);
         super::debug_window(|| format!("monitor window {i}: draws {}x{} at {},{} as {}x{} (was {:?})", view.width, view.height, view.x, view.y, out.0, out.1, t.output_size()));
