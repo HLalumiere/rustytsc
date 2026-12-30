@@ -77,6 +77,7 @@ The whole live test in run order: 66 groups, one connection each. **36 cases nee
   2. **K2** Menus: at once, whole, and past the window's edge *(terminal)*
   3. **K3** Moving, resizing, maximizing and tiling, at any scale *(terminal)*
   4. **K6** A dialog, a second window, the focus and the icon *(terminal)*
+     - Optional: repeat with a dedicated Notepad launcher as in the README (`X-Rustytsc-RemoteApp=notepad.exe;`). Compare GNOME and Plasma.
   5. **K1** Windows' own screens are told of, and closing the last window logs off *(terminal)*
 
 ## 10. `one-usb-device`: one USB device by its ID

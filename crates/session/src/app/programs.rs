@@ -96,7 +96,7 @@ pub(super) fn image_name(a: &RailApplication) -> String {
 }
 
 /// What shows the windows of all of Windows' own (store) apps, in one process.
-const APP_HOST: &str = "applicationframehost";
+pub(super) const APP_HOST: &str = "applicationframehost";
 
 fn is_app_host(a: &RailApplication) -> bool {
     [&a.image, &a.id].into_iter().any(|p| program_name(p) == APP_HOST)

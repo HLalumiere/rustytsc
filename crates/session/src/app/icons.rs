@@ -5,7 +5,7 @@
 //! Elsewhere, WSLg included, every window shows the application's icon from its desktop
 //! entry (`scripts/install-desktop.sh`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use smithay_client_toolkit::shell::xdg::window::Window;
@@ -29,7 +29,48 @@ pub(super) struct ToplevelIcons {
     program: String,
     /// The app_ids of a program that this computer has a desktop entry for (see
     /// [`entries`]), once looked for.
-    entries: Option<HashSet<String>>,
+    entries: Option<Entries>,
+}
+
+#[derive(Default)]
+struct Entries {
+    known: HashSet<String>,
+    /// Only a local launcher can offer its own id. Ambiguous names have no match.
+    launchers: HashMap<String, Option<String>>,
+}
+
+impl Entries {
+    fn add(&mut self, id: &str, text: &str) {
+        let mut group = false;
+        let mut programs = None;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                group = line == "[Desktop Entry]";
+            } else if group {
+                let Some((key, value)) = line.split_once('=') else { continue };
+                match key.trim() {
+                    "Hidden" if value.trim() == "true" => return,
+                    "Type" if value.trim() != "Application" => return,
+                    "X-Rustytsc-RemoteApp" => programs = Some(value),
+                    _ => {}
+                }
+            }
+        }
+        let Some(programs) = programs else { return };
+        if id.is_empty() || id.starts_with('.') || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return;
+        }
+        for program in programs.split(';').map(str::trim) {
+            let name = super::programs::program_name(program);
+            if name.is_empty() || program.contains(['/', '\\']) {
+                continue;
+            }
+            let entry = self.launchers.entry(name).or_insert_with(|| Some(id.to_string()));
+            if entry.as_deref() != Some(id) {
+                *entry = None;
+            }
+        }
+    }
 }
 
 /// The app_id of `program`'s windows, once they have its icon or a desktop entry has that
@@ -45,19 +86,24 @@ fn app_id(program: &str) -> String {
 /// The app_ids of programs (`<ours>-word`) that `folders` have desktop entries for, by an
 /// entry's own name or its `StartupWMClass`: the user's own, for Word on the remote
 /// computer, say. A window with such an app_id shows that entry's icon and name.
-fn entries(folders: impl Iterator<Item = PathBuf>) -> HashSet<String> {
+fn entries(folders: impl Iterator<Item = PathBuf>) -> Entries {
     let ours = app_id("x").trim_end_matches('x').to_string();
-    let mut found = HashSet::new();
+    let mut found = Entries::default();
+    let mut seen = HashSet::new();
     for file in folders.filter_map(|f| std::fs::read_dir(f).ok()).flatten().flatten().map(|e| e.path()) {
         if file.extension().is_none_or(|e| e != "desktop") {
             continue;
         }
-        let named = file.file_stem().and_then(|n| n.to_str()).map(str::to_string);
+        let Some(named) = file.file_stem().and_then(|n| n.to_str()) else { continue };
         // (Only regular files, of a size an entry has: a pipe there would never end.)
         let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
         let text = if small { std::fs::read_to_string(&file).unwrap_or_default() } else { String::new() };
         let class = text.lines().find_map(|l| l.strip_prefix("StartupWMClass=")).map(|c| c.trim().to_string());
-        found.extend([named, class].into_iter().flatten().filter(|id| id.starts_with(&ours)));
+        found.known.extend([Some(named.to_string()), class].into_iter().flatten().filter(|id| id.starts_with(&ours)));
+        // A higher-priority file (even Hidden=true) shadows the same id below it.
+        if seen.insert(named.to_string()) {
+            found.add(named, &text);
+        }
     }
     found
 }
@@ -69,7 +115,7 @@ fn entry_folders() -> impl Iterator<Item = PathBuf> {
     let home = var("HOME").map(|h| PathBuf::from(h).join(".local/share"));
     let dirs = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     let dirs: Vec<PathBuf> = std::env::split_paths(&dirs).collect();
-    var("XDG_DATA_HOME").map(PathBuf::from).into_iter().chain(home).chain(dirs).map(|d| d.join("applications"))
+    var("XDG_DATA_HOME").map(PathBuf::from).into_iter().chain(home).chain(dirs).filter(|d| d.is_absolute()).map(|d| d.join("applications"))
 }
 
 impl ToplevelIcons {
@@ -86,8 +132,17 @@ impl ToplevelIcons {
     /// remote computer's or not. Ours, where the desktop would find no icon for another.
     pub(super) fn app_id(&mut self, program: Option<&str>, icons: bool) -> String {
         let own = app_id(program.unwrap_or(&self.program));
-        let known = (icons && self.manager.is_some()) || self.entries.get_or_insert_with(|| entries(entry_folders())).contains(&own);
+        let known = (icons && self.manager.is_some()) || self.entries.get_or_insert_with(|| entries(entry_folders())).known.contains(&own);
         if known { own } else { super::caps::app_id().to_string() }
+    }
+
+    /// Plasma and other desktops taking pixel icons keep their existing grouping.
+    pub(super) fn launchers(&mut self) -> Option<&HashMap<String, Option<String>>> {
+        if self.available() {
+            return None;
+        }
+        let launchers = &self.entries.get_or_insert_with(|| entries(entry_folders())).launchers;
+        (!launchers.is_empty()).then_some(launchers)
     }
 
     /// The compositor takes window icons from pixels.
@@ -106,7 +161,7 @@ impl ToplevelIcons {
             self.told = true;
             eprintln!(
                 "remoteapp: the remote computer sends window icons; {}",
-                if self.manager.is_some() { "shown on its windows" } else { "this compositor can't show them (no xdg_toplevel_icon_manager_v1), so windows show rustytsc's" }
+                if self.manager.is_some() { "shown on its windows" } else { "this compositor uses desktop entries instead (no xdg_toplevel_icon_manager_v1)" }
             );
         }
         let Some(manager) = &self.manager else { return Vec::new() };
@@ -201,10 +256,23 @@ mod tests {
         std::fs::write(dir.join("other.desktop"), "[Desktop Entry]\nStartupWMClass=other\n").unwrap();
         let found = entries([dir.clone(), dir.join("missing")].into_iter());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found, HashSet::from([word.clone(), excel]));
+        assert_eq!(found.known, HashSet::from([word.clone(), excel]));
         let mut icons = ToplevelIcons { manager: None, told: false, program: "||winword".into(), entries: Some(found) };
         assert_eq!(icons.app_id(None, false), word, "the session's first program");
         assert_eq!(icons.app_id(Some("mspaint"), true), super::super::caps::app_id(), "no icon to show for it");
+    }
+
+    #[test]
+    fn only_a_local_entry_can_offer_its_own_id() {
+        let mut entries = Entries::default();
+        entries.add("remote-editor", "[Desktop Entry]\nType=Application\nX-Rustytsc-RemoteApp=Edit.EXE;||Writer;\n[Desktop Action Open]\nX-Rustytsc-RemoteApp=other");
+        entries.add("hidden", "[Desktop Entry]\nX-Rustytsc-RemoteApp=other\nHidden=true");
+        entries.add("browser", "[Desktop Entry]\nStartupWMClass=other");
+        assert_eq!(entries.launchers.len(), 2);
+        assert_eq!(entries.launchers["edit"].as_deref(), Some("remote-editor"));
+        assert_eq!(entries.launchers["writer"].as_deref(), Some("remote-editor"));
+        entries.add("another", "[Desktop Entry]\nX-Rustytsc-RemoteApp=edit");
+        assert_eq!(entries.launchers["edit"], None);
     }
 
     #[test]

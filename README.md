@@ -39,7 +39,8 @@ everything around them is rustytsc as it runs.</sub>
     (where the desktop doesn't say which one it is, rustytsc asks you once);
   - RemoteApp programs, Office among them, in Wayland windows of their own: several in one
     session with one sign-in, each drawn at the scale of the screen it is on, with its own
-    icon on KDE Plasma, and maximized and tiled as local ones on GNOME;
+    icon on KDE Plasma or a [local launcher's icon](#remoteapp-icons-on-gnome) on GNOME,
+    and maximized and tiled as local ones on GNOME;
   - sound, the microphone, the clipboard with files, drives, printers, cameras, USB
     devices and your location;
   - `.rdp` files opened, edited and saved as they are, and signed ones checked;
@@ -271,6 +272,35 @@ Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](ht
 - `rustytsc work.rdp "--app=||excel"` opens one remote program in windows of its own ([RemoteApp](https://github.com/HLalumiere/rustytsc/wiki/RemoteApp)).
 
 [Getting Started](https://github.com/HLalumiere/rustytsc/wiki/Getting-Started) walks through the first connection.
+
+### RemoteApp icons on GNOME
+
+To group a remote program's windows under its own launcher, add `X-Rustytsc-RemoteApp`
+to the launcher's `[Desktop Entry]` section. For example, save this as
+`~/.local/share/applications/remote-word.desktop`, replacing the connection file and icon:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Word (remote)
+Exec=rustytsc /path/to/work.rdp "--app=||word"
+Icon=/path/to/word.png
+X-Rustytsc-RemoteApp=winword.exe;word;
+```
+
+List executable names without paths and, if different, their RemoteApp aliases without
+`||`. Matching ignores ASCII case and a final `.exe`. Use a separate launcher for each
+program, with a unique file name made of letters (ASCII), digits, dots, dashes or
+underscores. Start a new session after editing. `--debug=rail` shows each window's `app_id`.
+
+The desktop sees `remote-word` in this example. Dialogs follow their owner unless they
+have a match of their own. An executable reported later can correct the initial match.
+The list applies across hosts: a server can claim a listed executable, so only opt in
+dedicated remote launchers. Window titles and remote IDs cannot supply a launcher ID.
+If two launchers list the same name, that name is ignored. Unmatched windows keep the
+usual rustytsc rules, including `StartupWMClass` matching for rustytsc's per-program IDs.
+Desktops supporting `xdg_toplevel_icon_manager_v1` (including KDE Plasma 6.1 and later)
+keep using the remote icons and ignore this key.
 
 ## Documentation
 

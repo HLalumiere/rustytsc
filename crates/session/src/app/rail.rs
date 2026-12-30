@@ -1569,6 +1569,39 @@ impl Rail {
         own(id).or_else(|| own(self.belongs_to(id, |r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))?))
     }
 
+    /// Resolve from the remote windows, which outlive their Wayland surfaces. A dialog
+    /// hosted by an unlisted helper follows its owner, even through other dialogs.
+    fn launcher(&self, mut id: u32, launchers: &HashMap<String, Option<String>>) -> Option<String> {
+        let mut found = None;
+        // As in belongs_to, reject cycles in the server's owner chain.
+        for _ in 0..self.windows.len() {
+            let Some(r) = self.windows.get(&id) else { break };
+            if found.is_none() {
+                if let Some(a) = &r.application {
+                    // The extended reply can also carry a bare executable name.
+                    let name = if a.image.is_empty() { programs::image_name(a) } else { programs::program_name(&a.image) };
+                    if name != programs::APP_HOST {
+                        found = launchers.get(&name).cloned().flatten();
+                    }
+                }
+                // A dialog may have been attributed to the next launch before its
+                // owner arrived. Only use the launch queue for an unowned window.
+                if found.is_none() && r.owner == 0 {
+                    found = self.programs.name_of(id).and_then(|name| launchers.get(&name).cloned().flatten());
+                }
+            }
+            id = r.owner;
+            if id == 0 {
+                return found;
+            }
+        }
+        found.filter(|_| !self.windows.contains_key(&id))
+    }
+
+    fn window_app_id(&self, id: u32, icons: &mut super::icons::ToplevelIcons, program: Option<&str>) -> String {
+        icons.launchers().and_then(|entries| self.launcher(id, entries)).unwrap_or_else(|| icons.app_id(program, self.windows[&id].icons.iter().any(Option::is_some)))
+    }
+
     /// The connection was made again: what the server tells from here on is of the session
     /// it leads to, perhaps another.
     fn reconnected(&mut self) {
@@ -1982,7 +2015,9 @@ impl App {
                 let Some(r) = rail.entry(id) else { return };
                 let was_maximized = r.show == SW_MAXIMIZE;
                 let old_size = r.size;
+                let old_owner = r.owner;
                 r.merge(&window);
+                let owner_changed = old_owner != r.owner;
                 // Its picture at this size may have come before the size did, and been
                 // drawn cut to the old one: drawn again, whole, whoever set the local size.
                 if let (Some(l), true) = (r.local.as_mut(), r.size != old_size) {
@@ -1990,6 +2025,9 @@ impl App {
                     if let Some(t) = l.gl.as_mut() {
                         t.damage_all();
                     }
+                }
+                if owner_changed && self.toplevel_icons.launchers().is_some() {
+                    self.rail_name_windows();
                 }
                 let (sized, placed, shown) = (window.size.is_some(), window.offset.is_some(), window.show.is_some());
                 if placed || shown {
@@ -2260,8 +2298,8 @@ impl App {
         let ids: Vec<u32> = rail.windows.iter().filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. }))).map(|(id, _)| *id).collect();
         for id in ids {
             let program = rail.program_of(id);
+            let app_id = rail.window_app_id(id, &mut self.toplevel_icons, program.as_deref());
             let Some(r) = rail.windows.get_mut(&id) else { continue };
-            let app_id = self.toplevel_icons.app_id(program.as_deref(), r.icons.iter().any(Option::is_some));
             let Some(l) = r.local.as_mut().filter(|l| l.app_id != app_id) else { continue };
             if let Role::Toplevel(w) = &l.role {
                 w.set_app_id(app_id.as_str());
@@ -3112,6 +3150,7 @@ impl App {
                 rail.programs.window_came(id, std::time::Instant::now());
             }
             let program = new_toplevel.then(|| rail.program_of(id)).flatten();
+            let app_id = if new_toplevel { rail.window_app_id(id, toplevel_icons, program.as_deref()) } else { String::new() };
             let entry = rail.windows.get_mut(&id).expect("present");
             let mut made_toplevel = false;
             match entry.local.as_mut() {
@@ -3126,7 +3165,6 @@ impl App {
                     }
                     let icons: Vec<&freerdp::RailIcon> = entry.icons.iter().flatten().collect();
                     let mut icon_buffers = Vec::new();
-                    let app_id = toplevel_icons.app_id(program.as_deref(), !icons.is_empty());
                     let role = match (popup, parent, subcompositor.as_ref()) {
                         (true, Some((p, _, parent_surface, _)), Some(sc)) => {
                             let (sub, surface) = sc.create_subsurface(parent_surface, qh);
@@ -4258,6 +4296,23 @@ fn application(process: u32, image: &str) -> freerdp::RailApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_follows_late_images_and_owners_without_local_surfaces() {
+        let mut rail = Rail::new("||word", String::new(), true, None);
+        let entries = HashMap::from([("winword".into(), Some("remote-word".into())), ("excel".into(), Some("remote-sheet".into()))]);
+        rail.entry(1).unwrap().application = Some(application(10, r"C:\org.example.Browser.exe"));
+        rail.entry(2).unwrap().owner = 1;
+        rail.entry(3).unwrap().owner = 2;
+        rail.entry(3).unwrap().application = Some(application(12, r"C:\helper.exe"));
+        assert_eq!(rail.launcher(3, &entries), None);
+        rail.entry(1).unwrap().application = Some(application(10, r"C:\Office\WINWORD.EXE"));
+        assert_eq!(rail.launcher(3, &entries).as_deref(), Some("remote-word"));
+        rail.entry(2).unwrap().application = Some(application(11, "Excel.exe"));
+        assert_eq!(rail.launcher(3, &entries).as_deref(), Some("remote-sheet"));
+        rail.entry(1).unwrap().owner = 3;
+        assert_eq!(rail.launcher(3, &entries), None);
+    }
 
     /// A restore told in two orders: the state, then the place and size.
     #[test]
