@@ -185,9 +185,10 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.10.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.10.1)); the first, 1.0.0, came out 2026-12-21.
+Version **1.10.2** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.10.2)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **High-resolution mouse wheels** (1.10.2) scroll by as much of a notch as the desktop says they turned.
 - **Word's Find and Replace** (1.10.1, RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
 - **Reconnecting after a sign-out** (1.10.1): if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
 - **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
