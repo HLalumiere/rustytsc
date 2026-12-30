@@ -39,6 +39,11 @@ impl Watch {
         self.down && reached
     }
 
+    /// Whether a try made since the last look says that the computer is back.
+    pub fn back(&mut self, tries: &Receiver<bool>) -> bool {
+        tries.try_iter().any(|reached| self.tried(reached))
+    }
+
     fn step(&self, left: Duration) -> Restarting {
         let left = left.as_secs_f32().ceil() as u32;
         if self.down {
@@ -128,6 +133,18 @@ mod tests {
         tx.send(true).unwrap();
         assert_eq!(wait(&mut Watch::default(), &rx, soon(), || false, |_| {}), Waited::TimeUp);
         assert_eq!(wait(&mut Watch::default(), &rx, soon(), || true, |_| {}), Waited::Stopped);
+    }
+
+    /// While the user is asked whether to wait on.
+    #[test]
+    fn back_is_seen_between_waits() {
+        let (tx, rx) = channel();
+        let mut w = Watch::default();
+        assert!(!w.back(&rx));
+        [true, false, false].into_iter().for_each(|r| tx.send(r).unwrap());
+        assert!(!w.back(&rx));
+        tx.send(true).unwrap();
+        assert!(w.back(&rx) && !w.back(&rx), "told once");
     }
 
     #[test]

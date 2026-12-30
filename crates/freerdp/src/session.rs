@@ -525,7 +525,13 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         }
         match next {
             Some(mut s) if refused == Some(Refused::Unchecked) => {
-                if without_nla || !may_go_without_nla(&s) || drop_nla(&mut s).is_err() {
+                if without_nla || !may_go_without_nla(&s) {
+                    break DisconnectReason::Error(Error::NoLogonServers);
+                }
+                if !agreed_without_nla(st, &s) {
+                    break DisconnectReason::Local;
+                }
+                if drop_nla(&mut s).is_err() {
                     break DisconnectReason::Error(Error::NoLogonServers);
                 }
                 eprintln!("{WITHOUT_NLA}");
@@ -624,6 +630,13 @@ fn may_go_without_nla(s: &SettingsRef) -> bool {
         && ![B::FreeRDP_IgnoreCertificate, B::FreeRDP_AutoAcceptCertificate, B::FreeRDP_RestrictedAdminModeRequired, B::FreeRDP_RemoteCredentialGuard, B::FreeRDP_SmartcardLogon]
             .into_iter()
             .any(|b| s.get_bool(b))
+}
+
+/// Whether the user wants that: NLA would have kept the password from an impostor, also from
+/// one whose certificate they accepted a moment ago.
+fn agreed_without_nla(st: &State, s: &SettingsRef) -> bool {
+    let host = s.server_hostname().unwrap_or_default();
+    guard(false, || st.handler().without_nla(&host)) && !st.disconnect_requested()
 }
 
 fn drop_nla(s: &mut SettingsRef) -> Result<(), Error> {
@@ -923,13 +936,24 @@ unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks
             Waited::Stopped => return Restart::Ended(ended_here(st).unwrap_or(DisconnectReason::Local)),
             Waited::TimeUp => {
                 eprintln!("restarting: not back after {} s", PATIENCE.as_secs());
-                let on = st.handler().still_restarting();
+                let mut back = false;
+                let on = st.handler().still_restarting(&mut || {
+                    back |= watch.back(&tries);
+                    back
+                });
+                if let Some(reason) = ended_here(st) {
+                    return Restart::Ended(reason);
+                }
                 match on {
-                    Some(true) => until = std::time::Instant::now() + PATIENCE,
+                    _ if back => {}
+                    Some(true) => {}
                     Some(false) => return Restart::Ended(DisconnectReason::Local),
                     None => return Restart::Ended(DisconnectReason::Server { error_info: info }),
                 }
-                continue;
+                until = std::time::Instant::now() + PATIENCE;
+                if !back {
+                    continue;
+                }
             }
         }
         // (Twice at most: again without NLA, if it can't reach its domain yet.)
@@ -953,7 +977,13 @@ unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks
             let failed = last_error(ctx);
             if failed.is_auth_failure() && crate::nlalog::no_logon_servers() {
                 let mut settings = SettingsRef::from_raw((*ctx).settings);
-                if without_nla || !may_go_without_nla(&settings) || drop_nla(&mut settings).is_err() {
+                if without_nla || !may_go_without_nla(&settings) {
+                    return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
+                }
+                if !agreed_without_nla(st, &settings) {
+                    return Restart::Ended(DisconnectReason::Local);
+                }
+                if drop_nla(&mut settings).is_err() {
                     return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
                 }
                 eprintln!("{WITHOUT_NLA}");

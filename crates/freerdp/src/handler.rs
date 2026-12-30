@@ -284,9 +284,19 @@ pub trait Handler: Send + 'static {
     }
 
     /// It isn't back after [`PATIENCE`](crate::PATIENCE): whether to wait as long again.
-    /// `None`: nobody to ask.
-    fn still_restarting(&mut self) -> Option<bool> {
+    /// `None`: nobody to ask. `back` tells whether it is back meanwhile, to be asked now and
+    /// then: the question is moot then, and whatever is returned, it is connected to.
+    fn still_restarting(&mut self, back: &mut dyn FnMut() -> bool) -> Option<bool> {
+        let _ = back;
         None
+    }
+
+    /// `host` can't reach its domain to check the account by NLA (session thread): whether to
+    /// try its own sign-in, which gives it the password inside TLS alone, without NLA's proof
+    /// that it is the right computer. `false` ends the session as the local side's choice.
+    fn without_nla(&mut self, host: &str) -> bool {
+        let _ = host;
+        false
     }
 
     /// The server sent the running session on to another computer, and the connection to

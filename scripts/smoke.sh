@@ -47,7 +47,7 @@ directory     directory -               directory-smoke.sh        273
 gfx           directory GPU,H264        gfx-smoke.sh              91
 sound         sound     PIPEWIRE        sound-smoke.sh            225
 classic       sound     -               classic-smoke.sh          99
-reconnect     sound     PIPEWIRE,GI     reconnect-smoke.sh        150
+reconnect     sound     PIPEWIRE,GI     reconnect-smoke.sh        220
 live          live      XVNC            live-smoke.sh             224
 clip          live      GI,NOFUSE,APP   clip-smoke.sh             59
 test-server   live      -               test-server.sh            17

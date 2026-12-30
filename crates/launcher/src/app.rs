@@ -53,7 +53,7 @@ struct Running {
     read_out: bool,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
-    /// "Please wait", while its computer restarts.
+    /// "Please wait", while its computer restarts, or whether to wait on.
     waiting: Option<prompts::Waiting>,
     /// Accounts from the connections directory, given when it first asks for each. Gone
     /// once it is connected, and when the directory is locked.
@@ -1768,9 +1768,12 @@ impl Launcher {
         let dialog = match m {
             ToLauncher::Status(Status::Restarting(step)) => return self.show_restarting(id, step),
             ToLauncher::StillRestarting { id: q } => {
-                let host = self.sessions.borrow().get(&id).map(|r| r.host.clone()).unwrap_or_default();
                 eprintln!("session {id}: its computer isn't back; asks whether to wait on");
-                prompts::still_restarting(q, &host, reply)
+                return self.show_waiting(id, |host| prompts::Waiting::ask(q, host, reply));
+            }
+            ToLauncher::WithoutNla { id: q, host } => {
+                eprintln!("session {id}: asks whether to sign in without NLA");
+                prompts::without_nla(q, &host, reply)
             }
             ToLauncher::Status(s) => {
                 let mut sessions = self.sessions.borrow_mut();
@@ -1879,26 +1882,36 @@ impl Launcher {
 
     /// Say how far the restart of session `id`'s computer is, in a window with Cancel.
     fn show_restarting(&self, id: u32, step: promptproto::Restart) {
-        let new = {
-            let mut sessions = self.sessions.borrow_mut();
-            let Some(r) = sessions.get_mut(&id).filter(|r| !r.stopped && r.exit.is_none()) else { return };
-            let text = step.text(&r.host);
-            if let Some(w) = &r.waiting {
-                return w.say(&text);
+        // (Whether to wait on is answered by now, or moot.)
+        if let Some(r) = self.sessions.borrow().get(&id) {
+            if let Some(w) = r.waiting.as_ref().filter(|w| !w.asks()) {
+                return w.say(&step.text(&r.host));
             }
+        }
+        let me = self.me.clone();
+        self.show_waiting(id, |host| {
             eprintln!("session {id}: its computer restarts; waiting for it");
-            let me = self.me.clone();
-            let w = prompts::Waiting::new(&text, move || {
+            prompts::Waiting::new(&step.text(host), move || {
                 if let Some(l) = me.upgrade() {
                     eprintln!("session {id}: no longer waited for (the user cancelled)");
                     l.disconnect(id);
                 }
-            });
-            let d = w.dialog().clone();
-            r.waiting = Some(w);
-            d
+            })
+        });
+    }
+
+    /// Show what `make` makes of the name of session `id`'s computer, in place of what was
+    /// shown of its restart.
+    fn show_waiting(&self, id: u32, make: impl FnOnce(&str) -> prompts::Waiting) {
+        let (dialog, before) = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(r) = sessions.get_mut(&id).filter(|r| !r.stopped && r.exit.is_none()) else { return };
+            let w = make(&r.host);
+            (w.dialog().clone(), r.waiting.replace(w))
         };
-        prompts::present(&new, self.session_parent(id).as_ref());
+        // (Closed with the sessions free: closing calls back.)
+        drop(before);
+        prompts::present(&dialog, self.session_parent(id).as_ref());
     }
 
     /// Show session `id`'s question, which goes with it.

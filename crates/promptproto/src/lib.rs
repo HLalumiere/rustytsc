@@ -193,6 +193,13 @@ impl Redirected {
     }
 }
 
+/// What the user is asked before `host` gets the password without NLA.
+pub fn without_nla(host: &str) -> String {
+    format!(
+        "{host} can't reach its domain to check your account. You may still get in through its own sign-in, if you have signed in on it before.\n\nThat sends it your password without Network Level Authentication (NLA), which would first make sure that it is the right computer. Go on only if you are sure that it is."
+    )
+}
+
 /// How far a remote computer's restart is, while the session waits for it. `left`: seconds
 /// of waiting left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +319,12 @@ pub enum JoinAnswer {
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
-    /// The computer that restarts isn't back in time: whether to wait on.
+    /// The computer that restarts isn't back in time: whether to wait on. Moot once a
+    /// [`Status::Restarting`] follows.
     StillRestarting { id: u32 },
+    /// `host` can't reach its domain to check the account: whether to try its own sign-in,
+    /// without NLA ([`without_nla`] says what that means).
+    WithoutNla { id: u32, host: String },
     /// Sign-in: an account and password (or a PIN, or a password alone). `user` is the
     /// account to pre-fill (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the
     /// last ones were rejected. `remember`: offer to save them in the keyring (mstsc's
@@ -392,6 +403,7 @@ pub enum ToSession {
     Ssh { id: u32, answer: Option<Secret> },
     /// Whether to wait on for a computer that restarts.
     StillRestarting { id: u32, wait: bool },
+    WithoutNla { id: u32, go: bool },
 }
 
 /// How the monitors lie, as the user says.
@@ -405,7 +417,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::StillRestarting { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::StillRestarting { id, .. } | Self::WithoutNla { id, .. } => *id,
         }
     }
 }
@@ -610,6 +622,7 @@ impl ToLauncher {
                 line(&fields)
             }
             Self::StillRestarting { id } => line(&["still-restarting", &id.to_string()]),
+            Self::WithoutNla { id, host } => line_within(&["without-nla", &id.to_string(), host]),
             Self::Status(s) => match s {
                 Status::Connecting { host } => line_within(&["connecting", host]),
                 Status::Connected => line_within(&["connected"]),
@@ -730,6 +743,7 @@ impl ToLauncher {
                 }))
             }
             ("still-restarting", 2) => Self::StillRestarting { id: f.num(1)? },
+            ("without-nla", 3) => Self::WithoutNla { id: f.num(1)?, host: f.take(2) },
             ("cancelled", 1) => Self::Status(Status::Cancelled),
             ("ended", 3) => Self::Status(Status::Ended { ok: f.flag(1)?, message: f.take(2) }),
             _ => return None,
@@ -751,6 +765,7 @@ impl ToSession {
             Self::Ssh { id, answer: None } => line(&["ssh", &id.to_string(), "0"]),
             Self::Ssh { id, answer: Some(a) } => line(&["ssh", &id.to_string(), "1", a.as_str()]),
             Self::StillRestarting { id, wait } => line(&["still-restarting", &id.to_string(), b(*wait)]),
+            Self::WithoutNla { id, go } => line(&["without-nla", &id.to_string(), b(*go)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
             Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
             Self::Join { id, answer } => {
@@ -783,6 +798,7 @@ impl ToSession {
             ("ssh", 3) if !f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: None },
             ("ssh", 4) if f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: Some(Secret::new(f.take(3))) },
             ("still-restarting", 3) => Self::StillRestarting { id: f.num(1)?, wait: f.flag(2)? },
+            ("without-nla", 3) => Self::WithoutNla { id: f.num(1)?, go: f.flag(2)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
             ("join", 4) => Self::Join {
                 id: f.num(1)?,
@@ -861,6 +877,11 @@ impl<R: Read> LineReader<R> {
 }
 
 impl<R> LineReader<R> {
+    /// Whether [`read_line`](Self::read_line) has a line without reading more.
+    pub fn has_line(&self) -> bool {
+        self.buf[..self.len].contains(&b'\n')
+    }
+
     /// The stream read from (to shut it down when reading stops).
     pub fn get_ref(&self) -> &R {
         &self.inner
@@ -1000,6 +1021,7 @@ mod tests {
             ToLauncher::Status(Status::Restarting(Restart::ComingBack { left: 7 })),
             ToLauncher::Status(Status::Restarting(Restart::Connecting)),
             ToLauncher::StillRestarting { id: 9 },
+            ToLauncher::WithoutNla { id: 12, host: "pc.example".into() },
             ToLauncher::Status(Status::Cancelled),
             ToLauncher::Status(Status::Ended { ok: false, message: "Connection failed: refused".into() }),
             ToLauncher::Status(Status::Ended { ok: true, message: String::new() }),
@@ -1071,6 +1093,8 @@ mod tests {
             ToSession::Gateway { id: 7, accepted: true },
             ToSession::Gateway { id: 8, accepted: false },
             ToSession::StillRestarting { id: 9, wait: true },
+            ToSession::WithoutNla { id: 12, go: true },
+            ToSession::WithoutNla { id: 13, go: false },
             ToSession::Join { id: 10, answer: JoinAnswer::Connect },
             ToSession::Join { id: 11, answer: JoinAnswer::Joined },
             ToSession::Join { id: 12, answer: JoinAnswer::Cancelled },

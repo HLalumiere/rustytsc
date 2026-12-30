@@ -530,11 +530,14 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     d
 }
 
-/// A remote computer restarts and its session waits for it: how far that is, and Cancel.
+/// A remote computer restarts and its session waits for it: how far that is, and Cancel; or
+/// whether to wait on. Dropped, its dialog closes, which answers nothing.
 pub struct Waiting {
     dialog: adw::AlertDialog,
-    /// Closed by us: that is no Cancel.
+    /// Answered, or closed by us.
     over: std::rc::Rc<std::cell::Cell<bool>>,
+    /// It asks whether to wait on.
+    asks: bool,
 }
 
 impl Waiting {
@@ -545,14 +548,33 @@ impl Waiting {
         dialog.set_extra_child(Some(&spinner));
         dialog.add_response("cancel", "_Cancel");
         dialog.set_close_response("cancel");
+        Self::with(dialog, false, move |_| cancel())
+    }
+
+    /// It isn't back in time: whether to wait on. (Closed if it comes back meanwhile.)
+    pub fn ask(id: u32, host: &str, reply: impl Fn(ToSession) + 'static) -> Self {
+        let d = adw::AlertDialog::new(Some("Keep waiting?"), Some(&format!("{host} isn't back after a minute. It may still be installing updates. You will be reconnected if it comes back while this is open.")));
+        d.set_body_use_markup(false);
+        d.add_responses(&[("close", "_Disconnect"), ("wait", "Keep _Waiting")]);
+        d.set_response_appearance("wait", adw::ResponseAppearance::Suggested);
+        d.set_default_response(Some("wait"));
+        d.set_close_response("close");
+        Self::with(d, true, move |resp| reply(ToSession::StillRestarting { id, wait: resp == "wait" }))
+    }
+
+    fn with(dialog: adw::AlertDialog, asks: bool, answered: impl Fn(&str) + 'static) -> Self {
         let over = std::rc::Rc::new(std::cell::Cell::new(false));
         let o = over.clone();
-        dialog.connect_response(None, move |_, _| {
+        dialog.connect_response(None, move |_, resp| {
             if !o.replace(true) {
-                cancel();
+                answered(resp);
             }
         });
-        Waiting { dialog, over }
+        Waiting { dialog, over, asks }
+    }
+
+    pub fn asks(&self) -> bool {
+        self.asks
     }
 
     pub fn dialog(&self) -> &adw::AlertDialog {
@@ -573,15 +595,15 @@ impl Drop for Waiting {
     }
 }
 
-/// A computer that restarts isn't back in time: whether to wait on.
-pub fn still_restarting(id: u32, host: &str, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
-    let d = adw::AlertDialog::new(Some("Keep waiting?"), Some(&format!("{host} isn't back after a minute. It may still be installing updates.")));
+/// A computer that can't reach its domain: whether to give it the password without NLA.
+pub fn without_nla(id: u32, host: &str, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some("Sign in without NLA?"), Some(&promptproto::without_nla(host)));
     d.set_body_use_markup(false);
-    d.add_responses(&[("close", "_Disconnect"), ("wait", "Keep _Waiting")]);
-    d.set_response_appearance("wait", adw::ResponseAppearance::Suggested);
-    d.set_default_response(Some("wait"));
-    d.set_close_response("close");
-    d.connect_response(None, move |_, resp| reply(ToSession::StillRestarting { id, wait: resp == "wait" }));
+    d.add_responses(&[("cancel", "_Cancel"), ("go", "Sign _In")]);
+    d.set_response_appearance("go", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.connect_response(None, move |_, resp| reply(ToSession::WithoutNla { id, go: resp == "go" }));
     d
 }
 

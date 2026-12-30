@@ -29,7 +29,8 @@
 #        pixel for pixel, and nobody was asked for a password a second time.
 #   U31  the computer restarts under U30's tab (ERRINFO 1A, then the relay cut and back):
 #        "Please wait" until it was seen to go and come back, then connected again with the
-#        credentials held; after a minute, whether to wait on; Cancel ends it, silently.
+#        credentials held; after a minute, whether to wait on, which closes by itself if it
+#        comes back meanwhile; Cancel ends it, silently.
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
@@ -37,7 +38,7 @@
 # session's length: one set while it runs, none after it.
 #
 # Usage: scripts/reconnect-smoke.sh [--keep]
-#   CASES="A24" or "U30" runs only that ("U31": U30 too, 2 minutes more). It runs itself inside tests/smoke/headless-env.sh.
+#   CASES="A24" or "U30" runs only that ("U31": U30 too, 3.5 minutes more). It runs itself inside tests/smoke/headless-env.sh.
 #   Build first: scripts/cargo.sh build -p rustytsc-session -p rustytsc; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Needs wl-clipboard. Logs in
 #   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT), U30's relay 200 above; the session's
@@ -52,7 +53,7 @@
 #   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
 #   the reconnect at the old connection's number; =stale copies no new text after it (the
 #   old text is all there is); =nodrop breaks nothing (in U30 too).
-#   Interrupted (INT, TERM, a hangup), past 5.5 minutes, or ended early by an error, it
+#   Interrupted (INT, TERM, a hangup), past 7 minutes, or ended early by an error, it
 #   stops the session, wl-copy, the keyboard and pointer, the server and sway, and
 #   unmounts what FUSE mounts a session killed outright leaves in its folder.
 set -u
@@ -140,7 +141,7 @@ mkdir -p "$W/home" "$W/tmp" "$W/cache"
 smoke_build_helpers || exit 2
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
-SECS=330
+SECS=420
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 rt_start_server --nla --display-grid || { stop; exit 2; }
@@ -584,9 +585,20 @@ u31() {
     relay cut "cut [0-9]+"; sleep 4; relay back back
     seen $(( again + 2 )) reconnected 15 && pass "U31: waits on, and connects again" || fail "U31: not connected after waiting on"
     counted "U31: nobody was asked for a password" "$asked" "$(grep -ac "asks for credentials" "$LOG")"
+    # It comes back while the question is open: nobody has to answer.
+    sleep 1; tab_shot running
+    restart 4 || fail "U31: no third wait"
+    seen 2 "session 1: its computer isn't back; asks whether to wait on" 75 && pass "U31: asked again" || fail "U31: not asked again"
+    sleep 1; tab_shot asked
+    same_as asked running 0 0 1600 1000 && fail "U31: the question doesn't show"
+    relay cut "cut [0-9]+"; sleep 4; relay back back
+    seen $(( again + 3 )) reconnected 15 && pass "U31: back while it asks: connected again without an answer" || fail "U31: not connected while it asks"
+    ok=
+    for i in $(seq 20); do sleep 0.5; tab_shot over; same_as over running 0 0 1600 1000 && { ok=1; break; }; done
+    [ -n "$ok" ] && pass "U31: and the question is gone" || fail "U31: the question stays ($W/U30-over.ppm)"
     # Escape is Cancel.
     sleep 1
-    restart 4 || fail "U31: no third wait"
+    restart 6 || fail "U31: no fourth wait"
     sleep 1; key 1
     seen 1 "session 1: exited \(status 0\)" 8 && pass "U31: Cancel ends the session" || fail "U31: the session goes on after Cancel"
     counted "U31: and nothing is said of it" 0 "$(grep -ac "^error shown" "$LOG")"

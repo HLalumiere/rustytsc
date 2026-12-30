@@ -665,12 +665,24 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::Restarting(step));
     }
 
-    fn still_restarting(&mut self) -> Option<bool> {
+    /// (Moot once the computer is back: the launcher closes the question on the next word of
+    /// the restart.)
+    fn still_restarting(&mut self, back: &mut dyn FnMut() -> bool) -> Option<bool> {
         if !crate::launcher::present() {
             return None;
         }
-        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::StillRestarting { id });
+        let answer = crate::launcher::ask_unless(|id| promptproto::ToLauncher::StillRestarting { id }, back);
         Some(matches!(answer, Some(promptproto::ToSession::StillRestarting { wait: true, .. })))
+    }
+
+    /// Declined, that is the user's choice and no failure.
+    fn without_nla(&mut self, host: &str) -> bool {
+        let ok = prompt::without_nla(host);
+        if !ok {
+            eprintln!("sign-in: not without NLA; not connecting");
+            crate::launcher::status(promptproto::Status::Cancelled);
+        }
+        ok
     }
 
     fn reconnected(&mut self) {

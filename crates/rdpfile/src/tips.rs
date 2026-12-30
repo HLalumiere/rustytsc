@@ -132,7 +132,7 @@ const TIPS: &[(&str, &str)] = &[
     ("disableremoteappcapscheck", "On: start the program even if the remote computer doesn't say it can run single programs.\nOff: refuse if it doesn't say so."),
     ("remoteappmousemoveinject", "On: moving the pointer over a program's windows is sent as real mouse moves, which some programs need for hover effects.\nOff: the usual way."),
     // Security.
-    ("enablecredsspsupport", "On: you sign in before the remote session starts, which is safer and what most computers require. If the computer can't reach its domain to check your account, its own sign-in is tried instead.\nOff: you sign in on the remote computer's own sign-in screen."),
+    ("enablecredsspsupport", "On: you sign in before the remote session starts, which is safer and what most computers require. If the computer can't reach its domain to check your account, you are asked whether to use its own sign-in instead.\nOff: you sign in on the remote computer's own sign-in screen."),
     ("negotiate security layer", "Negotiate: agree with the remote computer on the safest protection both support.\nDon't negotiate: start straight away with the strongest protection turned on under Protocols, for computers that mishandle the negotiation."),
     ("enablerdsaadauth", "On: sign in with your Microsoft Entra ID (work or school) account, through Microsoft's sign-in page.\nOff: sign in with a user name and password the usual way."),
     ("targetisaadjoined", "On: the remote computer is joined to Microsoft Entra ID, so it is named and signed in to that way."),

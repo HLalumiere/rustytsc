@@ -18,8 +18,9 @@
 #        "disconnected", exit 0; ends it with an error: "Connection failed", exit 1; shuts
 #        down or restarts: said so, exit 0.
 #   N    a computer that can't reach its domain (tests/smoke/no-logon-servers.py, in front
-#        of rt-server): the same credentials without NLA, asked for once; not where the
-#        computer insists on NLA, nor where its certificate isn't checked: said so, exit 1.
+#        of rt-server): the user is asked, and on a yes the same credentials go without NLA,
+#        asked for once; on a no nothing does, exit 0 (N5); not asked where its certificate
+#        isn't checked (N2), and no use where it insists on NLA (N3): said so, exit 1.
 #        N4: it restarts under a session, which waits for it and signs in again.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
 # the live cases still run there.
@@ -440,13 +441,15 @@ front() {
     rt_wait "$W/front.log" "^front: listening" 5 || { fail "N: the stand-in didn't start: $(cat "$W/front.log")"; return 1; }
 }
 front_count() { grep -acF -- "$1" "$W/front.log"; }
+WITHOUT="Sign in without NLA?"
 UNREACHABLE="Connection failed: the remote computer can't reach its domain to check your account."
 if want N; then
     rt_command "set nla off" "^rt-server: control: nla is off$" || fail "N: rt-server keeps NLA"
     if front; then
-        session N "$RT_PASSWORD" -- "/v:127.0.0.1:$FRONT_PORT"
+        session N "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
         if signed_in; then
             pass "N: signed in without NLA"
+            counted "N: asked once before that" 1 "$(asked_count "$WITHOUT")"
             counted "N: after one try with it" 1 "$(front_count "no logon servers")"
             counted "N: and one without" 1 "$(front_count "passed on")"
             counted "N: no password asked for again" 0 "$(asked_count "$P")"
@@ -455,6 +458,13 @@ if want N; then
             end_session
         fi
         no_panic
+        before=$(front_count "passed on")
+        session N5 "$RT_PASSWORD" --answer "$WITHOUT" n -- "/v:127.0.0.1:$FRONT_PORT"
+        gone 0 "the user's no" 20
+        counted "N5: asked once" 1 "$(asked_count "$WITHOUT")"
+        counted "N5: no connection without NLA" "$before" "$(front_count "passed on")"
+        expect "N5: and no failure" not has_re "^Connection failed"
+        no_panic
         # Its certificate isn't checked ("connect and don't warn me"): it gets no password.
         cp "$W/rt.rdp" "$W/rt.rdp.kept"
         printf 'authentication level:i:0\r\n' >> "$W/rt.rdp"
@@ -462,13 +472,14 @@ if want N; then
         session N2 "$RT_PASSWORD" -- "/v:127.0.0.1:$FRONT_PORT"
         gone 1 "no way to check the account" 20
         expect "N2: says that the domain can't be reached" has "$UNREACHABLE"
+        counted "N2: and nobody is asked" 0 "$(asked_count "$WITHOUT")"
         counted "N2: no connection without NLA" "$before" "$(front_count "passed on")"
         counted "N2: no password asked for again" 0 "$(asked_count "$P")"
         no_panic
         mv "$W/rt.rdp.kept" "$W/rt.rdp"
     fi
     if front --insist; then
-        session N3 "$RT_PASSWORD" -- "/v:127.0.0.1:$FRONT_PORT"
+        session N3 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
         gone 1 "a computer that insists on NLA" 20
         counted "N3: tried once without NLA" 1 "$(front_count "refused: NLA required")"
         expect "N3: says that the domain can't be reached" has "$UNREACHABLE"
@@ -484,7 +495,7 @@ if want N; then
     FRONT=$!
     exec {RELAY_IN}> "$W/relay-in"
     rt_wait "$W/relay.log" "^listening$" 5 || fail "N4: the relay didn't start"
-    session N4 "$RT_PASSWORD" -- "/v:127.0.0.1:$FRONT_PORT"
+    session N4 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
     if signed_in; then
         sleep 1
         rt_command "errinfo 1A" "errinfo 1A .*, close sent$" || fail "N4: the server didn't end it"
