@@ -1289,7 +1289,7 @@ impl Manager {
         let size = Some(size).filter(|&(w, h)| w > 0 && h > 0);
         self.close_tab_of(widget, true);
         let l = self.launcher()?;
-        Some(l.show_in_window(&v, size))
+        Some(l.show_in_window(&v, size, crate::session_window::monitor_of(self.win.upcast_ref())))
     }
 
     /// Whether the window may close now. With tabs open it asks first (disconnect

@@ -79,7 +79,9 @@
 # computer's: crates/spice/src/session.rs, a_usb_device_is_handed_over.
 #
 # Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
-#   Build first: scripts/cargo.sh build -p rustytsc-session.
+#   Build first: scripts/cargo.sh build -p rustytsc --bins -p rustytsc-session.
+#   window    a window of the app: the machine's desktop takes the size the connection asks
+#             for once its agent is there (needs the app too: -p rustytsc --bins).
 #   Logs in /tmp/rt-spice-smoke/CASE (SMOKE_DIR). Needs QEMU with its SPICE module
 #   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib, gcc and openssl; the
 #   case agent also spice-vdagent, Xvnc, xrandr, wl-clipboard and Python with GTK 4, sound
@@ -89,7 +91,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # (A machine or a viewer that crashes here leaves no core, and no notice on the desktop.)
 prlimit --core=1:1 --pid $$
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
-ALL="console shm tablet ticket tls trust agent ends proxy sound back displays pointers folders files socket packing tunnel"
+ALL="console shm tablet ticket tls trust agent ends proxy sound back displays pointers folders files socket packing tunnel window"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim openssl; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
     [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
@@ -150,6 +152,7 @@ stop() {
     kill "${WATCHDOG:-}" 2> /dev/null
     kb_stop
     drop_pointer
+    smoke_term "^$BIN/rustytsc "
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     [ -n "${RELAY_PID:-}" ] && kill "$RELAY_PID" 2> /dev/null
@@ -950,6 +953,30 @@ case_agent() {
     sleep 2
     [ "$(ours)" = "kept here" ] && [ "$theirs" != "kept here" ] && ! grep -aq "clipboard" <(grep -a "spice: " "$LOG") && pass "and nothing copied on one side reaches the other" || { fail "the clipboard is shared: '$(ours)'"; grep -a clipboard "$LOG" | tail -3; }
     close_window
+}
+case_window() {
+    local tool app i
+    for tool in spice-vdagentd spice-vdagent Xvnc xrandr; do
+        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: the machine's agent ($tool is missing)"; return; }
+    done
+    [ -x "$BIN/rustytsc" ] || { fail "the app is missing: scripts/cargo.sh build -p rustytsc --bins"; return; }
+    sector ses-agent || return
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
+        -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"
+    x_server || return
+    printf 'desktopwidth:i:1200\ndesktopheight:i:700\n' >> "$W/vm.rustytsc"
+    LOG=$W/app.log
+    mkdir -p "$W/config" "$W/data"
+    env XDG_CONFIG_HOME="$W/config" XDG_DATA_HOME="$W/data" GDK_BACKEND=wayland setsid timeout 60 "$BIN/rustytsc" --new-instance \
+        --session-binary="$BIN/rustytsc-session" --session-output=inherit --connect-untrusted "$W/vm.rustytsc" < /dev/null > "$LOG" 2>&1 &
+    app=$!
+    log_says "the app's window has room for the size asked for" "^connecting to .*\(1200x700\)" 20
+    log_says "and the machine's picture comes" "session 1: connected" 20
+    agent_up || return
+    comes "with its agent there, the machine's desktop takes that size" "1200x700" their_size
+    swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null
+    for i in $(seq 100); do kill -0 "$app" 2> /dev/null || break; sleep 0.1; done
+    kill -0 "$app" 2> /dev/null && { fail "the app still runs 10 s after its window closed"; smoke_term "^$BIN/rustytsc "; } || pass "closing the window ends it"
 }
 # node NAME SUBJECT: a certificate for SUBJECT (openssl's /O=…) from the authority in ca/.
 node() {
