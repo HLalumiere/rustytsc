@@ -57,8 +57,8 @@ impl App {
             self.notice = None;
             return;
         };
-        // (The launcher shows a restart in a window of its own.)
-        let restarting = self.restarting.filter(|_| !crate::launcher::present()).map(|step| {
+        // (The launcher shows a restart in a window of its own, which full screen may hide.)
+        let restarting = self.restarting.filter(|_| win.fullscreen || !crate::launcher::present()).map(|step| {
             let mut l: Vec<String> = step.text(&self.host).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
             l.push("Close the window to stop.".into());
             l

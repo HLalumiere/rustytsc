@@ -29,14 +29,32 @@ pub struct Watch {
     failed: u32,
     /// It was seen to go: from now on, reached means back.
     down: bool,
+    /// Since when it is back, until it goes again.
+    back: Option<Instant>,
 }
 
 impl Watch {
     /// A try's result; true once the computer is back.
     fn tried(&mut self, reached: bool) -> bool {
         self.failed = if reached { 0 } else { self.failed + 1 };
-        self.down |= self.failed >= GONE;
-        self.down && reached
+        if self.failed >= GONE {
+            (self.down, self.back) = (true, None);
+        }
+        let back = self.down && reached;
+        if back {
+            self.back.get_or_insert_with(Instant::now);
+        }
+        back
+    }
+
+    /// A connection to it failed: the tries made meanwhile are taken in, so that the next one
+    /// waits for a try of its own. True if it is back for longer than [`PATIENCE`], and still
+    /// takes no connection.
+    pub fn not_ready(&mut self, tries: &Receiver<bool>) -> bool {
+        tries.try_iter().for_each(|reached| {
+            self.tried(reached);
+        });
+        self.back.is_some_and(|t| t.elapsed() >= PATIENCE)
     }
 
     /// Whether a try made since the last look says that the computer is back.
@@ -145,6 +163,21 @@ mod tests {
         assert!(!w.back(&rx));
         tx.send(true).unwrap();
         assert!(w.back(&rx) && !w.back(&rx), "told once");
+    }
+
+    #[test]
+    fn one_that_is_back_and_never_ready_is_given_up() {
+        let (tx, rx) = channel();
+        let mut w = Watch::default();
+        [false, false, true, true].into_iter().for_each(|r| tx.send(r).unwrap());
+        assert!(!w.not_ready(&rx), "back just now");
+        assert!(!w.back(&rx), "the tries of before are taken in");
+        let long = Instant::now().checked_sub(PATIENCE).unwrap();
+        w.back = Some(long);
+        assert!(w.not_ready(&rx));
+        // It restarts once more, as updates may have it: its time starts anew.
+        [false, false, true].into_iter().for_each(|r| tx.send(r).unwrap());
+        assert!(!w.not_ready(&rx));
     }
 
     #[test]

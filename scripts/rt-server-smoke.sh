@@ -21,7 +21,8 @@
 #        of rt-server): the user is asked, and on a yes the same credentials go without NLA,
 #        asked for once; on a no nothing does, exit 0 (N5); not asked where its certificate
 #        isn't checked (N2), and no use where it insists on NLA (N3): said so, exit 1.
-#        N4: it restarts under a session, which waits for it and signs in again.
+#        N4: it restarts under a session, which waits for it and signs in again; N6: or is
+#        refused then, once.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
 # the live cases still run there.
 #
@@ -481,6 +482,7 @@ if want N; then
     if front --insist; then
         session N3 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
         gone 1 "a computer that insists on NLA" 20
+        counted "N3: asked once" 1 "$(asked_count "$WITHOUT")"
         counted "N3: tried once without NLA" 1 "$(front_count "refused: NLA required")"
         expect "N3: says that the domain can't be reached" has "$UNREACHABLE"
         counted "N3: no password asked for again" 0 "$(asked_count "$P")"
@@ -509,10 +511,30 @@ if want N; then
         expect "N4: nor while it is gone" not has "the remote computer is back"
         front
         rt_wait "$LOG" "^reconnected$" 15 && pass "N4: connected again" || fail "N4: not connected again: $(tail -3 "$LOG")"
+        counted "N4: asked once before one without" 1 "$(asked_count "$WITHOUT")"
         counted "N4: after one try with NLA" 1 "$(front_count "no logon servers")"
         counted "N4: and one without" 1 "$(front_count "passed on")"
         counted "N4: no password asked for" 0 "$(asked_count "$P")"
         end_session
+        no_panic
+    fi
+    # Back, it insists on NLA, and refuses the account for good: said, and not tried again
+    # and again.
+    [ -n "${FRONT:-}" ] && { kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=; }
+    if front; then
+        session N6 "$RT_PASSWORD" --answer "$WITHOUT" y -- "/v:127.0.0.1:$FRONT_PORT"
+        if signed_in; then
+            sleep 1
+            rt_command "errinfo 1A" "errinfo 1A .*, close sent$" || fail "N6: the server didn't end it"
+            rt_wait "$LOG" "^restarting: waiting" 5 || fail "N6: doesn't wait"
+            kill "$FRONT"; wait "$FRONT" 2> /dev/null; FRONT=
+            sleep 4
+            rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N6: rt-server's NLA stays off"
+            front --insist --locked
+            gone 1 "the refusal after the restart" 20
+            counted "N6: tried once without NLA, as before, and once with it" 2 "$(grep -acF "the remote computer is back; connecting" "$LOG")"
+            expect "N6: says why" has_re "^Connection failed"
+        fi
         no_panic
     fi
     rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N: rt-server's NLA stays off"

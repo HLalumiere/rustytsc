@@ -369,6 +369,11 @@ pub(crate) struct State {
     /// server redirection to another ([`AuthRequest::redirected`]).
     chosen_host: Option<String>,
     redirections: Redirections,
+    /// NLA was dropped for the computer the settings name ([`drop_nla`]); one that it
+    /// redirects to is signed in to by NLA again.
+    nla_dropped: AtomicBool,
+    /// The user (or the settings) refused a certificate.
+    cert_refused: AtomicBool,
     /// The server's Close of a sound stream, noted as channel data comes in (see
     /// [`crate::sndclose`]).
     pub(crate) sound_close: crate::sndclose::Watch,
@@ -487,6 +492,8 @@ fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared)
         connected_once: AtomicBool::new(false),
         chosen_host: settings.server_hostname(),
         redirections: Default::default(),
+        nla_dropped: AtomicBool::new(false),
+        cert_refused: AtomicBool::new(false),
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
         refresh: AtomicBool::new(false),
@@ -525,13 +532,15 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         }
         match next {
             Some(mut s) if refused == Some(Refused::Unchecked) => {
-                if without_nla || !may_go_without_nla(&s) {
+                // (Redirected, it is another computer that can't reach its domain, and the
+                // next attempt starts at the one the settings name.)
+                if without_nla || st.redirections.any() || !may_go_without_nla(&s) {
                     break DisconnectReason::Error(Error::NoLogonServers);
                 }
                 if !agreed_without_nla(st, &s) {
                     break DisconnectReason::Local;
                 }
-                if drop_nla(&mut s).is_err() {
+                if drop_nla(st, &mut s).is_err() {
                     break DisconnectReason::Error(Error::NoLogonServers);
                 }
                 eprintln!("{WITHOUT_NLA}");
@@ -639,10 +648,23 @@ fn agreed_without_nla(st: &State, s: &SettingsRef) -> bool {
     guard(false, || st.handler().without_nla(&host)) && !st.disconnect_requested()
 }
 
-fn drop_nla(s: &mut SettingsRef) -> Result<(), Error> {
+/// TLS alone from here on: no standard RDP security either, which has no certificate, and
+/// which FreeRDP would go back to where the settings allow it.
+fn drop_nla(st: &State, s: &mut SettingsRef) -> Result<(), Error> {
     use sys::FreeRDP_Settings_Keys_Bool as B;
+    st.nla_dropped.store(true, Ordering::SeqCst);
+    s.set_bool(B::FreeRDP_RdpSecurity, false)?;
     s.set_bool(B::FreeRDP_NlaSecurity, false)?;
     s.set_bool(B::FreeRDP_ExtSecurity, false)
+}
+
+/// A redirection leads to another computer: the user agreed for the first one alone.
+fn nla_again(st: &State, s: &mut SettingsRef) -> Result<(), Error> {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    if st.nla_dropped.swap(false, Ordering::SeqCst) {
+        s.set_bool(B::FreeRDP_NlaSecurity, true)?;
+    }
+    Ok(())
 }
 
 /// The computer takes no connection without NLA. (Before FreeRDP 3.31 the error is the one
@@ -918,6 +940,7 @@ fn watchable(s: &SettingsRef) -> Option<(String, u16)> {
 /// `ctx` must be a live context, on the session thread, its connection over.
 unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks: &mut u16, hidden: &mut bool) -> Restart {
     use crate::restart::{tries, wait, Waited, Watch, PATIENCE};
+    use std::time::{Duration, Instant};
     let instance = (*ctx).instance;
     let st = state(ctx);
     let info = sys::freerdp_error_info(instance);
@@ -957,13 +980,14 @@ unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks
             }
         }
         // (Twice at most: again without NLA, if it can't reach its domain yet.)
-        loop {
+        let failed = loop {
             eprintln!("restarting: the remote computer is back; connecting");
             st.handler().restarting(crate::Restarting::Connecting);
             forget_token((*ctx).settings);
             use_latest_size(ctx);
             st.redirections.begin();
             crate::nlalog::no_logon_servers();
+            st.cert_refused.store(false, Ordering::SeqCst);
             if sys::freerdp_reconnect(instance) != 0 {
                 eprintln!("reconnected");
                 return match connected_again(ctx, rx, locks, hidden, |h| h.reconnected()) {
@@ -977,30 +1001,44 @@ unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks
             let failed = last_error(ctx);
             if failed.is_auth_failure() && crate::nlalog::no_logon_servers() {
                 let mut settings = SettingsRef::from_raw((*ctx).settings);
-                if without_nla || !may_go_without_nla(&settings) {
+                if without_nla || st.redirections.any() || !may_go_without_nla(&settings) {
                     return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
                 }
                 if !agreed_without_nla(st, &settings) {
                     return Restart::Ended(DisconnectReason::Local);
                 }
-                if drop_nla(&mut settings).is_err() {
+                if drop_nla(st, &mut settings).is_err() {
                     return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
                 }
                 eprintln!("{WITHOUT_NLA}");
                 without_nla = true;
                 continue;
             }
-            // Refused for good: asking again and again could lock the account.
-            if failed.is_auth_failure() || failed.is_access_denied() {
+            // Refused for good, or by the user: again and again would ask or lock the account.
+            if failed.is_refused_for_good() || failed.is_cancelled() || st.cert_refused.load(Ordering::SeqCst) {
                 return Restart::Ended(DisconnectReason::Error(failed));
             }
             let failed = DisconnectReason::Error(failed);
-            if without_nla && needs_nla(&failed) {
-                return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
+            if needs_nla(&failed) {
+                if without_nla {
+                    return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
+                }
+                // Dropped before the restart, and wanted now.
+                if st.nla_dropped.load(Ordering::SeqCst) && nla_again(st, &mut SettingsRef::from_raw((*ctx).settings)).is_ok() {
+                    continue;
+                }
             }
-            eprintln!("restarting: not ready yet");
-            break;
+            break failed;
+        };
+        let pause = Instant::now() + RECONNECT_PAUSE;
+        while Instant::now() < pause && ended_here(st).is_none() {
+            std::thread::sleep(Duration::from_millis(50));
         }
+        if watch.not_ready(&tries) {
+            eprintln!("restarting: back for over {} s, and no connection yet", PATIENCE.as_secs());
+            return Restart::Ended(failed);
+        }
+        eprintln!("restarting: not ready yet");
     }
 }
 
@@ -1092,6 +1130,9 @@ unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
         st.rail.left();
+        if nla_again(st, &mut SettingsRef::from_raw((*(*instance).context).settings)).is_err() {
+            return 0;
+        }
         // FreeRDP has just gone back to the settings of the start, the size too.
         use_latest_size((*instance).context);
         i32::from(!st.disconnect_requested() && st.redirections.follow())
@@ -2221,6 +2262,13 @@ unsafe fn cert_info(
     }
 }
 
+/// The handler's decision about a certificate, as a [`decision_code`].
+fn decided(st: &State, info: &CertificateInfo) -> u32 {
+    let d = st.handler().verify_certificate(info);
+    st.cert_refused.store(matches!(d, CertificateDecision::Reject), Ordering::SeqCst);
+    decision_code(d)
+}
+
 /// Unknown server or gateway certificate (session thread). Returns a [`decision_code`];
 /// a panic rejects.
 unsafe extern "C" fn verify_certificate_ex(
@@ -2235,7 +2283,7 @@ unsafe extern "C" fn verify_certificate_ex(
 ) -> u32 {
     guard(0, || {
         let info = cert_info(host, port, common_name, subject, issuer, fingerprint, flags);
-        decision_code(state_of(instance).handler().verify_certificate(&info))
+        decided(state_of(instance), &info)
     })
 }
 
@@ -2261,7 +2309,7 @@ unsafe extern "C" fn verify_changed_certificate_ex(
         info.old_subject = cstr_opt(old_subject);
         info.old_issuer = cstr_opt(old_issuer);
         info.old_fingerprint = cstr_opt(old_fingerprint);
-        decision_code(state_of(instance).handler().verify_certificate(&info))
+        decided(state_of(instance), &info)
     })
 }
 
@@ -2550,8 +2598,19 @@ pub(crate) mod tests {
         };
         let mut s = usual();
         assert!(may_go_without_nla(&s));
-        drop_nla(&mut s).unwrap();
-        assert!(!s.get_bool(B::FreeRDP_NlaSecurity) && s.get_bool(B::FreeRDP_TlsSecurity) && !may_go_without_nla(&s));
+        s.set_bool(B::FreeRDP_RdpSecurity, true).unwrap();
+        with_context(settings_for("192.0.2.1", 3389), Recorder(channel().0), |ctx| {
+            let st = unsafe { state(ctx) };
+            drop_nla(st, &mut s).unwrap();
+            assert!(!s.get_bool(B::FreeRDP_NlaSecurity) && s.get_bool(B::FreeRDP_TlsSecurity) && !may_go_without_nla(&s));
+            assert!(!s.get_bool(B::FreeRDP_RdpSecurity), "never without TLS");
+            // Another computer, by a redirection: NLA there, once.
+            nla_again(st, &mut s).unwrap();
+            assert!(s.get_bool(B::FreeRDP_NlaSecurity));
+            s.set_bool(B::FreeRDP_NlaSecurity, false).unwrap();
+            nla_again(st, &mut s).unwrap();
+            assert!(!s.get_bool(B::FreeRDP_NlaSecurity), "off by the settings, it stays off");
+        });
         for (key, value) in [(B::FreeRDP_TlsSecurity, false), (B::FreeRDP_IgnoreCertificate, true), (B::FreeRDP_AutoAcceptCertificate, true), (B::FreeRDP_RestrictedAdminModeRequired, true), (B::FreeRDP_RemoteCredentialGuard, true), (B::FreeRDP_SmartcardLogon, true)] {
             let mut s = usual();
             s.set_bool(key, value).unwrap();

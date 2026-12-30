@@ -67,6 +67,16 @@ impl Error {
         matches!(self, Error::FreeRdp { name, .. } if name == "ERRCONNECT_ACCESS_DENIED")
     }
 
+    /// The account or its password won't do, whatever FreeRDP names it: trying the same again
+    /// changes nothing, and could lock the account.
+    pub(crate) fn is_refused_for_good(&self) -> bool {
+        const NAMES: &[&str] = &[
+            "ACCOUNT_DISABLED", "ACCOUNT_RESTRICTION", "ACCOUNT_LOCKED_OUT", "ACCOUNT_EXPIRED", "PASSWORD_EXPIRED", "PASSWORD_CERTAINLY_EXPIRED",
+            "PASSWORD_MUST_CHANGE", "LOGON_TYPE_NOT_GRANTED", "CLIENT_REVOKED", "NO_OR_MISSING_CREDENTIALS", "INSUFFICIENT_PRIVILEGES", "NTLM_BLOCKED",
+        ];
+        self.is_auth_failure() || self.is_access_denied() || matches!(self, Error::FreeRdp { name, .. } if NAMES.iter().any(|n| name.strip_prefix("ERRCONNECT_") == Some(*n)))
+    }
+
     /// The user (or handler) cancelled the connection.
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Error::FreeRdp { name, .. } if name.contains("CANCELLED"))
@@ -76,6 +86,19 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_that_wont_do_is_told_from_a_computer_not_ready() {
+        let of = |code: u32| Error::from_code(0x0002_0000 | code, 0);
+        // Locked out, disabled, expired password, one to change, a wrong one, denied.
+        for code in [0x18, 0x12, 0x0E, 0x13, 0x15, 0x16] {
+            assert!(of(code).is_refused_for_good(), "{}", of(code));
+        }
+        // No connection, none at the TLS or transport step, no way to the KDC.
+        for code in [0x06, 0x08, 0x0D, 0x11] {
+            assert!(!of(code).is_refused_for_good(), "{}", of(code));
+        }
+    }
 
     /// A gateway that knows the user but doesn't let them through has codes of its own,
     /// which FreeRDP passes on as they come: no password would help.

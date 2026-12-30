@@ -75,13 +75,17 @@ mod tests {
     #[test]
     fn freerdps_line_is_heard_once() {
         listen();
-        no_logon_servers();
-        // SAFETY: a logger of FreeRDP's, and strings that outlive the call.
-        unsafe {
-            let log = sys::WLog_Get(LOGGER.as_ptr());
-            sys::WLog_PrintMessage(log, 0, sys::wLogLevel::WLOG_ERROR as _, 1, c"f".as_ptr(), c"g".as_ptr(), c"%s".as_ptr(), c"SPNEGO failed with NTSTATUS: STATUS_NO_LOGON_SERVERS [0xC000005E]".as_ptr());
-        }
-        assert!(no_logon_servers());
+        let heard = || {
+            no_logon_servers();
+            // SAFETY: a logger of FreeRDP's, and strings that outlive the call.
+            unsafe {
+                let log = sys::WLog_Get(LOGGER.as_ptr());
+                sys::WLog_PrintMessage(log, 0, sys::wLogLevel::WLOG_ERROR as _, 1, c"f".as_ptr(), c"g".as_ptr(), c"%s".as_ptr(), c"SPNEGO failed with NTSTATUS: STATUS_NO_LOGON_SERVERS [0xC000005E]".as_ptr());
+            }
+            no_logon_servers()
+        };
+        // (A session of another test's, starting that very moment, takes the answer.)
+        assert!((0..3).any(|_| heard()));
         assert!(!no_logon_servers());
     }
 }

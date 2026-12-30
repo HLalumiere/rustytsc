@@ -196,7 +196,7 @@ impl Redirected {
 /// What the user is asked before `host` gets the password without NLA.
 pub fn without_nla(host: &str) -> String {
     format!(
-        "{host} can't reach its domain to check your account. You may still get in through its own sign-in, if you have signed in on it before.\n\nThat sends it your password without Network Level Authentication (NLA), which would first make sure that it is the right computer. Go on only if you are sure that it is."
+        "{host} can't reach its domain to check your account. You may still get in through its own sign-in, if you have signed in on it before.\n\nThat sends it your password without Network Level Authentication (NLA), which would first make sure that it is the right computer. It holds until this connection ends, also when a break is mended. Go on only if you are sure that it is the right one."
     )
 }
 
