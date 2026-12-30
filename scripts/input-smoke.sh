@@ -982,6 +982,18 @@ case_E1_unicode() {
     settled 5 events_are "$W/unicode.want" "$m" key unicode
     same "E1: local text sends a as Unicode, Ctrl+A and Enter as keys" "$W/unicode.want"
     nothing_held "E1: no key left down after local text and shortcuts" "$m"
+    kb_stop
+    VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "E1: Spanish keyboard failed to start"; end_session 0; return; }
+    kb m0 l0 s300
+    m=$(server_mark)
+    kb +40 -40 +30 -30 +40 -40 +18 -18 s300
+    printf '%s\n' "unicode 0000 00E1" "unicode 8000 00E1" \
+        "unicode 0000 00E9" "unicode 8000 00E9" > "$W/accents.want"
+    settled 3 events_are "$W/accents.want" "$m" key unicode
+    same "E1: two Spanish accents send only á and é, without physical dead keys" "$W/accents.want"
+    nothing_held "E1: no key left down after accents" "$m"
+    kb_stop
+    kb_start || fail "E1: could not restore the US keyboard"
     end_session 0
 }
 
