@@ -797,6 +797,7 @@ impl App {
         let held = std::mem::take(&mut self.pressed);
         self.let_go_all(held);
         self.swallowed.clear();
+        self.compose.reset();
         self.host_modifiers(None);
         if let Some(h) = self.hosted.as_mut() {
             h.held_keys.clear();
@@ -867,14 +868,7 @@ impl App {
                 self.host_modifiers(Some((code, pressed)));
                 // A repeat is passed as one, so shortcuts held down act once.
                 let repeat = self.hosted.as_mut().is_some_and(|h| is_repeat(&mut h.held_keys, code, pressed));
-                // GTK sends the symbol in the tab's current layout, without Wayland's UTF-8.
-                let mut buf = [0; 4];
-                let text = if self.local_text && pressed {
-                    super::Keysym::new(keysym).key_char().map(|c| &*c.encode_utf8(&mut buf))
-                } else {
-                    None
-                };
-                self.key(code, keysym, text, pressed, repeat);
+                self.key(code, keysym, None, pressed, repeat);
             }
             ToSession::Pointer { x, y } => {
                 if self.test_app_pointer(x, y) {

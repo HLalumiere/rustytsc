@@ -370,6 +370,8 @@ pub struct App {
     mods: Modifiers,
     /// Send printable text in the local layout, including repeats.
     pub local_text: bool,
+    /// Dead keys and Compose, for `local_text`.
+    compose: crate::compose::Composer,
     /// Scancodes currently held down on the server, released if focus is lost.
     pressed: HashSet<u32>,
     /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
@@ -586,6 +588,7 @@ impl App {
             pointer: None,
             mods: Modifiers::default(),
             local_text: false,
+            compose: Default::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
             alt_alone: false,
@@ -1631,6 +1634,18 @@ impl App {
             }
             return;
         }
+        // With local text, the keysym says what a press types, after any dead key.
+        let mut composed = None;
+        if down && self.local_text && keysym != 0 {
+            let shortcut = self.mods.ctrl || self.mods.alt || self.mods.logo;
+            let Some(t) = self.compose.press(evdev, Keysym::new(keysym), repeat, shortcut) else {
+                // Part of a sequence: the server hears nothing of it, repeats and release too.
+                self.swallow(evdev);
+                return;
+            };
+            composed = Some(t);
+        }
+        let text = composed.as_deref().or(text);
         let unicode = down && self.local_text && printable_text(&self.mods, text);
         let Some(sc) = keymap::scancode(evdev).filter(|_| !unicode) else {
             // Each repeat supplies its own text. Nothing goes into `pressed`, so
@@ -2238,6 +2253,7 @@ impl App {
     pub(super) fn keys_left(&mut self) {
         self.held_on_leave.extend(std::mem::take(&mut self.pressed));
         self.win_key = None;
+        self.compose.reset();
         if let Some(t) = self.release_timer.take() {
             self.loop_handle.remove(t);
         }

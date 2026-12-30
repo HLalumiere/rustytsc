@@ -41,6 +41,8 @@ bundle = { path = "../bundle" }
 png = "0.18"
 zeroize.workspace = true
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
+# Dead keys and Compose for local text (src/compose.rs); SCTK links the same library.
+xkbcommon = { version = "0.8", default-features = false }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-egl = "0.32"

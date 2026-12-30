@@ -35,6 +35,7 @@ mod cli;
 mod clipformat;
 mod consent;
 mod cliptext;
+mod compose;
 mod cursor;
 mod desktop;
 mod events;
