@@ -21,6 +21,10 @@
 # take ours for the system's, which may be older than the system's FFmpeg needs, or our
 # FFmpeg itself, which is for sound alone. That is our own small build under the LGPL: a
 # distribution's is under the GPL, with some 90 more libraries.
+#
+# No SPICE library either (spice-client-glib): it plays video through GStreamer, whose
+# plugins are the system's and must be of its own version. The session loads the system's,
+# beside its own libraries as above, and says what to install where there is none.
 set -euo pipefail
 
 NAME=io.github.hlalumiere.rustytsc

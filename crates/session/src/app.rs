@@ -80,6 +80,8 @@ const KEY_ENTER: u32 = 28;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const KEY_M: u32 = 50;
+const KEY_V: u32 = 47;
+const KEY_INSERT: u32 = 110;
 const KEY_PAGEUP: u32 = 104;
 const KEY_PAGEDOWN: u32 = 109;
 const BTN_LEFT: u32 = 0x110;
@@ -1673,6 +1675,11 @@ impl App {
             return;
         }
         self.send(InputEvent::Key { scancode: sc, down, repeat, keysym });
+        if down && !repeat && pastes(evdev, keysym, self.mods.ctrl, self.mods.alt, self.mods.shift) {
+            if let Some(s) = &self.session {
+                s.paste();
+            }
+        }
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
         // it on when the server asks for the lock state again (reconnect, reactivation).
         // One count serves the tab and our window; the tab's other lock keys are the
@@ -2701,8 +2708,31 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64, mut plain: impl FnMut(u16, re
         .sum()
 }
 
+/// Whether these keys paste in the programs of any system: Ctrl+V and Shift+Insert. The V is
+/// the one the local layout types, or V's own place where that types no Latin letter.
+fn pastes(evdev: u32, keysym: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let latin = (0x20..0x100).contains(&keysym);
+    let v = matches!(keysym, 0x56 | 0x76) || (!latin && evdev == KEY_V);
+    !alt && match (ctrl, shift) {
+        (true, false) => v,
+        (false, true) => evdev == KEY_INSERT,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_keys_that_paste() {
+        use super::{pastes, KEY_INSERT, KEY_V};
+        let (v, em) = (0x76, 0x6cd); // (What a Russian layout types there.)
+        assert!(pastes(KEY_V, v, true, false, false) && pastes(KEY_V, 0, true, false, false) && pastes(KEY_V, em, true, false, false));
+        assert!(pastes(KEY_INSERT, 0xff63, false, false, true));
+        // Dvorak's V is elsewhere, and its key in V's place types a K.
+        assert!(pastes(52, v, true, false, false) && !pastes(KEY_V, 0x6b, true, false, false));
+        assert!(!pastes(KEY_V, v, false, false, false) && !pastes(KEY_V, v, true, true, false) && !pastes(KEY_V, v, true, false, true) && !pastes(KEY_INSERT, 0xff63, false, false, false));
+    }
+
     #[test]
     fn a_desktop_half_made_is_never_drawn() {
         // Review 2026-12-26 #12.

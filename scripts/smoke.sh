@@ -69,6 +69,7 @@ outputs       servers   GPU             outputs-smoke.sh          120
 # Smoke scripts that aren't in the list, each with its reason.
 LEFT_OUT='
 flatpak-smoke.sh   needs the Flatpak installed: CI runs it in the job that builds the bundle
+spice-smoke.sh     needs QEMU with its SPICE module, which the CI jobs lack so far
 '
 
 fail() { echo "smoke: $*" >&2; exit 2; }

@@ -2,7 +2,8 @@
 # Tries the AppImage on a clean system of another distribution: with only a compositor and
 # the graphics drivers installed, both programs start, the app draws its window, a session
 # outlives the app that started it, and the menu entry comes and goes. It says that H.264 is
-# off while the system has no FFmpeg, and decodes a picture with the one installed then.
+# off while the system has no FFmpeg, and decodes a picture with the one installed then; and
+# SPICE likewise, with the system's spice-client-glib.
 #
 #   scripts/appimage-test.sh FILE.AppImage
 #
@@ -120,6 +121,22 @@ case "$ID" in
 esac
 [[ "$(h264)" == *": yes "* ]] || fail "with the system's FFmpeg: $(h264)"
 ok "with $(ldconfig -p | sed -n 's/^\s*\(libavcodec\.so\.[0-9]*\) .*/\1/p' | sort -u | paste -sd' '): $(h264)"
+
+# SPICE's library, the system's too: it brings its own OpenSSL, GStreamer and the rest into
+# the session, beside the ones there.
+can() { "$W/squashfs-root/usr/bin/rustytsc-session" --capabilities 2>>"$W/app.log" | grep "^capability $1:"; }
+if ! ldconfig -p | grep -q 'libspice-client-glib-2\.0\.so'; then
+    [[ "$(can spice)" == *": no "* ]] || fail "without spice-client-glib: $(can spice)"
+    ok "without spice-client-glib: $(can spice)"
+fi
+case "$ID" in
+    ubuntu|debian) apt-get install -y -q --no-install-recommends libspice-client-glib-2.0-8 >/dev/null ;;
+    fedora) dnf install -y -q --setopt=install_weak_deps=False spice-glib >/dev/null ;;
+    arch) pacman -S --noconfirm --needed spice-gtk >/dev/null ;;
+    opensuse*) zypper -n -q install --no-recommends libspice-client-glib-2_0-8 >/dev/null ;;
+esac
+[[ "$(can spice)" == *": yes "* ]] || fail "with the system's spice-client-glib: $(can spice)"
+ok "with the system's: $(can spice)"
 
 "$file" --add-to-menu
 entry="$XDG_DATA_HOME/applications/io.github.hlalumiere.rustytsc.desktop"

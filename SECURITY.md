@@ -36,6 +36,14 @@ affects rustytsc.
   a connection you started, after its file's own question. The settings of the two are compared
   first, as they apply: a program never gets a redirection its own file wasn't allowed. Nothing
   the remote computer sends can start one.
+- **SSH tunnels** (VNC and SPICE): made by your system's `ssh`, so its checks of keys and known
+  computers hold. The ports are sockets that only your user can open. A connection file from
+  someone else can't name an SSH computer, nor turn on the helper that runs a script there
+  ([what it does](docs/SSH-HELPER.md)).
+- **Files from Proxmox and virt-viewer** (`.vv`): a password in one is used once and never kept,
+  and a file that says it is for one connection is deleted after use. A file that names its own
+  certificate authority, proxy or certificate name says so in the question before it connects,
+  and gets no saved password.
 - **Saved passwords:**
   - they go in the desktop keyring (the Flatpak's, where the desktop has the Secret portal,
     as GNOME and KDE do, in an encrypted file of its own whose key is in the keyring);
@@ -44,7 +52,7 @@ affects rustytsc.
     The one exception: a password you asked to have remembered waits in the session's
     memory until the remote computer confirms that it was right, for two minutes at most
     once connected, and is dropped if it doesn't;
-  - one goes to a VNC server over a connection that isn't encrypted, or whose server
+  - one goes to a VNC or SPICE server over a connection that isn't encrypted, or whose server
     doesn't show who it is, only once you have accepted that for this server. Having a
     password remembered doesn't accept it;
   - if a server redirects a running session to another computer, that computer gets

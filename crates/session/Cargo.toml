@@ -24,6 +24,10 @@ remote = { path = "../remote" }
 freerdp = { path = "../freerdp" }
 # Our own RFB client: VNC's module.
 rfb = { path = "../rfb" }
+# A server's certificate, for the sign-in's questions.
+tls = { path = "../tls" }
+# SPICE's module: spice-client-glib, loaded when a SPICE connection is made.
+spice = { path = "../spice" }
 # Only for its DEP_FREERDP3_LIBDIR (build.rs: the rpath); features come through freerdp.
 freerdp-sys = { path = "../freerdp-sys", default-features = false }
 rdpfile = { path = "../rdpfile", features = ["verify"] }
@@ -62,6 +66,8 @@ quick-xml = "0.43"
 sctk-adwaita = "0.12"
 
 [dev-dependencies]
+# Certificates for the tests.
+tls = { path = "../tls", features = ["testing"] }
 # The streams recorded from real VNC servers, and the crate's own drawing of them, to
 # hold the picture without the GPU against (desktop.rs).
 rfb = { path = "../rfb", features = ["testserver"] }

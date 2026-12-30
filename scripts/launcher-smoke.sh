@@ -33,7 +33,8 @@
 #        directory it is only used once the user agrees to a connection that isn't
 #        encrypted, and its own window's title says "Not encrypted";
 #   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
-#        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
+#        file:// link too), a viewer's .vnc file, a .vv file for one connection (deleted
+#        once used), and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -927,6 +928,9 @@ case_V3() {
     v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"
     v3_run "a file:// link to it" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "file://$W/V3/wall%20one.rustytsc"
     v3_run "a viewer's .vnc file" "fake kappa.invalid:5904" '^kappa\.invalid:5904 - rustytsc$' "$W/V3/tiger.vnc"
+    printf '[virt-viewer]\ntype=vnc\nhost=nu.invalid\nport=5906\npassword=smoke-once\ndelete-this-file=1\n' > "$W/V3/once.vv"
+    v3_run "a .vv file" "fake vnc://nu.invalid:5906" '^nu\.invalid:5906 - rustytsc$' "$W/V3/once.vv"
+    [ ! -e "$W/V3/once.vv" ] && pass "V3: a .vv file for one connection is deleted" || fail "V3: the .vv file for one connection is still there"
     # A profile for a protocol rustytsc doesn't have: said, and nothing starts.
     SESSION=$FAKE start_app "$W/V3/shell.remmina"
     if wait_line "error shown: $W/V3/shell.remmina can't be used: it is a Remmina profile for SSH" 15 && wait_app_window 10; then
@@ -965,10 +969,29 @@ case_V4() {
     done
     if [ -n "$up" ]; then
         v4_from_the_app "$port"
+        v4_from_a_file "$port"
     else
         fail "V4: Xvnc didn't start: $(tail -2 "$W/V4/xvnc.log" | tr '\n' ';')"
     fi
     stop_vnc
+}
+v4_from_a_file() {
+    printf '[virt-viewer]\ntype=vnc\nhost=127.0.0.1\nport=%s\npassword=smoke123\n' "$1" > "$W/V4/once.vv"
+    LOG=$W/V4/file.log
+    : > "$LOG"
+    start_app "$W/V4/once.vv"
+    if wait_line "session 1: asks before connecting an untrusted file" 20 && wait_app_window 10; then
+        sleep 1; alt 24                 # _Connect
+        wait_line "session 1: connected" 30 && pass "V4: a .vv file's password signs in" || fail "V4: a .vv file: $(tail -3 "$LOG" | tr '\n' ';')"
+        never "session 1: asks for credentials"
+        grep -aq smoke123 "$LOG" && fail "V4: the password is in the log"
+        [ -e "$W/V4/once.vv" ] && pass "V4: a .vv file that doesn't say it is for one connection stays" || fail "V4: the .vv file is gone"
+        close_session
+        ends 15
+    else
+        fail "V4: a .vv file didn't ask first"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
 }
 v4_from_the_app() {
     local m

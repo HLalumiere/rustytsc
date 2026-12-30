@@ -1,9 +1,10 @@
 # rustytsc
 
-A Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers
-too. The name is a nod to Windows' `mstsc.exe`, with every feature that can work on
-Linux. It is written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP),
-with a VNC client of its own.
+A Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers and
+virtual machines (SPICE) too. The name is a nod to Windows' `mstsc.exe`, with every feature
+that can work on Linux. It is written in Rust on top of
+[FreeRDP 3](https://github.com/FreeRDP/FreeRDP), with a VNC client of its own, and uses
+[spice-gtk](https://gitlab.freedesktop.org/spice/spice-gtk)'s library for SPICE.
 
 ![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
 
@@ -20,8 +21,8 @@ everything around them is rustytsc as it runs.</sub>
   - a search, drag and drop, and sessions in tabs or windows of their own;
   - everything kept in one encrypted file (AES-256-GCM), unlocked by your desktop keyring
     or a password;
-  - imported from folders of `.rdp` files, VNC viewers' `.vnc` files and Remmina
-    profiles, and exported with a password.
+  - imported from folders of `.rdp` files, VNC viewers' `.vnc` files, virt-viewer's `.vv`
+    files and Remmina profiles, and exported with a password.
 - **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
   - H.264 video is decoded by NVDEC or VA-API and drawn straight from the decoder's
@@ -58,6 +59,16 @@ everything around them is rustytsc as it runs.</sub>
     several screens as one desktop (both written, and tried only in part);
   - tested on every change against TigerVNC and x11vnc. The
     [VNC page](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections) has the rest.
+- **Virtual machines, over SPICE** (QEMU, Proxmox VE, libvirt):
+  - Proxmox's and virt-viewer's `.vv` files open with a double click;
+  - sound, the microphone, USB devices and your folders, on one or several monitors;
+  - with the machine's SPICE agent, its desktop takes the window's size, and text, pictures
+    and files can be copied and pasted;
+  - encrypted where the server can (TLS), and said plainly where it can't;
+  - quick over a distance: see [Performance](#performance). The
+    [SPICE page](https://github.com/HLalumiere/rustytsc/wiki/SPICE-Connections) has the rest.
+- **An SSH tunnel for VNC and SPICE:** name the computer to go through, as you would after
+  `ssh`. Your keys and `~/.ssh/config` are used.
 
 ## Why
 
@@ -83,7 +94,7 @@ each one builds around it. This is as of December 2026, read from each project's
 
 ✅ yes · 🟡 in part, or not by default · ❌ no
 
-| | **rustytsc 1.10** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+| | **rustytsc 1.11** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
 | **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ [^sdl] | ❌ | ❌ |
 | **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ [^hw] | ❌ | ❌ |
@@ -104,7 +115,7 @@ each one builds around it. This is as of December 2026, read from each project's
 | USB devices | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Reconnects an RDP session by itself | ✅ | ✅ | ✅ with `+auto-reconnect` | ❌ | ❌ |
 | RD Gateway | ✅ | ✅ | ✅ | ❌ | ✅ |
-| Other protocols | VNC, SPICE soon | VNC, SPICE, SSH and more | none | VNC | VNC, SPICE |
+| Other protocols | VNC, SPICE | VNC, SPICE, SSH and more | none | VNC | VNC, SPICE |
 
 [^sdl]: FreeRDP also has `sdl-freerdp`, a client on SDL3 that runs natively on Wayland and draws through SDL's renderer. Its RemoteApp support is new (3.32) and still marked experimental.
 [^hw]: FreeRDP's library, which all of these clients use, can be built to decode H.264 on the GPU (`WITH_FFMPEG_HWACCEL`: experimental, off by default). The picture is then copied back to memory to be drawn.
@@ -154,14 +165,27 @@ again as a share of one core:
 | Film through 10 Mbit/s, frames a second | **19** | 7.8 | 1.3 | 0.8 |
 | From a key to its picture meanwhile, half within | **122 ms** | 238 ms | 1342 ms | 1137 ms |
 
+**SPICE,** beside other viewers with the same virtual machine (GNOME at 1920×1080), over
+simulated connections: frames a second, and the time from a key to its picture, half within:
+
+| | **rustytsc** | remote-viewer | Remmina |
+|---|---|---|---|
+| Full screen video, 50 Mbit/s, 20 ms | **27, 122 ms** | 5.6, 1022 ms | 5.9, 1026 ms |
+| Full screen video, 1 Gbit/s, 1 ms | **26, 110 ms** | 24, 200 ms | 24, 200 ms |
+| Full screen video, 10 Mbit/s, 30 ms | 7.7, **528 ms** | 7.8, 592 ms | 7.2, 566 ms |
+| A 720p video beside scrolling text, 50 Mbit/s, 20 ms | **5.1, 344 ms** | 3.1, 1010 ms | 3.0, 1010 ms |
+| The same with the helper (experimental) [^helper] | **28, 111 ms** | – | – |
+
 Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti: RDP with 1.6.1,
 the sessions against a Windows computer on the local network, on KDE Plasma; the 4K rows, the
 AMD one on the processor's own graphics, and the tab row on a desktop without a screen. VNC
-with 1.6.2, against TigerVNC's server on the same computer.
+with 1.6.2, against TigerVNC's server on the same computer. SPICE with 1.11.0, against
+Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2, virtio graphics.
 [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance)
 has every VNC figure, and the scripts to run them yourself are `scripts/profile-session.sh`
 and `scripts/compare-vnc.sh`.
 
+[^helper]: A small script that rustytsc can run on the computer of an SSH tunnel, off unless you turn it on: [what it does, and all of it](docs/SSH-HELPER.md).
 [^4k]: A 3840×2160 desktop in a 1600×900 window, from our own test server: about 42 updates a second, each changing a small part.
 
 ## A note on how this is made
@@ -185,9 +209,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.10.2** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.10.2)); the first, 1.0.0, came out 2026-12-21.
+Version **1.11.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.11.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **SPICE** (1.11.0): the screens of virtual machines on QEMU, Proxmox VE and libvirt, with sound, the microphone, USB devices, shared folders, several monitors and the clipboard. Tried with Linux machines (GNOME, Plasma), Windows 11 and Proxmox VE 9.3, all on one computer; not yet with a server far away.
+- **SSH tunnel** (1.11.0) for VNC and SPICE connections, with your own keys and `~/.ssh/config`. For SPICE, an experimental [helper](docs/SSH-HELPER.md) makes text that scrolls several times quicker over a distance.
 - **High-resolution mouse wheels** (1.10.2) scroll by as much of a notch as the desktop says they turned.
 - **Word's Find and Replace** (1.10.1, RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
 - **Reconnecting after a sign-out** (1.10.1): if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
@@ -213,7 +239,7 @@ New since 1.5.1:
 
 What came before is in the [releases](https://github.com/HLalumiere/rustytsc/releases). [SECURITY.md](SECURITY.md) says what is protected and how.
 
-Still to come: smart cards, the RD Gateway (built, tried only against a stand-in for one) and enterprise sign-in; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, tried only against a stand-in for one) and enterprise sign-in; more of VNC (its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), and SPICE with 3D machines and smart cards. It is tested on GNOME and KDE Plasma (Ubuntu 26.04, an NVIDIA GPU, four monitors) and, before that, on Windows' WSLg; an AMD GPU has decoded and drawn against our own test server only, and Intel's are still to be checked. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 

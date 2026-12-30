@@ -11,7 +11,7 @@ publish = false
 [features]
 # The strict test server (`rfb::testserver`), for other crates' tests and the smoke
 # scripts; this crate's own tests always have it.
-testserver = []
+testserver = ["tls/testing"]
 
 [[example]]
 name = "probe"
@@ -38,6 +38,8 @@ required-features = ["testserver"]
 remote = { path = "../remote" }
 # Monitor layouts, protocol-free: what `remote::Backend::send_layout` takes.
 layout = { path = "../layout" }
+# TLS with a certificate the user may judge.
+tls = { path = "../tls" }
 # poll and shutdown, for the connection's thread: it waits for the socket and for the
 # other threads together.
 libc = "0.2"
@@ -52,3 +54,6 @@ zune-jpeg = "0.5"
 png = "0.18"
 # DES for VNC authentication (as triple DES with one key), and later TLS, RSA and AES.
 openssl = "0.10"
+
+[dev-dependencies]
+tls = { path = "../tls", features = ["testing"] }

@@ -42,6 +42,10 @@ pub struct DevicePlan {
     pub cameras: bool,
     /// The USB channel's arguments, after its name; `None` to leave it out.
     pub usb: Option<Vec<String>>,
+    /// The devices there now that are shared.
+    pub chosen: Vec<UsbDevice>,
+    /// Devices plugged in later are shared too, but for those with one of these classes.
+    pub later: Option<Vec<u8>>,
     /// One line per key, saying what is shared and what was skipped.
     pub notes: Vec<String>,
 }
@@ -193,6 +197,8 @@ pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
     if !args.is_empty() {
         out.usb = Some(args);
     }
+    out.chosen = chosen.into_iter().cloned().collect();
+    out.later = hotplug.then_some(hotplug_local);
     out
 }
 
@@ -203,7 +209,7 @@ pub fn kept_local(d: &UsbDevice) -> bool {
     d.classes.iter().any(|c| KEPT_LOCAL.contains(c))
 }
 
-fn describe(d: &UsbDevice) -> String {
+pub fn describe(d: &UsbDevice) -> String {
     if d.name.is_empty() {
         format!("{:04x}:{:04x}", d.vid, d.pid)
     } else {

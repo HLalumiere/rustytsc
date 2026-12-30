@@ -1,7 +1,8 @@
 //! Remote audio playback for rustytsc: a [`Player`] takes the session's decoded PCM
 //! blocks into a jitter buffer ([`buffer`]) and plays them, steady whatever the network
 //! does, through PipeWire's own API where it runs ([`pipewire`]), else through
-//! PulseAudio from a thread of its own. See docs/PLAN.md, "Audio playback".
+//! PulseAudio from a thread of its own. See docs/PLAN.md, "Audio playback". A [`Recorder`]
+//! gives a session the microphone.
 
 /// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
 /// so a line could be split by another process writing to the same log: the app and its
@@ -23,6 +24,7 @@ pub mod buffer;
 mod capture;
 mod pipewire;
 mod pulse;
+mod record;
 mod ring;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -34,6 +36,7 @@ use std::time::Instant;
 use capture::Capture;
 
 pub use buffer::{Buffer, Config};
+pub use record::Recorder;
 
 /// Default jitter buffer target, in milliseconds.
 pub const DEFAULT_TARGET_MS: u32 = 150;

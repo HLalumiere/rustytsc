@@ -71,6 +71,10 @@ export SWAYSOCK
 rustytsc-session --capabilities >"$W/capabilities.log" 2>&1 || fail "--capabilities"
 decodes="$(grep '^capability h264: yes' "$W/capabilities.log")" || fail "no H.264"
 ok "$decodes"
+# SPICE's library is a suggestion: what is said without it, and that Arch's works.
+grep -q '^capability spice: no ' "$W/capabilities.log" || fail "SPICE without its library: $(grep '^capability spice' "$W/capabilities.log")"
+pacman -S --noconfirm --needed spice-gtk >"$W/pacman.log" 2>&1 || fail "pacman (spice-gtk)"
+rustytsc-session --capabilities 2>&1 | grep '^capability spice: yes' || fail "SPICE with Arch's library"
 rustytsc >"$W/app.log" 2>&1 &
 started+=($!)
 has() { swaymsg -t get_tree | grep -q '"app_id": "io.github.hlalumiere.rustytsc"'; }
