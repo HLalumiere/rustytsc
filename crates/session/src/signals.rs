@@ -87,6 +87,15 @@ pub fn readable_unless(fd: RawFd, cancel: Option<RawFd>) -> std::io::Result<bool
     Ok(fds[1].revents == 0)
 }
 
+/// Whether `fd` has something to read within `time`, or `cancel` says so (see
+/// [`readable_unless`], which tells the two apart).
+pub fn ready_within(fd: RawFd, cancel: Option<RawFd>, time: std::time::Duration) -> bool {
+    let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: cancel.unwrap_or(-1), events: libc::POLLIN, revents: 0 }];
+    // Safety: two valid pollfd entries (one with a negative descriptor is passed over).
+    // (Interrupted: not yet.)
+    unsafe { libc::poll(fds.as_mut_ptr(), 2, time.as_millis() as libc::c_int) > 0 }
+}
+
 /// The session is ending: the question it waits on is cancelled, and no other is asked.
 /// Its threads can't end while one of them waits for an answer.
 pub fn end_questions() {

@@ -652,6 +652,43 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::Reconnecting(attempt, max));
     }
 
+    /// Shown by the launcher in a window of its own, with Cancel; else over the desktop.
+    fn restarting(&mut self, step: freerdp::Restarting) {
+        use promptproto::Restart;
+        let step = match step {
+            freerdp::Restarting::GoingDown { left } => Restart::GoingDown { left },
+            freerdp::Restarting::ComingBack { left } => Restart::ComingBack { left },
+            freerdp::Restarting::Connecting => {
+                // A sign-in of its own, as a reconnect's attempts are.
+                self.keyring.again();
+                self.attempts = Attempts::default();
+                Restart::Connecting
+            }
+        };
+        crate::launcher::status(promptproto::Status::Restarting(step));
+        let _ = self.tx.send(Event::Restarting(step));
+    }
+
+    /// (Moot once the computer is back: the launcher closes the question on the next word of
+    /// the restart.)
+    fn still_restarting(&mut self, back: &mut dyn FnMut() -> bool) -> Option<bool> {
+        if !crate::launcher::present() {
+            return None;
+        }
+        let answer = crate::launcher::ask_unless(|id| promptproto::ToLauncher::StillRestarting { id }, back);
+        Some(matches!(answer, Some(promptproto::ToSession::StillRestarting { wait: true, .. })))
+    }
+
+    /// Declined, that is the user's choice and no failure.
+    fn without_nla(&mut self, host: &str) -> bool {
+        let ok = prompt::without_nla(host);
+        if !ok {
+            eprintln!("sign-in: not without NLA; not connecting");
+            crate::launcher::status(promptproto::Status::Cancelled);
+        }
+        ok
+    }
+
     fn reconnected(&mut self) {
         // (Held: what was typed for this connection, if what was held didn't do.)
         self.keyring.up();
@@ -691,6 +728,10 @@ fn end_reason(reason: DisconnectReason) -> EndReason {
             } else if freerdp::taken_over(error_info) {
                 // On purpose too, but maybe someone else's: told.
                 (Some("The session was opened from another connection.".to_string()), true)
+            } else if freerdp::restarting(error_info) {
+                (Some("The remote computer is restarting. Connect again in a few minutes.".to_string()), true)
+            } else if freerdp::shutting_down(error_info) {
+                (Some("The remote computer is shutting down.".to_string()), true)
             } else if error_info != 0 {
                 (Some(format!("The remote session ended (error info {error_info:#x}).")), true)
             } else {
@@ -978,6 +1019,8 @@ mod tests {
         // words.
         assert_eq!(server(0x5), EndReason::Server { note: Some("The session was opened from another connection.".into()), unexpected: true });
         // Any other code is shown, as mstsc shows it.
+        assert_eq!(server(0x1A), EndReason::Server { note: Some("The remote computer is restarting. Connect again in a few minutes.".into()), unexpected: true });
+        assert_eq!(server(0x19), EndReason::Server { note: Some("The remote computer is shutting down.".into()), unexpected: true });
         assert_eq!(server(0x3), EndReason::Server { note: Some("The remote session ended (error info 0x3).".into()), unexpected: true });
         // A failure keeps FreeRDP's words.
         assert_eq!(end_reason(DisconnectReason::Error(freerdp::Error::TooManyAttempts)), EndReason::Error("the sign-in was rejected too many times".into()));

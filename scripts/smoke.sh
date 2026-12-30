@@ -47,7 +47,7 @@ directory     directory -               directory-smoke.sh        273
 gfx           directory GPU,H264        gfx-smoke.sh              91
 sound         sound     PIPEWIRE        sound-smoke.sh            225
 classic       sound     -               classic-smoke.sh          99
-reconnect     sound     PIPEWIRE,GI     reconnect-smoke.sh        45
+reconnect     sound     PIPEWIRE,GI     reconnect-smoke.sh        220
 live          live      XVNC            live-smoke.sh             224
 clip          live      GI,NOFUSE,APP   clip-smoke.sh             59
 test-server   live      -               test-server.sh            17
@@ -88,7 +88,7 @@ ports() {
         script=$(field "$name" 4)
         f=$ROOT/scripts/$script
         [ "$script" = live-smoke.sh ] && f=$ROOT/crates/livetest/src/testserver.rs
-        sed -n -E -e 's/^(RT_|SAMPLE_|TONE_|GATEWAY_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
+        sed -n -E -e 's/^(RT_|SAMPLE_|TONE_|GATEWAY_|FRONT_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
             -e 's/^pub const (VNC_)?PORT: u16 = ([0-9]+);$/\2/p' "$f" | sed "s/\$/ $name/"
         sed -n -E 's/^(L?VNC_DISPLAY|display)="?\$\{[A-Z_]*DISPLAY:-([0-9]+)\}"?$/\2/p' "$f" | awk -v n="$name" '{ print 5900 + $1, n }'
     done

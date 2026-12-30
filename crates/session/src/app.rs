@@ -455,6 +455,8 @@ pub struct App {
     pub always_lock: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
+    /// The remote computer restarts, and the session waits for it.
+    restarting: Option<promptproto::Restart>,
     /// Input held until the server has a RemoteApp window active.
     rail_waits: std::cell::RefCell<Option<rail::Waits>>,
     notice: Option<notice::Notice>,
@@ -636,6 +638,7 @@ impl App {
             view_only: false,
             always_lock: false,
             reconnecting: None,
+            restarting: None,
             rail_waits: Default::default(),
             notice: None,
             hold: Hold::START,
@@ -763,13 +766,21 @@ impl App {
                 self.pending_acks.clear();
                 self.hold.on = true;
                 self.reconnecting = Some((attempt, max));
+                self.restarting = None;
                 self.rail_broke();
+                self.update_notice();
+            }
+            Event::Restarting(step) => {
+                self.pending_acks.clear();
+                self.hold.on = true;
+                self.restarting = Some(step);
                 self.update_notice();
             }
             Event::Reconnected => {
                 self.pending_acks.clear();
                 self.resize_asked.reconnected();
                 self.reconnecting = None;
+                self.restarting = None;
                 self.update_notice();
                 self.hold_picture("reconnected");
             }
@@ -1098,7 +1109,7 @@ impl App {
         }
         self.hold_timer = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
             app.hold_timer = None;
-            if app.hold.on && app.reconnecting.is_none() {
+            if app.hold.on && app.reconnecting.is_none() && app.restarting.is_none() {
                 app.hold.over();
                 if crate::flags::debug("frames") {
                     eprintln!("frames: hold released after {} ms (time limit)", HOLD_MAX.as_millis());
@@ -1196,7 +1207,7 @@ impl App {
     /// A frame's steps are drawn: show the picture, unless the last one is held until
     /// about the whole desktop is drawn again (see [`hold_picture`](Self::hold_picture)).
     fn frame_drawn(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
-        if self.hold.on && self.reconnecting.is_none() {
+        if self.hold.on && self.reconnecting.is_none() && self.restarting.is_none() {
             // Released once the new connection has drawn about the whole desktop,
             // not on its first small fill, which flashed.
             let desk = {

@@ -29,7 +29,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// The exit status of a session that ended because it couldn't ask its question: the
 /// launcher was gone, or had closed the socket as it speaks another version. (Not part of
@@ -193,6 +193,36 @@ impl Redirected {
     }
 }
 
+/// What the user is asked before `host` gets the password without NLA.
+pub fn without_nla(host: &str) -> String {
+    format!(
+        "{host} can't reach its domain to check your account. You may still get in through its own sign-in, if you have signed in on it before.\n\nThat sends it your password without Network Level Authentication (NLA), which would first make sure that it is the right computer. It holds until this connection ends, also when a break is mended. Go on only if you are sure that it is the right one."
+    )
+}
+
+/// How far a remote computer's restart is, while the session waits for it. `left`: seconds
+/// of waiting left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// It still answers.
+    GoingDown { left: u32 },
+    ComingBack { left: u32 },
+    /// It is back: signing in.
+    Connecting,
+}
+
+impl Restart {
+    /// What the user is told of `host`.
+    pub fn text(self, host: &str) -> String {
+        let step = match self {
+            Self::GoingDown { left } => format!("Waiting for it to shut down. It may be installing updates first. {left} s left."),
+            Self::ComingBack { left } => format!("It's down. Waiting for it to start again. {left} s left."),
+            Self::Connecting => "It's back. Connecting…".into(),
+        };
+        format!("{host} is restarting. You will be reconnected once it's back.\n\n{step}")
+    }
+}
+
 /// How the connection goes, for the launcher (no answer expected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -202,6 +232,8 @@ pub enum Status {
     Connected,
     /// The connection dropped; trying again.
     Reconnecting { attempt: u32, max: u32 },
+    /// The remote computer restarts; told about once a second until it is back.
+    Restarting(Restart),
     /// The user declined to connect (the file's consent or the gateway's terms): nothing
     /// to report.
     Cancelled,
@@ -289,6 +321,12 @@ pub enum JoinAnswer {
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
+    /// The computer that restarts isn't back in time: whether to wait on. Moot once a
+    /// [`Status::Restarting`] follows.
+    StillRestarting { id: u32 },
+    /// `host` can't reach its domain to check the account: whether to try its own sign-in,
+    /// without NLA ([`without_nla`] says what that means).
+    WithoutNla { id: u32, host: String },
     /// Sign-in: an account and password (or a PIN, or a password alone). `user` is the
     /// account to pre-fill (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the
     /// last ones were rejected. `remember`: offer to save them in the keyring (mstsc's
@@ -365,6 +403,9 @@ pub enum ToSession {
     Join { id: u32, answer: JoinAnswer },
     /// `None`: cancelled. (`yes` for a choice.)
     Ssh { id: u32, answer: Option<Secret> },
+    /// Whether to wait on for a computer that restarts.
+    StillRestarting { id: u32, wait: bool },
+    WithoutNla { id: u32, go: bool },
 }
 
 /// How the monitors lie, as the user says.
@@ -378,7 +419,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::StillRestarting { id, .. } | Self::WithoutNla { id, .. } => *id,
         }
     }
 }
@@ -582,10 +623,20 @@ impl ToLauncher {
                 // Not cut short: a key cut could match another's.
                 line(&fields)
             }
+            Self::StillRestarting { id } => line(&["still-restarting", &id.to_string()]),
+            Self::WithoutNla { id, host } => line_within(&["without-nla", &id.to_string(), host]),
             Self::Status(s) => match s {
                 Status::Connecting { host } => line_within(&["connecting", host]),
                 Status::Connected => line_within(&["connected"]),
                 Status::Reconnecting { attempt, max } => line_within(&["reconnecting", &attempt.to_string(), &max.to_string()]),
+                Status::Restarting(r) => {
+                    let (step, left) = match r {
+                        Restart::GoingDown { left } => ("down", *left),
+                        Restart::ComingBack { left } => ("back", *left),
+                        Restart::Connecting => ("connecting", 0),
+                    };
+                    line_within(&["restarting", step, &left.to_string()])
+                }
                 Status::Cancelled => line_within(&["cancelled"]),
                 Status::Ended { ok, message } => line_within(&["ended", b(*ok), message]),
             },
@@ -684,6 +735,17 @@ impl ToLauncher {
             ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
             ("connected", 1) => Self::Status(Status::Connected),
             ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
+            ("restarting", 3) => {
+                let left = f.num(2)?;
+                Self::Status(Status::Restarting(match f.0[1].as_str() {
+                    "down" => Restart::GoingDown { left },
+                    "back" => Restart::ComingBack { left },
+                    "connecting" => Restart::Connecting,
+                    _ => return None,
+                }))
+            }
+            ("still-restarting", 2) => Self::StillRestarting { id: f.num(1)? },
+            ("without-nla", 3) => Self::WithoutNla { id: f.num(1)?, host: f.take(2) },
             ("cancelled", 1) => Self::Status(Status::Cancelled),
             ("ended", 3) => Self::Status(Status::Ended { ok: f.flag(1)?, message: f.take(2) }),
             _ => return None,
@@ -704,6 +766,8 @@ impl ToSession {
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
             Self::Ssh { id, answer: None } => line(&["ssh", &id.to_string(), "0"]),
             Self::Ssh { id, answer: Some(a) } => line(&["ssh", &id.to_string(), "1", a.as_str()]),
+            Self::StillRestarting { id, wait } => line(&["still-restarting", &id.to_string(), b(*wait)]),
+            Self::WithoutNla { id, go } => line(&["without-nla", &id.to_string(), b(*go)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
             Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
             Self::Join { id, answer } => {
@@ -735,6 +799,8 @@ impl ToSession {
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
             ("ssh", 3) if !f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: None },
             ("ssh", 4) if f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: Some(Secret::new(f.take(3))) },
+            ("still-restarting", 3) => Self::StillRestarting { id: f.num(1)?, wait: f.flag(2)? },
+            ("without-nla", 3) => Self::WithoutNla { id: f.num(1)?, go: f.flag(2)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
             ("join", 4) => Self::Join {
                 id: f.num(1)?,
@@ -813,6 +879,11 @@ impl<R: Read> LineReader<R> {
 }
 
 impl<R> LineReader<R> {
+    /// Whether [`read_line`](Self::read_line) has a line without reading more.
+    pub fn has_line(&self) -> bool {
+        self.buf[..self.len].contains(&b'\n')
+    }
+
     /// The stream read from (to shut it down when reading stops).
     pub fn get_ref(&self) -> &R {
         &self.inner
@@ -948,6 +1019,11 @@ mod tests {
             ToLauncher::Status(Status::Connecting { host: "h".into() }),
             ToLauncher::Status(Status::Connected),
             ToLauncher::Status(Status::Reconnecting { attempt: 2, max: 20 }),
+            ToLauncher::Status(Status::Restarting(Restart::GoingDown { left: 60 })),
+            ToLauncher::Status(Status::Restarting(Restart::ComingBack { left: 7 })),
+            ToLauncher::Status(Status::Restarting(Restart::Connecting)),
+            ToLauncher::StillRestarting { id: 9 },
+            ToLauncher::WithoutNla { id: 12, host: "pc.example".into() },
             ToLauncher::Status(Status::Cancelled),
             ToLauncher::Status(Status::Ended { ok: false, message: "Connection failed: refused".into() }),
             ToLauncher::Status(Status::Ended { ok: true, message: String::new() }),
@@ -1020,6 +1096,9 @@ mod tests {
             ToSession::Consent { id: 6, allowed: Some(vec!["clipboard".into(), "drives".into()]), remember: false },
             ToSession::Gateway { id: 7, accepted: true },
             ToSession::Gateway { id: 8, accepted: false },
+            ToSession::StillRestarting { id: 9, wait: true },
+            ToSession::WithoutNla { id: 12, go: true },
+            ToSession::WithoutNla { id: 13, go: false },
             ToSession::Join { id: 10, answer: JoinAnswer::Connect },
             ToSession::Join { id: 11, answer: JoinAnswer::Joined },
             ToSession::Join { id: 12, answer: JoinAnswer::Cancelled },

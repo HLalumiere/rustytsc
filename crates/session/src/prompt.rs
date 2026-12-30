@@ -475,6 +475,21 @@ pub fn ssh(jump: &str, text: &str, choice: bool, retry: bool) -> Option<Zeroizin
     line(&format!("{text} "), false).map(Zeroizing::new)
 }
 
+/// `host` can't reach its domain to check the account by NLA: ask whether to try its own
+/// sign-in, which gives it the password without NLA. Anything but a clear yes is no.
+pub fn without_nla(host: &str) -> bool {
+    if crate::signals::cancelled() {
+        return false;
+    }
+    let host = clean(host, false);
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::WithoutNla { id, host });
+        return matches!(answer, Some(promptproto::ToSession::WithoutNla { go: true, .. }));
+    }
+    tell(&format!("\n{}", promptproto::without_nla(&host)));
+    yes("Sign in without NLA? [y]es, [N]o: ")
+}
+
 /// A remote computer whose connection isn't protected, before it goes on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unprotected {

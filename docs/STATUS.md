@@ -14,6 +14,29 @@ S1's module and the first part of S2: `spice://host:port` shows a virtual machin
 ## RemoteApp windows without marks (2026-12-30)
 - **`rustytsc plain windows`** (`--plain-windows`, on the RemoteApp page, off by default): no blue outline and no account name over a program's windows. They tell a remote window from a local one, so a file from elsewhere can't turn them off. Programs share a session only if they agree on it.
 - **Checks:** `rail-smoke.sh`, `scale` part: with the marks the outline and the name are there, without them the edges are the server's pixels.
+## A computer that can't reach its domain (2026-12-30, branch `no-logon-servers`)
+
+- **What happened:** a domain computer whose domain is behind a VPN, just restarted, refused
+  the right password by NLA (STATUS_NO_LOGON_SERVERS) until someone signed in at it. FreeRDP
+  has no error of its own for that, so rustytsc took it for a wrong password and asked again.
+  mstsc gets in; that computer takes TLS without NLA too.
+- **Now:** after that answer alone (read from FreeRDP's log line, `nlalog.rs`), the user is
+  asked, and on a yes there is one attempt without NLA with the same credentials: the computer's own sign-in knows the accounts that
+  signed in there before. (Asked, since NLA would keep the password from an impostor, also
+  one whose certificate was accepted a moment ago. No ends it, without an error.) The password then goes to the computer inside TLS alone, so not
+  where its certificate isn't checked (`authentication level` 0), where the settings allow no
+  TLS without NLA, nor with restricted admin, Remote Guard or a smart card. Where it can't be
+  done, the message says that the computer can't reach its domain.
+- **A restart** (ERRINFO 1A) is waited for, by the session (`freerdp/src/restart.rs`), which
+  still has its credentials: it tries the computer's port each second (not a ping, which
+  Windows' firewall may drop) until that was seen to go (updates may come first) and come
+  back, then signs in again, without NLA if need be as above. The app shows "Please wait"
+  with Cancel; after a minute it asks whether to wait on, a question that closes by itself if
+  the computer comes back meanwhile. Not through a gateway or proxy, for
+  a farm, a RemoteApp, or with automatic reconnecting off: there it is only said. A shutdown
+  is said too, not "Connection failed".
+- **Checks:** `rt-server-smoke.sh`'s N and A14d, A14e, `reconnect-smoke.sh`'s U31. Tried
+  on that computer by the user (2026-12-30): it worked.
 
 ## Dependencies (2026-12-29, 1.10.2)
 Dependabot's #60 to #65, taken together: two of them don't build with our code as it was, and no CI runs for a pull request.

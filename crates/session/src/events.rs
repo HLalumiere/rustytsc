@@ -42,6 +42,8 @@ pub enum Event {
     NoUnicode,
     /// The connection broke; auto-reconnect tries again (attempt, of at most).
     Reconnecting(u32, u32),
+    /// The remote computer restarts, and the session waits for it: how far it is.
+    Restarting(promptproto::Restart),
     /// The session is on a new connection: auto-reconnect brought it back, or the server
     /// sent it to another computer (then no `Reconnecting` came before).
     Reconnected,
