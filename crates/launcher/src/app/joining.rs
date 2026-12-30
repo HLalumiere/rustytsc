@@ -3,6 +3,10 @@
 //! (`ToLauncher::Join`): that is decided here, where every session is known. Also what a
 //! `rustytsc --wait` waits for: the program it started, in whichever session it runs.
 //!
+//! A desktop asks too. It can't join a session, but one whose last window closed, and that
+//! only waits for another program, ends first: Windows would else ask in that one, seconds
+//! later, whether to let the desktop in, and sign both out if it logs off before.
+//!
 //! Only sessions this app started can ask, over the socket they were given, and only this
 //! app asks one to start a program; nothing the remote computer sends comes in here.
 
@@ -20,7 +24,7 @@ use crate::prompts;
 /// Where a session is with its own question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
-    /// It hasn't asked: a desktop, or not that far.
+    /// It hasn't asked: not that far, or it has nothing to ask.
     #[default]
     Unasked,
     /// Its question, by this number, waits: for a session that is on its way.
@@ -46,6 +50,10 @@ pub struct Sharing {
     last: u32,
     /// Who waits for the session's own program, until that is one of `programs`.
     pub wait: Option<Rc<Wait>>,
+    /// It has no window left, and waits a while for another program.
+    unused: bool,
+    /// It was asked to end for a desktop, since then.
+    makes_way: bool,
 }
 
 /// A program of a session.
@@ -105,6 +113,8 @@ struct Open<'a> {
     leaving: bool,
     /// It can be asked to start one: its link to the app holds.
     reachable: bool,
+    /// It has no window left, and only waits for another program.
+    unused: bool,
 }
 
 /// What becomes of a session's question.
@@ -115,6 +125,8 @@ enum Choice {
     Join(u32),
     /// One it may join, or that would be in its way, is connecting or ending.
     Wait,
+    /// A desktop: this session is to end first.
+    MakeWay(u32),
     /// Ask the user: a second connection may close this one, which it can't join for what
     /// these settings say.
     Ask(u32, Vec<String>),
@@ -150,11 +162,18 @@ fn differences(a: &Join, b: &Join) -> Vec<String> {
 
 /// What to do about `new`'s question, with these sessions there, oldest first.
 fn choose(new: &Join, open: &[Open]) -> Choice {
+    let near: Vec<&Open> = open.iter().filter(|o| o.join.computer == new.computer && may_be_same(&o.join.account, &new.account)).collect();
+    // A desktop: with windows open, Windows asks in that session, where the user sees it.
+    if new.program.is_empty() {
+        if near.iter().any(|o| o.leaving) {
+            return Choice::Wait;
+        }
+        return near.iter().find(|o| o.unused && o.reachable).map_or(Choice::Connect, |o| Choice::MakeWay(o.id));
+    }
     // It says itself that it wants a connection of its own.
     if new.alone {
         return Choice::Connect;
     }
-    let near: Vec<&Open> = open.iter().filter(|o| o.join.computer == new.computer && may_be_same(&o.join.account, &new.account)).collect();
     let same = |o: &&&Open| o.reachable && !o.join.alone && o.join.account == new.account && o.join.settings == new.settings;
     if let Some(o) = near.iter().filter(|o| !o.leaving && o.connected).find(same) {
         return Choice::Join(o.id);
@@ -276,7 +295,7 @@ impl Launcher {
                 let Some(new) = sessions.get(&id).and_then(|r| r.sharing.join.as_ref()) else { continue };
                 let hosts = sessions.iter().filter(|(o, r)| **o != id && r.sharing.stage == Stage::Hosts);
                 let mut open: Vec<Open> = hosts
-                    .filter_map(|(o, r)| Some(Open { id: *o, join: r.sharing.join.as_ref()?, connected: r.connected, leaving: r.stopped || r.ended.is_some() || r.exit.is_some(), reachable: self.reaches(*o) }))
+                    .filter_map(|(o, r)| Some(Open { id: *o, join: r.sharing.join.as_ref()?, connected: r.connected, leaving: r.stopped || r.ended.is_some() || r.exit.is_some(), reachable: self.reaches(*o), unused: r.sharing.unused }))
                     .collect();
                 open.sort_by_key(|o| o.id);
                 choose(new, &open)
@@ -285,15 +304,42 @@ impl Launcher {
                 Choice::Wait => eprintln!("session {id}: waits for another session to this computer"),
                 Choice::Connect => self.let_connect(id, q),
                 Choice::Join(to) => self.hand_over(id, q, to),
+                Choice::MakeWay(to) => self.make_way(id, to),
                 Choice::Ask(to, differ) => self.ask_first(id, q, to, &differ),
             }
         }
     }
 
-    /// Session `id` connects for its program, and may be asked to start others.
+    /// Session `to`, which has no window left, is to end before session `id`, a desktop,
+    /// connects. (That waits: for its end, or for a window that shows there after all.)
+    fn make_way(&self, id: u32, to: u32) {
+        if self.with_session(to, |r| std::mem::replace(&mut r.sharing.makes_way, true)) != Some(false) {
+            return;
+        }
+        eprintln!("session {id}: a desktop: session {to}, with no window left, ends first");
+        if let Some((v, _)) = self.views.borrow().get(&to) {
+            v.send(&ToHosted::MakeWay);
+        }
+    }
+
+    /// Session `id` has no window left, and waits for another program (`on`); or has one again.
+    pub(crate) fn session_unused(&self, id: u32, on: bool) {
+        self.with_session(id, |r| {
+            r.sharing.unused = on;
+            r.sharing.makes_way = false;
+        });
+        self.settle_joins();
+    }
+
+    /// Session `id` connects for its program, and may be asked to start others. (A desktop
+    /// only connects.)
     fn let_connect(&self, id: u32, q: u32) {
         self.with_session(id, |r| {
             let s = &mut r.sharing;
+            if s.join.as_ref().is_some_and(|j| j.program.is_empty()) {
+                s.stage = Stage::Done;
+                return;
+            }
             s.stage = Stage::Hosts;
             let name = s.join.as_ref().map(|j| j.name.clone()).unwrap_or_default();
             s.programs.push(Program { number: 0, name, node: r.node, started: false, wait: s.wait.take() });
@@ -428,7 +474,7 @@ mod tests {
     }
 
     fn at(id: u32, join: &Join, connected: bool, leaving: bool) -> Open<'_> {
-        Open { id, join, connected, leaving, reachable: true }
+        Open { id, join, connected, leaving, reachable: true, unused: false }
     }
 
     #[test]
@@ -470,6 +516,25 @@ mod tests {
         assert_eq!(choose(&new, &[at(1, &alone, true, false)]), Choice::Ask(1, vec![]));
         assert!(matches!(choose(&new, &[at(1, &alone, false, false)]), Choice::Ask(..)), "nothing to wait for");
         assert_eq!(choose(&new, &[Open { reachable: false, ..at(1, &new, true, false) }]), Choice::Ask(1, vec![]));
+    }
+
+    #[test]
+    fn a_desktop_has_a_session_without_windows_end_first() {
+        let word = join("corp\\alice", &[("audiomode", "1")]);
+        let new = Join { program: String::new(), ..join("alice", &[]) };
+        fn unused(id: u32, join: &Join, leaving: bool) -> Open<'_> {
+            Open { unused: true, ..at(id, join, true, leaving) }
+        }
+        assert_eq!(choose(&new, &[]), Choice::Connect);
+        assert_eq!(choose(&new, &[at(1, &word, true, false)]), Choice::Connect, "Windows asks there");
+        assert_eq!(choose(&new, &[at(1, &word, true, false), unused(2, &word, false)]), Choice::MakeWay(2));
+        // Never shared, it is in the way all the same; and so it is of such a desktop.
+        assert_eq!(choose(&Join { alone: true, ..new.clone() }, &[unused(1, &Join { alone: true, ..word.clone() }, false)]), Choice::MakeWay(1));
+        assert_eq!(choose(&new, &[unused(1, &word, true)]), Choice::Wait);
+        // Out of reach, it isn't waited for; nor is one elsewhere.
+        assert_eq!(choose(&new, &[Open { reachable: false, ..unused(1, &word, false) }]), Choice::Connect);
+        assert_eq!(choose(&new, &[unused(1, &join("corp\\bob", &[]), false)]), Choice::Connect);
+        assert_eq!(choose(&new, &[unused(1, &Join { computer: "other:3389".into(), ..word.clone() }, false)]), Choice::Connect);
     }
 
     #[test]

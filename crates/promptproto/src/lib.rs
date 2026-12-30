@@ -229,10 +229,12 @@ pub struct Screen {
 
 /// A RemoteApp program about to be started, and the connection it would be started over:
 /// what [`ToLauncher::Join`] asks with. Two of the same `computer`, `account` and `settings`
-/// can share a session.
+/// can share a session. A desktop asks too, naming no program: whether a session is to end
+/// first.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Join {
-    /// As the server is asked for it (a path, or `||alias`), and its arguments.
+    /// As the server is asked for it (a path, or `||alias`), and its arguments. Empty: a
+    /// desktop.
     pub program: String,
     pub arguments: String,
     /// What the user calls it (cleaned).
@@ -964,6 +966,8 @@ mod tests {
             let m = ToLauncher::Join { id: 3, join: join(n) };
             assert_eq!(ToLauncher::decode(&m.encode()), Some(m));
         }
+        let desktop = ToLauncher::Join { id: 4, join: Join { program: String::new(), arguments: String::new(), name: String::new(), ..join(0) } };
+        assert_eq!(ToLauncher::decode(&desktop.encode()), Some(desktop));
         assert_eq!(ToLauncher::decode(&ToLauncher::Join { id: 3, join: join(JOIN_SETTINGS + 1) }.encode()), None);
         let l = ToLauncher::Join { id: 3, join: join(2) }.encode();
         let cut = l.trim_end().rsplit_once('\t').unwrap().0;

@@ -297,6 +297,14 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
             join::Next::Failed(why) => return Err(why),
         }
     }
+    // A desktop has a RemoteApp session there end first, if that one has no window left.
+    if protocol == Protocol::Rdp && cfg.remote_app.is_none() && connects {
+        match join::ask_desktop(&opts, &with_switches(&opts, &applied.clone().unwrap_or_default())) {
+            join::Next::Connect => {}
+            join::Next::Done => return Ok(ExitCode::SUCCESS),
+            join::Next::Failed(why) => return Err(why),
+        }
+    }
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;

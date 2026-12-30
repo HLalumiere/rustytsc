@@ -658,6 +658,7 @@ impl Launcher {
                 match news {
                     crate::viewport::ProgramNews::Started(number, error) => l.program_started(id, number, error),
                     crate::viewport::ProgramNews::Over(number) => l.program_over(id, number),
+                    crate::viewport::ProgramNews::Unused(on) => l.session_unused(id, on),
                 }
             });
         }

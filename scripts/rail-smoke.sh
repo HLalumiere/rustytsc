@@ -66,7 +66,8 @@
 #              session is logged off.
 #   together   the same with the app itself (rustytsc): programs started at once, one of which
 #              signs in for all (the first, called off, leaves it to the next); a setting
-#              apart asks before a second connection; --wait with the app running, with none,
+#              apart asks before a second connection; a desktop has a session with no window
+#              left end first; --wait with the app running, with none,
 #              and for a program that doesn't start.
 #   farm       signed in, the server redirects to another: the session goes on there, in the
 #              same process and window, at the size of now; keys typed before are not sent
@@ -1029,6 +1030,32 @@ together() {
     need "together: agreed to: the second connection asks for its password" said together "asks for credentials" 10 "$l" || return
     password
     expect "together: and there are two" eval 'said together "session [0-9]+: connected" 20 "$l" && [ "$(signed_in)" = 2 ]'
+    smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
+    unset 'SESSION[together]'
+
+    # A desktop, right after the last window closed: the session, which would wait 30 s for
+    # another program, ends first. (Windows would ask in it whether to let the desktop in, and
+    # sign both out if it logs off before.) With a window open, the desktop doesn't wait.
+    l=$(lmark together)
+    starts --app=notepad --logoff-after=30
+    said together "asks for credentials" 20 "$l" || { fail "together: before a desktop: no question for the password"; dump together; return; }
+    password
+    said together "session 1: connected" 20 "$l"
+    is_session 1 "$l"
+    need "together: a program, before a desktop" settled 8 shows together "Untitled - Notepad" || return
+    # (That server's windows outlive its connections: the ones from before are here too.)
+    for p in Notepad Paint; do while wm together "Untitled - $p" kill; do sleep 0.5; done; done
+    need "together: its windows closed, the session waits for another program" eval 'settled 8 count_is together 0 && sleep 1 && ! said together "session 1: exited" 0 "$l"' || return
+    starts
+    need "together: a desktop has it end first" said together "session 2: a desktop: session 1, with no window left, ends first" 10 "$l" || return
+    expect "together: it logs off" eval 'said together "session 1: exited \(status 0\)" 12 "$l" && said together "^The remote session was logged off\." 0 "$l"'
+    need "together: then the desktop asks for its password" said together "session 2: asks for credentials" 10 "$l" || return
+    expect "together: and not before" [ "$(tail -n +"$((l + 1))" "$W/together.log" | grep -anE 'session 1: exited|session 2: asks for credentials' | head -1 | grep -c 'exited')" = 1 ]
+    password
+    expect "together: the desktop connects" said together "session 2: connected" 20 "$l"
+    # (Full screen, it would keep the keyboard from what comes next.)
+    is_session 2 "$l" && kill -TERM "${SESSION[together]}"
+    expect "together: and ends when told to" said together "session 2: exited \(status 0\)" 8 "$l"
     smoke_term "^$BIN/rustytsc( |$)"; smoke_term "^$BIN/rustytsc-session .*together\.rdp"
     unset 'SESSION[together]'
 
