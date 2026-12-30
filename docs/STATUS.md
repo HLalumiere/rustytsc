@@ -24,8 +24,8 @@ Main is at 1.10.2 (2026-12-29), the latest release and the seventeenth: Dependab
   with Cancel; after a minute it asks whether to wait on. Not through a gateway or proxy, for
   a farm, a RemoteApp, or with automatic reconnecting off: there it is only said. A shutdown
   is said too, not "Connection failed".
-- **Checks:** `rt-server-smoke.sh`'s N and A14d, A14e, `reconnect-smoke.sh`'s U31. **Not
-  tried yet** on that computer.
+- **Checks:** `rt-server-smoke.sh`'s N and A14d, A14e, `reconnect-smoke.sh`'s U31. Tried
+  on that computer by the user (2026-12-30): it worked.
 
 ## Dependencies (2026-12-29, 1.10.2)
 Dependabot's #60 to #65, taken together: two of them don't build with our code as it was, and no CI runs for a pull request.
