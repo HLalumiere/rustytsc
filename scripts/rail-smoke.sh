@@ -1110,8 +1110,11 @@ together() {
     starts
     expect "together: a desktop beside a program's window doesn't wait" said together "session 2: asks for credentials" 8 "$l"
     expect "together: nor is that session to end" not said together "ends first" 0 "$l"
+    p=${SESSION[together]}
     is_session 2 "$l" && kill -TERM "${SESSION[together]}"
     said together "session 2: exited" 8 "$l" || fail "together: that desktop goes on"
+    # (The program's windows again, from here on.)
+    SESSION[together]=$p
     l=$(lmark together)
     # (That server's windows outlive its connections: the ones from before are here too.)
     for p in Notepad Paint; do while wm together "Untitled - $p" kill; do sleep 0.5; done; done
