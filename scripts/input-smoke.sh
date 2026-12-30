@@ -981,6 +981,7 @@ case_E1_unicode() {
         "key 0000 001C" "key 8000 001C" > "$W/unicode.want"
     settled 5 events_are "$W/unicode.want" "$m" key unicode
     same "E1: local text sends a as Unicode, Ctrl+A and Enter as keys" "$W/unicode.want"
+    nothing_held "E1: no key left down after local text and shortcuts" "$m"
     end_session 0
 }
 
