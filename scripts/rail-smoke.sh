@@ -326,6 +326,13 @@ altgr_tab() {
     heard "$1" "$m" "flags:0x8000 code:0x0030\)" 3 || return 1
     [ "$(times "$1" "$m" "keyboard event \(flags:0x0100 code:0x0038\)") $(presses "$1" "$m" 48) $(presses "$1" "$m" 15)" = "1 1 $2" ]
 }
+# held_tab NAME: a Tab held since before AltGr goes up there again.
+held_tab() {
+    local m
+    m=$(smark "$1")
+    kb +15 s50 +100 s700 -15 s50 -100 s50 +48 -48 s50
+    heard "$1" "$m" "flags:0x8000 code:0x0030\\)" 3 && heard "$1" "$m" "keyboard event \\(flags:0x8000 code:0x000F\\)" 1
+}
 # goes_to NAME CODE ID: the key reaches the server, with its window ID the active one then.
 goes_to() {
     local m
@@ -385,6 +392,7 @@ main_windows() {
     wm main "Untitled - Notepad" focus
     expect "K12: and one typed in the first, to that" settled 2 goes_to main 48 100
     expect "altgr: AltGr+Tab doesn't open Windows' window switcher: a Tab by itself is all that is sent" altgr_tab main 1
+    expect "altgr: a Tab held since before AltGr is let go there" held_tab main
     [ "$BREAK" = deaf ] || silent
     m=$(smark main)
     swaymsg workspace 2 > /dev/null

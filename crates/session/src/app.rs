@@ -1635,7 +1635,10 @@ impl App {
             // Desktops keep Alt+Tab, but not AltGr+Tab, which is Alt+Tab to Windows: its
             // window switcher has no place among a program's windows here. (An AltGr kept
             // here counts too: a Tab by itself isn't what was meant.)
-            self.swallow(evdev);
+            // One held since before AltGr is down there: its release has to go.
+            if !keymap::scancode(evdev).is_some_and(|sc| self.pressed.contains(&sc)) {
+                self.swallow(evdev);
+            }
             return;
         }
         let Some(sc) = keymap::scancode(evdev) else {
