@@ -22,7 +22,7 @@ use rdpfile::trust::Redirection;
 use crate::render::EnlargeFilter;
 
 /// `--debug` topics.
-pub const DEBUG_TOPICS: [&str; 9] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor", "vnc"];
+pub const DEBUG_TOPICS: [&str; 10] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor", "vnc", "spice"];
 
 /// FreeRDP's log levels, for `--log-level`.
 const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
@@ -119,6 +119,9 @@ pub struct Options {
     pub enlarge_filter: EnlargeFilter,
     /// `--sharpen=<percent>`: how strongly such a window is sharpened (0..=100).
     pub sharpen: Option<u32>,
+    /// `--plain-windows`: RemoteApp windows without the outline and the account's name that
+    /// tell them from local ones.
+    pub plain_windows: bool,
     /// `--decoder`: `None` tries NVDEC, VA-API, then software.
     pub decoder: Option<media::Backend>,
     /// `--copy-video`: the hardware decoder's pictures aren't drawn from where they are
@@ -243,6 +246,8 @@ Connection, sound and picture:
                            than its screen's: hard edges (default), or even strokes
                            without coloured fringes
   --sharpen=PERCENT        how much such a window is sharpened, 0 to 100 (default 0)
+  --plain-windows          RemoteApp windows without the blue outline and the account's
+                           name, which tell them from this computer's own
 
 Window:
   --title=TEXT             the window title
@@ -253,7 +258,7 @@ Window:
 
 Diagnostics:
   --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor,
-                           vnc (comma-separated); the RUSTYTSC_DEBUG environment
+                           vnc, spice (comma-separated); the RUSTYTSC_DEBUG environment
                            variable adds topics the same way
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
@@ -268,7 +273,7 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "from-elsewhere" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "test-decoder-fail" => false,
+        | "capabilities" | "list-devices" | "arrange" | "host-tab" | "copy-video" | "plain-windows" | "test-decoder-fail" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "enlarge-filter" | "sharpen"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
@@ -511,6 +516,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "arrange" => &mut o.arrange,
         "host-tab" => &mut o.host_tab,
         "copy-video" => &mut o.copy_video,
+        "plain-windows" => &mut o.plain_windows,
         "test-decoder-fail" => &mut o.test_decoder_fail,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;
@@ -859,6 +865,11 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("/v:h --test-drop=silent:9").is_ok());
         assert!(p("/v:h --test-decoder-fail").unwrap().test_decoder_fail);
         assert!(p("/v:h --copy-video").unwrap().copy_video && !p("/v:h").unwrap().copy_video);
+        assert!(p("/v:h --plain-windows").unwrap().plain_windows && !p("/v:h").unwrap().plain_windows);
+        // A file from elsewhere can't have its windows pass for this computer's.
+        let plain = rdpfile::RdpFile::parse_str("rustytsc plain windows:i:1\n");
+        assert_eq!(file_arguments(&plain, true), ["--plain-windows"]);
+        assert!(file_arguments(&plain, false).is_empty());
         assert!(p("/v:h --test-decoder-fail=1").is_err());
     }
 

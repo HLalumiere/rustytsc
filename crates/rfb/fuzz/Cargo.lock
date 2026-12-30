@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "1.10.2"
+version = "1.11.0"
 dependencies = [
  "thiserror",
 ]
@@ -234,7 +234,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "remote"
-version = "1.10.2"
+version = "1.11.0"
 dependencies = [
  "layout",
  "zeroize",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "rfb"
-version = "1.10.2"
+version = "1.11.0"
 dependencies = [
  "flate2",
  "layout",
@@ -251,6 +251,7 @@ dependencies = [
  "png",
  "remote",
  "thiserror",
+ "tls",
  "zeroize",
  "zune-jpeg",
 ]
@@ -304,6 +305,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tls"
+version = "1.11.0"
+dependencies = [
+ "openssl",
+ "thiserror",
 ]
 
 [[package]]

@@ -56,6 +56,8 @@ struct Running {
     /// Accounts from the connections directory, given when it first asks for each. Gone
     /// once it is connected, and when the directory is locked.
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
+    /// The password written in the file it was started with, until it asks for one.
+    file_password: Option<Zeroizing<String>>,
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
     /// What Save to Directory keeps of it, while no entry has it: `None` for a session
@@ -658,6 +660,7 @@ impl Launcher {
                 match news {
                     crate::viewport::ProgramNews::Started(number, error) => l.program_started(id, number, error),
                     crate::viewport::ProgramNews::Over(number) => l.program_over(id, number),
+                    crate::viewport::ProgramNews::Unused(on) => l.session_unused(id, on),
                 }
             });
         }
@@ -766,6 +769,7 @@ impl Launcher {
                 read_out: false,
                 dialogs: Vec::new(),
                 provided: Vec::new(),
+                file_password: None,
                 node: None,
                 settings: None,
                 pid,
@@ -1717,6 +1721,14 @@ impl Launcher {
         Some(id)
     }
 
+    /// Session `id`'s password, from the file it was started with: given once, when it
+    /// first asks for one.
+    pub fn give_password(&self, id: u32, password: Zeroizing<String>) {
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.file_password = Some(password);
+        }
+    }
+
     /// Write an answer to session `id`.
     fn answer(&self, id: u32, a: &ToSession) {
         if let Some(s) = self.sessions.borrow_mut().get_mut(&id) {
@@ -1757,6 +1769,7 @@ impl Launcher {
                         // Signed in: an account it never asked for (a gateway it didn't
                         // go through) isn't kept for the days it may run.
                         r.provided.clear();
+                        r.file_password = None;
                         if let Some(host) = r.recent.take() {
                             store::Recent::note(&host);
                         }
@@ -1781,6 +1794,13 @@ impl Launcher {
             }
             ToLauncher::Join { id: q, join } => return self.asked_to_join(id, q, join),
             ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy, redirected, accepted, allow_always, also_for } => {
+                // The opened file's own password. (Whatever the connection lacks: it is the
+                // server's, from whoever made the file, and not the user's.)
+                let own = self.sessions.borrow_mut().get_mut(&id).filter(|_| kind == AuthKind::Password && redirected.is_none()).and_then(|r| r.file_password.take());
+                if let Some(password) = own {
+                    eprintln!("session {id}: signs in with the file's password");
+                    return self.answer(id, &ToSession::Credentials { id: q, answer: Some(CredAnswer { user: String::new(), password: Secret(password), remember: false, always: false }) });
+                }
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows. It is for the computer the user chose, not
                 // for one a server redirected to.
@@ -1809,6 +1829,10 @@ impl Launcher {
                         prompts::credentials(q, kind, &host, also_for.as_deref(), &user, retry, remember, privacy, redirected.as_ref(), reply)
                     }
                 }
+            }
+            ToLauncher::Ssh { id: q, jump, text, choice, retry } => {
+                eprintln!("session {id}: the SSH tunnel asks {}", if choice { "whether to go on" } else { "for a password or a code" });
+                prompts::ssh(q, &jump, &text, choice, retry, reply)
             }
             ToLauncher::Key { id: q, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 eprintln!("session {id}: asks about a remote computer's key");

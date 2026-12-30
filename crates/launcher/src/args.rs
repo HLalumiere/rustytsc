@@ -93,8 +93,10 @@ usage: rustytsc [file] [/v:host[:port]] [switches]
   (nothing)        open the connection dialog
   file             connect with this connection file: an .rdp file, or a .rustytsc file
                    (rustytsc's own, for what isn't RDP). It asks first if the file is
-                   not one rustytsc saved. A VNC viewer's .vnc file and a Remmina
-                   profile (.remmina) connect with what rustytsc reads of them
+                   not one rustytsc saved. A VNC viewer's .vnc file, a Remmina
+                   profile (.remmina) and a virt-viewer file (.vv, as Proxmox gives)
+                   connect with what rustytsc reads of them; a .vv file that says it
+                   is for one connection is deleted once it is used, as virt-viewer does
   /v:host[:port]   connect to this computer, with the dialog's last settings
   vnc://host[:port]  connect to this computer over VNC, from a link (a desktop hands
                    one over). A link may come from anywhere, so it asks first, as a
@@ -108,8 +110,9 @@ The connections directory (encrypted, ~/.local/share/rustytsc/connections.rtd; o
 the desktop keyring, else its password):
   --connect=Group/Name     connect this entry of the directory
   --list                   print the directory's groups and connections (no passwords)
-  --import=PATH            add connection files (.rdp, .rustytsc; a VNC viewer's .vnc
-                           and Remmina's .remmina, without their passwords), folders
+  --import=PATH            add connection files (.rdp, .rustytsc; a VNC viewer's .vnc,
+                           Remmina's .remmina and virt-viewer's .vv, without their
+                           passwords), folders
                            of them, or another .rtd directory
                            (repeatable; creates the directory if there is none yet)
   --into=Group/Sub         the group --import adds to (else the top)

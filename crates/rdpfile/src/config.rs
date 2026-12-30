@@ -70,6 +70,25 @@ impl Address {
         }
     }
 
+    /// The virtual machine a ticket of Proxmox's stands for, in words ("machine 100 on
+    /// pve"), when that is what `host` is: its `.vv` files name no computer but give this
+    /// to the proxy they name, which knows by it where to connect
+    /// (`pvespiceproxy:TIME:MACHINE:NODE[:PORT]::SIGNATURE`, PVE's `assemble_spice_ticket`).
+    /// It is good for 40 seconds, so nothing is kept under such a name.
+    pub fn ticket(&self) -> Option<String> {
+        let (named, _) = self.host.strip_prefix("pvespiceproxy:")?.split_once("::")?;
+        let mut parts = named.split(':');
+        let (_, machine, node) = (parts.next()?, parts.next()?, parts.next()?);
+        let plain = |s: &str, ok: fn(&u8) -> bool| !s.is_empty() && s.len() <= 63 && s.as_bytes().iter().all(ok);
+        (plain(machine, u8::is_ascii_digit) && plain(node, |b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')).then(|| format!("machine {machine} on {node}"))
+    }
+
+    /// Whether it is a socket on this computer (its path is the `host`), and not a computer
+    /// on a network.
+    pub fn socket(&self) -> bool {
+        self.host.starts_with('/')
+    }
+
     /// `host` at `port`, unless it names no computer.
     fn named(host: &str, port: u16) -> Option<Self> {
         (!host.trim().is_empty()).then(|| Self { host: host.to_string(), port })
@@ -198,6 +217,7 @@ pub struct RdpConfig {
     pub alternate_shell: Option<String>,
     pub shell_working_directory: Option<String>,
     pub keyboard_hook: KeyboardHook,
+    pub local_text: bool,
     pub auto_reconnect: bool,
     pub auto_reconnect_max_retries: u32,
     pub display: DisplayConfig,
@@ -292,6 +312,7 @@ impl RdpConfig {
             kdc_proxy: non_empty(f.get_str("kdcproxyname")),
             alternate_shell: non_empty(f.get_str("alternate shell")),
             shell_working_directory: non_empty(f.get_str("shell working directory")),
+            local_text: b("rustytsc local text", false) && b("rustytsc unicode input", true),
             keyboard_hook: match i("keyboardhook", 2) {
                 0 => KeyboardHook::Local,
                 1 => KeyboardHook::Remote,
@@ -431,6 +452,7 @@ mod tests {
         assert_eq!(c.display.bpp, 32);
         assert!(c.redirection.clipboard);
         assert_eq!(c.keyboard_hook, KeyboardHook::FullscreenOnly);
+        assert!(!c.local_text);
         assert!(c.remote_app.is_none());
         assert!(c.security.signed_scope.is_none());
     }

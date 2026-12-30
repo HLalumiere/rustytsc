@@ -33,6 +33,13 @@ pub trait Backend: Send {
     /// (`None` reports failure).
     fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool;
 
+    /// The user pressed the keys that paste. For a protocol whose server can't ask for files:
+    /// the module does it in its place (a [`DataRequest`](crate::ClipboardEvent::DataRequest)
+    /// for the list, if the clipboard here holds one).
+    fn paste(&self) -> bool {
+        false
+    }
+
     /// Ask the server to resize the desktop to `width`×`height` pixels. A newer request
     /// replaces one not sent yet. The desktop then changes size like any server-side
     /// resize.

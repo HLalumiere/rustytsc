@@ -1,10 +1,10 @@
 //! The connection's thread behind [`remote::Backend`], against the strict server: what
 //! the session is told, in order, and what the server saw of what the session asked.
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
+use crate::session::{Handler, Keepalive, Patience, Reconnect, Session, SessionHandle, HTML_ID, HTML_NAME, RTF_ID};
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
-use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
+use remote::{CF_DIBV5, Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -79,8 +79,8 @@ impl Ask for Recorder {
 }
 
 impl Handler for Recorder {
-    fn reached(&mut self, address: std::net::SocketAddr) {
-        self.tx.send(Seen::Reached(address.port())).unwrap();
+    fn reached(&mut self, address: Option<std::net::SocketAddr>) {
+        self.tx.send(Seen::Reached(address.expect("TCP's").port())).unwrap();
     }
     fn connected(&mut self, width: u32, height: u32, name: &str) {
         self.tx.send(Seen::Connected(width, height, name.into())).unwrap();

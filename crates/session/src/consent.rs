@@ -90,7 +90,7 @@ fn shown(a: &Assessment) -> (Assessment, bool) {
     for address in [&mut a.target, &mut a.full_address].into_iter().flatten() {
         address.host = shorten(&address.host, &mut cut);
     }
-    for value in [&mut a.gateway, &mut a.kdc_proxy, &mut a.remote_app].into_iter().flatten() {
+    for value in [&mut a.gateway, &mut a.kdc_proxy, &mut a.remote_app, &mut a.proxy, &mut a.tunnel, &mut a.subject].into_iter().flatten() {
         *value = shorten(value, &mut cut);
     }
     match &mut a.signature {
@@ -114,6 +114,11 @@ fn shown(a: &Assessment) -> (Assessment, bool) {
         *items = some;
     }
     (a, cut)
+}
+
+/// The computer `a` names, for a question's text.
+fn computer(a: &Assessment) -> Option<String> {
+    shown(a).0.target.map(|t| clean(&t.ticket().unwrap_or(t.host), false))
 }
 
 /// The sentence above the summary, by what the signature says.
@@ -159,7 +164,7 @@ pub fn ask(a: &Assessment, file: &RdpFile, preset: Option<&[Redirection]>, can_r
     };
     let names: Vec<&str> = allowed.iter().map(|r| r.label()).collect();
     tell(&format!("Allowed: {}", if names.is_empty() { "nothing".into() } else { names.join(", ") }));
-    let host = shown(a).0.target.map_or_else(|| "the remote computer".into(), |t| clean(&t.host, false));
+    let host = computer(a).unwrap_or_else(|| "the remote computer".into());
     match line(&format!("Connect to {host}? [y/N]: "), true).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("y" | "yes") => {
             let remember = can_remember && yes(&format!("Don't ask again for connections to {host} that ask for no more than this? [y/N]: "));
@@ -175,7 +180,7 @@ fn from_launcher(a: &Assessment, summary: String, preset: Option<&[Redirection]>
     let names = |v: &mut dyn Iterator<Item = &Redirection>| v.map(|r| r.name().to_string()).collect::<Vec<_>>();
     let req_names = names(&mut requested.iter());
     let preset_names = names(&mut requested.iter().filter(|r| preset.is_some_and(|p| p.contains(r))));
-    let host = shown(a).0.target.map(|t| clean(&t.host, false)).unwrap_or_default();
+    let host = computer(a).unwrap_or_default();
     let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Consent {
         id,
         heading: heading(a).to_string(),

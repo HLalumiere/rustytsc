@@ -5,7 +5,7 @@
 pkgname=rustytsc
 pkgver=@VERSION@
 pkgrel=@RELEASE@
-pkgdesc="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
+pkgdesc="Remote Desktop (RDP), VNC and SPICE client for Wayland, like Windows' mstsc"
 arch=('x86_64')
 url="https://github.com/HLalumiere/rustytsc"
 license=('MIT OR Apache-2.0' 'Apache-2.0')
@@ -57,6 +57,9 @@ optdepends=(
   'libva-mesa-driver: H.264 decoded on AMD graphics'
   'intel-media-driver: H.264 decoded on Intel graphics'
   'pcsclite: smart cards'
+  'spice-gtk: SPICE, the screens of virtual machines'
+  'gst-libav: H.264 video from a virtual machine (SPICE)'
+  'openssh: VNC and SPICE through an SSH tunnel'
 )
 # (!lto: the C in some crates doesn't link with it. !debug: scripts/package.sh strips.)
 options=('!lto' '!debug')

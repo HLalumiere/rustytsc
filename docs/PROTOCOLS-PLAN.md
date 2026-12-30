@@ -2410,8 +2410,7 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
 
 ### V7. Later, each on its own
 
-- Connecting through SSH (`ssh -W host:port jump`, RFB over its pipes; passwords through
-  `SSH_ASKPASS` pointed at our prompt).
+- Connecting through SSH: done 2026-12-30 with SPICE's (see S3's progress there).
 - noVNC-style WebSocket transport, for Proxmox's console tickets.
 
 ### What VNC won't have
@@ -2440,9 +2439,42 @@ on a thread of its own, as FreeRDP runs on its own.
   implementing `Backend`, in the shape `freerdp` has.
 - The library is loaded at run time (`libloading`, as libsecret is): a build with SPICE
   still starts where spice-client-glib isn't installed, and SPICE says what is missing.
-- **Packages:** the .deb and .rpm depend on it (Ubuntu's `libspice-client-glib-2.0-8`,
+- **Packages:** the .deb and .rpm recommend it (Ubuntu's `libspice-client-glib-2.0-8`,
   Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
   and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
+
+**Progress (2026-12-30, branch `spice`):** the module is built, and the packages bring the
+library.
+- **`crates/spice-sys`** declares the two dozen functions used, by hand, and nothing is needed
+  to build: the rest of the library is GObject's properties and signals, which the `glib`
+  crate reaches by name. **`crates/spice`** runs it: `Session::connect`, a `Handler`, and
+  a `SessionHandle` that is the `Backend`.
+- **One connection in a process:** the library keeps its timers on GLib's default main
+  context, so the connection's thread runs that one. A second says so and ends.
+- **GStreamer reads its plugins before the library connects** (`ready_media`): under a second
+  the first time, but many on a slow disk. The library would do it with the first display,
+  while the 10 s for a picture run and the server waits; the session then ended with "shows
+  no picture", and QEMU crashed once as it was left (libspice-server 0.16.0).
+- **Nothing of this machine's is offered:** the library's own defaults share `~/Public`,
+  sound and USB devices; all are off until a setting asks for them.
+- **The .deb and .rpm recommend** the library, GStreamer's plugins for the video a machine
+  sends (base, good, libav) and ssh, and suggest the plugins ("bad")
+  with the parser that H.264 needs; without it such a video comes as pictures. apt and dnf install what is recommended; without it RDP and VNC are
+  whole, and SPICE says what is missing. On a bare Ubuntu 24.04 that is 231 MB to download
+  instead of 75. Arch's recipe names spice-gtk, gst-libav
+  and openssh as optional.
+- **The Flatpak builds it:** spice-protocol, usbredir, phodav and spice-gtk without GTK, each
+  licence with it. GStreamer, its decoders and ssh are the runtime's. No helper for USB
+  (polkit doesn't reach into the sandbox): only devices the user may open anyway.
+- **The AppImage uses the system's**, as it does FFmpeg: GStreamer's plugins are the
+  system's and must be of the library's own version. The system's libraries then sit beside
+  the session's, whose names are their own (`scripts/appimage.sh`).
+- **`rustytsc-session --capabilities`** has a line for it (`spice: yes (spice-client-glib
+  0.43)`), which the package tests read.
+- **Checked (2026-12-30), in clean containers:** the .deb on Ubuntu 24.04 and Debian 13, the
+  .rpm on Fedora 45, Arch's recipe, and the AppImage on all four (`appimage-test.sh`,
+  `aur-test.sh`). The smoke cases ran with the Flatpak's and the AppImage's own session; in
+  the Flatpak not those that need a password store, which the test desktop hasn't.
 
 ### S2. SPICE sessions (weight 3)
 
@@ -2462,6 +2494,177 @@ on a thread of its own, as FreeRDP runs on its own.
   `.vv` file names, through the certificate prompt; the ticket password through the
   password prompt; Proxmox's proxy (`spiceproxy`, an HTTP CONNECT).
 
+**Progress (2026-12-29, the same branch), the first part:** `spice://host:port` opens a
+session with a virtual machine's screen, keyboard, mouse and password.
+- **Picture:** changed rectangles are gathered, joined where they meet, and copied out a
+  frame at a time; with three frames not yet shown nothing is copied, and what changes
+  meanwhile is one later frame. Sizes change with the machine's screen. With and without
+  the GPU.
+- **Input:** keys by scancode, Pause, the locks, the wheel, five buttons; the mouse as a
+  place or as motion, whichever the machine takes, with the pointer locked by Ctrl+Alt+M.
+- **Password:** three tries, saved and held in the keyring as VNC's are (below).
+- **Left of S2:** nothing. (The rows every protocol has all do something for SPICE since
+  several monitors were built, below.)
+- **Checks:** unit tests, and `scripts/spice-smoke.sh` against a real QEMU with the
+  one-sector guest (30 s). A guest with a system in it: below, with the agent. **Not tried:**
+  another computer.
+
+**Progress (2026-12-29, the same branch), TLS and saved passwords:**
+- **The port says whether it has TLS:** `spice://host:port` takes either kind. The server is
+  reached once before the library connects (`crates/spice/src/reach.rs`): a port that
+  answers in TLS is used with TLS alone, for every channel; one that answers otherwise is
+  used as it is, and said not to be encrypted. A failed TLS handshake is an error, never a
+  reason to go on without. `spice security` ("Encryption", as VNC's) can require TLS.
+- **The certificate** is checked against the system's authorities and the host's name. One
+  that doesn't verify is the user's to judge, as VNC's is: remembered with "always", a
+  warning when it has changed, `--cert-fingerprint`. The library is then held to that
+  certificate's public key, or to one that verifies for the host by itself (its `verify`
+  as `pubkey+hostname`), so a server put in its place later gets nothing.
+- **Shared with VNC, not written twice:** the sign-in's rules are `session/src/signin.rs`
+  now, with their tests, for both; the handshake that leaves a certificate to the user is
+  `crates/tls`, for `rfb` and `spice`.
+- **A server that wants a channel without TLS** (QEMU's `plaintext-channel`) isn't given it:
+  without the display or the inputs the session ends, without the cursor it goes on.
+- **Doesn't work:** a certificate the user accepts, signed by an intermediate authority that
+  is sent without its unknown root: the library refuses the chain whatever the key. The
+  error says so; the root among the system's authorities helps.
+- **Not looked at:** a machine that migrates to another host during a session, which the
+  server tells the library to follow.
+- **Checks:** unit tests against the real library with servers that change their certificate
+  between the two connections; `spice-smoke.sh`'s `tls` and `trust`, the second through a
+  relay that sees each connection begin with TLS.
+
+**Progress (2026-12-29, the same branch), the agent: the window's size and the clipboard:**
+- **It may come and go:** the agent runs in the guest's system, so the session starts
+  without it and learns what it can do when it speaks (`Handler::capabilities`, which the
+  session's own `Event::Capabilities` carries on, as for VNC). Without it the picture is
+  scaled to the window.
+- **Size:** the first display takes the window's size, as "Resize the remote desktop" says.
+- **Clipboard:** text and pictures (PNG; from the machine a BMP too), both ways, 64 MiB at the
+  most; only what was copied, never what is merely selected. Text goes with the line ends the
+  agent asks for. The "Clipboard" setting turns it off, and a file from elsewhere has to be
+  allowed it, as for VNC. HTML, RTF and files don't go: the agent has no such types, but for
+  files in a folder it shares (S4).
+- **Checks:** unit tests of the conversions, and `spice-smoke.sh`'s `agent`: the real
+  spice-vdagent 0.23, run on this side with an X server of its own, behind a guest of one
+  sector that passes its bytes on (`tests/smoke/ses-agent.S`; some 36 KB a second).
+- **With a real system in the machine** (2026-12-29: Ubuntu 26.04's kernel and programs in
+  QEMU here, GNOME Shell 50 on Wayland, the packaged agent): the picture, moving ones too,
+  the pointer's shapes, clicks and typing; text and a picture both ways, 20 MB to the machine
+  in some 3 s and 10 MB from it in under 1 s; the agent stopped and started again during the
+  session. Nothing had to be changed.
+- **Whether the desktop follows the window is the guest's to do:**
+
+  | The machine's graphics | GNOME 50 on Wayland | Plasma 6.6 on Wayland | X with no desktop on it |
+  | --- | --- | --- | --- |
+  | virtio | follows | follows | only when told (`xrandr --auto`) |
+  | QXL | stays; remote-viewer gets no more | follows | only when told |
+  | plain VGA | stays, though its agent is asked | stays | follows |
+
+  With virtio and QXL the server gives the size to the graphics card, not to the agent. A
+  desktop that stays is scaled to the window.
+- **Plasma's clipboard manager waits for a copy only so long:** with a debug build, which
+  takes half a second to convert 10 MB, text over some 4 to 10 MB copied here came out empty there
+  (the guest's agent then hangs on to a transfer nobody reads). A release build is as quick
+  as remote-viewer is: 60 MB arrives. So the conversion's speed matters: measure it in a
+  release build when it is changed.
+- **libvirt** (12.0, its system service, 2026-12-29): a machine with virt-install's own
+  defaults (virtio graphics, the port chosen by libvirt, sound, USB redirection), at the
+  address `virsh domdisplay` gives: all of the above works, but for one thing seen in the guest:
+  its agent at times said "out of memory allocating clipboard buffer" for 10 MB copied there,
+  and the paste here gets nothing.
+- **A machine with 3D acceleration** (`gl=on`) shows no picture through a port, in rustytsc
+  ("shows no picture") or in remote-viewer (QEMU 10.2): it takes the local socket, S3's
+  `spice+unix`, and the GL scanout.
+- **Proxmox:** S3's `.vv` files, below.
+- **Not tried:** another computer.
+
+**Progress (2026-12-29, the same branch), sound and the microphone:**
+- **The machine's sound** plays through the player RDP and VNC use (`session::sound::Output`
+  over `crates/audio`), by the same rows: "Remote audio", "Audio buffer", "Sound delay". With
+  "Play on remote computer" or "Do not play" its channel isn't opened. The library decodes
+  (Opus), and is told how long until sound is heard, so that it shows video streams as late.
+- **The machine's volume** is ours to apply: QEMU leaves it to a client. Its scale is a volume
+  control's, the amplitude its cube, as virt-viewer has it: the same machine measured equally
+  loud in both (-10.1 and -28.9 dBFS).
+- **The microphone** ("Remote audio recording", off by default, asked about for a file from
+  elsewhere) is open only while a program in the machine records. `audio::Recorder` records
+  through PulseAudio's API, which PipeWire desktops serve, as FreeRDP does for RDP.
+- **A sound channel that fails** is said in the log, and the session goes on without it.
+- **Tried in the GNOME guest,** with an Intel HDA card and PipeWire there: a tone heard with
+  no gap, the desktop's volume and mute followed, a tone recorded there with no gap; and the
+  same with Proxmox's own sound device (`ich9-intel-hda`), through its proxy. A clip
+  that flashes and beeps at once: the sound came 94 ms after the picture with video as a
+  stream, 189 ms as plain drawing (the measuring's own delay in both); virt-viewer 108 and
+  212.
+- **Checks:** unit tests, and `spice-smoke.sh`'s case `sound`: a one-sector guest with a sound
+  card (`tests/smoke/ses-sound.S`) that plays a tone, turns it down, and sends back what it
+  records.
+- **Not there:** the least delay a server may ask for (`min-latency`, for its video's bit
+  rate). **Not tried:** a real sound card and microphone here,
+  a slow network.
+
+**Progress (2026-12-30, the same branch), reconnecting:** by VNC's rules and settings
+("Reconnect if the connection is dropped", "Reconnect attempts"), told in the same words.
+- **A broken connection is told from a closed one** by the channels' own sockets
+  (`crates/spice/src/link.rs`): the library says "closed" of both. A session is brought
+  back after a reset or a silence; one that the server closed has ended (the machine was
+  shut down, or another viewer took it), and isn't made again. If a server closes one
+  channel and resets another, it closed them.
+- **A dead link** is noticed after nine seconds, by TCP's keepalive on each channel: the
+  library waits for ever. A machine that stands still while its computer answers isn't
+  noticed: SPICE's client has nothing to ask it.
+- **The same library session connects again,** at once, then every three seconds. The
+  server is reached first as for a first connection, so a certificate accepted before isn't
+  asked about, and another one is. The password is the one held in the keyring; the library
+  keeps none between connections. A password that came with a file which names its own
+  authority is held for the session too now, though never saved.
+- **What comes back:** the picture, the keyboard and mouse, and with the agent the window's
+  size (the one it has by then) and the clipboard (what was copied meanwhile); sound that
+  still plays there, and the microphone. What was typed meanwhile isn't replayed.
+- **Proxmox:** a ticket is good for 40 seconds, so only an early break is made good. Later
+  the proxy refuses it, which ends the session at once, with the advice to get a new file.
+  (An answer of 401, 403 or 407 from any proxy is final.)
+- **Checked:** `scripts/spice-smoke.sh back`: a reset through a relay, a network that goes
+  silent (in a network namespace, which needs no root here), another viewer, and the
+  settings; with TLS and a password. GNOME in a real guest whose network goes away for some
+  fifteen seconds, on virtio and QXL (where GNOME doesn't take the window's size, with or
+  without a break), with a tone playing there, and with a program there recording;
+  Proxmox VE with a fresh ticket and a stale one.
+- **Not checked:** a real network that goes away, a machine that moves to another host.
+
+**Progress (2026-12-30, the same branch), several monitors:** "Use all my monitors",
+"Monitors to use" and "Span the monitors" work as for RDP and VNC, by the app's own code.
+- **A machine's displays are one desktop** (`crates/spice/src/displays.rs`), whether each is
+  a channel of its own (virtio graphics; several QXL cards, as Windows guests have) or a
+  part of one channel's picture (one QXL card, as Linux guests have).
+- **With the agent** the machine gets our monitors as its displays. They are numbered from
+  left to right, since guests lay them out in that order: the agent has no way to say where
+  they lie. So monitors one above the other show right, but in the guest they are side by side.
+  Those already on get their size first, then the others are switched on: Plasma keeps the
+  old size, and overlaps them, otherwise.
+- **Without it,** or where the machine doesn't take the layout within 2.5 s, its own
+  displays go each on one of our monitors. With fewer displays than monitors the first
+  monitors are used, and the log says so.
+- **A display asked off isn't shown any longer,** whatever the server sends for it: QEMU
+  goes on with a black picture of the same size and doesn't tell. The guest needs some
+  four seconds to move its windows over.
+- **A session on one monitor** shows the first display alone where the agent can switch the
+  others off (left on by an earlier session, say), and all of them side by side where not.
+- **Reconnecting** brings back all of them, or those that are wanted by then.
+- **How a machine gets several displays** is its owner's setting: `max_outputs` of QEMU's
+  virtio or QXL card, "heads" in libvirt, Proxmox's "SPICE dual monitor".
+- **Checked:** `scripts/spice-smoke.sh displays` (a one-sector guest with two graphics
+  cards, a real agent). GNOME and Plasma in a real guest, on virtio and on one QXL card
+  with two outputs: two monitors, spanning, a monitor unplugged and back, a window
+  afterwards; on virtio with GNOME also three monitors for two displays and a network that
+  goes away; GNOME with two QXL cards, which keeps its own sizes there. Proxmox VE with
+  its dual-monitor setting, through its proxy: two monitors, and one unplugged.
+- **Known:** the library sometimes logs "decode: assertion 'image != NULL' failed" as the
+  displays change right after connecting (2 of 18 such sessions with Plasma, none of 18
+  with GNOME). The picture was right each time; the cause isn't known.
+- **Not tried:** X11 desktops, more than two displays.
+
 ### S3. SPICE connections (weight 2)
 
 - Its catalog rows (`spice ` prefix: TLS port, CA, host subject, proxy, video codec,
@@ -2473,12 +2676,118 @@ on a thread of its own, as FreeRDP runs on its own.
 - An `ssh` jump (`ssh -W`), shared with VNC's V6 if that came first, for libvirt over
   SSH as virt-manager does.
 
+**Progress (2026-12-29, the same branch): `.vv` files, and Proxmox with them.** Opened from
+the file manager or as `rustytsc FILE`, a `.vv` file connects after the question every file
+from elsewhere gets, which names its proxy and says when it brings its own certificate
+authority. For SPICE and for VNC (without a proxy).
+- **The file** becomes ours: `spice proxy`, `spice ca` (the PEM, on one line, no row in the
+  dialog), `spice host subject`. A window unless it says `fullscreen=1`, as in virt-viewer.
+- **Its password** never goes into a file or a command line: the app keeps it in memory and
+  gives it once, when the session asks. A file with `delete-this-file=1` is deleted once its
+  session has started, as virt-viewer does, and isn't imported or opened in the dialog:
+  it is good for one connection.
+- **Proxmox's "computer" is a ticket** (`pvespiceproxy:TIME:MACHINE:NODE:PORT::SIGNATURE`),
+  good for 40 s, the password for 30. People see "machine 100 on pve"; it is in no list of
+  recent computers. A stale one says to get a new file. Its proxy reads the ticket from the
+  Host line of the CONNECT, not from the CONNECT itself.
+- **The certificate** is checked with the file's authority alone, and against its subject
+  instead of the host's name; one that fails is asked about, as elsewhere. Where someone
+  else's file names an authority, a subject or a proxy, the question says each, no saved
+  password is used and none is saved, and "Don't ask me again" isn't offered: the file
+  could name any computer and vouch for whoever answers.
+- **Its values are a GLib key file's:** `\\`, `\s` and the like are undone as GLib does,
+  so a password or a subject with a backslash is what virt-viewer reads.
+- **Tried with Proxmox VE 9.3.1** in a virtual machine here, one node: a machine without a system, and the
+  GNOME guest above inside it, on VirtIO graphics (all of the guest's checks pass, its size
+  too) and on QXL (all but GNOME's size, as everywhere). The file came from the API call
+  the SPICE button makes (`pvesh create .../spiceproxy`), not from a browser.
+- **Checks:** `spice-smoke.sh`'s case `proxy` (a proxy that wants the ticket as Proxmox's
+  does), `launcher-smoke.sh`'s V3 and V4.
+- **Not tried:** a cluster, where the proxy passes the connection on to another node; a node
+  with a certificate of the user's own; oVirt's files; a file from a browser's download.
+
+**Progress (2026-12-30): sockets, links and Remmina's entries.**
+- **`spice+unix:///its/path`** is a machine's socket on this computer, in Computer, in a file
+  and as a link. Nothing goes over a network, so nothing is said of encryption, "Require it"
+  lets it through, and a saved password is used without a question. The path is kept to the
+  letter, in remembered answers too.
+- **`spice://` and `spice+unix://` links** from other programs open rustytsc, by the rules
+  VNC's have: a link says where to connect and nothing more, and is asked about.
+- **Remmina's SPICE profiles** are imported: address or socket, TLS required, clipboard,
+  sound. Its certificate file, folder, smart card, proxy and "view only" are named as left
+  out. Its compression and video codec come over too. Tried with a file that Remmina 1.4.43
+  wrote.
+- **Checked:** `spice-smoke.sh`'s case `socket`, unit tests.
+- **Not tried:** a link clicked in a browser; a password on a socket; a machine with 3D acceleration on its socket;
+  libvirt's machines without a listening port, which only libvirt itself can open.
+
+**Progress (2026-12-30): compression, the video codec, and SSH (for VNC too).** S3 is done.
+- **"Compression" and "Video"** (Experience, advanced) ask the server, on each display
+  as it opens. One that can't be asked says so in the log. Empty leaves it to the server.
+  They are asked once the display has a picture, not as its channel opens: libspice-server
+  0.16.0 crashes, and the machine with it, if it is asked for a codec before that while a
+  video plays (its process ends with a segmentation fault). Not reported to its makers.
+- **"SSH tunnel"** (Network, advanced; `user@computer:port`) takes a VNC or SPICE connection
+  through another computer. The system's own `ssh` does it, with its settings, keys and
+  known computers (`crates/session/src/tunnel.rs`, `crates/remote/src/tunnel.rs`). Not
+  `ssh -W`, which carries one connection where SPICE needs several, but `ssh -N -L` with
+  sockets in a private folder: no port listens here.
+- **ssh's questions** (a new computer, a password, a passphrase, a code) come in rustytsc's
+  dialogs, or on the terminal. The answers aren't saved, so a tunnel made again asks again.
+  A key in the agent asks nothing; the Flatpak is let to the agent for it.
+- **Only the user's own files** may name one. From a file of someone else's no ssh is
+  started, the question before connecting says so, and an imported entry's note names it.
+- **Encryption:** where the SSH computer is the server's own (`localhost`, or a socket
+  there), the session counts as protected; else it is unencrypted from there on, and that is
+  said. Saved passwords are kept apart by the tunnel they go through.
+- **Remmina's VNC and SPICE profiles** bring their SSH tunnel; for RDP it is named as left
+  out.
+- **Limits:** SPICE goes through one only to a port without TLS (the library refuses TLS on a
+  socket). Not together with a SPICE proxy.
+- **Checked:** `spice-smoke.sh`'s cases `packing` and `tunnel`, `vnc-smoke.sh`'s section on
+  tunnels, both with a stand-in for ssh; the real ssh against the test Proxmox's sshd (a new
+  computer, a key with a passphrase, wrong passwords, a changed key, a tunnel that breaks);
+  the launcher's dialogs by eye.
+- **Not tried:** a code from a second factor; a jump on another computer.
+
 ### S4. SPICE redirection (weight 2)
 
 - **USB:** usbredir, under the same "USB devices" setting and picker as RDP's
   redirection (one row, both protocols), with the same udev rule.
 - **Folders:** the WebDAV channel, under the same "Drives" setting as RDP's.
 - Smart cards only once RDP has them (M4), on the same setting.
+
+**Progress (2026-12-30): folders, USB devices and pasted files.** The rows, the picker and
+the question for a file from elsewhere are RDP's.
+- **Folders:** the library serves one folder over WebDAV. One that is shared is served
+  itself; several are attached to the virtual folder at the top of its server, each under
+  its own name. One that is to have another name (`work(/srv/x)`, "Removable media", a
+  second `data`) is inside a folder of that name. A removable drive's folder comes once it
+  is there. (They were links in a private folder first: libphodav follows none since 3.1,
+  a security fix, and answered 403 in the Flatpak; Arch has that version too. A link
+  inside a shared folder can't be opened there either.) Without the setting the channel
+  isn't opened. No port listens here. The machine needs the channel
+  `org.spice-space.webdav.0` and spice-webdavd.
+- **USB devices:** each one plugged in is offered to the session, which says whether the
+  machine gets it (by the device itself, not only its place, which another may have taken).
+  The library takes it through its own helper, by the desktop's rules (polkit), so no udev
+  rule is needed. The machine needs a "USB redirection" device for each; without one the log
+  says so.
+- **Pasted files** (S6's): the agent takes files but can't ask for them, so Ctrl+V or
+  Shift+Insert in the session sends those copied here, unless something newer was copied in
+  the machine. Never because the machine asks. They land in its Downloads folder or on its
+  desktop, which a notice says. Files only, no folders, and only from here to the machine:
+  files copied in the machine don't come here (shared folders do that). A paste from the machine's own menu
+  doesn't count. An agent without a Downloads folder refuses, and the reason is shown.
+- **Checked:** `spice-smoke.sh`'s cases `folders` (a stand-in for spice-webdavd,
+  `tests/smoke/webdav.py`) and `files` (the real agent). A real GNOME guest took two pasted
+  files, 30 MB, unchanged. The real spice-webdavd in that guest: lists, reads (40 MB,
+  unchanged) and writes, and the desktop mounts it. USB with the library's emulated CD drive and QEMU, by a test run by
+  hand (`a_usb_device_is_handed_over`): handed over, and given back at the end.
+- **Known:** the library's WebDAV server, with a newer GLib than it was made for, writes
+  "GFileInfo created without etag::value" to the log for each file. It answers all the same.
+- **Not tried:** a real USB device, and the desktop's question for it; removable
+  drives; Windows as the guest.
 
 ### S5. Tests, smoke and docs (weight 1)
 
@@ -2495,9 +2804,253 @@ on a thread of its own, as FreeRDP runs on its own.
 ### S6. Ahead of the others (weight 2)
 
 The rest of "SPICE: what we add": GPU video decoding through GStreamer's hardware
-decoders, relative mouse in server mode, file paste through the agent, auto-reconnect,
+decoders, relative mouse in server mode, file paste through the agent (done, see S4),
+auto-reconnect (done),
 `scripts/compare-spice.sh` against remote-viewer and Remmina. The dmabuf scanout for local
 3D VMs waits for bare metal, as P7 does.
+
+**Progress (2026-12-30): decoding on the graphics card, and the comparison.** S6 is done, but
+for the dmabuf scanout.
+- **Decoding on the graphics card doesn't happen by itself on an NVIDIA card** (spice-gtk
+  0.42, libspice-server 0.16.0, GStreamer 1.28, an RTX 4070 Ti; Remmina the same with H.264).
+  The library plays video through GStreamer, which picks the card's decoders for a file. In a
+  session it passes them over:
+  - VP8 comes in 4:2:0, which the card takes, but the library announces it without its size,
+    and GStreamer only considers the card's decoders, which have limits, where that is known.
+  - H.264 and VP9 come in 4:4:4: the server converts the screen to whatever its encoder
+    takes, and that is the format that keeps coloured text sharp. In
+    these two codecs the card refuses it. (RDP's AVC444 isn't such a stream: it is two of
+    4:2:0, which we combine.)
+  - H.265 in 4:4:4 the card does decode, but this server sent MJPEG when asked for H.265. Its
+    library names only Intel's encoders for it (msdk, vaapi), not x265 or NVIDIA's; not tried
+    on a host with an Intel card.
+  - On plain VGA the server sends strips 32 pixels wide; the card takes 48 and up.
+  - MJPEG, the server's usual choice, the library decodes itself, on the processor.
+
+  For Intel cards the library has a way of its own, which names the decoder (read in its
+  source, not tried).
+- **It can be had for VP8** (a prototype, not built in): with the size added to what the
+  library announces, `nvvp8dec` decodes a real session's video, and the picture is right.
+  That alone saves nothing: the colours are still converted on the processor. By
+  `gst-launch-1.0`, processor time a frame, 240 frames, start-up included:
+
+    | VP8 | 1920x1080 | 3840x2160 |
+    |---|---|---|
+    | Decoded and converted by the processor | 3.1 ms | 6.8 ms |
+    | Decoded by the card, converted by the processor | 3.2 ms | 10.4 ms |
+    | Decoded by the card, converted by OpenGL, copied back | 3.7 ms | 3.7 ms |
+
+  The last row is mostly OpenGL's start, about the same at both sizes, so a longer video
+  gains more.
+- **Measured again in real sessions (2026-12-30), and left out: the user's decision.** GNOME at 1920x1080, a
+  1080p film over the whole screen, Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2,
+  1 Gbit/s, drawn in shared memory; the session's processor time, as part of one core:
+
+    | | QXL | virtio |
+    |---|---|---|
+    | MJPEG by the processor (the server's usual choice) | 12 to 14 % | 44 % |
+    | VP8 by the processor | 23 % | 87 to 93 % |
+    | VP8 by the card (prototype) | 13 % | 158 %, and a broken picture |
+    | H.264 (4:4:4) by the processor | 31 % | not measured |
+
+  - *Only QXL can gain.* On every other card QEMU sends the screen as strips 32 pixels wide
+    (measured on virtio: 50 streams at once, 32x1080 each), and the card takes 48 and up.
+    And QEMU sends video at all only when told to: `streaming-video` is off by default.
+  - *It needs no OpenGL.* What made the first prototype save so little was GStreamer's own
+    conversion from the card's NV12 to BGRx (2 ms a frame at 1080p). By way of I420 it is quick:
+    decoded and converted in 1.1 ms a frame instead of 4.8 (4K: 4.1 instead of 8.6; with
+    OpenGL 2.8 and 2.7).
+  - *VP8 on the card costs what MJPEG costs without it.* It gains only for those who choose
+    VP8 for its size: 5 MB for 9 s of this film, where MJPEG took 34.
+  - *H.264 in 4:4:4 the card can't decode at all:* FFmpeg, asking NVDEC directly, is refused as
+    well ("Hardware is lacking required capabilities"). It is one stream in 4:4:4, so there is
+    nothing to split as with RDP's AVC444. The same goes for VP9, whose decoder takes
+    profiles 0 and 2 only.
+  - How it could be built: the library hands its pipeline to a program only for surfaces in
+    "streaming mode", but GStreamer takes decoders that a program registers. One of ours for VP8
+    could read the size from the first picture, and give strips and failures to `vp8dec`.
+- **`scripts/compare-spice.sh`** plays a film and answers keys in a one-sector machine
+  (`tests/compare/film.S`), and measures each viewer as `compare-vnc.sh` does. 10 s a run,
+  one run each, 1280×720, on this computer, drawn in shared memory:
+
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | Film as pictures: frames a second | 29.9 | 30.1 | 30.1 |
+    | Film: processor | 39.8 % | 45.1 % | 43.5 % |
+    | Film: from a key to its picture, half within | 79 ms | 149 ms | 144 ms |
+    | Text: frames a second | 29.9 | 30.0 | 30.1 |
+    | Text: processor | 18.5 % | 27.1 % | 26.9 % |
+    | Quiet: processor | 0.1 % | 0.5 % | 0.5 % |
+    | Quiet: from a key to its picture, half within | 31 ms | 134 ms | 134 ms |
+    | Film at 10 Mbit/s: frames a second | 2.1 | 3.3 | 2.3 |
+
+  - All three use the same library, so what differs is the drawing and the waiting around it. At
+    10 Mbit/s all are poor: too few frames and keys to call one the better.
+  - With OpenGL done by the processor (no graphics card) rustytsc takes twice the time for
+    the film; `--renderer=shm` is the better choice on such a computer.
+  - An earlier round without Remmina gave the same picture (film 41.6 and 45.8 %).
+- **Film sent as video isn't compared:** the results jump about for every viewer (5 to 30
+  frames a second in the same run made again). The server turns to video for some connections
+  only, and the library drops frames that come late, which it can't make up for when no
+  sound plays.
+- **Striped pictures on a slow link come from the server:** see the next progress note.
+
+**Progress (2026-12-30): slow connections.** Measured with `scripts/compare-spice.sh --links`
+(new: one link that all channels share, with a delay, in a network of its own) and a small
+client that counted the server's messages. What was built from it is in the next note.
+- **A 1080p desktop: slow links are slow in every viewer** (GNOME 50 on virtio at 1920x1080,
+  Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2, each viewer full screen and drawing
+  in shared memory). *Mixed*: a 720p video beside a terminal that prints 10 lines a second.
+  *Full*: a 1080p video over the whole screen. The video pans over a photo at 30 frames a
+  second. Two runs of 11 s each, their mean: frames a second / from a key to its picture, half
+  within / processor:
+
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | Mixed, 10 Mbit/s, 30 ms | 3.1 / 782 ms / 5 % | 2.9 / 840 ms / 21 % | 3.1 / 827 ms / 19 % |
+    | Mixed, 50 Mbit/s, 20 ms | 3.1 / 979 ms / 6 % | 3.1 / 1006 ms / 20 % | 3.1 / 1005 ms / 20 % |
+    | Mixed, 1 Gbit/s, 1 ms | 22.9 / 107 ms / 45 % | 22.9 / 187 ms / 57 % | 23.3 / 195 ms / 58 % |
+    | Full, 10 Mbit/s, 30 ms | 7.8 / 490 ms / 9 % | 8.2 / 645 ms / 24 % | 7.4 / 592 ms / 24 % |
+    | Full, 50 Mbit/s, 20 ms | 5.9 / 811 ms / 16 % | 5.5 / 1014 ms / 32 % | 5.6 / 1010 ms / 33 % |
+    | Full, 1 Gbit/s, 1 ms | 25.7 / 113 ms / 96 % | 22.3 / 215 ms / 96 % | 22.8 / 192 ms / 96 % |
+
+  - *50 Mbit/s is no better than 10*, and for the full screen it is worse: the server takes it
+    for fast, so it sends photos without loss instead of as JPEG, and lets half as many messages
+    be on their way (40, not 80). The mixed desktop used 18 of the 50 Mbit/s.
+  - What rustytsc has over the others here is the time to a key's picture (little on a slow
+    link, about half on a fast one) and a quarter to a half of their processor time on slow
+    links. Its frames are theirs.
+  - At 1 Gbit/s a full-screen video keeps one processor core busy in all three.
+  - The scripts: `~/.cache/rustytsc/desktop-probes/spice-1080p` on the development machine.
+- **Where only a small part of the screen moves, rustytsc is ahead.** Proxmox VE 9.3's own QEMU 11.1.3 with
+  libspice-server 0.15.2, plain VGA, a film in a 320x240 window beside a page, keys pressed
+  meanwhile; medians of three runs of 12 s; the colours are right in all three:
+
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | 10 Mbit/s, 30 ms: frames a second | 22.5 | 20.5 | 20.3 |
+    | From a key to its picture, half within | 134 ms | 224 ms | 226 ms |
+    | Processor | 5.6 % | 21.8 % | 23.2 % |
+    | 3 Mbit/s, 60 ms: frames a second | 12.0 | 10.2 | 10.2 |
+    | From a key to its picture, half within | 383 ms | 437 ms | 470 ms |
+    | Processor | 2.5 % | 15.4 % | 16.2 % |
+
+- **libspice-server 0.16.0's JPEG is broken: a known fault of the server's.** Where it takes a
+  connection for slow (under 10 Mbit/s as it measures it, and distance counts: 100 Mbit/s at
+  80 ms is slow too), photos and films go out as JPEG, and its encoder is given 32-bit pixels
+  as if they were 24-bit (`jpeg-encoder.c`: the right format is set, then overwritten).
+  A quarter of the columns are missing and the rest have wrong colours, in every viewer.
+  Seen on plain VGA; the server's JPEG goes out on virtio and QXL as well, and the encoder
+  doesn't know the card. 0.15.2 has it right. A fix was sent to the spice-devel list.
+- **No workaround for it (the user, 2026-12-30):** slow connections are supported with servers
+  whose JPEG is right. Asking for GLZ instead was built, tried and taken out: the colours are
+  right on 0.16.0, but a film's pieces weigh 12 times as much (68 KB for 5.7), which working
+  servers would have paid for. With 0.16.0, "Compression" set to GLZ or LZ4 does the same by
+  hand, or `jpeg-wan-compression=never` on the server.
+- **What the machine's graphics card does** (GNOME 50, server 0.16.0; a terminal that prints 30
+  lines a second, and a film of 30 frames a second in 640x360; how often a point of it is drawn
+  anew, one run of 8 s each):
+
+    | | Plain VGA | virtio | QXL |
+    |---|---|---|---|
+    | Terminal: pieces, and KB, for one refresh | 1120, 234 | 1120, 233 | 1, 10.6 |
+    | Terminal: refreshes a second at 10 Mbit/s, 30 ms | 1.9 | 1.9 | 28 |
+    | at 1 Gbit/s | 15 | 15 | 28 |
+    | Film: KB for one refresh at 10 Mbit/s | 105 | 107 | 255 |
+    | Film: refreshes a second at 10 Mbit/s, 30 ms | 10.4 | 10.5 | 4.8 |
+    | at 1 Gbit/s | 26 | 26 | 31 |
+
+  - *virtio and VGA* go through QEMU's `ui/spice-display.c`. It compares the screen with a copy
+    in blocks 32 pixels wide, and each run of changed rows in a block is a drawing of its own
+    (`qemu_spice_create_update`); nothing puts neighbours together, and no option changes it. A
+    line of text is about one piece for every 32 pixels. The server lets 80 messages be on
+    their way, so 1100 take 14 round trips; and so small, they hardly pack.
+  - *QXL's* own driver in the machine sends one picture around all that changed, with the parts
+    as a clip list (`qxl_draw_dirty_fb`). GLZ then finds the last page in it, a line higher up.
+  - *Films* are the other way round: QXL's picture is the whole screen each time (1024x768
+    there, 1280x800 on the others), mostly packed without loss, where the others' pieces of film
+    go as JPEG. (A film that covers the screen: not tried.)
+  - So a Linux machine for text is better off with QXL, on a slow connection above all. It is
+    QEMU's doing, the same for every viewer; only QEMU could join the pieces.
+  - *virtio with 3D* (`gl=on`) doesn't cut the screen up: the viewer's own computer is handed
+    the picture by the graphics card (`spice+unix`), and since QEMU 10.2 with libspice-server
+    0.15.3 or newer a remote one gets the whole screen as H.264, up to 30 a second unless
+    `max-refresh-rate` says otherwise (read in both sources; older servers refuse a port with
+    `gl=on`). Not seen working: on this computer's NVIDIA card QEMU says "failed to get fd for
+    texture" and nothing is sent, which may be all there was to "shows no picture" under S2. To
+    be tried on an Intel or AMD card.
+- **Tried, and of no use:** another packing for text (the server's own choice is the lightest);
+  less on its way, by a small receive buffer (VGA: a key took 383 to 395 ms without, 393 to 432
+  ms with; virtio: no difference either); acknowledging more often (the server stops sending).
+- **Not tried:** a real distant server; QXL with a small receive buffer as seen on the screen;
+  films on QXL at 2 Mbit/s; Windows.
+
+**Progress (2026-12-30): faster over distance.** What the measurements above led to, both in
+rustytsc alone.
+- **A distant server is met calmly** (`crates/spice/src/link.rs`, `Link::meet`). The server
+  tests the connection as a session starts, with 256 KB on the main channel, and calls it slow
+  under 10 Mbit/s. What it then does suits every distant connection: photos and films as JPEG,
+  and 80 messages on their way, not 40. So where the server is 5 ms away or more, that
+  channel's receive buffer is kept small until the first picture, and the test takes 0.3 s.
+  Text and drawings are still exact. Nearer servers are left to judge for themselves.
+- **The same through an SSH tunnel** (`crates/session/src/beside.rs`): each channel goes by a
+  socket of rustytsc's before `ssh`'s, which holds the test back for 0.3 s where the server is
+  5 ms away or more. Nothing is run on the SSH computer for that.
+- **A script beside the server, through SSH** (`beside.sh`; "Speed up through the SSH computer
+  (experimental)", `rustytsc ssh helper`, **off by default: the user, 2026-12-30**).
+  [SSH-HELPER.md](SSH-HELPER.md) says what it does and needs, and shows it.
+  - It confirms the display's messages to the server at once, so the 80 no longer count.
+    rustytsc measures the connection and tells it how much may be on its way: what is carried in
+    the round trip and 60 ms. `ssh` packs the stream (`Compression=yes`), and runs the script
+    through the connection that is there (`-M`, `-S`).
+  - *Why bash:* it was Python first, and the bare images of Debian, Ubuntu, Fedora and Arch have
+    none. All four have bash; Debian and Ubuntu have Perl, Fedora and Arch GNU awk.
+  - *Counting is the hard part:* up to 17,000 messages a second, with zero bytes in them. `od`
+    and awk took 70 % of a core, and `od` kept back its last bytes, at which the server waited
+    for ever. Perl, or awk on lines that end at zero bytes (every length ends with one), take
+    0.3 to 1.9 % and 1.3 to 10 %. Debian's own awk (mawk) can't, but Perl is always there.
+  - *Tried against a strict server:* 1,440 short sessions with Perl and 180 with GNU awk, none of
+    which waited for ever or left anything running.
+- **Measured** as the 1080p table above, all in the same rounds: frames a second / from a key to
+  its picture, half within / processor:
+
+    | | rustytsc | rustytsc with the helper | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|---|
+    | Mixed, 10 Mbit/s, 30 ms | 3.1 / 748 ms / 5 % | 6.3 / 460 ms / 14 % | 3.0 / 831 ms / 18 % | 3.0 / 822 ms / 19 % |
+    | Mixed, 50 Mbit/s, 20 ms | 5.1 / 344 ms / 8 % | 28.2 / 111 ms / 33 % | 3.1 / 1010 ms / 21 % | 3.0 / 1010 ms / 21 % |
+    | Mixed, 1 Gbit/s, 1 ms | 22.6 / 94 ms / 46 % | 27.8 / 82 ms / 27 % | 22.3 / 195 ms / 59 % | 22.8 / 184 ms / 59 % |
+    | Full, 10 Mbit/s, 30 ms | 7.7 / 528 ms / 9 % | 8.3 / 542 ms / 13 % | 7.8 / 592 ms / 22 % | 7.2 / 566 ms / 22 % |
+    | Full, 50 Mbit/s, 20 ms | 27.0 / 122 ms / 33 % | 29.0 / 107 ms / 43 % | 5.6 / 1022 ms / 30 % | 5.9 / 1026 ms / 30 % |
+    | Full, 1 Gbit/s, 1 ms | 25.5 / 110 ms / 94 % | 29.2 / 85 ms / 34 % | 23.7 / 200 ms / 95 % | 23.8 / 200 ms / 96 % |
+
+  (With the helper as it was in Python. The script does the same: 6.5, 28.4 and 28.2 a second
+  for the mixed desktop, 8.6, 28.8 and 28.8 for the full screen.) A tunnel without it: 3.0, 5.1
+  and 22.3, and 8.1, 26.6 and 25.2. Both by a stand-in for `ssh` over the shaped link, packed as
+  `ssh` does. The real `ssh`, with the test Proxmox's server, was tried for its working, not its
+  speed.
+- **With libspice-server 0.16.0** distant connections over 10 Mbit/s now get its broken JPEG too,
+  which they didn't before: "Compression" set to GLZ or LZ4 keeps the pictures right.
+- **Tried, and left:** LZ4 on a fast network halves our processor time but takes 930 Mbit/s of a
+  gigabit, for no more frames.
+- **Checks:** unit tests, and `spice-smoke.sh`'s case `tunnel` (the script, neither Perl nor
+  awk, no commands allowed, nothing left running).
+- **Not tried:** a real distant server; the helper with Windows, or QXL.
+
+**Progress (2026-12-30): Windows 11 as the guest,** in QEMU on this computer, tried by the
+user with the SPICE guest tools and the latest virtio-win drivers.
+- **Works:** one display and two (QXL), its size, text copied out, a file of 3.4 MB pasted in,
+  sound.
+- **Found and fixed: no pointer showed with two QXL cards** (the user: it works now).
+  The card that the pointer isn't on is given each new shape too and hides it at once, and we
+  took that for the whole desktop. Each display's pointer is kept apart now, and one that
+  moves is shown again (`crates/spice/src/pointers.rs`). Checked by `spice-smoke.sh`'s case
+  `pointers`, which puts in what the cards were seen to say, and in a GNOME guest with two
+  displays.
+- **Known:** the first start with a second card stayed black, in the SPICE library alone too;
+  after a restart of the machine both displays came. The cause isn't known.
+- **"Not encrypted" is shown for a machine on this computer too:** the user's choice,
+  2026-12-30. (Not for its local socket.)
+- **Not tried:** shared folders and USB devices there.
 
 ### What SPICE won't have
 

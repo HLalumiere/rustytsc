@@ -319,6 +319,8 @@ pub enum ProgramNews {
     /// It started, or why it didn't.
     Started(u32, Option<String>),
     Over(u32),
+    /// The session has no window left, and waits for another program; or has one again.
+    Unused(bool),
 }
 
 impl Viewport {
@@ -907,6 +909,7 @@ impl Viewport {
             ToApp::Title(_) => {}
             ToApp::ProgramStarted { id, error } => self.program(ProgramNews::Started(id, error)),
             ToApp::ProgramEnded { id } => self.program(ProgramNews::Over(id)),
+            ToApp::Unused(on) => self.program(ProgramNews::Unused(on)),
             ToApp::Overlay { x, y, width, height, pixels } => {
                 let was = inner.panel.borrow().is_some();
                 let now = width > 0 && height > 0;

@@ -209,6 +209,43 @@ pub fn credentials(
     d
 }
 
+/// A question of the SSH tunnel's through `jump`, in ssh's own words: a password, a
+/// passphrase or a code to type, or (`choice`) whether to go on.
+pub fn ssh(id: u32, jump: &str, text: &str, choice: bool, retry: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let body = if retry { format!("That was not accepted. Try again.\n\n{text}") } else { text.to_string() };
+    let d = adw::AlertDialog::new(Some(&format!("SSH tunnel through {jump}")), Some(&body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", if choice { "C_onnect" } else { "_OK" })]);
+    d.set_default_response(Some(if choice { "cancel" } else { "ok" }));
+    d.set_close_response("cancel");
+    if choice {
+        d.connect_response(None, move |_, resp| reply(ToSession::Ssh { id, answer: (resp == "ok").then(|| Secret::new("yes".into())) }));
+        return d;
+    }
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let row = adw::PasswordEntryRow::builder().title("Answer").activates_default(true).build();
+    list.append(&row);
+    d.set_extra_child(Some(&list));
+    d.set_focus(Some(&row));
+    // (Nothing typed is no answer.)
+    d.set_response_enabled("ok", false);
+    let dialog = d.downgrade();
+    row.connect_changed(move |r| {
+        if let Some(d) = dialog.upgrade() {
+            d.set_response_enabled("ok", with_text(r, |t| !t.is_empty()));
+        }
+    });
+    d.connect_response(None, move |_, resp| {
+        let answer = (resp == "ok").then(|| Secret(secret_text(&row)));
+        row.set_text("");
+        reply(ToSession::Ssh { id, answer });
+    });
+    d
+}
+
 /// What the question before the directory's account is used says: its body, and its warning.
 fn saved_account_text(kind: AuthKind, host: &str, privacy: promptproto::Privacy) -> (String, &'static str) {
     let target = match kind {

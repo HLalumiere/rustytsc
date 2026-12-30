@@ -1291,6 +1291,10 @@ pub(crate) struct Rail {
     broke: Option<std::time::Instant>,
     /// The last window that was on screen closed, and none has shown since.
     last_closed: bool,
+    /// What the app was told of that (`ToApp::Unused`).
+    told_unused: bool,
+    /// A desktop waits for the session's end, since then: no waiting for another program.
+    makes_way: bool,
     /// The program was started again, in a new session, and has shown nothing yet: the
     /// old session's windows going is no reason to log off.
     starting_again: bool,
@@ -1541,6 +1545,21 @@ impl Rail {
         self.other_screen && !self.logging_off && !self.backgrounded && (self.toplevels() > 0 || !self.shown_once)
     }
 
+    /// How long after the last window closed the session is logged off.
+    fn logoff_wait(&self) -> Duration {
+        if self.makes_way {
+            self.logoff_after.min(LOGOFF_AFTER)
+        } else {
+            self.logoff_after
+        }
+    }
+
+    /// Whether the session waits for another program with no window left, if the app is to
+    /// hear it: once each time it changes.
+    fn unused_news(&mut self) -> Option<bool> {
+        (std::mem::replace(&mut self.told_unused, self.last_closed) != self.last_closed).then_some(self.last_closed)
+    }
+
     /// A program didn't start, `why` (empty: the app was told): whether nothing is on
     /// screen, nor will be, which ends the session. (The logoff is started as a program too:
     /// its LOGOFF_WAIT sees to that one.)
@@ -1610,7 +1629,9 @@ impl Rail {
         let again = if again == Again::End && self.programs.awaits_window(std::time::Instant::now()) { Again::Start } else { again };
         match again {
             Again::Wait => self.back.iter_mut().for_each(|b| b.waiting = true),
-            Again::Start | Again::End => {}
+            Again::Start => {}
+            // It goes on for a while, for another program, which can be asked for.
+            Again::End => self.programs.settled(),
             Again::No => {
                 self.back = None;
                 self.programs.settled();
@@ -2251,6 +2272,7 @@ impl App {
             rail.last_closed = !rail.starting_again;
             rail.closed_last = of;
             self.rail_last_closed();
+            self.rail_tell_unused();
         }
         let Some(rail) = self.rail.as_mut() else { return };
         // Its popups go with it.
@@ -3456,11 +3478,13 @@ impl App {
                 match g.target(l.surface(), out.0, out.1) {
                     Ok(mut t) => {
                         // Remote windows are framed in the connection bar's blue, to tell
-                        // them from local ones (not their menus and other popups).
+                        // them from local ones (not their menus and other popups), unless the
+                        // user wants them plain.
                         t.set_scale(scale);
                         if matches!(l.role, Role::Toplevel(_)) {
-                            t.set_outline(Some(crate::ui::ACCENT));
-                            t.set_labelled(true);
+                            let marked = !crate::flags::plain_windows();
+                            t.set_outline(marked.then_some(crate::ui::ACCENT));
+                            t.set_labelled(marked);
                         } else {
                             // Menus' rounded corners and shadow come as black.
                             t.set_keyed(true);
@@ -3553,6 +3577,7 @@ impl App {
                         rail.not_started = None;
                         rail.starting_again = false;
                         rail.last_closed = false;
+                        rail.makes_way = false;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -3563,6 +3588,7 @@ impl App {
         if held_up {
             self.start_programs();
         }
+        self.rail_tell_unused();
         if drew && !self.pending_acks.is_empty() {
             self.flush_acks();
         }
@@ -4047,10 +4073,36 @@ impl App {
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
     /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
+        if let Some(after) = self.rail.as_ref().map(Rail::logoff_wait) {
+            self.rail_log_off_after(after);
+        }
+    }
+
+    /// A desktop is to open on the same computer: with no window left, the session waits for
+    /// no other program, only as long as one never shared does (a program may be swapping its
+    /// splash for its main window).
+    pub(super) fn rail_make_way(&mut self) {
+        let Some(rail) = self.rail.as_mut().filter(|r| r.last_closed && r.toplevels() == 0 && !r.logging_off) else { return };
+        rail.makes_way = true;
+        let after = rail.logoff_wait();
+        eprintln!("remoteapp: a desktop is to open here: not waiting for another program");
+        self.rail_log_off_after(after);
+    }
+
+    /// Tell the app whether the session has no window left, if that changed.
+    fn rail_tell_unused(&mut self) {
+        if let Some(on) = self.rail.as_mut().and_then(Rail::unused_news) {
+            self.host_send(hostproto::ToApp::Unused(on));
+        }
+    }
+
+    /// The wait before the logoff (see [`rail_last_closed`](Self::rail_last_closed)), from now;
+    /// one that runs is over.
+    fn rail_log_off_after(&mut self, after: Duration) {
         let Some(rail) = self.rail.as_mut() else { return };
         rail.closed_round = rail.closed_round.wrapping_add(1);
         let closed = rail.closed_round;
-        let timer = Timer::from_duration(rail.logoff_after);
+        let timer = Timer::from_duration(after);
         let mut rounds = 0;
         let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut().filter(|r| r.closed_round == closed) else { return TimeoutAction::Drop };
@@ -4430,6 +4482,8 @@ mod tests {
             reconnected_to(&mut rail, &[]);
             assert_eq!(rail.hooked(session), then);
             assert!(!rail.unsettled(), "the session may be logged off");
+            rail.programs.ask_for_test(9);
+            assert!(rail.programs.asks_now(), "and may start another program until then");
         }
         // It is still there (it asks whether to save, say).
         let mut rail = asked(&[1], soon);
@@ -4493,6 +4547,27 @@ mod tests {
         rail.resync_end();
         rail.hooked(RailSession::Same);
         assert_eq!([1, 2].map(|id| rail.windows[&id].cloaked), [false, true]);
+    }
+
+    /// Another of the program's windows going meanwhile, hidden before, starts the wait anew.
+    #[test]
+    fn a_session_that_makes_way_waits_no_longer_again() {
+        let mut rail = Rail { logoff_after: LOGOFF_AFTER_SHARED, ..Rail::default() };
+        assert_eq!(rail.logoff_wait(), LOGOFF_AFTER_SHARED);
+        rail.makes_way = true;
+        assert_eq!(rail.logoff_wait(), LOGOFF_AFTER);
+        rail.logoff_after = Duration::ZERO;
+        assert_eq!(rail.logoff_wait(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_app_hears_once_that_no_window_is_left() {
+        let mut rail = Rail::default();
+        assert_eq!(rail.unused_news(), None);
+        rail.last_closed = true;
+        assert_eq!([rail.unused_news(), rail.unused_news()], [Some(true), None]);
+        rail.last_closed = false;
+        assert_eq!([rail.unused_news(), rail.unused_news()], [Some(false), None]);
     }
 
     #[test]
