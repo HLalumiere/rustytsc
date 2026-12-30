@@ -1637,6 +1637,12 @@ impl App {
         // With local text, the keysym says what a press types, after any dead key.
         let mut composed = None;
         if down && self.local_text && keysym != 0 {
+            if picks_a_character(Keysym::new(keysym)) {
+                // Its part is done here. A Windows layout without AltGr takes it for Alt,
+                // and drops the character that comes with it.
+                self.swallow(evdev);
+                return;
+            }
             let shortcut = self.mods.ctrl || self.mods.alt || self.mods.logo;
             let Some(t) = self.compose.press(evdev, Keysym::new(keysym), repeat, shortcut) else {
                 // Part of a sequence: the server hears nothing of it, repeats and release too.
@@ -2201,6 +2207,12 @@ impl KeyboardHandler for App {
         let enter = std::mem::take(&mut self.sync_locks);
         self.send_locks(enter);
     }
+}
+
+/// AltGr, and the like: they only choose which of a key's characters it types. (The right
+/// Alt of a layout without AltGr is an Alt.)
+fn picks_a_character(key: Keysym) -> bool {
+    matches!(key, Keysym::ISO_Level3_Shift | Keysym::ISO_Level5_Shift | Keysym::Mode_switch)
 }
 
 /// Shift and level selectors such as AltGr can make text. A shortcut can also
@@ -2826,6 +2838,13 @@ mod tests {
         mods.alt = false;
         mods.logo = true;
         assert!(!printable_text(&mods, Some("E")));
+    }
+
+    #[test]
+    fn local_text_keeps_altgr_here_but_not_alt() {
+        use super::{picks_a_character, Keysym};
+        assert!(picks_a_character(Keysym::ISO_Level3_Shift));
+        assert!(![Keysym::Alt_L, Keysym::Alt_R, Keysym::Shift_L, Keysym::Control_R].into_iter().any(picks_a_character));
     }
 
     #[test]

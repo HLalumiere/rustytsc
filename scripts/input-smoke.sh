@@ -20,7 +20,7 @@
 #   E1   every kind of key reaches the server as its scancode (extended keys, Pause,
 #        Ctrl+Break, Shift); keys held when focus leaves are released there, nothing
 #        repeats or is pressed again on return, nothing sticks; with local text, a
-#        character as Unicode while Ctrl+A and Enter stay scancodes;
+#        character as Unicode while Ctrl+A and Enter stay scancodes, and AltGr not sent;
 #   E2   lock keys set or cleared while another window has focus reach the server on
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
@@ -992,6 +992,11 @@ case_E1_unicode() {
     settled 3 events_are "$W/accents.want" "$m" key unicode
     same "E1: two Spanish accents send only á and é, without physical dead keys" "$W/accents.want"
     nothing_held "E1: no key left down after accents" "$m"
+    m=$(server_mark)
+    kb +100 m128 +3 -3 m0 -100 s300
+    printf '%s\n' "unicode 0000 0040" "unicode 8000 0040" > "$W/altgr.want"
+    settled 3 events_are "$W/altgr.want" "$m" key unicode
+    same "E1: AltGr+2 on a Spanish keyboard sends only @, without AltGr" "$W/altgr.want"
     kb_stop
     kb_start || fail "E1: could not restore the US keyboard"
     end_session 0
