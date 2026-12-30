@@ -2841,8 +2841,34 @@ for the dmabuf scanout.
     | Decoded by the card, converted by OpenGL, copied back | 3.7 ms | 3.7 ms |
 
   The last row is mostly OpenGL's start, about the same at both sizes, so a longer video
-  gains more. Worth building it takes both parts: the size, and a video sink of ours that
-  converts on the card.
+  gains more.
+- **Measured again in real sessions (2026-12-30), and left out: the user's decision.** GNOME at 1920x1080, a
+  1080p film over the whole screen, Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2,
+  1 Gbit/s, drawn in shared memory; the session's processor time, as part of one core:
+
+    | | QXL | virtio |
+    |---|---|---|
+    | MJPEG by the processor (the server's usual choice) | 12 to 14 % | 44 % |
+    | VP8 by the processor | 23 % | 87 to 93 % |
+    | VP8 by the card (prototype) | 13 % | 158 %, and a broken picture |
+    | H.264 (4:4:4) by the processor | 31 % | not measured |
+
+  - *Only QXL can gain.* On every other card QEMU sends the screen as strips 32 pixels wide
+    (measured on virtio: 50 streams at once, 32x1080 each), and the card takes 48 and up.
+    And QEMU sends video at all only when told to: `streaming-video` is off by default.
+  - *It needs no OpenGL.* What made the first prototype save so little was GStreamer's own
+    conversion from the card's NV12 to BGRx (2 ms a frame at 1080p). By way of I420 it is quick:
+    decoded and converted in 1.1 ms a frame instead of 4.8 (4K: 4.1 instead of 8.6; with
+    OpenGL 2.8 and 2.7).
+  - *VP8 on the card costs what MJPEG costs without it.* It gains only for those who choose
+    VP8 for its size: 5 MB for 9 s of this film, where MJPEG took 34.
+  - *H.264 in 4:4:4 the card can't decode at all:* FFmpeg, asking NVDEC directly, is refused as
+    well ("Hardware is lacking required capabilities"). It is one stream in 4:4:4, so there is
+    nothing to split as with RDP's AVC444. The same goes for VP9, whose decoder takes
+    profiles 0 and 2 only.
+  - How it could be built: the library hands its pipeline to a program only for surfaces in
+    "streaming mode", but GStreamer takes decoders that a program registers. One of ours for VP8
+    could read the size from the first picture, and give strips and failures to `vp8dec`.
 - **`scripts/compare-spice.sh`** plays a film and answers keys in a one-sector machine
   (`tests/compare/film.S`), and measures each viewer as `compare-vnc.sh` does. 10 s a run,
   one run each, 1280×720, on this computer, drawn in shared memory:
