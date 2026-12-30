@@ -94,7 +94,7 @@ each one builds around it. This is as of December 2026, read from each project's
 
 ✅ yes · 🟡 in part, or not by default · ❌ no
 
-| | **rustytsc 1.11** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+| | **rustytsc 1.12** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
 | **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ [^sdl] | ❌ | ❌ |
 | **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ [^hw] | ❌ | ❌ |
@@ -209,16 +209,21 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.11.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.11.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.12.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.0)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **A restarting computer is waited for** (1.12.0): rustytsc says so, with a countdown and Cancel, and connects again once it is back.
+- **Signing in where the domain can't be reached** (1.12.0): a computer whose VPN isn't up yet refused the right password. rustytsc now asks whether to use the computer's own sign-in, and says what that means for your password.
+- **Type with your own keyboard layout** (1.12.0): "Type text with the local layout" sends the characters you type, dead keys and Compose included, whatever layout Windows has. The work of [@Scarpy19](https://github.com/Scarpy19), as are the next three.
+- **What to reopen as RemoteApp** (1.12.0) when a reconnect leads to a new session: the same launches again, only the programs, or nothing.
+- **Plain RemoteApp windows** (1.12.0), without the outline and the account's name, if you ask for them.
+- **RemoteApp and the full desktop** (1.12.0): opening the desktop just after closing a program's last window no longer makes Windows ask about a session nobody uses, and AltGr+Tab no longer opens Windows' own window switcher.
 - **SPICE** (1.11.0): the screens of virtual machines on QEMU, Proxmox VE and libvirt, with sound, the microphone, USB devices, shared folders, several monitors and the clipboard. Tried with Linux machines (GNOME, Plasma), Windows 11 and Proxmox VE 9.3, all on one computer; not yet with a server far away.
 - **SSH tunnel** (1.11.0) for VNC and SPICE connections, with your own keys and `~/.ssh/config`. For SPICE, an experimental [helper](docs/SSH-HELPER.md) makes text that scrolls several times quicker over a distance.
 - **High-resolution mouse wheels** (1.10.2) scroll by as much of a notch as the desktop says they turned.
 - **Word's Find and Replace** (1.10.1, RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
 - **Reconnecting after a sign-out** (1.10.1): if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
 - **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
-- **RemoteApp after a reconnect:** under RemoteApp → “If reconnecting starts a new session”, choose what to reopen (`rustytsc remoteapp restore:i:0` in the connection file). `0` keeps the original behaviour, including arguments and files. `1` starts each confirmed executable once without arguments: Windows must have acknowledged the launch and identified a matching open window. Use an executable name or path; published aliases, which may run commands, are skipped. `2` reopens nothing. All three keep new requests and leave a session that comes back with its windows alone. If nothing is left to start in a new session, the client disconnects without asking Windows to log off, and a notification says so.
 - **`rustytsc --wait`** (1.10.0) stays until the program or connection it started is over, for scripts and tools such as WinApps.
 - **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 - **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
