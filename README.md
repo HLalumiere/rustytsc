@@ -303,7 +303,7 @@ Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](ht
 In **Local Resources → Keyboard**, the same settings apply to a desktop and to RemoteApp:
 
 - **Windows keyboard layout** defaults to `0`: the remote account keeps its layout. To request another, enter its Windows layout ID in decimal, for example `1034` for Spanish (`rustytsc keyboard layout:i:1034` in the `.rdp` file).
-- **Type text with the local layout** (`rustytsc local text:i:1`) sends printable characters as Unicode. Shortcuts and navigation still use key positions, so you can also choose a Windows layout for them. The advanced **Unicode input** setting must be on (the default).
+- **Type text with the local layout** (`rustytsc local text:i:1`) sends printable characters as Unicode. Shortcuts, navigation and the space bar still use key positions, so you can also choose a Windows layout for them. The advanced **Unicode input** setting must be on (the default).
 
 Local text takes the symbols of the local layout, in windows and tabs, and combines dead keys and the Compose key here, with the locale's compose table. It doesn't connect to a local input method. For a remote input method, dead keys composed by Windows or programs that read physical keys, leave local text off.
 

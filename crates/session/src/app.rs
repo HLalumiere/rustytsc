@@ -80,6 +80,7 @@ const KEY_ENTER: u32 = 28;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const KEY_M: u32 = 50;
+const KEY_SPACE: u32 = 57;
 const KEY_V: u32 = 47;
 const KEY_INSERT: u32 = 110;
 const KEY_PAGEUP: u32 = 104;
@@ -1654,7 +1655,7 @@ impl App {
             composed = Some(t);
         }
         let text = composed.as_deref().or(text);
-        let unicode = down && self.local_text && printable_text(&self.mods, text);
+        let unicode = down && self.local_text && printable_text(&self.mods, text) && !is_space(evdev, text);
         let Some(sc) = keymap::scancode(evdev).filter(|_| !unicode) else {
             // Each repeat supplies its own text. Nothing goes into `pressed`, so
             // the physical release (even with different modifiers) has no key to lift.
@@ -2226,6 +2227,13 @@ fn picks_a_character(key: Keysym) -> bool {
 /// carry printable text, and Enter, Tab and Backspace can carry control characters.
 fn printable_text(mods: &Modifiers, text: Option<&str>) -> bool {
     !mods.ctrl && !mods.alt && !mods.logo && text.is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+/// The space bar typing a space goes as a key: every layout has it there, and Windows'
+/// buttons and check boxes act on the key, not on the character. (After a dead key it may
+/// type something else, which goes as text.)
+fn is_space(evdev: u32, text: Option<&str>) -> bool {
+    evdev == KEY_SPACE && text == Some(" ")
 }
 
 /// How far a frame's scrolling turns the wheel, in 120ths of a notch (Wayland's sign:
@@ -2868,6 +2876,15 @@ mod tests {
         mods.alt = false;
         mods.logo = true;
         assert!(!printable_text(&mods, Some("E")));
+    }
+
+    #[test]
+    fn the_space_bar_stays_a_key_unless_it_types_something_else() {
+        use super::{is_space, KEY_ENTER, KEY_SPACE};
+        assert!(is_space(KEY_SPACE, Some(" ")));
+        for (key, text) in [(KEY_SPACE, Some("'")), (KEY_SPACE, Some("\u{a0}")), (KEY_SPACE, None), (KEY_ENTER, Some(" "))] {
+            assert!(!is_space(key, text));
+        }
     }
 
     #[test]

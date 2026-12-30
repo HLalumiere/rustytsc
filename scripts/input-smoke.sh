@@ -20,7 +20,7 @@
 #   E1   every kind of key reaches the server as its scancode (extended keys, Pause,
 #        Ctrl+Break, Shift); keys held when focus leaves are released there, nothing
 #        repeats or is pressed again on return, nothing sticks; with local text, a
-#        character as Unicode while Ctrl+A and Enter stay scancodes, and AltGr not sent;
+#        character as Unicode while Ctrl+A, Enter and Space stay scancodes, and AltGr not sent;
 #   E2   lock keys set or cleared while another window has focus reach the server on
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
@@ -975,12 +975,12 @@ case_E1_unicode() {
     focus_session
     kb m0 l0 s300
     m=$(server_mark)
-    kb +30 -30 +29 m4 +30 -30 m0 -29 +28 -28 s300
+    kb +30 -30 +29 m4 +30 -30 m0 -29 +28 -28 +57 -57 s300
     printf '%s\n' "unicode 0000 0061" "unicode 8000 0061" \
         "key 0000 001D" "key 0000 001E" "key 8000 001E" "key 8000 001D" \
-        "key 0000 001C" "key 8000 001C" > "$W/unicode.want"
+        "key 0000 001C" "key 8000 001C" "key 0000 0039" "key 8000 0039" > "$W/unicode.want"
     settled 5 events_are "$W/unicode.want" "$m" key unicode
-    same "E1: local text sends a as Unicode, Ctrl+A and Enter as keys" "$W/unicode.want"
+    same "E1: local text sends a as Unicode, Ctrl+A, Enter and Space as keys" "$W/unicode.want"
     nothing_held "E1: no key left down after local text and shortcuts" "$m"
     kb_stop
     VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "E1: Spanish keyboard failed to start"; end_session 0; return; }
