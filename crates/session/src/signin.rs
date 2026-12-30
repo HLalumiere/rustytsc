@@ -62,6 +62,11 @@ pub struct SignIn {
     pub protocol: Protocol,
     pub host: String,
     pub port: u16,
+    /// The SSH computer the way goes through.
+    pub through: Option<crate::tunnel::Jump>,
+    /// The way there is protected by something else (SSH, to its end): what the protocol
+    /// itself lacks doesn't matter.
+    pub protected: bool,
     /// Nothing is kept on this machine (`/public`): no keyring, no remembered server.
     pub public: bool,
     /// Someone else's file says whose certificates to trust here: that a server shows
@@ -129,6 +134,8 @@ impl SignIn {
             protocol,
             host: String::new(),
             port: protocol.default_port(),
+            through: None,
+            protected: false,
             public: false,
             vouched_by_file: false,
             always_prompt: false,
@@ -161,11 +168,13 @@ impl SignIn {
             return machine;
         }
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        if self.port == self.protocol.default_port() {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        let place = if self.port == self.protocol.default_port() { host } else { format!("{host}:{}", self.port) };
+        self.through.as_ref().map_or(place.clone(), |jump| format!("{place} (through {jump})"))
+    }
+
+    /// The host that what is remembered of the server is kept under.
+    fn kept(&self) -> String {
+        self.through.as_ref().map_or_else(|| self.host.clone(), |jump| jump.kept(&self.host))
     }
 
     /// Whether to say in the log that the connection lacks `open`: not again when it was
@@ -198,6 +207,10 @@ impl SignIn {
         self.open = Some(open);
         // (A server that shows its key is judged by that, next: `judge`.)
         let shows = open == Open::Keyed;
+        if self.protected && !self.pinned {
+            self.open = None;
+            return true;
+        }
         if self.pinned && !shows {
             return self.refuse(format!("{} shows neither a certificate nor a key, and --cert-fingerprint names the one to accept", prompt::clean(&self.place(), false)));
         }
@@ -214,7 +227,7 @@ impl SignIn {
         if self.public {
             return None;
         }
-        pins::Place::new(self.protocol.name(), &self.host, self.port, what)
+        pins::Place::new(self.protocol.name(), &self.kept(), self.port, what)
     }
 
     /// Whether the user goes on without `open`: said in this session, or remembered. Of
@@ -224,7 +237,7 @@ impl SignIn {
         let first = self.lead.as_ref().filter(|_| !own).map(|l| l.port);
         let mut ports = std::iter::once(self.port).chain(first);
         let said = self.going_on.lock().unwrap_or_else(PoisonError::into_inner);
-        ports.any(|port| said.iter().any(|(p, o)| *p == port && o.covers(open)) || (!self.public && pins::accepted(self.protocol.name(), &self.host, port).is_some_and(|o| o.covers(open))))
+        ports.any(|port| said.iter().any(|(p, o)| *p == port && o.covers(open)) || (!self.public && pins::accepted(self.protocol.name(), &self.kept(), port).is_some_and(|o| o.covers(open))))
     }
 
     /// The user goes on without `open`, for the rest of the session.
@@ -261,7 +274,7 @@ impl SignIn {
     /// Keep that the user goes on without `open`, for the sessions to come.
     fn always(&self, open: Open) {
         if self.pin(What::Unprotected).is_some() {
-            match pins::accept(self.protocol.name(), &self.host, self.port, open) {
+            match pins::accept(self.protocol.name(), &self.kept(), self.port, open) {
                 Ok(()) => eprintln!("{}: {}'s connections are accepted as they are from now on (kept in {})", self.protocol.name(), prompt::clean(&self.place(), false), prompt::clean(&pins::shown_path(), false)),
                 Err(e) => eprintln!("{}: the answer couldn't be remembered ({})", self.protocol.name(), prompt::clean(&e, false)),
             }
@@ -289,7 +302,7 @@ impl SignIn {
     /// saved one (once a connection made or made again), else typed, with the offer to
     /// remember it.
     pub fn credentials(&mut self, name: bool) -> Option<Credentials> {
-        let place = if self.public { None } else { Target::at(Kind::of(self.protocol), &self.host, self.port) };
+        let place = if self.public { None } else { Target::at(Kind::of(self.protocol), &self.kept(), self.port) };
         // (What is held for this session alone goes back to whom it was given to, the file's
         // server too: only a saved password isn't for that one.)
         let target = place.clone().filter(|_| !self.vouched_by_file);
@@ -345,7 +358,7 @@ impl SignIn {
         if let (Some(lead), Some(t), false, 0) = (self.lead.clone(), &target, self.tried_lead, self.refused) {
             self.tried_lead = true;
             let held = lead.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(keyring::Held::read);
-            let saved = || match Target::at(Kind::of(self.protocol), &self.host, lead.port).map(|first| keyring::lookup(&first, user.as_deref())) {
+            let saved = || match Target::at(Kind::of(self.protocol), &self.kept(), lead.port).map(|first| keyring::lookup(&first, user.as_deref())) {
                 Some(Found::Yes(saved)) if !self.always_prompt => Some(saved),
                 _ => None,
             };
@@ -430,7 +443,7 @@ impl SignIn {
             self.went_on(open);
         }
         if let Some(given) = self.to_hold.take() {
-            let held = Target::at(Kind::of(self.protocol), &self.host, self.port).ok_or_else(|| "the server has no name to hold it under".to_string()).and_then(|t| keyring::hold(&t, &given.user, &given.password));
+            let held = Target::at(Kind::of(self.protocol), &self.kept(), self.port).ok_or_else(|| "the server has no name to hold it under".to_string()).and_then(|t| keyring::hold(&t, &given.user, &given.password));
             match held {
                 Ok(held) => {
                     trace!(self, "the password is held in the keyring until the session ends");
@@ -560,6 +573,20 @@ mod tests {
             other => format!("{other:?}"),
         };
         launcher.join().unwrap().iter().map(short).collect()
+    }
+
+    /// What is kept for `localhost` behind one SSH computer is not for another's, and a way
+    /// that SSH protects is asked nothing about.
+    #[test]
+    fn a_tunnels_far_end_is_a_place_of_its_own() {
+        let through = |jump: &str| SignIn { host: "localhost".into(), through: crate::tunnel::Jump::parse(jump), protected: true, ..public() };
+        let (mut a, b) = (through("ada@lab:2222"), through("other"));
+        assert_eq!(a.place(), "localhost:5901 (through ada@lab:2222)");
+        assert!(a.kept() != b.kept() && a.kept() != public().kept());
+        assert!(keyring::Target::at(Kind::Vnc, &a.kept(), 5901).is_some());
+        assert!(a.unprotected(Open::Plain) && a.open.is_none());
+        a.pinned = true;
+        assert!(!a.unprotected(Open::Plain));
     }
 
     #[test]

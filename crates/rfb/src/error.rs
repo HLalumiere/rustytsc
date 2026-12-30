@@ -13,6 +13,10 @@ pub enum Error {
     /// None of the server's addresses took the connection; `why` is the last one's.
     #[error("no connection to {host}, port {port}: {why}")]
     Unreachable { host: String, port: u16, why: String },
+    /// The caller's way to the server isn't there, in the caller's words. `passing`: it may
+    /// be the next time.
+    #[error("{why}")]
+    NoWay { why: String, passing: bool },
     /// Nothing came from the server for this long, nor when it was asked for a sign of
     /// life (a session with [`crate::session::Keepalive`]).
     #[error("nothing came from the server for {} seconds, nor when it was asked: the connection is taken as dead", .0.as_secs().max(1))]
@@ -86,7 +90,7 @@ impl Error {
     /// in so many words (a refusal, a sign-in turned down) or the user (a certificate
     /// not accepted) is final.
     pub fn passing(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Silent(_) | Self::NoGreeting(_) | Self::Stalled(_) | Self::Lookup { .. } | Self::Unreachable { .. } | Self::Closed(_))
+        matches!(self, Self::Io(_) | Self::Silent(_) | Self::NoGreeting(_) | Self::Stalled(_) | Self::Lookup { .. } | Self::Unreachable { .. } | Self::Closed(_) | Self::NoWay { passing: true, .. })
     }
 }
 

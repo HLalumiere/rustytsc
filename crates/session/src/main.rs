@@ -57,6 +57,7 @@ mod signals;
 mod signin;
 mod sound;
 mod testdrop;
+mod tunnel;
 mod ui;
 mod spice;
 mod vnc;
@@ -98,6 +99,9 @@ fn line_buffered_stdout() {
 
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
+    if let Some(code) = tunnel::answer() {
+        return code;
+    }
     bundle::enter(bundle::Program::Session);
     // Parsing opens nothing, so the runner's pipes are still the only descriptors we
     // didn't open ourselves when they are claimed, first thing, on this only thread.
@@ -812,7 +816,10 @@ fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::T
             [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
         }
         // These servers' passwords are kept for the host and port together.
-        protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::of(protocol), &a.host, a.port)).into_iter().collect(),
+        protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| {
+            let host = tunnel::Jump::of(&named).ok().flatten().map_or_else(|| a.host.clone(), |j| j.kept(&a.host));
+            keyring::Target::at(keyring::Kind::of(protocol), &host, a.port)
+        }).into_iter().collect(),
     }
 }
 

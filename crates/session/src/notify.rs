@@ -131,6 +131,8 @@ fn close(id: u32) {
 /// The notice for one paste that copies files.
 #[derive(Default)]
 pub struct Paste {
+    /// The files go to the remote computer, not from it.
+    sends: bool,
     started: Option<Instant>,
     files: usize,
     bytes: u64,
@@ -148,17 +150,30 @@ pub struct Paste {
 }
 
 impl Paste {
+    /// The notice for files sent to the remote computer, on a thread of its own (showing it
+    /// can take a moment): it hears how they go, until its end or the sender's.
+    pub fn sending() -> Sender<Copying> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut notice = Paste { sends: true, ..Paste::default() };
+            for how in rx {
+                notice.update(how);
+            }
+        });
+        tx
+    }
+
     /// How the copy is going (from the copy's thread).
     pub fn update(&mut self, c: Copying) {
-        match c {
+        match &c {
             Copying::Started { files, bytes, first } => {
-                (self.files, self.bytes, self.first) = (files, bytes, first);
+                (self.files, self.bytes, self.first) = (*files, *bytes, first.clone());
                 self.started = Some(Instant::now());
             }
-            Copying::Progress { done } => {
+            &Copying::Progress { done } => {
                 let now = Instant::now();
                 if self.wanted(now) {
-                    let (summary, body, percent) = progress_text(self.files, &self.first, done, self.bytes);
+                    let (summary, body, percent) = progress_text(self.sends, self.files, &self.first, done, self.bytes);
                     // A banner first. GNOME pops a notice up again at its first update
                     // even when that makes it low urgency, so updates go to a quiet
                     // notice of their own, which takes the banner's place.
@@ -176,6 +191,12 @@ impl Paste {
                     close(self.id);
                     self.id = 0;
                 }
+                // (Where they are isn't where the user pasted: that is said.)
+                if self.sends && c == Copying::Done {
+                    self.quiet = false;
+                    let (summary, body) = sent_text(self.files, &self.first);
+                    show(0, true, summary, &body, None);
+                }
             }
             Copying::Failed(why) => {
                 // A new notice, so it pops up (an update wouldn't).
@@ -183,7 +204,8 @@ impl Paste {
                     close(self.id);
                 }
                 self.quiet = false;
-                self.id = show(0, true, "Files from the remote computer weren't pasted", &format!("Copying them failed: {why}"), None).unwrap_or(0);
+                let summary = if self.sends { "The files weren't pasted into the remote computer" } else { "Files from the remote computer weren't pasted" };
+                self.id = show(0, true, summary, &format!("Copying them failed: {why}"), None).unwrap_or(0);
             }
         }
     }
@@ -295,10 +317,19 @@ fn due(now: Instant, first: Option<Instant>, last: Option<Instant>) -> bool {
     }
 }
 
+fn named(files: usize, first: &str) -> String {
+    if files == 1 { first.to_string() } else { format!("{files} files, starting with {first}") }
+}
+
+/// The notice once files are there: its summary and body.
+fn sent_text(files: usize, first: &str) -> (&'static str, String) {
+    ("Copied to the remote computer", format!("{}: in its Downloads folder, or on its desktop", named(files, first)))
+}
+
 /// The notice's summary, body and percentage for `done` of `bytes` copied.
-pub fn progress_text(files: usize, first: &str, done: u64, bytes: u64) -> (String, String, Option<i32>) {
-    let what = if files == 1 { first.to_string() } else { format!("{files} files, starting with {first}") };
-    let summary = "Copying from the remote computer to paste".to_string();
+pub fn progress_text(sends: bool, files: usize, first: &str, done: u64, bytes: u64) -> (String, String, Option<i32>) {
+    let what = named(files, first);
+    let summary = if sends { "Copying to the remote computer" } else { "Copying from the remote computer to paste" }.to_string();
     if bytes == 0 {
         return (summary, format!("{what}: {} copied", mb(done)), None);
     }
@@ -338,17 +369,20 @@ mod tests {
 
     #[test]
     fn progress_reads_well() {
-        let (s, b, p) = progress_text(1, "big.iso", 780_000_000, 1_726_800_000);
+        let (s, b, p) = progress_text(false, 1, "big.iso", 780_000_000, 1_726_800_000);
         assert_eq!(s, "Copying from the remote computer to paste");
         assert_eq!(b, "big.iso: 780 MB of 1727 MB (45%)");
         assert_eq!(p, Some(45));
-        let (_, b, p) = progress_text(3, "dir", 20_000_000_000, 40_000_000_000);
+        let (_, b, p) = progress_text(false, 3, "dir", 20_000_000_000, 40_000_000_000);
         assert_eq!(b, "3 files, starting with dir: 20.0 GB of 40.0 GB (50%)");
         assert_eq!(p, Some(50));
+        let (s, b, _) = progress_text(true, 2, "a", 0, 0);
+        assert_eq!((s.as_str(), b.as_str()), ("Copying to the remote computer", "2 files, starting with a: 0 MB copied"));
+        assert_eq!(sent_text(1, "a").1, "a: in its Downloads folder, or on its desktop");
         // The server's sizes can be anything: no overflow.
-        let (_, _, p) = progress_text(1, "a", u64::MAX / 2, u64::MAX);
+        let (_, _, p) = progress_text(false, 1, "a", u64::MAX / 2, u64::MAX);
         assert_eq!(p, Some(49));
-        let (_, b, p) = progress_text(2, "a", 5_000_000, 0);
+        let (_, b, p) = progress_text(false, 2, "a", 5_000_000, 0);
         assert_eq!((b.as_str(), p), ("2 files, starting with a: 5 MB copied", None));
     }
 

@@ -58,6 +58,8 @@ impl Place {
         .to_lowercase();
         let host = match a.protocol {
             rdpfile::catalog::Protocol::Rdp => host,
+            // (A socket's path is what it is, to the letter.)
+            other if t.socket() => other.address(t),
             other if t.host.contains(':') => format!("{}://[{}]:{}", other.name(), t.host.to_lowercase(), t.port),
             other => format!("{}://{}:{}", other.name(), t.host.to_lowercase(), t.port),
         };
@@ -281,6 +283,7 @@ mod tests {
         assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n")), String::new()).is_none());
         // A VNC server is a place of its own, whatever its port, and never RDP's there.
         assert_eq!(place("full address:s:vnc://Host.Example\n").host, "vnc://host.example:5900");
+        assert_eq!(place("full address:s:spice+unix:///run/VM.sock\n").host, "spice+unix:///run/VM.sock");
         assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
         assert_eq!(place("full address:s:vnc://[FD00::5]:5901\n").host, "vnc://[fd00::5]:5901");
         assert_eq!(place("full address:s:h:5900\n").host, "h:5900");

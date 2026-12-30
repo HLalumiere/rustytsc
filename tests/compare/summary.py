@@ -69,6 +69,8 @@ NAMES = {"screen": "No viewer (the film on the screen itself)", "rustytsc": "rus
          "remote-viewer": "remote-viewer (gtk-vnc)", "remmina": "Remmina (libvncclient)"}
 WORK = {
     "video": "A film over the whole desktop (1280×720, 30 frames a second)",
+    "stream": "The film, sent as video (MJPEG)",
+    "h264": "The film, sent as video (H.264)",
     "text": "Text scrolling by (exact, 30 frames a second)",
     "slow": "The film through a link of %s Mbit/s",
     "quiet": "A quiet desktop, a key a second",
@@ -149,7 +151,7 @@ def table(results, conditions):
     slow = re.search(r"slow_kbit=(\d+)", cond.get("date", ""))
     all_runs = runs(results)
     lines = []
-    for work in ("video", "text", "slow", "quiet"):
+    for work in ("video", "stream", "h264", "text", "slow", "quiet"):
         mine = [r for r in all_runs if r.get("work") == work]
         if not mine:
             continue

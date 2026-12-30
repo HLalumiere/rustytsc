@@ -83,6 +83,12 @@ impl Address {
         (plain(machine, u8::is_ascii_digit) && plain(node, |b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')).then(|| format!("machine {machine} on {node}"))
     }
 
+    /// Whether it is a socket on this computer (its path is the `host`), and not a computer
+    /// on a network.
+    pub fn socket(&self) -> bool {
+        self.host.starts_with('/')
+    }
+
     /// `host` at `port`, unless it names no computer.
     fn named(host: &str, port: u16) -> Option<Self> {
         (!host.trim().is_empty()).then(|| Self { host: host.to_string(), port })

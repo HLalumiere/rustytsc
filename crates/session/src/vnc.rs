@@ -20,6 +20,7 @@ use crate::module::{can, clipboard_in_words, Module};
 use crate::pins::{self, Open};
 use crate::prompt;
 use crate::signin::{Lead, SignIn};
+use crate::tunnel::{self, Jump};
 
 mod heads;
 mod video;
@@ -124,6 +125,8 @@ pub struct Start {
     /// Where it goes; `None` when no computer was given.
     address: Option<Address>,
     options: rfb::Options,
+    /// The SSH tunnel it goes through, for all its ports.
+    tunnel: Option<Arc<tunnel::Ssh>>,
     sign_in: SignIn,
     /// The most sound held back to ride out the network's jitter, in milliseconds
     /// (`--audio-latency`), where the server's sound is wanted.
@@ -143,11 +146,14 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
     // A file from elsewhere doesn't get to say that no sign-in will do.
     let own = opts.file.is_none() || opts.trust_file;
     let view_only = on("vnc view only", false);
+    let jump = Jump::of(&named)?;
+    let protected = jump.is_some() && address.as_ref().is_some_and(|a| tunnel::ends_there(&a.host));
     let options = rfb::Options {
         host: address.as_ref().map(|a| a.host.clone()).unwrap_or_default(),
         shared: on("vnc shared", true),
         allow_none: own && on("vnc allow none", false),
-        require: require(&named),
+        // (An SSH tunnel to the server's own computer is both.)
+        require: if protected { rfb::Require::Any } else { require(&named) },
         // JPEG where the file asks for it, by its quality (0, the least, to 9); with 10
         // (how the dialog writes "exact") every picture is the server's to the bit.
         jpeg: named.get_int("vnc quality").filter(|q| (0..=9).contains(q)).map(|q| q as u8),
@@ -187,6 +193,8 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
     let sign_in = SignIn {
         host: options.host.clone(),
         port: address.as_ref().map_or(Protocol::Vnc.default_port(), |a| a.port),
+        through: jump.clone(),
+        protected,
         public: opts.public,
         always_prompt: opts.prompt || on("prompt for credentials", false),
         pinned: !opts.cert_fingerprints.is_empty(),
@@ -196,7 +204,11 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
     };
     // (As for no sign-in: a file from elsewhere doesn't say where else to connect.)
     let screens = if own { further_screens(&named, sign_in.port)? } else { Vec::new() };
-    Ok(Start { address, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), screens, own_tablets: on("vnc heads tablets", false) })
+    let tunnel = match (jump, &address) {
+        (Some(jump), Some(a)) => Some(Arc::new(tunnel::Ssh::new(jump, &a.host, std::iter::once(a.port).chain(screens.iter().copied()).collect())?)),
+        _ => None,
+    };
+    Ok(Start { address, tunnel, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), screens, own_tablets: on("vnc heads tablets", false) })
 }
 
 impl Module for Start {
@@ -253,8 +265,8 @@ impl Module for Start {
         let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
         let sound = options.audio.map(|_| Sound { output: crate::sound::Output::new(self.audio_ms, shared.audio.clone()), format: None, playing: false });
         if self.screens.is_empty() {
-            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None };
-            let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
+            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None, tunnel: self.tunnel.clone() };
+            let session = connect(self.tunnel, &address.host, address.port, options, glue).map_err(|e| format!("session: {e}"))?;
             return Ok(Box::new(session));
         }
         // A connection for each screen, signed in one after the other, as one desktop.
@@ -275,6 +287,8 @@ impl Module for Start {
             let sign_in = SignIn {
                 host: first.host.clone(),
                 port,
+                through: first.through.clone(),
+                protected: first.protected,
                 public: first.public,
                 always_prompt: first.always_prompt,
                 pinned: first.pinned,
@@ -284,13 +298,47 @@ impl Module for Start {
                 lead: Some(lead.clone()),
                 ..SignIn::new(Protocol::Vnc)
             };
-            let glue = Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i + 1)) };
+            let glue = Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i + 1)), tunnel: self.tunnel.clone() };
             let host = address.host.clone();
-            joint.then(Box::new(move || rfb::Session::connect(&host, port, CONNECT_TIMEOUT, options, glue)));
+            let tunnel = self.tunnel.clone();
+            joint.then(Box::new(move || connect(tunnel, &host, port, options, glue)));
         }
-        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: Some(joint.head(0)) };
-        joint.first(Box::new(move || rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue))).map_err(|e| format!("session: {e}"))?;
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: Some(joint.head(0)), tunnel: self.tunnel.clone() };
+        let tunnel = self.tunnel;
+        joint.first(Box::new(move || connect(tunnel, &address.host, address.port, options, glue))).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(all))
+    }
+}
+
+/// Connect to the server, through `tunnel` where there is one.
+fn connect(tunnel: Option<Arc<tunnel::Ssh>>, host: &str, port: u16, options: rfb::Options, glue: Glue) -> std::io::Result<rfb::SessionHandle> {
+    match tunnel {
+        None => rfb::Session::connect(host, port, CONNECT_TIMEOUT, options, glue),
+        Some(tunnel) => rfb::Session::connect_by(move || through(tunnel.as_ref(), port), options, glue),
+    }
+}
+
+/// A stream to `port` at the end of `tunnel`, which takes it before it knows whether the
+/// server does: so wait for the server, which speaks first in RFB.
+fn through(tunnel: &dyn remote::Tunnel, port: u16) -> rfb::Result<std::net::TcpStream> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    let socket = tunnel.socket(port).map_err(|e| match e {
+        remote::NoTunnel::Cancelled => rfb::Error::Cancelled,
+        remote::NoTunnel::Refused(why) => rfb::Error::NoWay { why, passing: false },
+        remote::NoTunnel::Failed(why) => rfb::Error::NoWay { why, passing: true },
+    })?;
+    let stream = std::os::unix::net::UnixStream::connect(socket)?;
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: a valid pollfd for the length of the call.
+    unsafe { libc::poll(&mut fd, 1, CONNECT_TIMEOUT.as_millis() as i32) };
+    // (Its end already, and not the server's greeting?)
+    let mut byte = 0u8;
+    // SAFETY: an open socket and one byte to look at, which stays there.
+    let closed = unsafe { libc::recv(fd.fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) } == 0;
+    match tunnel.trouble(closed) {
+        Some(why) => Err(rfb::Error::NoWay { why, passing: true }),
+        // (Only read, written and polled, as any socket is.)
+        None => Ok(OwnedFd::from(stream).into()),
     }
 }
 
@@ -306,6 +354,8 @@ struct Glue {
     /// This connection is one screen of a computer that has several: the picture and
     /// what happens to the connection go to the desktop they are joined in ([`heads`]).
     head: Option<heads::Head>,
+    /// The tunnel it goes through.
+    tunnel: Option<Arc<tunnel::Ssh>>,
 }
 
 impl Glue {
@@ -396,6 +446,10 @@ impl rfb::Ask for Glue {
     /// Said in the log, in the password's question and by the window.
     fn unencrypted(&mut self, security: u8) -> bool {
         trace!("security type {security} leaves the session unencrypted");
+        if self.sign_in.protected {
+            trace!("the SSH tunnel protects it");
+            return self.sign_in.unprotected(Open::Plain);
+        }
         let open = if security == rfb::security::RA2NE { Open::Keyed } else { Open::Plain };
         if self.sign_in.says(open) {
             eprintln!("vnc: this session is not encrypted: what is shown and typed can be read, and changed, on the way");
@@ -409,7 +463,7 @@ impl rfb::Ask for Glue {
     /// who listen, and nothing says the server is the one that was meant.
     fn unchecked(&mut self, security: u8) -> bool {
         trace!("security type {security} encrypts the session without a certificate");
-        if self.sign_in.says(Open::Unchecked) {
+        if !self.sign_in.protected && self.sign_in.says(Open::Unchecked) {
             eprintln!("vnc: this session is encrypted, with a server that doesn't show who it is: whoever takes its place on the way can read, and change, what is shown and typed");
         }
         let _one = self.head.as_ref().map(heads::Head::asking);
@@ -424,9 +478,13 @@ impl rfb::Ask for Glue {
 }
 
 impl rfb::Handler for Glue {
-    fn reached(&mut self, address: std::net::SocketAddr) {
-        trace!("reached {address}");
+    fn reached(&mut self, address: Option<std::net::SocketAddr>) {
+        trace!("reached {}", address.map_or("the tunnel's end".to_string(), |a| a.to_string()));
         self.sign_in.reached();
+    }
+
+    fn way_broke(&mut self) -> bool {
+        self.tunnel.as_ref().is_some_and(|t| remote::Tunnel::broke(t.as_ref()))
     }
 
     /// Tell the Wayland thread to create the window.

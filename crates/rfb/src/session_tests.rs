@@ -79,8 +79,8 @@ impl Ask for Recorder {
 }
 
 impl Handler for Recorder {
-    fn reached(&mut self, address: std::net::SocketAddr) {
-        self.tx.send(Seen::Reached(address.port())).unwrap();
+    fn reached(&mut self, address: Option<std::net::SocketAddr>) {
+        self.tx.send(Seen::Reached(address.expect("TCP's").port())).unwrap();
     }
     fn connected(&mut self, width: u32, height: u32, name: &str) {
         self.tx.send(Seen::Connected(width, height, name.into())).unwrap();

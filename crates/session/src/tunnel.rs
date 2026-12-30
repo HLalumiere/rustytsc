@@ -1,0 +1,517 @@
+//! `rustytsc ssh tunnel`: the way to a server through a computer that has SSH, made by the
+//! system's `ssh`. So the user's keys, agent, `~/.ssh/config` and known computers count as
+//! they do in a terminal. What it asks, it asks through this program, started once more as
+//! its `SSH_ASKPASS` ([`answer`]), and so in our dialogs. The ports it leads to are sockets
+//! in a folder that only this user can enter: a port on 127.0.0.1 would be everyone's here.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use rdpfile::{Address, RdpFile};
+use remote::NoTunnel;
+use zeroize::Zeroizing;
+
+use crate::prompt;
+
+/// The setting: the computer with SSH, as one would write it after `ssh`.
+pub const KEY: &str = "rustytsc ssh tunnel";
+
+/// Tells this program that `ssh` started it to ask something: the socket to ask on.
+const ASK: &str = "RUSTYTSC_SSH_ASK";
+
+/// The longest question taken, and the most lines of `ssh`'s kept.
+const MAX_QUESTION: u64 = 16 << 10;
+const LINES: usize = 40;
+
+/// The computer to go through: `user@host:port`, where the host may be a name of
+/// `~/.ssh/config`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jump {
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+}
+
+/// A name that `ssh` can only take for one: no option, and nothing it (or a command of the
+/// user's configuration, which may have the name put in) would expand.
+fn plain(name: &str, more: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || more.contains(c))
+}
+
+impl Jump {
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let s = s.strip_prefix("ssh://").unwrap_or(s).trim_end_matches('/');
+        let (user, at) = match s.rsplit_once('@') {
+            Some((user, at)) => (Some(user.to_string()), at),
+            None => (None, s),
+        };
+        // (Port 0 for none given: that is then the configuration's, or 22.)
+        let Address { host, port } = Address::parse(at, 0)?;
+        let good = plain(&host, ".-_:") && user.as_ref().is_none_or(|u| plain(u, ".-_@+"));
+        good.then_some(Self { user, host, port: (port != 0).then_some(port) })
+    }
+
+    /// `file`'s, if it names one that can be used.
+    pub fn of(file: &RdpFile) -> Result<Option<Self>, String> {
+        match file.get_str(KEY).map(str::trim).filter(|v| !v.is_empty()) {
+            None => Ok(None),
+            Some(v) => Self::parse(v).map(Some).ok_or_else(|| format!("its SSH tunnel can't be used ({}): only user@name:port can", prompt::clean(v, false))),
+        }
+    }
+
+    /// The name that what is kept for `host` is under: the same name may be another
+    /// computer when it is looked up there (`localhost` always is).
+    pub fn kept(&self, host: &str) -> String {
+        format!("{host}/ssh:{self}")
+    }
+}
+
+impl std::fmt::Display for Jump {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(user) = &self.user {
+            write!(f, "{user}@")?;
+        }
+        match self.port {
+            Some(port) if self.host.contains(':') => write!(f, "[{}]:{port}", self.host),
+            Some(port) => write!(f, "{}:{port}", self.host),
+            None => f.write_str(&self.host),
+        }
+    }
+}
+
+/// Whether `host` is the computer that `ssh` signs in to, or a socket on it: nothing goes
+/// over a network after the tunnel's end.
+pub fn ends_there(host: &str) -> bool {
+    host.starts_with('/') || host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+/// A tunnel to `host`'s `ports`, made when it is first needed and again when it broke.
+#[derive(Debug)]
+pub struct Ssh {
+    jump: Jump,
+    host: String,
+    ports: Vec<u16>,
+    running: Mutex<Option<Running>>,
+}
+
+impl Ssh {
+    pub fn new(jump: Jump, host: &str, ports: Vec<u16>) -> Result<Self, String> {
+        let good = match host.strip_prefix('/') {
+            Some(path) => plain(path, "./-_"),
+            None => plain(host, ".-_:"),
+        };
+        if !good {
+            return Err(format!("{} can't be reached through an SSH tunnel: it isn't a computer's name", prompt::clean(host, false)));
+        }
+        Ok(Self { jump, host: host.to_string(), ports, running: Mutex::default() })
+    }
+
+    /// What `ssh` is told, for sockets in `folder`.
+    fn arguments(&self, folder: &Path) -> Vec<OsString> {
+        let mut all: Vec<OsString> = ["-N", "-T", "-a", "-x", "-S", "none"].map(Into::into).into();
+        // (Its own words are read, so they are to come; a link that died is noticed.)
+        for option in ["LogLevel=INFO", "RemoteCommand=none", "ConnectTimeout=15", "ServerAliveInterval=5", "ServerAliveCountMax=3"] {
+            all.extend(["-o".into(), option.into()]);
+        }
+        for port in &self.ports {
+            let mut way = folder.join(port.to_string()).into_os_string();
+            way.push(match self.host.as_str() {
+                path if path.starts_with('/') => format!(":{path}"),
+                host if host.contains(':') => format!(":[{host}]:{port}"),
+                host => format!(":{host}:{port}"),
+            });
+            all.extend(["-L".into(), way]);
+        }
+        if let Some(port) = self.jump.port {
+            all.extend(["-p".into(), port.to_string().into()]);
+        }
+        if let Some(user) = &self.jump.user {
+            all.extend(["-l".into(), user.into()]);
+        }
+        all.extend(["--".into(), self.jump.host.clone().into()]);
+        all
+    }
+
+    fn start(&self) -> Result<Running, NoTunnel> {
+        let failed = |e: std::io::Error| NoTunnel::Refused(format!("the SSH tunnel can't be made: {e}"));
+        let folder = Folder::new().map_err(failed)?;
+        let asking = folder.0.join("ask");
+        let questions = UnixListener::bind(&asking).map_err(failed)?;
+        let mut ssh = Command::new("ssh");
+        bundle::restore(&mut ssh);
+        ssh.args(self.arguments(&folder.0)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        ssh.env("SSH_ASKPASS", std::env::current_exe().map_err(failed)?).env("SSH_ASKPASS_REQUIRE", "force").env(ASK, &asking);
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (tx, started) = std::sync::mpsc::channel();
+        let (theirs, jump) = (said.clone(), self.jump.to_string());
+        // SAFETY: prctl alone, which may be called there.
+        unsafe {
+            ssh.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            })
+        };
+        // (It ends with the thread that started it, so that thread stays with it.)
+        std::thread::Builder::new()
+            .name("ssh".into())
+            .spawn(move || match ssh.spawn() {
+                Ok(child) => {
+                    let _ = tx.send(Ok(()));
+                    attend(child, &questions, &jump, &theirs);
+                }
+                Err(e) => drop(tx.send(Err(e))),
+            })
+            .map_err(failed)?;
+        match started.recv() {
+            Ok(Ok(())) => {
+                eprintln!("ssh: a tunnel through {}", prompt::clean(&self.jump.to_string(), false));
+                Ok(Running { folder, said })
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(NoTunnel::Refused("the SSH tunnel needs the ssh program, which isn't installed (openssh-client)".into())),
+            Ok(Err(e)) => Err(failed(e)),
+            Err(_) => Err(failed(std::io::Error::other("its thread ended"))),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Option<Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl remote::Tunnel for Ssh {
+    fn socket(&self, port: u16) -> Result<PathBuf, NoTunnel> {
+        // (Held while it is made: the screens of one computer wait for the one tunnel.)
+        let mut running = self.running();
+        if running.as_ref().is_none_or(|r| said(&r.said).ended) {
+            *running = None;
+            *running = Some(self.start()?);
+        }
+        let now = running.as_ref().expect("just made");
+        let socket = now.folder.0.join(port.to_string());
+        // (It makes them once it is signed in.)
+        while !socket.exists() {
+            let ended = {
+                let s = said(&now.said);
+                s.ended.then(|| s.why(&self.jump))
+            };
+            let why = if crate::signals::cancelled() { Some(NoTunnel::Cancelled) } else { ended };
+            if let Some(why) = why {
+                *running = None;
+                return Err(why);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(socket)
+    }
+
+    fn trouble(&self, closed: bool) -> Option<String> {
+        let running = self.running();
+        let now = running.as_ref()?;
+        let why = soon(closed, || said(&now.said).unopened.take())?;
+        Some(format!("{} can't connect to it: {why}", self.jump))
+    }
+
+    fn broke(&self) -> bool {
+        let running = self.running();
+        let Some(now) = running.as_ref() else { return true };
+        // (Its streams close a moment before it is seen to have ended.)
+        soon(true, || said(&now.said).ended.then_some(())).is_some()
+    }
+}
+
+/// What `found` finds, now or (`wait`) in the next moments.
+fn soon<T>(wait: bool, mut found: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = std::time::Instant::now() + Duration::from_millis(if wait { 300 } else { 0 });
+    loop {
+        let it = found();
+        if it.is_some() || std::time::Instant::now() >= until {
+            return it;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An `ssh` that was started. Dropped, it is ended.
+#[derive(Debug)]
+struct Running {
+    folder: Folder,
+    said: Arc<Mutex<Said>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let s = said(&self.said);
+        if let Some(pid) = s.pid.filter(|_| !s.ended) {
+            // SAFETY: our child, which nobody has waited for yet (`ended` says so).
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
+/// What came of an `ssh`.
+#[derive(Debug, Default)]
+struct Said {
+    pid: Option<i32>,
+    ended: bool,
+    /// The user gave up at a question.
+    cancelled: bool,
+    lines: VecDeque<String>,
+    /// Why it couldn't take a stream to the server.
+    unopened: Option<String>,
+}
+
+fn said(s: &Mutex<Said>) -> MutexGuard<'_, Said> {
+    s.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Said {
+    fn line(&mut self, line: &str) {
+        let line = prompt::clean(line.trim(), false);
+        if line.is_empty() {
+            return;
+        }
+        eprintln!("ssh: {line}");
+        // "channel 2: open failed: connect failed: Connection refused"
+        if let Some((_, why)) = line.split_once(": open failed: ") {
+            self.unopened = Some(why.strip_prefix("connect failed: ").unwrap_or(why).to_string());
+        }
+        self.lines.push_back(line);
+        if self.lines.len() > LINES {
+            self.lines.pop_front();
+        }
+    }
+
+    /// Why it ended before there was a tunnel.
+    fn why(&self, jump: &Jump) -> NoTunnel {
+        let has = |text: &str| self.lines.iter().any(|l| l.contains(text));
+        if self.cancelled {
+            return NoTunnel::Cancelled;
+        }
+        if has("HOST IDENTIFICATION HAS CHANGED") {
+            // (It knows the computer by the name its configuration gives, and may say it.)
+            let how = self.lines.iter().find(|l| l.starts_with("ssh-keygen ")).map_or_else(|| "remove the old one from ~/.ssh/known_hosts".to_string(), |l| format!("remove the old one with: {l}"));
+            return NoTunnel::Refused(format!("the SSH computer {jump} shows another key than before, so someone may be pretending to be it. If its key was changed on purpose, {how}"));
+        }
+        let last = self.lines.back().map_or("ssh ended without a word", |l| l.strip_prefix("ssh: ").unwrap_or(l));
+        let text = format!("no SSH tunnel through {jump}: {last}");
+        if has("Permission denied") || has("Host key verification failed") || has("Too many authentication failures") || has("Bad configuration option") {
+            NoTunnel::Refused(text)
+        } else {
+            NoTunnel::Failed(text)
+        }
+    }
+}
+
+/// Stay with `child` to its end: pass its questions on, and keep what it says.
+fn attend(mut child: Child, questions: &UnixListener, jump: &str, to: &Mutex<Said>) {
+    let pid = child.id() as i32;
+    said(to).pid = Some(pid);
+    let mut stderr = child.stderr.take().expect("piped");
+    // SAFETY: a new descriptor of our own, or -1; and flags of one that is open.
+    let ended = unsafe {
+        libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    };
+    let (mut rest, mut before) = (Vec::new(), None);
+    let mut open = true;
+    loop {
+        let fd = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // (A descriptor of -1 is left out. Without the one that says it has ended, look.)
+        let mut fds = [fd(questions.as_raw_fd()), fd(if open { stderr.as_raw_fd() } else { -1 }), fd(ended.as_ref().map_or(-1, |e| e.as_raw_fd()))];
+        // SAFETY: valid pollfds for the length of the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, if ended.is_some() { -1 } else { 500 }) };
+        if fds[1].revents != 0 {
+            open = lines(&mut stderr, &mut rest, to);
+        }
+        {
+            // (Under the lock, so that nobody ends a process that has its number now.)
+            let mut s = said(to);
+            if !matches!(child.try_wait(), Ok(None)) {
+                drop(s);
+                lines(&mut stderr, &mut rest, to);
+                s = said(to);
+                s.line(&String::from_utf8_lossy(&rest));
+                s.ended = true;
+                return;
+            }
+        }
+        if fds[0].revents != 0 {
+            if let Ok((stream, _)) = questions.accept() {
+                if !ask(stream, jump, &mut before) {
+                    said(to).cancelled = true;
+                    // SAFETY: our child, not waited for yet: this thread does that.
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                }
+            }
+        }
+    }
+}
+
+/// Read what there is of `from`, whole lines to `to`: whether more may come.
+fn lines(from: &mut impl Read, rest: &mut Vec<u8>, to: &Mutex<Said>) -> bool {
+    let mut buf = [0; 4096];
+    let more = loop {
+        match from.read(&mut buf) {
+            Ok(0) => break false,
+            Ok(n) => rest.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    };
+    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = rest.drain(..=end).collect();
+        said(to).line(&String::from_utf8_lossy(&line));
+    }
+    rest.truncate(4096);
+    more
+}
+
+/// Put `ssh`'s question on `stream` to the user, and give their answer: false if they gave
+/// up. `before` is its last question: the same again, and the answer was turned down.
+fn ask(mut stream: UnixStream, jump: &str, before: &mut Option<String>) -> bool {
+    let mut text = String::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    if (&stream).take(MAX_QUESTION).read_to_string(&mut text).is_err() {
+        return true;
+    }
+    let (hint, text) = text.split_once('\n').unwrap_or(("", &text));
+    let text = prompt::clean(text.trim(), true);
+    let reply = |stream: &mut UnixStream, answer: &str| {
+        // In one buffer of its size, wiped after.
+        let mut out = Zeroizing::new(Vec::with_capacity(answer.len() + 1));
+        out.push(b'+');
+        out.extend_from_slice(answer.as_bytes());
+        let _ = stream.write_all(&out);
+    };
+    // (Only to be shown, such as that a security key waits to be touched.)
+    if hint == "none" {
+        prompt::tell(&format!("ssh: {text}"));
+        reply(&mut stream, "");
+        return true;
+    }
+    let choice = hint == "confirm" || text.contains("(yes/no");
+    let again = !choice && before.as_ref() == Some(&text);
+    let answer = prompt::ssh(jump, &text, choice, again);
+    *before = Some(text);
+    match answer {
+        Some(answer) => reply(&mut stream, &answer),
+        None => return false,
+    }
+    true
+}
+
+/// This program as `ssh`'s `SSH_ASKPASS`, when it is that: put its question to the session
+/// that started `ssh`, and give the answer. Its exit status then.
+pub fn answer() -> Option<std::process::ExitCode> {
+    let socket = std::env::var_os(ASK)?;
+    let question = std::env::args_os().nth(1).unwrap_or_default();
+    let hint = std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default();
+    let asked = || -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let mut stream = UnixStream::connect(socket)?;
+        stream.write_all(format!("{}\n{}", hint.replace('\n', " "), question.to_string_lossy()).as_bytes())?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut answer = Zeroizing::new(Vec::with_capacity(MAX_QUESTION as usize));
+        stream.take(MAX_QUESTION).read_to_end(&mut answer)?;
+        Ok(answer)
+    };
+    let given = asked().ok().filter(|a| a.first() == Some(&b'+')).is_some_and(|a| {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&a[1..]).and_then(|()| out.write_all(b"\n")).and_then(|()| out.flush()).is_ok()
+    });
+    Some(if given { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE })
+}
+
+/// A folder for the tunnel's sockets, which goes with it.
+#[derive(Debug)]
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> std::io::Result<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| std::io::Error::other("there is no XDG_RUNTIME_DIR"))?;
+        for n in 0..100 {
+            let folder = runtime.join(format!("rustytsc-ssh-{}-{n}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => return made.map(|()| Self(folder)),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // (Sockets alone: ours, and those `ssh` made and may not have removed.)
+        for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jump_is_a_name_and_nothing_else() {
+        let shown = |s: &str| Jump::parse(s).map(|j| j.to_string());
+        for (given, is) in [("lab", "lab"), (" ada@lab.example:2222 ", "ada@lab.example:2222"), ("ssh://ada@lab/", "ada@lab"), ("[fd00::5]:22", "[fd00::5]:22"), ("ada@corp.example@lab", "ada@corp.example@lab")] {
+            assert_eq!(shown(given).as_deref(), Some(is), "{given}");
+        }
+        // Nothing `ssh` or a shell would take for more than a name.
+        for bad in ["", "-oProxyCommand=x", "-l@lab", "ada@-lab", "@lab", "a b@lab", "lab;x", "$(x)@lab", "a`x`@lab", "lab%h", "ada@", "lab/x", "a'b@lab", "lab\n-v"] {
+            assert_eq!(shown(bad), None, "{bad}");
+        }
+        assert!(Jump::of(&RdpFile::parse_str("rustytsc ssh tunnel:s:-v\n")).unwrap_err().contains("(-v)"));
+        assert_eq!(Jump::of(&RdpFile::parse_str("rustytsc ssh tunnel:s:\n")), Ok(None));
+    }
+
+    #[test]
+    fn ssh_is_told_the_ports_and_no_more() {
+        let told = |jump: &str, host: &str, ports: &[u16]| {
+            let ssh = Ssh::new(Jump::parse(jump).unwrap(), host, ports.to_vec()).unwrap();
+            let all: Vec<String> = ssh.arguments(Path::new("/r")).into_iter().map(|a| a.into_string().unwrap()).collect();
+            all[all.iter().position(|a| a == "-L").unwrap()..].join(" ")
+        };
+        assert_eq!(told("ada@lab:2222", "localhost", &[5900, 5901]), "-L /r/5900:localhost:5900 -L /r/5901:localhost:5901 -p 2222 -l ada -- lab");
+        assert_eq!(told("lab", "fd00::5", &[5900]), "-L /r/5900:[fd00::5]:5900 -- lab");
+        assert_eq!(told("lab", "/run/vm.sock", &[5900]), "-L /r/5900:/run/vm.sock -- lab");
+        for bad in ["-x", "a:%h", "/run/a b", "/run/$x", "/run/a:b", "h;x", ""] {
+            assert!(Ssh::new(Jump::parse("lab").unwrap(), bad, vec![1]).is_err(), "{bad}");
+        }
+        assert!(["localhost", "LocalHost", "127.0.0.1", "127.0.0.9", "::1", "/run/x"].into_iter().all(ends_there));
+        assert!(!["lab", "10.0.0.1", "localhost.example", "::2"].into_iter().any(ends_there));
+    }
+
+    #[test]
+    fn its_last_words_say_why() {
+        let why = |lines: &[&str]| {
+            let mut s = Said::default();
+            lines.iter().for_each(|l| s.line(l));
+            s.why(&Jump::parse("ada@lab").unwrap())
+        };
+        assert_eq!(why(&["ssh: Could not resolve hostname lab: Name or service not known\r"]), NoTunnel::Failed("no SSH tunnel through ada@lab: Could not resolve hostname lab: Name or service not known".into()));
+        assert!(matches!(why(&["ada@lab: Permission denied (publickey)."]), NoTunnel::Refused(w) if w.ends_with("(publickey).")));
+        let changed = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @";
+        assert!(matches!(why(&[changed, "  ssh-keygen -f 'k' -R '[lab]:22'", "Host key verification failed."]), NoTunnel::Refused(w) if w.ends_with("with: ssh-keygen -f 'k' -R '[lab]:22'")));
+        assert!(matches!(why(&[changed]), NoTunnel::Refused(w) if w.ends_with("known_hosts")));
+        assert!(matches!(why(&[]), NoTunnel::Failed(_)));
+        let mut s = Said::default();
+        s.line("channel 2: open failed: connect failed: Connection refused");
+        assert_eq!(s.unopened.as_deref(), Some("Connection refused"));
+        s.cancelled = true;
+        assert_eq!(s.why(&Jump::parse("lab").unwrap()), NoTunnel::Cancelled);
+    }
+}

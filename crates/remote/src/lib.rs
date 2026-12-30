@@ -20,6 +20,7 @@
 //! * [`AudioOutput`]: where a module's decoded sound goes.
 //! * [`Stats`]: a connection's counters, for the statistics overlay.
 //! * [`EndReason`]: why a session ended.
+//! * [`Tunnel`], [`NoTunnel`]: the way to a server through another computer.
 //! * [`Timing`]: time spent in a stage, for the session's debug statistics.
 
 mod backend;
@@ -35,6 +36,7 @@ mod prompt;
 mod sound;
 mod stats;
 mod timing;
+mod tunnel;
 
 pub use backend::Backend;
 pub use capabilities::Capabilities;
@@ -49,6 +51,7 @@ pub use prompt::{CertificateDecision, CertificateInfo, Credentials};
 pub use sound::AudioOutput;
 pub use stats::Stats;
 pub use timing::Timing;
+pub use tunnel::{NoTunnel, Tunnel};
 
 /// A rectangle in pixels: of the remote desktop (damage) or of one of its surfaces
 /// (graphics operations).

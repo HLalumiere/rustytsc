@@ -32,6 +32,11 @@ pub fn type_of(format: &ClipFormat) -> Option<u32> {
     }
 }
 
+/// Files are on the clipboard: their list, which the agent has no type for.
+pub fn is_files(format: &ClipFormat) -> bool {
+    format.name.as_deref() == Some(remote::FILE_LIST_FORMAT)
+}
+
 /// The agent's data of type `kind`, as the session's format has it.
 pub fn from_agent(kind: u32, data: &[u8]) -> Option<Vec<u8>> {
     match kind {

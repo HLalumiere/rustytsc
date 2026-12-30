@@ -560,6 +560,28 @@ rc=$?
 [ "$rc" = 1 ] && pass "a port nobody listens on: exit 1" || fail "a port nobody listens on: exit $rc, not 1"
 has "Connection failed: no connection to 127.0.0.1, port $VNC_PORT: nothing listens there" && pass "and says so in a sentence" || { fail "no sentence for it"; tail -3 "$LOG"; }
 
+# --- Through an SSH tunnel (tests/smoke/fake-ssh.py stands in for ssh) ---------------------
+mkdir -p "$W/bin" && ln -sf "$ROOT/tests/smoke/fake-ssh.py" "$W/bin/ssh"
+export FAKE_SSH_LOG=$W/ssh.log
+sed "s|^full address.*|full address:s:vnc://localhost:$VNC_PORT|" "$W/win.rustytsc" > "$W/tunnel.rustytsc"
+printf 'rustytsc ssh tunnel:s:ada@lab\nvnc security:i:2\n' >> "$W/tunnel.rustytsc"
+start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+BEFORE=$PATH; PATH=$W/bin:$PATH
+if start_session tunnel "$W/tunnel.rustytsc"; then
+    pass "a server is reached through the tunnel, and protected as the file requires: SSH ends on its computer"
+    wins | grep -qi "not encrypted" && fail "the title says that it isn't encrypted" || pass "nothing says 'not encrypted'"
+    MARK=$(mark "$LOG")
+    kill "$(awk '/^pid/ { p = $2 } END { print p }' "$FAKE_SSH_LOG")"
+    for i in $(seq 100); do since "$LOG" "$MARK" | grep -aq "^reconnected" && break; sleep 0.1; done
+    since "$LOG" "$MARK" | grep -aq "^reconnected" && pass "a tunnel that breaks is made again, and the session with it" || { fail "the tunnel broke, and the session isn't back"; tail -4 "$LOG"; }
+    end_session 0
+fi
+stop_server
+LOG=$W/tunnel-none.log
+timeout 30 "$BIN/rustytsc-session" "$W/tunnel.rustytsc" --trust-file --debug=vnc < /dev/null > "$LOG" 2>&1
+has "Connection failed: ada@lab can't connect to it: Connection refused" && pass "a port nobody listens on is said, and by whom" || { fail "no word of the port"; tail -3 "$LOG"; }
+PATH=$BEFORE
+
 # --- A certificate that doesn't verify (VeNCrypt, X509Vnc) ---------------------------------
 make_certificate() {
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=smoke.test" -addext "subjectAltName=DNS:smoke.test" \

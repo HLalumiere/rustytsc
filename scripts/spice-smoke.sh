@@ -50,13 +50,29 @@
 #             lets a user have one); a connection that the server closes ends the session, and so
 #             does another viewer that takes the machine; so does a break with the setting
 #             off, or after as many attempts as the file says;
+#   pointers  two displays with a pointer each, of which one hides its own: the other's stays,
+#             and one that moves comes back (the cards' words put in by ses-relay.py)
 #   displays  a machine with two displays (tests/smoke/ses-displays.S): with "Use all my
 #             monitors" each is full screen on one of two monitors here; once it has an
 #             agent (as above), that is told of our two monitors, and since this machine's
 #             displays don't follow, they stay as they are; a click on the second monitor
 #             arrives on the second display; a monitor less switches the second off, and
 #             back on. In one window both are side by side without an agent, and with one
-#             the first is alone.
+#             the first is alone;
+#   folders   none is shared unless the file says so; a folder it names is listed, read and
+#             written from the machine, and nothing beside it (tests/smoke/webdav.py stands
+#             in for spice-webdavd); two are a folder each, and what is made for that goes
+#             with the session;
+#   files     files copied here stay here until Ctrl+V or Shift+Insert is pressed in the
+#             session; then the machine's agent (as above) has them, once and as they are;
+#             not once something newer was copied in the machine; a folder is refused;
+#   socket    a machine's socket on this computer (spice+unix://), and one that isn't there;
+#   packing   the server is asked for the compression and the video codec the file names;
+#   tunnel    through a stand-in for ssh (tests/smoke/fake-ssh.py): its questions, a port
+#             without and with TLS and one nobody listens on, and a tunnel that breaks.
+#
+# USB devices are tried by hand, with the library's own emulated one and nothing of this
+# computer's: crates/spice/src/session.rs, a_usb_device_is_handed_over.
 #
 # Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
 #   Build first: scripts/cargo.sh build -p rustytsc-session.
@@ -67,17 +83,23 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
-ALL="console shm tablet ticket tls trust agent ends proxy sound back displays"
+ALL="console shm tablet ticket tls trust agent ends proxy sound back displays pointers folders files socket packing tunnel"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim openssl; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
     [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
     [ $# = 0 ] && set -- $ALL
     rm -rf "$BASE"
     mkdir -m 700 "$BASE" || { echo "can't make $BASE afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
+    # The one that listens to the timing of sound goes last, with the computer to itself.
+    if [ $# -gt 1 ] && [[ " $* " == *" sound "* ]]; then
+        others=(); for c in "$@"; do [ "$c" = sound ] || others+=("$c"); done
+        set -- "${others[@]}" sound
+    fi
     pids=()
     trap 'kill "${pids[@]}" 2> /dev/null; wait; exit 130' INT TERM HUP
     for c in "$@"; do
         [[ " $ALL " == *" $c "* ]] || { echo "spice-smoke: no case $c ($ALL)"; exit 2; }
+        [ "$c" = sound ] && [ "${#pids[@]}" -gt 0 ] && wait "${pids[@]}"
         # (A network that can be taken away.)
         own=()
         [ "$c" = back ] && unshare -Un --map-current-user --keep-caps ip link set lo up 2> /dev/null && own=(env OWN_NETWORK=1 unshare -Un --map-current-user --keep-caps)
@@ -89,6 +111,8 @@ if [ -z "${RT_HEADLESS_DIR:-}" ]; then
         wait "${pids[$i]}" || rc=1
         c=${*:$(( i + 1 )):1}
         grep -aE "^(PASS|FAIL|SKIP):" "$BASE/$c.out" | sed "s/: /: $c: /"
+        # (A case that found nothing to check hasn't passed.)
+        grep -aqE "^(PASS|FAIL|SKIP):" "$BASE/$c.out" || { echo "FAIL: $c: it checked nothing"; rc=1; }
         grep -aq "^spice-smoke: done" "$BASE/$c.out" || { echo "FAIL: $c: it didn't run to its end"; tail -5 "$BASE/$c.out"; rc=1; }
     done
     [ "$rc" = 0 ] && echo "spice-smoke: all passed" || echo "spice-smoke: FAILED"
@@ -103,7 +127,8 @@ APP_ID=io.github.hlalumiere.rustytsc
 # A port for each case.
 # (Away from the VNC scripts', whose X servers have those from 5900 on; 100, 200 and 300
 # above are for a case's further ones.)
-PORT=34000
+# (Below the ports the system gives to connections that go out: one of those could be ours.)
+PORT=24000
 for c in $ALL; do PORT=$(( PORT + 1 )); [ "$c" = "$CASE" ] && break; done
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/input.sh"
@@ -197,7 +222,9 @@ gone() {
     kill -0 "$SPID" 2> /dev/null && { fail "still running 10 s after $2"; kill "$SPID"; return 1; }
     wait "$SPID"; rc=$?
     [ "$rc" = "$1" ] && pass "ended after $2 (exit $rc)" || fail "exit $rc after $2, not $1"
-    grep -aqE "panicked|${GRAVE-CRITICAL}" "$LOG" && fail "in the log: $(grep -a -m1 -E "panicked|${GRAVE-CRITICAL}" "$LOG")"
+    # (Of the library's WebDAV server, with a GLib newer than it: it answers all the same.)
+    local grave; grave=$(grep -a -E "panicked|${GRAVE-CRITICAL}" "$LOG" | grep -av "etag" | head -1)
+    [ -n "$grave" ] && fail "in the log: $grave"
 }
 close_window() { swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1; gone 0 "closing the window"; }
 
@@ -239,6 +266,9 @@ sizes() {
     before=$(mark "$LOG")
     kb +3 -3
     log_says "and 720x400 again" "spice: the desktop is now 720x400" 5 "$before"
+    # (The window a moment after the desktop: what aims at a place in it waits for that.)
+    for i in $(seq 30); do box; [ "$WW $WH" = "720 400" ] && break; sleep 0.1; done
+    [ "$WW $WH" = "720 400" ] && pass "the window too" || fail "the window stays ${WW}x$WH"
 }
 
 case_console() {
@@ -479,32 +509,80 @@ sum() { sha256sum | cut -c1-16; }
 # ours still, which may hold the same).
 our_sum() { timeout -k 1 5 wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" && timeout -k 1 8 wl-paste -n "$@" 2> /dev/null | sum; }
 their_sum() { theirs get "$@" | sum; }
-# x_server: the machine's own X server, for its agent.
-x_server() {
-    exec 8> "$W/x-display"
-    Xvnc -displayfd 8 -SecurityTypes None -rfbport $(( PORT + 300 )) -interface 127.0.0.1 -geometry 800x600 -nolisten tcp > "$W/x.log" 2>&1 &
-    GUEST_PIDS="${GUEST_PIDS:-} $!"
-    exec 8>&-
-    until_line "$W/x-display" "^[0-9]+$" 10 || { fail "no X server for the agent"; tail -3 "$W/x.log"; return 1; }
-    XD=$(cat "$W/x-display")
+case_socket() {
+    machine -spice "unix=on,addr=$W/vm.sock,disable-ticketing=on" || return
+    sed -i "s|^full address.*|full address:s:spice+unix://$W/vm.sock|" "$W/vm.rustytsc"
+    session || return
+    pass "a machine's socket on this computer shows its screen"
+    grep -aqi "not encrypted\|isn't encrypted" "$LOG" && fail "it is called unencrypted" || pass "and nothing is said of encryption, for nothing leaves the computer"
+    close_window
+    # No socket there.
+    sed -i "s|^full address.*|full address:s:spice+unix://$W/none.sock|" "$W/vm.rustytsc"
+    timeout 20 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/none.log" 2>&1
+    grep -aq "can't connect to $W/none.sock" "$W/none.log" && pass "one that isn't there is named" || fail "without a socket: $(tail -2 "$W/none.log")"
 }
-# agent_up: the agent of a real system, at the machine's serial port.
-agent_up() {
-    local i
-    # (No sound card for it: it sets the volume it is told, and here that would be ours.)
-    : > "$W/uinput"
-    PATH=$PATH:/usr/sbin ALSA_CONFIG_PATH=/dev/null spice-vdagentd -x -d -d -f -X -u "$W/uinput" -s "$W/port" -S "$W/agentd" > "$W/vdagentd.log" 2>&1 &
-    GUEST_PIDS="$GUEST_PIDS $!"
-    for i in $(seq 30); do [ -S "$W/agentd" ] && break; sleep 0.1; done
-    ALSA_CONFIG_PATH=/dev/null on_x spice-vdagent -x -d -s "$W/port" -S "$W/agentd" > "$W/vdagent.log" 2>&1 &
-    GUEST_PIDS="$GUEST_PIDS $!"
-    until_line "$W/vdagentd.log" "guest xorg resolution" 5 || { fail "the agent didn't start"; tail -3 "$W/vdagentd.log"; return 1; }
+case_packing() {
+    # (The server says in its debug log what it is asked for; what it sent, the session counts.)
+    export G_MESSAGES_DEBUG=Spice
+    machine -spice "$OPEN,image-compression=auto_glz,streaming-video=all" || return
+    unset G_MESSAGES_DEBUG
+    echo "spice compression:s:off" >> "$W/vm.rustytsc"
+    echo "spice video codec:s:vp8" >> "$W/vm.rustytsc"
+    session || return
+    log_file_says() { until_line "$TRACE" "$2" 5 && pass "$1" || { fail "$1: the server doesn't say it"; grep -ai "prefer\|codec" "$TRACE" | tail -5; }; }
+    log_file_says "the server is asked for no compression" "[Ss]etting preferred compression to off"
+    grep -aq "can't be asked" "$LOG" && fail "the server is said to have no choice: $(grep -a "can't be asked" "$LOG" | head -1)" || pass "and for the codec, without a complaint"
+    close_window
 }
-case_agent() {
-    local tool theirs
-    for tool in spice-vdagentd spice-vdagent Xvnc xrandr wl-copy wl-paste; do
-        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: the machine's agent ($tool is missing)"; return; }
-    done
+ssh_stands_in() {
+    mkdir -p "$W/bin" && ln -sf "$ROOT/tests/smoke/fake-ssh.py" "$W/bin/ssh"
+    export PATH="$W/bin:$PATH" FAKE_SSH_LOG=$W/ssh.log
+    : > "$FAKE_SSH_LOG"
+}
+case_tunnel() {
+    local left
+    ssh_stands_in
+    machine -spice "$OPEN" || return
+    sed -i "s|^full address.*|full address:s:spice://localhost:$PORT|" "$W/vm.rustytsc"
+    echo "rustytsc ssh tunnel:s:ada@lab:2222" >> "$W/vm.rustytsc"
+    # (Passwords of this test's own.)
+    export FAKE_SSH_NEW=1 FAKE_SSH_PASSWORD=smoke-tunnel
+    on_terminal asked --answer "Connect?" y --answer "password:" smoke-other --answer "password:" smoke-tunnel
+    window && pass "through the tunnel, once ssh's questions are answered" || return
+    grep -q -- "-p 2222 -l ada -- lab$" "$FAKE_SSH_LOG" && pass "ssh is told the computer, the port and the user" || { fail "ssh was told:"; cat "$FAKE_SSH_LOG"; }
+    [ "$(grep -c "^mode 0o700" "$FAKE_SSH_LOG")" = 1 ] && pass "the socket's folder is this user's alone" || fail "the socket's folder: $(grep ^mode "$FAKE_SSH_LOG")"
+    log_says "a password that ssh doesn't take is asked for again" "tty: .*not accepted" 1
+    grep -aqi "not encrypted" "$LOG" && fail "it is called unencrypted" || pass "and nothing is said of encryption: the tunnel ends on the server's computer"
+    grep -aqE "smoke-(tunnel|other)" <(grep -av "^tty: " "$W"/*.log) && fail "the password is in a log" || pass "the password is in no log of ours"
+    close_window
+    sleep 0.3
+    kill -0 "$(awk '/^pid/ { p = $2 } END { print p }' "$FAKE_SSH_LOG")" 2> /dev/null && fail "ssh still runs after the session" || pass "ssh ends with the session"
+    left=$(ls -d "$XDG_RUNTIME_DIR"/rustytsc-ssh-* 2> /dev/null)
+    [ -z "$left" ] && pass "and leaves nothing behind" || fail "left behind: $left"
+    # A tunnel that breaks: the session comes back through a new one.
+    unset FAKE_SSH_NEW FAKE_SSH_PASSWORD
+    session || return
+    kill "$(awk '/^pid/ { p = $2 } END { print p }' "$FAKE_SSH_LOG")"
+    log_says "a tunnel that breaks is made again" "^reconnected" 20
+    [ "$(grep -c "^args" "$FAKE_SSH_LOG")" = 3 ] && pass "by one more ssh" || fail "$(grep -c "^args" "$FAKE_SSH_LOG") times ssh"
+    close_window
+    sed 's|^full address.*|full address:s:spice://localhost:1|' "$W/vm.rustytsc" > "$W/none.rustytsc"
+    timeout 20 "$BIN/rustytsc-session" "$W/none.rustytsc" --trust-file < /dev/null > "$W/none.log" 2>&1
+    grep -aq "localhost:1 (through ada@lab:2222): ada@lab:2222 can't connect to it: Connection refused" "$W/none.log" && pass "a port nobody listens on is said, and by whom" || fail "without a server: $(tail -2 "$W/none.log")"
+    FAKE_SSH_PASSWORD=x timeout 20 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/nobody.log" 2>&1
+    [ $? != 0 ] && ! grep -aq "signed in" "$W/nobody.log" && pass "with nobody to answer ssh, it ends" || fail "with nobody to answer: $(tail -2 "$W/nobody.log")"
+    # Someone else's file: no ssh is started.
+    : > "$FAKE_SSH_LOG"
+    python3 "$ROOT/tests/smoke/pty-run.py" "$W/else.log" 20 --answer "Connect to" n -- "$BIN/rustytsc-session" "$W/vm.rustytsc"
+    grep -aq "SSH tunnel, not used from this file: ada@lab:2222" "$W/else.log" && [ ! -s "$FAKE_SSH_LOG" ] && pass "a file from elsewhere gets no tunnel, and that is said" || fail "a file from elsewhere: $(tail -8 "$W/else.log")"
+    stop_machine
+    identity one || return
+    machine -spice "addr=127.0.0.1,tls-port=$PORT,x509-dir=$W/one,disable-ticketing=on" || return
+    timeout 20 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/tls.log" 2>&1
+    grep -aq "through an SSH tunnel only a port without TLS can be used" "$W/tls.log" && pass "a port with TLS can't be used through one, and that is said" || fail "a port with TLS: $(tail -2 "$W/tls.log")"
+}
+# The programs of the machine that copy and paste.
+clip_program() {
     cat > "$W/clip.py" <<'PY'
 # The X clipboard: "set FILE [TYPE]" (until killed), "get [TYPE]"; as text without a TYPE.
 import sys
@@ -538,6 +616,174 @@ else:
     GLib.timeout_add_seconds(6, loop.quit)
 loop.run()
 PY
+}
+case_files() {
+    local tool
+    for tool in spice-vdagentd spice-vdagent Xvnc wl-copy; do
+        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: pasting files ($tool is missing)"; return; }
+    done
+    sector ses-agent || return
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
+        -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"
+    clip_program
+    x_server || return
+    session || return
+    agent_up || return
+    log_says "the agent is there" "the connection can: .*copy more than text" 10
+    mkdir -p "$W/here/folder"
+    printf 'the first' > "$W/here/one file.txt"
+    head -c 20000 /dev/urandom > "$W/here/two.bin"
+    printf 'file://%s\r\n' "$W/here/one%20file.txt" "$W/here/two.bin" "$W/here/folder" | wl-copy -t text/uri-list
+    sleep 1.5
+    [ -z "$(ls "$W/received")" ] && pass "copying files here sends nothing by itself" || fail "files were sent without a paste: $(ls "$W/received")"
+    kb +47 -47
+    sleep 0.5
+    grep -aq "pasting .* files" "$LOG" && fail "a V alone pastes" || pass "nor does a V alone"
+    kb +29 m4 +47 -47 m0 -29
+    log_says "Ctrl+V sends the files, and not the folder" "pasting 2 files into the remote computer .20009 bytes." 5
+    log_says "which arrive" "clipboard: the files are there" 20
+    [ "$(cat "$W/received/one file.txt")" = "the first" ] && cmp -s "$W/here/two.bin" "$W/received/two.bin" && pass "as they were" || fail "received: $(ls -l "$W/received")"
+    [ "$(ls "$W/received" | wc -l)" = 2 ] && pass "once each" || fail "received: $(ls "$W/received")"
+    # Something newer on the machine's clipboard is what a paste there means.
+    printf 'newer' > "$W/newer"
+    they_copy "$W/newer"
+    comes "text copied in the machine takes the files' place" "newer" ours
+    kb +29 m4 +47 -47 m0 -29
+    sleep 1
+    [ "$(grep -ac "pasting .* files" "$LOG")" = 1 ] && pass "and a paste then sends no files" || fail "the files were sent again"
+    printf 'file://%s\r\n' "$W/here/folder" | wl-copy -t text/uri-list
+    sleep 1
+    kb +42 m1 +110 -110 m0 -42
+    log_says "a folder alone is refused in words" "pasting files failed: only files can be sent, not folders" 5
+    grep -aqE "one file|two.bin" "$LOG" && fail "a file's name is in the log" || pass "no file's name is in the log"
+    close_window
+}
+# cursor N WHAT...: display N's card says so of its pointer: a shape of 16x16 (its colour, as
+# red green blue), a move, or that it is hidden.
+cursor() {
+    local n=$1 m; shift
+    m=$(mark "$W/relay.log")
+    echo "cursor:$n:$(python3 - "$@" <<'PY'
+import struct, sys
+what = sys.argv[1]
+if what == "shape":
+    r, g, b = map(int, sys.argv[2:5])
+    # Its place, that it shows, no flags; its number, the kind (alpha), its size and point.
+    body = struct.pack("<hhBHQBHHHH", 5, 5, 1, 0, 0, 0, 16, 16, 0, 0) + bytes((b, g, r, 255)) * 256
+    kind = 103
+elif what == "move":
+    kind, body = 104, struct.pack("<hh", 6, 6)
+else:
+    kind, body = 105, b""
+print((struct.pack("<HI", kind, len(body)) + body).hex())
+PY
+)" >&8
+    until_line "$W/relay.log" "^cursor $n\$" 5 "$m" || fail "the relay sent nothing for display $n: $(tail -1 "$W/relay.log")"
+}
+# shown WHAT LAST NEWS: the last word on the pointer since M is LAST, and there were NEWS.
+shown() {
+    sleep 0.4
+    local all; all=$(since "$LOG" "$M" | grep -a "^cursor: .* s: \(show\|the server\)")
+    [ "$(tail -1 <<< "$all" | sed 's/.* s: //')" = "$2" ] && [ "$(grep -c . <<< "$all")" = "$3" ] && pass "$1" || fail "$1: ${all:-nothing was said of it}"
+}
+case_pointers() {
+    local rp=$(( PORT + 100 )) red="255 0 0" blue="0 0 255" hides="the server hides the pointer"
+    sector ses-displays || return
+    # (Neither card says anything of a pointer: what they say is put in on the way, as two QXL
+    # cards were seen to under Windows.)
+    bare -machine pc,accel=kvm:tcg -device secondary-vga -drive "format=raw,file=$W/ses-displays.img,if=floppy" -spice "$OPEN"
+    sleep 1
+    mkfifo "$W/relay-in"
+    python3 "$ROOT/tests/smoke/ses-relay.py" "$rp" "$PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
+    RELAY_PID=$!
+    exec 8> "$W/relay-in"
+    until_line "$W/relay.log" "^listening" 5 || { fail "no relay"; return; }
+    printf 'full address:s:spice://127.0.0.1:%s\nscreen mode id:i:1\n' "$rp" > "$W/vm.rustytsc"
+    session --debug=cursor || return
+    sleep 0.7; box
+    DW=1824 DH=600
+    timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at 400 250) 272 0
+    M=$(mark "$LOG"); cursor 0 shape $red
+    shown "a display's pointer shows" "show 0, shown" 1
+    M=$(mark "$LOG"); cursor 1 shape $blue; cursor 1 hide; cursor 1 move; cursor 1 hide
+    shown "another display that is given a shape and hides it takes nothing away, nor for a moment" "" 0
+    grim -c -t ppm -o HEADLESS-1 "$W/pointer.ppm"
+    near "the first one's is seen" pointer "$(at 403 253) $(at 411 261)" "$red"
+    M=$(mark "$LOG"); cursor 0 hide
+    shown "with both hidden, none shows" "$hides" 1
+    M=$(mark "$LOG"); cursor 1 move
+    shown "a display whose pointer moves shows it again, with its own shape" "show 1, shown" 1
+    M=$(mark "$LOG"); cursor 1 hide; cursor 0 move
+    shown "and so does the first" "show 0, shown" 2
+    M=$(mark "$LOG"); cursor 0 shape $blue
+    shown "a new shape there is taken" "show 0, shown" 1
+    sleep 0.2
+    grim -c -t ppm -o HEADLESS-1 "$W/pointer.ppm"
+    near "and seen" pointer "$(at 403 253) $(at 411 261)" "$blue"
+    close_window
+    kill "$RELAY_PID"; RELAY_PID=
+}
+case_folders() {
+    dav() { timeout 10 python3 -I "$ROOT/tests/smoke/webdav.py" "$W/port" "$@" 2>&1; }
+    sector ses-agent || return
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
+        -chardev spiceport,id=two,name=org.spice-space.webdav.0 -device isa-serial,chardev=two -spice "$OPEN"
+    mkdir -p "$W/a/shared" "$W/b/other" "$W/run"
+    printf 'from here' > "$W/a/shared/note.txt"
+    printf 'the other' > "$W/b/other/b.txt"
+    # None is shared unless the file says so.
+    session || return
+    sleep 1
+    grep -aq "shared folders" "$LOG" && fail "the channel for folders is open" || pass "no folder is shared unless asked for"
+    close_window
+    echo "drivestoredirect:s:$W/a/shared" >> "$W/vm.rustytsc"
+    session || return
+    log_says "the machine's side has the channel" "the machine can open the shared folders" 5
+    comes "it lists the folder" "note.txt" dav list /
+    comes "reads a file" "from here" dav get /note.txt
+    comes "and writes one" "201" dav put /back.txt "from the machine"
+    [ "$(cat "$W/a/shared/back.txt" 2> /dev/null)" = "from the machine" ] && pass "which is here" || fail "back.txt here: $(ls "$W/a/shared")"
+    [[ "$(dav get /../../b/other/b.txt)" =~ ^[45] ]] && pass "nothing beside the folder can be read" || fail "a file outside was read: $(dav get /../../b/other/b.txt)"
+    close_window
+    sed -i "s|^drivestoredirect.*|drivestoredirect:s:$W/a/shared;more($W/b/other)|" "$W/vm.rustytsc"
+    session || return
+    log_says "with two folders" "the machine can open the shared folders" 5
+    comes "it has one for each" "more shared" eval 'dav list / | tr "\n" " " | sed "s/ $//"'
+    comes "with its files" "the other" dav get /more/b.txt
+    comes "which it writes too" "201" dav put /more/new.txt "x"
+    [ -e "$W/b/other/new.txt" ] && pass "to the folder itself" || fail "new.txt isn't in the folder"
+    close_window
+    ls -d "${XDG_RUNTIME_DIR:-/none}"/rustytsc-folders-* > /dev/null 2>&1 && fail "the folder of links is left" || pass "nothing is left of it afterwards"
+    [ -e "$W/b/other/b.txt" ] && pass "but the folders" || fail "a shared folder's file is gone"
+}
+# x_server: the machine's own X server, for its agent.
+x_server() {
+    exec 8> "$W/x-display"
+    Xvnc -displayfd 8 -SecurityTypes None -rfbport $(( PORT + 300 )) -interface 127.0.0.1 -geometry 800x600 -nolisten tcp > "$W/x.log" 2>&1 &
+    GUEST_PIDS="${GUEST_PIDS:-} $!"
+    exec 8>&-
+    until_line "$W/x-display" "^[0-9]+$" 10 || { fail "no X server for the agent"; tail -3 "$W/x.log"; return 1; }
+    XD=$(cat "$W/x-display")
+}
+# agent_up: the agent of a real system, at the machine's serial port.
+agent_up() {
+    local i
+    # (No sound card for it: it sets the volume it is told, and here that would be ours.)
+    : > "$W/uinput"
+    mkdir -p "$W/received"
+    PATH=$PATH:/usr/sbin ALSA_CONFIG_PATH=/dev/null spice-vdagentd -x -d -d -f -X -u "$W/uinput" -s "$W/port" -S "$W/agentd" > "$W/vdagentd.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    for i in $(seq 30); do [ -S "$W/agentd" ] && break; sleep 0.1; done
+    ALSA_CONFIG_PATH=/dev/null on_x spice-vdagent -x -d -o 0 -f "$W/received" -s "$W/port" -S "$W/agentd" > "$W/vdagent.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    until_line "$W/vdagentd.log" "guest xorg resolution" 5 || { fail "the agent didn't start"; tail -3 "$W/vdagentd.log"; return 1; }
+}
+case_agent() {
+    local tool theirs
+    for tool in spice-vdagentd spice-vdagent Xvnc xrandr wl-copy wl-paste; do
+        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: the machine's agent ($tool is missing)"; return; }
+    done
+    clip_program
     sector ses-agent || return
     bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
         -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"

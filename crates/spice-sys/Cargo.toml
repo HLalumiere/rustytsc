@@ -12,4 +12,6 @@ publish = false
 # GObject's types, which the library's are. (glib itself is linked already: the session
 # has it for its notifications.)
 glib = "0.22"
+# Its calls that are answered later (as the session has it).
+gio = "0.22"
 libloading = "0.8"

@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use remote::{CertificateDecision, CertificateInfo, Credentials};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The longest window title we pass on, in bytes: the compositor's messages are at most
 /// 4 KB, and a longer title (a server can send 64 KB) ends the connection.
@@ -449,6 +449,29 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
         tell(&format!("  sha256:  {}", clean(&cert.fingerprint, false)));
     }
     connect_anyway(allow_store)
+}
+
+/// Put a question of `ssh`'s (`text`, cleaned) to the user, while it makes a tunnel through
+/// `jump`: what they typed, or for a `choice` "yes". `None` for a no, or nothing typed.
+/// `retry`: the last answer to it wasn't accepted.
+pub fn ssh(jump: &str, text: &str, choice: bool, retry: bool) -> Option<Zeroizing<String>> {
+    if crate::signals::cancelled() {
+        return None;
+    }
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Ssh { id, jump: jump.to_string(), text: text.to_string(), choice, retry });
+        let Some(promptproto::ToSession::Ssh { answer: Some(mut a), .. }) = answer else { return None };
+        return Some(Zeroizing::new(std::mem::take(&mut *a.0))).filter(|a| !a.is_empty());
+    }
+    tell(&format!("The SSH tunnel through {jump}:"));
+    if retry {
+        tell("That was not accepted. Try again.");
+    }
+    if choice {
+        tell(text);
+        return yes("Connect? [y/N]: ").then(|| Zeroizing::new("yes".to_string()));
+    }
+    line(&format!("{text} "), false).map(Zeroizing::new)
 }
 
 /// A remote computer whose connection isn't protected, before it goes on.

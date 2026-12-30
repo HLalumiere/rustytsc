@@ -32,6 +32,14 @@
 //! for by [`Handler::record`] while a program in the machine records, and sent through the
 //! [`Microphone`] given with it. Neither channel is opened unless [`Options`] say so.
 //!
+//! **Files** ([`paste`]) go to the machine's agent when the user pastes them there.
+//!
+//! **USB devices** ([`usb`]): the session says of each one plugged in whether the machine
+//! is to have it ([`Handler::usb`]).
+//!
+//! **Folders** ([`folders`]) are served by the library to a program in the machine; that
+//! channel too is opened only for a session that shares some.
+//!
 //! **Brought back** ([`Reconnect`]): a session whose connection broke, or gave no sign of
 //! life ([`link`]), connects and signs in again, a few times over
 //! ([`Handler::reconnecting`], [`Handler::reconnected`]). Not one the server closed: the
@@ -43,17 +51,21 @@
 mod clipboard;
 mod damage;
 mod displays;
+mod folders;
 mod input;
 mod link;
 mod pixels;
+mod pointers;
 mod reach;
 mod session;
 mod sound;
+mod usb;
+mod paste;
 
 pub use tls::Certificate;
 
 pub use reach::Way;
-pub use session::{Handler, Microphone, Options, Reconnect, Session, SessionHandle, AHEAD, MAX_PIXELS, MAX_SIDE};
+pub use session::{Codec, Compression, Handler, Microphone, Options, Reconnect, Session, SessionHandle, AHEAD, MAX_PIXELS, MAX_SIDE};
 pub use sound::{Format, Sound};
 
 /// Whether SPICE can be used here: spice-client-glib's version, or what to install.

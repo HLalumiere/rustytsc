@@ -2410,8 +2410,7 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
 
 ### V7. Later, each on its own
 
-- Connecting through SSH (`ssh -W host:port jump`, RFB over its pipes; passwords through
-  `SSH_ASKPASS` pointed at our prompt).
+- Connecting through SSH: done 2026-12-30 with SPICE's (see S3's progress there).
 - noVNC-style WebSocket transport, for Proxmox's console tickets.
 
 ### What VNC won't have
@@ -2557,7 +2556,7 @@ session with a virtual machine's screen, keyboard, mouse and password.
   ("shows no picture") or in remote-viewer (QEMU 10.2): it takes the local socket, S3's
   `spice+unix`, and the GL scanout.
 - **Proxmox:** S3's `.vv` files, below.
-- **Not tried:** a Windows guest and its agent, another computer.
+- **Not tried:** another computer.
 
 **Progress (2026-12-29, the same branch), sound and the microphone:**
 - **The machine's sound** plays through the player RDP and VNC use (`session::sound::Output`
@@ -2581,7 +2580,7 @@ session with a virtual machine's screen, keyboard, mouse and password.
   card (`tests/smoke/ses-sound.S`) that plays a tone, turns it down, and sends back what it
   records.
 - **Not there:** the least delay a server may ask for (`min-latency`, for its video's bit
-  rate). **Not tried:** a real sound card and microphone here, Windows as the guest,
+  rate). **Not tried:** a real sound card and microphone here,
   a slow network.
 
 **Progress (2026-12-30, the same branch), reconnecting:** by VNC's rules and settings
@@ -2643,7 +2642,7 @@ session with a virtual machine's screen, keyboard, mouse and password.
 - **Known:** the library sometimes logs "decode: assertion 'image != NULL' failed" as the
   displays change right after connecting (2 of 18 such sessions with Plasma, none of 18
   with GNOME). The picture was right each time; the cause isn't known.
-- **Not tried:** Windows as the guest, X11 desktops, more than two displays.
+- **Not tried:** X11 desktops, more than two displays.
 
 ### S3. SPICE connections (weight 2)
 
@@ -2683,8 +2682,47 @@ authority. For SPICE and for VNC (without a proxy).
   does), `launcher-smoke.sh`'s V3 and V4.
 - **Not tried:** a cluster, where the proxy passes the connection on to another node; a node
   with a certificate of the user's own; oVirt's files; a file from a browser's download.
-- **Left of S3:** `spice+unix`, `spice://` links from other programs, Remmina's SPICE
-  entries, SSH, the rows for the codec and compression.
+
+**Progress (2026-12-30): sockets, links and Remmina's entries.**
+- **`spice+unix:///its/path`** is a machine's socket on this computer, in Computer, in a file
+  and as a link. Nothing goes over a network, so nothing is said of encryption, "Require it"
+  lets it through, and a saved password is used without a question. The path is kept to the
+  letter, in remembered answers too.
+- **`spice://` and `spice+unix://` links** from other programs open rustytsc, by the rules
+  VNC's have: a link says where to connect and nothing more, and is asked about.
+- **Remmina's SPICE profiles** are imported: address or socket, TLS required, clipboard,
+  sound. Its certificate file, folder, smart card, proxy and "view only" are named as left
+  out. Written from what its plugin's settings are called; not tried with a file that
+  Remmina wrote, whose SPICE plugin isn't installed here.
+- **Checked:** `spice-smoke.sh`'s case `socket`, unit tests.
+- **Not tried:** a link clicked in a browser; a password on a socket; a machine with 3D acceleration on its socket;
+  libvirt's machines without a listening port, which only libvirt itself can open.
+
+**Progress (2026-12-30): compression, the video codec, and SSH (for VNC too).** S3 is done.
+- **"Compression" and "Video"** (Experience, advanced) ask the server, on each display
+  as it opens. One that can't be asked says so in the log. Empty leaves it to the server.
+- **"SSH tunnel"** (Network, advanced; `user@computer:port`) takes a VNC or SPICE connection
+  through another computer. The system's own `ssh` does it, with its settings, keys and
+  known computers (`crates/session/src/tunnel.rs`, `crates/remote/src/tunnel.rs`). Not
+  `ssh -W`, which carries one connection where SPICE needs several, but `ssh -N -L` with
+  sockets in a private folder: no port listens here.
+- **ssh's questions** (a new computer, a password, a passphrase, a code) come in rustytsc's
+  dialogs, or on the terminal. The answers aren't saved, so a tunnel made again asks again.
+  A key in the agent asks nothing.
+- **Only the user's own files** may name one. From a file of someone else's no ssh is
+  started, the question before connecting says so, and an imported entry's note names it.
+- **Encryption:** where the SSH computer is the server's own (`localhost`, or a socket
+  there), the session counts as protected; else it is unencrypted from there on, and that is
+  said. Saved passwords are kept apart by the tunnel they go through.
+- **Remmina's VNC and SPICE profiles** bring their SSH tunnel; for RDP it is named as left
+  out.
+- **Limits:** SPICE goes through one only to a port without TLS (the library refuses TLS on a
+  socket). Not together with a SPICE proxy.
+- **Checked:** `spice-smoke.sh`'s cases `packing` and `tunnel`, `vnc-smoke.sh`'s section on
+  tunnels, both with a stand-in for ssh; the real ssh against the test Proxmox's sshd (a new
+  computer, a key with a passphrase, wrong passwords, a changed key, a tunnel that breaks);
+  the launcher's dialogs by eye.
+- **Not tried:** a code from a second factor; a jump on another computer.
 
 ### S4. SPICE redirection (weight 2)
 
@@ -2692,6 +2730,32 @@ authority. For SPICE and for VNC (without a proxy).
   redirection (one row, both protocols), with the same udev rule.
 - **Folders:** the WebDAV channel, under the same "Drives" setting as RDP's.
 - Smart cards only once RDP has them (M4), on the same setting.
+
+**Progress (2026-12-30): folders, USB devices and pasted files.** The rows, the picker and
+the question for a file from elsewhere are RDP's.
+- **Folders:** the library serves one folder over WebDAV. One that is shared is served
+  itself; several are links in a private folder made in `$XDG_RUNTIME_DIR`, which goes with
+  the session. Without the setting the channel isn't opened. No port listens here. The
+  machine needs the channel `org.spice-space.webdav.0` and spice-webdavd.
+- **USB devices:** each one plugged in is offered to the session, which says whether the
+  machine gets it (by the device itself, not only its place, which another may have taken).
+  The library takes it through its own helper, by the desktop's rules (polkit), so no udev
+  rule is needed. The machine needs a "USB redirection" device for each; without one the log
+  says so.
+- **Pasted files** (S6's): the agent takes files but can't ask for them, so Ctrl+V or
+  Shift+Insert in the session sends those copied here, unless something newer was copied in
+  the machine. Never because the machine asks. They land in its Downloads folder or on its
+  desktop, which a notice says. Files only, no folders, and only from here to the machine:
+  files copied in the machine don't come here (shared folders do that). A paste from the machine's own menu
+  doesn't count. An agent without a Downloads folder refuses, and the reason is shown.
+- **Checked:** `spice-smoke.sh`'s cases `folders` (a stand-in for spice-webdavd,
+  `tests/smoke/webdav.py`) and `files` (the real agent). A real GNOME guest took two pasted
+  files, 30 MB, unchanged. USB with the library's emulated CD drive and QEMU, by a test run by
+  hand (`a_usb_device_is_handed_over`): handed over, and given back at the end.
+- **Known:** the library's WebDAV server, with a newer GLib than it was made for, writes
+  "GFileInfo created without etag::value" to the log for each file. It answers all the same.
+- **Not tried:** a real USB device, and the desktop's question for it; spice-webdavd itself;
+  removable drives; Windows as the guest.
 
 ### S5. Tests, smoke and docs (weight 1)
 
@@ -2708,9 +2772,63 @@ authority. For SPICE and for VNC (without a proxy).
 ### S6. Ahead of the others (weight 2)
 
 The rest of "SPICE: what we add": GPU video decoding through GStreamer's hardware
-decoders, relative mouse in server mode, file paste through the agent, auto-reconnect,
+decoders, relative mouse in server mode, file paste through the agent (done, see S4),
+auto-reconnect (done),
 `scripts/compare-spice.sh` against remote-viewer and Remmina. The dmabuf scanout for local
 3D VMs waits for bare metal, as P7 does.
+
+**Progress (2026-12-30): decoding on the graphics card, and the comparison.** S6 is done, but
+for the dmabuf scanout.
+- **Decoding on the graphics card needs no code of ours:** the library plays video through
+  GStreamer, which ranks the card's decoders above its own since 1.24 (VA-API: H.264, H.265,
+  VP8, VP9; NVDEC: H.264, H.265). It takes `gstreamer1.0-plugins-bad` and the card's driver, a
+  matter for packaging. MJPEG, a server's usual choice, stays on the processor. **Not
+  tried:** the plugins aren't installed here.
+- **`scripts/compare-spice.sh`** plays a film and answers keys in a one-sector machine
+  (`tests/compare/film.S`), and measures each viewer as `compare-vnc.sh` does. 10 s a run,
+  one run each, 1280×720, on this computer, drawn in shared memory:
+
+    | | rustytsc | remote-viewer 11.0 |
+    |---|---|---|
+    | Film as pictures: frames a second | 29.9 | 30.0 |
+    | Film: processor | 41.6 % | 45.8 % |
+    | Film: from a key to its picture, half within | 76 ms | 169 ms |
+    | Text: frames a second | 30.0 | 30.0 |
+    | Text: processor | 20.7 % | 32.7 % |
+    | Quiet: processor | 0.1 % | 0.5 % |
+    | Quiet: from a key to its picture, half within | 31 ms | 134 ms |
+    | Film at 10 Mbit/s: frames a second | 2.6 | 1.9 |
+
+  - Both use the same library, so what differs is the drawing and the waiting around it. At
+    10 Mbit/s both are poor: too few frames and keys to call one the better.
+  - With OpenGL done by the processor (no graphics card) rustytsc takes twice the time for
+    the film; `--renderer=shm` is the better choice on such a computer.
+  - **Remmina** isn't in it: its SPICE plugin isn't installed here. The script takes it along
+    where it is.
+- **Film sent as video isn't compared:** the results jump about for both viewers (5 to 30
+  frames a second in the same run made again). The server turns to video for some connections
+  only, and the library drops frames that come late, which it can't make up for when no
+  sound plays.
+- **Striped pictures on a slow link come from the server** (libspice-server 0.16.0, Ubuntu
+  26.04's): it turns to JPEG there, and its JPEG pictures already have the stripes when they
+  leave it. Every viewer shows them. "Compression" set to LZ4 or GLZ avoids it, and so does
+  `jpeg-wan-compression=never` on the server. Not reported to its makers.
+
+**Progress (2026-12-30): Windows 11 as the guest,** in QEMU on this computer, tried by the
+user with the SPICE guest tools and the latest virtio-win drivers.
+- **Works:** one display and two (QXL), its size, text copied out, a file of 3.4 MB pasted in,
+  sound.
+- **Found and fixed: no pointer showed with two QXL cards** (the user: it works now).
+  The card that the pointer isn't on is given each new shape too and hides it at once, and we
+  took that for the whole desktop. Each display's pointer is kept apart now, and one that
+  moves is shown again (`crates/spice/src/pointers.rs`). Checked by `spice-smoke.sh`'s case
+  `pointers`, which puts in what the cards were seen to say, and in a GNOME guest with two
+  displays.
+- **Known:** the first start with a second card stayed black, in the SPICE library alone too;
+  after a restart of the machine both displays came. The cause isn't known.
+- **"Not encrypted" is shown for a machine on this computer too:** the user's choice,
+  2026-12-30. (Not for its local socket.)
+- **Not tried:** shared folders and USB devices there.
 
 ### What SPICE won't have
 

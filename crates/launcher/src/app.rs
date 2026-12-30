@@ -1829,6 +1829,10 @@ impl Launcher {
                     }
                 }
             }
+            ToLauncher::Ssh { id: q, jump, text, choice, retry } => {
+                eprintln!("session {id}: the SSH tunnel asks {}", if choice { "whether to go on" } else { "for a password or a code" });
+                prompts::ssh(q, &jump, &text, choice, retry, reply)
+            }
             ToLauncher::Key { id: q, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
                 eprintln!("session {id}: asks about a remote computer's key");
                 prompts::key(q, &host, port, bits, &sha1, &sha256, &previous, changed, allow_always, reply)

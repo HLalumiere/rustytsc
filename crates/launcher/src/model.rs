@@ -755,7 +755,7 @@ mod tests {
         assert_ne!(protocol, other);
         let pages = |p: Protocol| Page::ALL.into_iter().filter(|page| groups(*page).iter().flat_map(|g| &g.fields).any(|f| shown(f.setting, p, true))).map(Page::id).collect::<Vec<_>>();
         assert_eq!(pages(protocol), Page::ALL.map(Page::id));
-        assert_eq!(pages(other), ["general", "display", "resources", "experience", "advanced", "security", "graphics", "diagnostics"]);
+        assert_eq!(pages(other), ["general", "display", "resources", "experience", "advanced", "security", "network", "graphics", "diagnostics"]);
         let rows = |p: Protocol, advanced: bool| fields().into_iter().filter(|f| shown(f.setting, p, advanced)).map(|f| f.setting.key).collect::<Vec<_>>();
         assert!(rows(protocol, true).iter().all(|k| !k.starts_with("vnc ")) && rows(protocol, true).contains(&"gatewayhostname"));
         let theirs = rows(other, false);
@@ -766,6 +766,8 @@ mod tests {
             assert!(!theirs.contains(&k), "{k}");
         }
         assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));
+        // The one row of its Network page is an advanced one, and not the first protocol's.
+        assert!(rows(other, true).contains(&"rustytsc ssh tunnel") && !theirs.contains(&"rustytsc ssh tunnel") && !rows(protocol, true).contains(&"rustytsc ssh tunnel"));
     }
 
     #[test]

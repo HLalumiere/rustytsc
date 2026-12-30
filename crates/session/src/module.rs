@@ -54,12 +54,12 @@ pub fn check(protocol: Protocol) -> Result<(), String> {
     }
 }
 
-/// The drives an untrusted `file` would share here, for the consent question: RDP's
-/// alone shares any.
+/// The drives an untrusted `file` would share here, for the consent question. VNC shares
+/// none.
 pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {
     match protocol {
-        Protocol::Rdp => freerdp::drives_for_untrusted(file),
-        Protocol::Vnc | Protocol::Spice => None,
+        Protocol::Rdp | Protocol::Spice => freerdp::drives_for_untrusted(file),
+        Protocol::Vnc => None,
     }
 }
 
@@ -151,6 +151,7 @@ mod tests {
         assert!(config(Protocol::Spice, cfg).remote_app.is_none());
         let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
         assert!(drives(Protocol::Vnc, &shares).is_none());
+        assert!(drives(Protocol::Spice, &shares).is_some(), "the question names them");
     }
 
     #[test]

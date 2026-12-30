@@ -8,16 +8,23 @@
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use remote::NoTunnel;
 use tls::Certificate;
 
 /// What a server's port speaks.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reached {
+    /// It is a socket on this computer.
+    Local,
     /// Something, and not TLS.
     Plain,
+    /// The same, at the end of a tunnel: the socket that leads there.
+    Through(PathBuf),
     Tls {
         /// The certificate, when it doesn't verify.
         doubtful: Option<Certificate>,
@@ -28,6 +35,8 @@ pub enum Reached {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unreached {
+    /// The way through another computer isn't there.
+    Tunnel(NoTunnel),
     /// Nobody there, and why.
     Connect(String),
     /// The proxy didn't connect us, and what it said.
@@ -39,12 +48,12 @@ pub enum Unreached {
 }
 
 /// A stream that remembers the first byte it read.
-struct Heard {
-    stream: TcpStream,
+struct Heard<S> {
+    stream: S,
     first: Rc<Cell<Option<u8>>>,
 }
 
-impl Read for Heard {
+impl<S: Read> Read for Heard<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.stream.read(buf)?;
         if n > 0 && self.first.get().is_none() {
@@ -54,7 +63,7 @@ impl Read for Heard {
     }
 }
 
-impl Write for Heard {
+impl<S: Write> Write for Heard<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.stream.write(buf)
     }
@@ -74,12 +83,21 @@ pub struct Way {
     /// The only authorities the server's certificate may be from (DER); none for the
     /// system's.
     pub authorities: Vec<Vec<u8>>,
+    /// Another computer to go through, whose socket stands for the server's port.
+    pub tunnel: Option<Arc<dyn remote::Tunnel>>,
     /// Whom the certificate must be for (`O=Lab,CN=node.example`), instead of the host.
     pub subject: Option<String>,
 }
 
+/// Reach `host` at `port`, or the socket whose path `host` is.
 pub fn reach(host: &str, port: u16, way: &Way, patience: Duration) -> Result<Reached, Unreached> {
     let failed = |e: io::Error| Unreached::Connect(e.to_string());
+    if let Some(tunnel) = &way.tunnel {
+        return through(tunnel.as_ref(), host, port, way, patience);
+    }
+    if host.starts_with('/') {
+        return std::os::unix::net::UnixStream::connect(host).map(|_| Reached::Local).map_err(failed);
+    }
     let mut last = Unreached::Connect("the name has no address".into());
     let first = way.proxy.as_ref().map_or((host, port), |(host, port)| (host.as_str(), *port));
     for address in first.to_socket_addrs().map_err(failed)? {
@@ -89,12 +107,31 @@ pub fn reach(host: &str, port: u16, way: &Way, patience: Duration) -> Result<Rea
                 if way.proxy.is_some() {
                     ask_proxy(&mut stream, host, port)?;
                 }
-                return speaks(stream, host, way);
+                let first = Rc::new(Cell::new(None));
+                return speaks(Heard { stream, first: first.clone() }, &first, host, way);
             }
             Err(e) => last = failed(e),
         }
     }
     Err(last)
+}
+
+/// Reach the server at the end of `tunnel`. The library takes no TLS through a socket.
+fn through(tunnel: &dyn remote::Tunnel, host: &str, port: u16, way: &Way, patience: Duration) -> Result<Reached, Unreached> {
+    let socket = tunnel.socket(port).map_err(Unreached::Tunnel)?;
+    let failed = |e: io::Error| Unreached::Connect(e.to_string());
+    let stream = std::os::unix::net::UnixStream::connect(&socket).map_err(failed)?;
+    stream.set_read_timeout(Some(patience)).and_then(|()| stream.set_write_timeout(Some(patience))).map_err(failed)?;
+    let first = Rc::new(Cell::new(None));
+    let found = speaks(Heard { stream, first: first.clone() }, &first, host, way);
+    // (It takes the stream before it knows whether the server does.)
+    if let Some(why) = tunnel.trouble(first.get().is_none()) {
+        return Err(Unreached::Connect(why));
+    }
+    match found? {
+        Reached::Plain => Ok(Reached::Through(socket)),
+        _ => Err(Unreached::Tls("through an SSH tunnel only a port without TLS can be used, which the tunnel encrypts".into())),
+    }
 }
 
 fn limit(stream: &TcpStream, patience: Duration) -> Result<(), Unreached> {
@@ -132,10 +169,9 @@ fn ask_proxy(stream: &mut (impl Read + Write), host: &str, port: u16) -> Result<
     }
 }
 
-fn speaks(stream: TcpStream, host: &str, way: &Way) -> Result<Reached, Unreached> {
-    let first = Rc::new(Cell::new(None));
+fn speaks<S: Read + Write>(stream: Heard<S>, first: &Cell<Option<u8>>, host: &str, way: &Way) -> Result<Reached, Unreached> {
     let expected = tls::Expected { only: &way.authorities, subject: way.subject.as_deref(), ..Default::default() };
-    match tls::connect_to(Heard { stream, first: first.clone() }, host, &expected) {
+    match tls::connect_to(stream, host, &expected) {
         Ok(mut met) => {
             let _ = met.stream.shutdown();
             Ok(Reached::Tls { doubtful: met.doubtful, public_key: met.public_key })

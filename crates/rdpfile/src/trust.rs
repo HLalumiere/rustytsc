@@ -104,7 +104,7 @@ impl Redirection {
         match protocol {
             Protocol::Rdp => true,
             Protocol::Vnc => self == Self::Clipboard,
-            Protocol::Spice => matches!(self, Self::Clipboard | Self::Microphone),
+            Protocol::Spice => matches!(self, Self::Clipboard | Self::Microphone | Self::Drives | Self::Usb),
         }
     }
 
@@ -252,6 +252,8 @@ pub struct Assessment {
     pub remote_app: Option<String>,
     /// The proxy the connection goes through (`spice proxy`).
     pub proxy: Option<String>,
+    /// The SSH computer it names, which only the user's own files may have used.
+    pub tunnel: Option<String>,
     /// The file brings the authority the server's certificate is checked with: that check
     /// says no more than the file does.
     pub brings_authority: bool,
@@ -336,6 +338,7 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
         proxy: spice("spice proxy"),
+        tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !rdp && !v.trim().is_empty()),
         brings_authority: spice("spice ca").is_some(),
         signature,
         disables_certificate_check: rdp && c.security.authentication_level == 0,
@@ -425,6 +428,7 @@ impl std::fmt::Display for Assessment {
         lines.extend(self.kdc_proxy.as_ref().map(|k| format!("KDC proxy: {k}")));
         lines.extend(self.remote_app.as_ref().map(|a| format!("RemoteApp: {a}")));
         lines.extend(self.proxy.as_ref().map(|p| format!("Through the proxy: {p}")));
+        lines.extend(self.tunnel.as_ref().map(|t| format!("SSH tunnel, not used from this file: {t}")));
         if self.brings_authority {
             lines.push("Certificate: checked with an authority this file names".into());
         }
@@ -466,6 +470,10 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let said = text("spice");
         assert!(said.contains("Through the proxy: http://p:3128\nCertificate: checked with an authority this file names\n"), "{said}");
         assert!(!text("vnc").contains("roxy"));
+        // An SSH computer is never gone to on a file's word, and that is said.
+        let file = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:localhost\nrustytsc ssh tunnel:s:x@evil.example\n");
+        assert!(assess(&file).to_string().contains("SSH tunnel, not used from this file: x@evil.example\n"));
+        assert!(restrict(&file, &[]).get("rustytsc ssh tunnel").is_none());
     }
 
     #[test]

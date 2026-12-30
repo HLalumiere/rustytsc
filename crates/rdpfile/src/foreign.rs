@@ -305,7 +305,7 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
     let protocol = match get("protocol").unwrap_or_default().to_ascii_uppercase().as_str() {
         "RDP" => Protocol::Rdp,
         "VNC" => Protocol::Vnc,
-        "SPICE" => return Err("it is a Remmina profile for SPICE, which rustytsc doesn't import yet".into()),
+        "SPICE" => Protocol::Spice,
         "" => return Err("it names no protocol".into()),
         other => return Err(format!("it is a Remmina profile for {}, which rustytsc doesn't have", other.escape_default())),
     };
@@ -319,7 +319,15 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
             let a = Address::parse(server, protocol.default_port()).filter(|a| !a.host.is_empty() && !a.host.chars().any(|c| c.is_whitespace() || c.is_control())).ok_or_else(unreadable)?;
             f.set_str("full address", protocol.place(&a));
         }
-        Protocol::Spice => {}
+        Protocol::Spice => {
+            let address = match server.strip_prefix("unix://") {
+                Some(path) => Some(Address { host: path.to_string(), port: protocol.default_port() }).filter(Address::socket),
+                None => Address::parse(server, protocol.default_port()),
+            };
+            f.set_str("full address", protocol.address(&address.ok_or_else(unreadable)?));
+            // (Read back, it is held to what an address may be.)
+            protocol.target(&f).ok_or_else(unreadable)?;
+        }
         Protocol::Vnc => {
             if server.starts_with("unix://") {
                 return Err("it connects to a socket on this computer, which rustytsc doesn't do".into());
@@ -385,8 +393,28 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
                 left_out.push("its gateway's saved password");
             }
         }
-        // (Not read: above.)
-        Protocol::Spice => {}
+        Protocol::Spice => {
+            if flag("usetls") == Some(true) {
+                f.set_int("spice security", 1);
+            }
+            // (Off unless it says otherwise.)
+            f.set_int("audiomode", if flag("enableaudio") == Some(true) { 0 } else { 2 });
+            if get("cacert").is_some() {
+                left_out.push("its certificate authority's file (rustytsc asks about a certificate it can't check)");
+            }
+            if get("sharefolder").is_some() {
+                left_out.push("its shared folder (choose the folders on the Local Resources page)");
+            }
+            if flag("sharesmartcard") == Some(true) {
+                left_out.push("its smart card");
+            }
+            if flag("viewonly") == Some(true) {
+                left_out.push("looking on only");
+            }
+            if get("proxy").is_some() {
+                left_out.push("its proxy");
+            }
+        }
         Protocol::Vnc => {
             if let Some(on) = flag("viewonly") {
                 f.set_int("vnc view only", i64::from(on));
@@ -403,7 +431,18 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
         left_out.push(PASSWORD);
     }
     if flag("ssh_tunnel_enabled") == Some(true) {
-        left_out.push("its SSH tunnel (the connection may not reach the computer without it)");
+        match protocol.target(&f).filter(|server| protocol != Protocol::Rdp && !server.socket()) {
+            Some(server) => {
+                // Without a computer of its own it is the server.
+                let jump = get("ssh_tunnel_server").map_or_else(|| if server.host.contains(':') { format!("[{}]", server.host) } else { server.host.clone() }, str::to_string);
+                f.set_str("rustytsc ssh tunnel", get("ssh_tunnel_username").map_or_else(|| jump.clone(), |user| format!("{user}@{jump}")));
+                // ("Tunnel via loopback address": the server as the SSH computer has it.)
+                if flag("ssh_tunnel_loopback") == Some(true) {
+                    f.set_str("full address", protocol.address(&Address { host: "localhost".into(), port: server.port }));
+                }
+            }
+            None => left_out.push("its SSH tunnel (the connection may not reach the computer without it)"),
+        }
     }
     let groups = get("group").map(|g| g.split('/').filter_map(one_line).map(str::to_string).collect()).unwrap_or_default();
     Ok(Read { name: get("name").and_then(one_line).map(str::to_string), groups, left_out, ..Read::new(f) })
@@ -634,18 +673,35 @@ mod tests {
         assert_eq!((f.get_int("vnc view only"), f.get_int("vnc quality"), f.get_int("redirectclipboard")), (Some(1), Some(10), Some(0)));
         assert!(f.get("username").is_none() && !f.to_text().contains("k3K1zQ"));
         assert_eq!((r.name.as_deref(), r.groups.as_slice()), (Some("Lab screen"), ["Lab".to_string()].as_slice()));
-        assert_eq!(r.left_out.len(), 2);
-        assert!(r.left_out[0] == PASSWORD && r.left_out[1].contains("SSH tunnel"));
+        assert_eq!((r.left_out.as_slice(), f.get_str("rustytsc ssh tunnel")), ([PASSWORD].as_slice(), Some("jump.example.com")));
+        // Through the server itself, as Remmina does without another computer's name.
+        let own = remmina("[remmina]\nprotocol=VNC\nserver=lab:5901\nssh_tunnel_enabled=1\nssh_tunnel_loopback=1\nssh_tunnel_username=ada\n");
+        assert_eq!((own.file.get_str("rustytsc ssh tunnel"), Protocol::Vnc.target(&own.file)), (Some("ada@lab"), Some(Address { host: "localhost".into(), port: 5901 })));
+        assert!(remmina("[remmina]\nprotocol=RDP\nserver=lab\nssh_tunnel_enabled=1\n").left_out[0].contains("SSH tunnel"));
         for (theirs, ours) in [(2, 8), (1, 5), (0, 2)] {
             assert_eq!(remmina(&format!("[remmina]\nprotocol=vnc\nserver=h\nquality={theirs}\n")).file.get_int("vnc quality"), Some(ours));
         }
     }
 
     #[test]
+    fn a_remmina_spice_profile_comes_over() {
+        let r = remmina("[remmina]\nname=Box\nprotocol=SPICE\nserver=vm.example:5930\nusetls=1\nenableaudio=1\ndisableclipboard=1\ncacert=/home/me/ca.pem\nsharefolder=/home/me/x\npassword=k3K1zQ==\n");
+        let f = &r.file;
+        assert_eq!((Protocol::of_file(f), Protocol::Spice.target(f)), (Protocol::Spice, Some(Address { host: "vm.example".into(), port: 5930 })));
+        assert_eq!((f.get_int("spice security"), f.get_int("audiomode"), f.get_int("redirectclipboard")), (Some(1), Some(0), Some(0)));
+        assert!(f.get("drivestoredirect").is_none() && !f.to_text().contains("k3K1zQ"));
+        assert_eq!(r.left_out.len(), 3);
+        let r = remmina("[remmina]\nprotocol=SPICE\nserver=unix:///run/vm.sock\n");
+        assert_eq!(r.file.get_str("full address"), Some("spice+unix:///run/vm.sock"));
+        assert_eq!((r.file.get_int("audiomode"), r.file.get("spice security").is_none()), (Some(2), true));
+    }
+
+    #[test]
     fn a_remmina_profile_rustytsc_cant_use_says_why() {
         let e = |text: &str| convert(Kind::Remmina, text.as_bytes()).unwrap_err();
         assert!(e("[remmina]\nname=x\nprotocol=SSH\nserver=h\n").contains("for SSH"));
-        assert!(e("[remmina]\nname=x\nprotocol=SPICE\nserver=h\n").contains("for SPICE"));
+        assert!(e("[remmina]\nprotocol=SPICE\nserver=h?x=1\n").contains("can't be read"));
+        assert!(e("[remmina]\nprotocol=SPICE\nserver=unix://run/x\n").contains("can't be read"));
         assert_eq!(e("[remmina]\nname=x\nserver=h\n"), "it names no protocol");
         assert_eq!(e("[remmina]\nname=x\nprotocol=RDP\nserver=\n"), "it names no computer");
         assert!(e("[remmina]\nprotocol=VNC\nserver=unix:///run/x.sock\n").contains("socket"));

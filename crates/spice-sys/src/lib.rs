@@ -40,6 +40,16 @@ pub mod channel {
     pub const PLAYBACK: i32 = 5;
     /// This computer's microphone.
     pub const RECORD: i32 = 6;
+    /// A USB device of this computer's.
+    pub const USBREDIR: i32 = 9;
+    /// This computer's folders, over WebDAV.
+    pub const WEBDAV: i32 = 11;
+}
+
+/// What a display channel's server can be asked for (`SPICE_DISPLAY_CAP_…`).
+pub mod display {
+    pub const PREF_COMPRESSION: u32 = 6;
+    pub const PREF_VIDEO_CODEC: u32 = 12;
 }
 
 /// What the machine's agent can do: a bit each in the main channel's `agent-caps-0`
@@ -143,6 +153,28 @@ library! {
     session_connect: c"spice_session_connect", fn(*mut GObject) -> c_int;
     /// From an idle call later on; `disconnected` is the signal that it is done.
     session_disconnect: c"spice_session_disconnect", fn(*mut GObject);
+    /// Sends files to the agent, from a list that ends in a null. The flags do nothing; the
+    /// progress is of them all.
+    file_copy: c"spice_main_channel_file_copy_async", fn(*mut GObject, *mut *mut gio::ffi::GFile, c_uint, *mut gio::ffi::GCancellable, gio::ffi::GFileProgressCallback, Pointer, gio::ffi::GAsyncReadyCallback, Pointer);
+    file_copied: c"spice_main_channel_file_copy_finish", fn(*mut GObject, *mut gio::ffi::GAsyncResult, *mut *mut GError) -> c_int;
+    channel_can: c"spice_channel_test_capability", fn(*mut GObject, u32) -> c_int;
+    /// How the server packs pictures from now on (`SpiceImageCompression`).
+    prefer_compression: c"spice_display_channel_change_preferred_compression", fn(*mut GObject, c_int);
+    /// The video codecs to use from now on, the best first (`SpiceVideoCodecType`): whether
+    /// the server was asked.
+    prefer_codecs: c"spice_display_channel_change_preferred_video_codec_types", fn(*mut GObject, *const c_int, usize, *mut *mut GError) -> c_int;
+    /// The session's USB devices; null and an error where there can be none. The session's own.
+    usb_manager: c"spice_usb_device_manager_get", fn(*mut GObject, *mut *mut GError) -> *mut GObject;
+    /// The devices plugged in here, each a reference of the array's: the caller's to free.
+    usb_devices: c"spice_usb_device_manager_get_devices", fn(*mut GObject) -> *mut glib::ffi::GPtrArray;
+    usb_device_type: c"spice_usb_device_get_type", fn() -> glib::ffi::GType;
+    /// Printed by a format of the caller's that takes the maker, the name and the IDs, as
+    /// strings, and the bus and the address, as numbers: the caller's to free.
+    usb_description: c"spice_usb_device_get_description", fn(Pointer, *const c_char) -> *mut c_char;
+    /// Hands a device to the machine, by a channel that is free. The callback gets the manager.
+    usb_connect: c"spice_usb_device_manager_connect_device_async", fn(*mut GObject, Pointer, *mut gio::ffi::GCancellable, gio::ffi::GAsyncReadyCallback, Pointer);
+    /// Whether that worked, or why not.
+    usb_connected: c"spice_usb_device_manager_connect_device_finish", fn(*mut GObject, *mut gio::ffi::GAsyncResult, *mut *mut GError) -> c_int;
     channel_connect: c"spice_channel_connect", fn(*mut GObject) -> c_int;
     /// Why the channel failed, or null. The channel's own.
     channel_get_error: c"spice_channel_get_error", fn(*mut GObject) -> *const GError;

@@ -1603,9 +1603,11 @@ dependencies = [
 name = "spice"
 version = "1.10.2"
 dependencies = [
+ "gio",
  "glib",
  "layout",
  "libc",
+ "libloading",
  "openssl",
  "remote",
  "spice-sys",
@@ -1617,6 +1619,7 @@ dependencies = [
 name = "spice-sys"
 version = "1.10.2"
 dependencies = [
+ "gio",
  "glib",
  "libloading",
 ]

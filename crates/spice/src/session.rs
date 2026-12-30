@@ -21,19 +21,23 @@ use std::time::{Duration, Instant};
 use glib::prelude::*;
 use glib::translate::{from_glib_full, ToGlibPtr};
 use glib::{ControlFlow, MainContext, MainLoop, Object, Priority, Value};
-use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, GfxOp, InputEvent, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
+use remote::{Capabilities, ClipFormat, ClipboardEvent, Copying, EndReason, GfxFrame, GfxOp, InputEvent, NoTunnel, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
 use spice_sys::{agent, channel, event, mouse, DisplayPrimary, Library, MonitorConfig};
 use spice_sys::clipboard::{BMP, COPIED, NONE, PNG, UTF8_TEXT};
 use tls::Certificate;
 use zeroize::Zeroizing;
 
-use crate::clipboard::{format_of, from_agent, to_agent, type_of};
+use crate::clipboard::{format_of, from_agent, is_files, to_agent, type_of};
 use crate::damage::Damage;
 use crate::displays::{self, Desktop, Shown};
+use crate::folders::Served;
 use crate::input::{Input, Step};
 use crate::link::{self, Ended, Link};
 use crate::pixels::{self, Format};
 use crate::reach::{reach, Reached, Unreached, Way};
+use crate::paste::{self, Listed};
+use crate::pointers::{Pointers, Shows};
+use crate::usb;
 use crate::sound::{self, Sound};
 
 /// Frames that may wait to be shown before the next is copied.
@@ -78,6 +82,8 @@ pub struct Options {
     pub way: Way,
     /// Without TLS there is no session.
     pub encrypted_only: bool,
+    /// The way's tunnel ends on the server's own computer.
+    pub ends_there: bool,
     /// The clipboard is shared, both ways.
     pub clipboard: bool,
     /// The machine's sound is played here.
@@ -91,6 +97,13 @@ pub struct Options {
     /// The session is for several monitors. Else a machine whose agent can switch its
     /// further displays off shows its first one alone.
     pub several: bool,
+    /// Folders the machine may read and write, each with the name it has there.
+    pub folders: Vec<(String, std::path::PathBuf)>,
+    /// The machine gets USB devices of this computer's ([`Handler::usb`]).
+    pub usb: bool,
+    /// How the server is to pack pictures, and which video codec it is to take first.
+    pub compression: Option<Compression>,
+    pub codec: Option<Codec>,
 }
 
 /// How a session whose connection broke is brought back.
@@ -131,6 +144,16 @@ pub trait Handler: Send + 'static {
     fn screens(&mut self, _screens: Vec<Rect>) {}
     /// The displays have the layout asked for last, or won't.
     fn layout_answer(&mut self, _taken: bool) {}
+    /// The server is a socket on this computer: nothing goes over a network, and there is
+    /// nothing to encrypt.
+    fn local(&mut self) {}
+    /// How files that the user pasted are going to the machine.
+    fn pasting(&mut self, _how: Copying) {}
+    /// The USB device at this bus and address, there from the start or plugged in just now
+    /// (`later`): its name, if the machine is to have it.
+    fn usb(&mut self, _bus: u16, _address: u8, _later: bool) -> Option<String> {
+        None
+    }
     /// Steps for the GPU. One with an id is to be acknowledged once it is on screen.
     fn frame(&mut self, frame: GfxFrame);
     fn pointer(&mut self, _update: PointerUpdate<'_>) {}
@@ -176,6 +199,8 @@ enum Command {
     Request(u32),
     /// Our clipboard's data, as was asked.
     Respond(Option<Vec<u8>>),
+    /// The user pastes: files on our clipboard go to the machine.
+    Paste,
     /// The microphone's samples, for the recording of that number.
     Recorded(u64, Vec<i16>),
     Disconnect,
@@ -272,6 +297,12 @@ impl remote::Backend for SessionHandle {
     }
     fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
         self.queue(Command::Respond(data))
+    }
+    fn paste(&self) -> bool {
+        self.queue(Command::Paste)
+    }
+    fn file_copy(&self) -> Option<Box<dyn remote::FileCopy>> {
+        Some(Box::new(paste::Files))
     }
     fn resize_desktop(&self, width: u32, height: u32) -> bool {
         self.queue(Command::Resize(width, height))
@@ -418,6 +449,16 @@ struct State {
     channels: Vec<Object>,
     main: Option<Object>,
     inputs: Option<Object>,
+    /// Files are on their way to the machine.
+    sending: bool,
+    /// Why the first of them that failed did.
+    unsent_why: Option<String>,
+    /// The library's USB devices, where the machine is to have some.
+    usb: Option<Object>,
+    /// The machine has a place for one.
+    usb_places: usize,
+    /// The folder the library serves to the machine, for as long as the session runs.
+    served: Option<Served>,
     /// The display channels, by number.
     displays: Vec<Display>,
     /// What they make, as our surface has it.
@@ -439,8 +480,8 @@ struct State {
     absent: Option<Instant>,
     /// Until then, a new connection's agent isn't missed.
     grace: Option<Instant>,
-    /// The cursor channel whose shape shows.
-    pointer: i32,
+    /// The displays' pointers, a cursor channel each.
+    pointers: Pointers,
     /// What the machine's agent can do ([`agent`]); 0 while there is none.
     agent: u32,
     /// The machine's sound comes.
@@ -533,6 +574,39 @@ struct Record {
     format: Option<sound::Format>,
 }
 
+/// How a server packs its pictures (`SpiceImageCompression`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Off = 1,
+    /// GLZ, or QUIC where that suits the picture better.
+    AutoGlz,
+    AutoLz,
+    Quic,
+    Glz,
+    Lz,
+    Lz4,
+}
+
+/// How a server packs video (`SpiceVideoCodecType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Mjpeg = 1,
+    Vp8,
+    H264,
+    Vp9,
+    H265,
+}
+
+/// What is wanted of our clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// By the machine's agent: one of its types.
+    Type(u32),
+    /// By the user, who pastes. (No type of the agent's stands for this: files go to the
+    /// machine for the user's keys alone, never because it asks.)
+    Files,
+}
+
 /// The clipboard, between the session and the agent.
 #[derive(Default)]
 struct Clip {
@@ -542,11 +616,13 @@ struct Clip {
     round: u64,
     /// The agent was told that our clipboard holds something.
     grabbed: bool,
-    /// Types the agent wants of ours, in its order.
-    wanted: VecDeque<u32>,
+    /// Files are among it, and it is the latest copy of the two sides'.
+    files: bool,
+    /// What is wanted of ours, in order.
+    wanted: VecDeque<Wanted>,
     /// The session was asked for this type, in that round, and hasn't answered. One
     /// question at a time: an answer doesn't say what it answers.
-    questioned: Option<(u64, u32)>,
+    questioned: Option<(u64, Wanted)>,
     /// The session wants the machine's in this format, which the agent has as that type.
     asked: Option<(u32, u32)>,
     /// Counts what the machine's clipboard has held.
@@ -563,9 +639,39 @@ impl<H: Handler> Driver<H> {
         // Nothing of this machine's is offered but what is asked for here: no folder
         // (~/Public by default), no smart card, no USB device. Sound is only passed on: the
         // library plays and records none unless its own player is made.
-        s.set_property("shared-dir", None::<&str>);
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute());
+        let served = Served::new(&self.options.folders, runtime.as_deref()).unwrap_or_else(|e| {
+            self.handler.borrow_mut().note(&format!("no folder is shared: {e}"));
+            None
+        });
+        s.set_property("shared-dir", served.as_ref().and_then(|s| s.root().to_str()));
+        self.state.borrow_mut().served = served;
         s.set_property("enable-smartcard", false);
-        s.set_property("enable-usbredir", false);
+        s.set_property("enable-usbredir", self.options.usb);
+        if self.options.usb {
+            match usb::manager(self.library, s) {
+                Ok(manager) => {
+                    // (By itself it would hand over whatever is plugged in.)
+                    manager.set_property("auto-connect", false);
+                    self.signal(&manager, "device-added", |d, v| {
+                        // (One is said to be added also as the manager begins.)
+                        if d.state.borrow().connected {
+                            d.hand_over(usb::Device::of(d.library, &v[1]).as_slice(), true);
+                        }
+                    });
+                    self.signal(&manager, "device-error", |d, v| {
+                        let why = v[2].get::<glib::Error>().map(|e| e.to_string()).unwrap_or_default();
+                        d.handler.borrow_mut().note(&format!("a USB device was taken back: {why}"));
+                    });
+                    #[cfg(test)]
+                    if let Ok(image) = std::env::var("RUSTYTSC_TEST_CD") {
+                        usb::tests::emulate(&manager, &image);
+                    }
+                    self.state.borrow_mut().usb = Some(manager);
+                }
+                Err(why) => self.handler.borrow_mut().note(&format!("no USB device can be handed over: {why}")),
+            }
+        }
         s.set_property("enable-audio", self.options.sound || self.options.microphone);
         // The picture in memory, not as the GPU's buffer (a local server's).
         s.set_property("gl-scanout", false);
@@ -587,7 +693,8 @@ impl<H: Handler> Driver<H> {
         {
             let mut s = self.state.borrow_mut();
             s.reaching = Some(rx);
-            s.deadline = Some(Instant::now() + self.options.patience);
+            // (A tunnel has questions to ask, and its own patience.)
+            s.deadline = self.options.way.tunnel.is_none().then(|| Instant::now() + self.options.patience);
         }
         // (Left to itself should the session end before: it has the same patience.)
         let Options { host, port, way, patience, .. } = self.options.clone();
@@ -601,12 +708,15 @@ impl<H: Handler> Driver<H> {
     }
 
     /// The server was reached, or not: have what it is judged, and connect.
-    fn reached(&self, found: Result<Reached, Unreached>) {
+    fn reached(self: &Rc<Self>, found: Result<Reached, Unreached>) {
         // (The questions that follow take the time they take.)
         self.state.borrow_mut().deadline = None;
         let place = self.place();
         let found = match found {
             Ok(found) => found,
+            Err(Unreached::Tunnel(NoTunnel::Cancelled)) => return self.end(EndReason::Local),
+            Err(Unreached::Tunnel(NoTunnel::Refused(why))) => return self.end(EndReason::Error(why)),
+            Err(Unreached::Tunnel(NoTunnel::Failed(why))) => return self.fail(why),
             Err(Unreached::Connect(why)) if self.options.way.proxy.is_some() => {
                 let (host, port) = self.options.way.proxy.as_ref().expect("just seen");
                 return self.fail(format!("can't connect to the proxy {host}:{port}: {why}"));
@@ -622,6 +732,25 @@ impl<H: Handler> Driver<H> {
         };
         let port = self.options.port.to_string();
         let goes_on = match found {
+            Reached::Local => {
+                self.session.set_property("unix-path", &self.options.host);
+                self.handler.borrow_mut().local();
+                true
+            }
+            // (Protected all the way where it ends on the server's own computer.)
+            Reached::Through(socket) if self.options.ends_there || !self.options.encrypted_only => {
+                self.session.set_property("unix-path", socket.to_str());
+                let mut handler = self.handler.borrow_mut();
+                if self.options.ends_there {
+                    handler.local();
+                    true
+                } else {
+                    handler.reached(false)
+                }
+            }
+            Reached::Through(_) => {
+                return self.end(EndReason::Error(format!("{place} has no encryption (TLS) on this port, and this connection requires it: the tunnel ends before the server")));
+            }
             Reached::Plain if self.options.encrypted_only => {
                 return self.end(EndReason::Error(format!("{place} has no encryption (TLS) on this port, and this connection requires it")));
             }
@@ -779,10 +908,11 @@ impl<H: Handler> Driver<H> {
             let s = &mut *s;
             s.bytes_before += s.channels.iter().map(read).sum::<u64>();
             (s.connected, s.opened, s.ask, s.gave) = (false, false, false, false);
+            s.usb_places = 0;
             (s.reaching, s.volume, s.delay_ms) = (None, None, 0);
             s.input = Input::default();
             s.unshown.clear();
-            (s.absent, s.hold, s.grace, s.begun_with, s.pointer) = (None, None, None, None, 0);
+            (s.absent, s.hold, s.grace, s.begun_with, s.pointers) = (None, None, None, None, Pointers::default());
             (std::mem::take(&mut s.channels), std::mem::take(&mut s.links), s.main.take(), std::mem::take(&mut s.displays), s.inputs.take(), s.record.channel.take())
         };
         // (Let go of once nothing is borrowed.)
@@ -798,6 +928,8 @@ impl<H: Handler> Driver<H> {
                 std::thread::sleep(SETTLES);
                 ended()
             }
+            // (A tunnel's are no TCP connections, which say nothing.)
+            Ended::No if self.options.way.tunnel.as_ref().is_some_and(|t| t.broke()) => Ended::Broke,
             other => other,
         }
     }
@@ -888,13 +1020,13 @@ impl<H: Handler> Driver<H> {
         }
     }
 
-    fn commands(&self) {
+    fn commands(self: &Rc<Self>) {
         while let Ok(command) = self.rx.try_recv() {
             self.command(command);
         }
     }
 
-    fn command(&self, command: Command) {
+    fn command(self: &Rc<Self>, command: Command) {
         match command {
             Command::Input(ev) => {
                 let (steps, inputs) = {
@@ -925,6 +1057,7 @@ impl<H: Handler> Driver<H> {
             Command::Offer(formats) => self.offer(formats),
             Command::Request(format) => self.request(format),
             Command::Respond(data) => self.respond(data),
+            Command::Paste => self.paste(),
             Command::Recorded(number, samples) => self.recorded(number, samples),
             Command::Disconnect => self.end(EndReason::Local),
         }
@@ -1005,6 +1138,57 @@ impl<H: Handler> Driver<H> {
                 handler.clipboard(ClipboardEvent::RemoteFormats(&[]));
             }
             _ => {}
+        }
+    }
+
+    /// Ask a display's server for the ways of packing the user chose.
+    fn prefer(&self, c: &Object) {
+        let (l, display) = (self.library, c.to_glib_none().0);
+        let mut unasked = Vec::new();
+        // SAFETY: an open channel of our session; the list is copied.
+        unsafe {
+            if let Some(how) = self.options.compression {
+                if (l.channel_can)(display, spice_sys::display::PREF_COMPRESSION) != 0 {
+                    (l.prefer_compression)(display, how as i32);
+                } else {
+                    unasked.push("compression");
+                }
+            }
+            if let Some(first) = self.options.codec {
+                // (The others after it: a server that lacks the first takes one of them.)
+                let mut order = [Codec::Mjpeg, Codec::Vp8, Codec::H264, Codec::Vp9, Codec::H265].map(|c| c as i32);
+                order.sort_by_key(|c| *c != first as i32);
+                let mut error = std::ptr::null_mut();
+                if (l.channel_can)(display, spice_sys::display::PREF_VIDEO_CODEC) == 0 || (l.prefer_codecs)(display, order.as_ptr(), order.len(), &mut error) == 0 {
+                    unasked.push("video codec");
+                }
+                if !error.is_null() {
+                    glib::ffi::g_error_free(error);
+                }
+            }
+        }
+        for what in unasked {
+            self.handler.borrow_mut().note(&format!("the server can't be asked for a {what}: it uses its own"));
+        }
+    }
+
+    /// The machine gets those of these USB devices that the session gives it.
+    fn hand_over(self: &Rc<Self>, devices: &[usb::Device], later: bool) {
+        let Some(manager) = self.state.borrow().usb.clone() else { return };
+        for device in devices {
+            let Some(name) = self.handler.borrow_mut().usb(device.bus, device.address, later) else { continue };
+            if self.state.borrow().usb_places == 0 {
+                return self.handler.borrow_mut().note(&format!("the machine takes no USB devices (it has no \"USB redirection\" device): {name} stays here"));
+            }
+            let weak = Rc::downgrade(self);
+            usb::connect(self.library, &manager, device, move |how| {
+                on(&weak, |d| {
+                    d.handler.borrow_mut().note(&match &how {
+                        Ok(()) => format!("{name} is the machine's now"),
+                        Err(why) => format!("{name} stays here: {why}"),
+                    });
+                });
+            });
         }
     }
 
@@ -1126,6 +1310,7 @@ impl<H: Handler> Driver<H> {
         types.dedup();
         let grabbed = {
             let mut s = self.state.borrow_mut();
+            s.clip.files = formats.iter().any(is_files);
             s.clip.ours = formats;
             s.clip.round += 1;
             s.clip.wanted.clear();
@@ -1145,38 +1330,94 @@ impl<H: Handler> Driver<H> {
     /// Ask the session for the next type the agent wants, unless it has a question still.
     fn give(&self) {
         loop {
-            let (kind, format) = {
+            let (wanted, format) = {
                 let mut s = self.state.borrow_mut();
                 let clip = &mut s.clip;
                 if clip.questioned.is_some() {
                     return;
                 }
-                let Some(kind) = clip.wanted.pop_front() else { return };
-                let format = clip.ours.iter().find(|f| type_of(f) == Some(kind)).map(|f| f.id);
+                let Some(wanted) = clip.wanted.pop_front() else { return };
+                let format = clip.ours.iter().find(|f| match wanted {
+                    Wanted::Type(kind) => type_of(f) == Some(kind),
+                    Wanted::Files => is_files(f),
+                });
+                let format = format.map(|f| f.id);
                 if format.is_some() {
-                    clip.questioned = Some((clip.round, kind));
+                    clip.questioned = Some((clip.round, wanted));
                 }
-                (kind, format)
+                (wanted, format)
             };
             match format {
                 Some(format) => return self.handler.borrow_mut().clipboard(ClipboardEvent::DataRequest { format }),
-                None => self.notify(kind, &[]),
+                None => match wanted {
+                    Wanted::Type(kind) => self.notify(kind, &[]),
+                    Wanted::Files => {}
+                },
             }
         }
     }
 
     /// The session's answer to the question it had.
-    fn respond(&self, data: Option<Vec<u8>>) {
-        let (current, kind, crlf) = {
+    fn respond(self: &Rc<Self>, data: Option<Vec<u8>>) {
+        let (current, wanted, crlf) = {
             let mut s = self.state.borrow_mut();
-            let Some((round, kind)) = s.clip.questioned.take() else { return };
-            (round == s.clip.round, kind, s.agent & agent::LINEEND_CRLF != 0)
+            let Some((round, wanted)) = s.clip.questioned.take() else { return };
+            (round == s.clip.round, wanted, s.agent & agent::LINEEND_CRLF != 0)
         };
-        if current {
+        match wanted {
             // (Nothing to give is an empty answer, so that the program there stops waiting.)
-            self.notify(kind, &data.map(|d| to_agent(kind, d, crlf)).filter(|d| d.len() <= MAX_CLIPBOARD as usize).unwrap_or_default());
+            Wanted::Type(kind) if current => self.notify(kind, &data.map(|d| to_agent(kind, d, crlf)).filter(|d| d.len() <= MAX_CLIPBOARD as usize).unwrap_or_default()),
+            Wanted::Files if current => self.send_files(data.map(|d| Listed::unpack(&d)).unwrap_or_default()),
+            _ => {}
         }
         self.give();
+    }
+
+    /// The user pasted: with files on our clipboard, and not something newer on the
+    /// machine's, the session is asked for their names. (Pasted again while they are still
+    /// on their way, they come once.)
+    fn paste(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            let asked = s.clip.wanted.contains(&Wanted::Files) || s.clip.questioned.is_some_and(|(_, w)| w == Wanted::Files);
+            if !s.connected || !s.clip.files || asked || s.sending {
+                return;
+            }
+            s.clip.wanted.push_back(Wanted::Files);
+        }
+        self.give();
+    }
+
+    fn send_files(self: &Rc<Self>, listed: Listed) {
+        let Some(first) = listed.files.first() else {
+            return self.handler.borrow_mut().pasting(Copying::Failed("only files can be sent, not folders".into()));
+        };
+        let Some(main) = self.agent(agent::CLIPBOARD_BY_DEMAND) else { return };
+        if listed.left_out > 0 {
+            self.handler.borrow_mut().note(&format!("{} of what was pasted can't be sent (folders, or not on this computer)", listed.left_out));
+        }
+        let bytes = listed.files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
+        let first = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        {
+            let mut s = self.state.borrow_mut();
+            (s.sending, s.unsent_why) = (true, None);
+        }
+        self.handler.borrow_mut().pasting(Copying::Started { files: listed.files.len(), bytes, first });
+        let (going, ending) = (Rc::downgrade(self), Rc::downgrade(self));
+        let progress = move |done| on(&going, |d| d.handler.borrow_mut().pasting(Copying::Progress { done }));
+        paste::send(self.library, &main, &listed.files, progress, move |how| {
+            on(&ending, |d| {
+                let first = {
+                    let mut s = d.state.borrow_mut();
+                    s.sending = false;
+                    s.unsent_why.take()
+                };
+                d.handler.borrow_mut().pasting(match &how {
+                    Ok(()) => Copying::Done,
+                    Err(why) => Copying::Failed(first.unwrap_or_else(|| why.clone())),
+                });
+            });
+        });
     }
 
     fn notify(&self, kind: u32, data: &[u8]) {
@@ -1208,6 +1449,7 @@ impl<H: Handler> Driver<H> {
             let mut s = self.state.borrow_mut();
             // (Theirs takes the place of ours; theirs gone, ours stays as it is.)
             s.clip.grabbed &= types.is_empty();
+            s.clip.files &= types.is_empty();
             s.clip.list += 1;
         }
         let formats: Vec<ClipFormat> = types.iter().filter_map(|t| format_of(*t)).collect();
@@ -1244,6 +1486,10 @@ impl<H: Handler> Driver<H> {
         let mut display = 0;
         let step = match step {
             Step::Position { x, y, held } => {
+                let on = self.state.borrow().desktop.at(x, y).map(|(number, ..)| number);
+                if let Some(on) = on {
+                    self.pointers(|p| p.on(on));
+                }
                 let (number, x, y) = self.place_of(x, y);
                 display = number;
                 Step::Position { x, y, held }
@@ -1293,6 +1539,15 @@ impl<H: Handler> Driver<H> {
                 // (Where the displays lie is ours to say, not to be put side by side.)
                 c.set_property("disable-display-align", true);
                 self.signal(c, "main-agent-update", |d, _| d.agent_changed());
+                // Why a file didn't arrive is said of each; of them all, only how many.
+                self.signal(c, "new-file-transfer", |d, v| {
+                    let task = v[1].get::<Object>().expect("a file's task");
+                    d.signal(&task, "finished", |d, v| {
+                        if let Ok(Some(why)) = v[1].get::<Option<glib::Error>>() {
+                            d.state.borrow_mut().unsent_why.get_or_insert_with(|| why.to_string());
+                        }
+                    });
+                });
                 let number = |v: &Value| v.get::<u32>().expect("a number");
                 self.signal_taken(c, "main-clipboard-selection-grab", move |d, v| {
                     let (types, count) = (v[2].get::<spice_sys::Pointer>().expect("a pointer").cast::<u32>(), number(&v[3]) as usize);
@@ -1309,7 +1564,7 @@ impl<H: Handler> Driver<H> {
                             let wanted = &mut d.state.borrow_mut().clip.wanted;
                             let room = wanted.len() < MAX_WANTED;
                             if room {
-                                wanted.push_back(kind);
+                                wanted.push_back(Wanted::Type(kind));
                             }
                             room
                         };
@@ -1354,13 +1609,11 @@ impl<H: Handler> Driver<H> {
             (channel::CURSOR, 0..MOST) => {
                 self.signal(c, "cursor-set", move |d, v| {
                     let [width, height, x, y] = [1, 2, 3, 4].map(|i| v[i].get::<i32>().expect("a number"));
-                    d.state.borrow_mut().pointer = id;
                     d.shape(id, width, height, (x, y), v[5].get::<spice_sys::Pointer>().expect("a pointer"));
                 });
-                // (The pointer goes from one display to another: what the one it left says
-                // of it no longer counts.)
-                self.signal(c, "cursor-hide", move |d, _| d.no_shape(id, PointerUpdate::Hidden));
-                self.signal(c, "cursor-reset", move |d, _| d.no_shape(id, PointerUpdate::Default));
+                self.signal(c, "cursor-move", move |d, _| d.pointers(|p| p.moved(id)));
+                self.signal(c, "cursor-hide", move |d, _| d.pointers(|p| p.hide(id)));
+                self.signal(c, "cursor-reset", move |d, _| d.pointers(|p| p.reset(id)));
             }
             (channel::PLAYBACK, 0) if self.options.sound => {
                 self.signal(c, "playback-start", |d, v| {
@@ -1394,6 +1647,17 @@ impl<H: Handler> Driver<H> {
                 });
                 self.signal(c, "record-stop", |d, _| d.records(None));
                 self.state.borrow_mut().record.channel = Some(c.clone());
+            }
+            // (Connected with the device that is handed over by it.)
+            (channel::USBREDIR, _) => {
+                self.state.borrow_mut().usb_places += 1;
+                return;
+            }
+            (channel::WEBDAV, _) if self.state.borrow().served.is_some() => {
+                self.signal(c, "notify::port-opened", |d, v| {
+                    let open = v[0].get::<Object>().expect("a channel").property::<bool>("port-opened");
+                    d.handler.borrow_mut().note(if open { "the machine can open the shared folders" } else { "the machine no longer opens the shared folders" });
+                });
             }
             (channel::DISPLAY, MOST..) => return self.handler.borrow_mut().note(&format!("the machine's display {} isn't shown", id.saturating_add(1))),
             _ => return,
@@ -1436,6 +1700,9 @@ impl<H: Handler> Driver<H> {
         }
         if said == event::OPENED {
             self.watch(c);
+            if kind == channel::DISPLAY {
+                self.prefer(c);
+            }
         }
         // SAFETY: the channel's own error, or null, read at once.
         let why = unsafe {
@@ -1518,7 +1785,7 @@ impl<H: Handler> Driver<H> {
     }
 
     /// Copy what changed, as a frame, unless enough wait to be shown already.
-    fn copy(&self) {
+    fn copy(self: &Rc<Self>) {
         let channels: Vec<(i32, Object)> = {
             let s = self.state.borrow();
             if s.hidden || s.unshown.len() >= AHEAD || !(s.arrange || s.displays.iter().any(|d| d.fresh || !d.damage.is_empty())) {
@@ -1660,6 +1927,10 @@ impl<H: Handler> Driver<H> {
         if first {
             // The agent may have been there before the picture.
             self.agent_changed();
+            let manager = self.state.borrow().usb.clone();
+            if let Some(manager) = manager {
+                self.hand_over(&usb::devices(self.library, &manager), false);
+            }
         }
     }
 
@@ -1690,33 +1961,37 @@ impl<H: Handler> Driver<H> {
         Ok(Some(Picture { number, width: p.width, height: p.height, stride, format, data }))
     }
 
-    /// The machine's pointer has no shape on this display.
-    fn no_shape(&self, number: i32, instead: PointerUpdate<'_>) {
-        let shows = self.state.borrow().pointer == number;
-        if shows {
-            self.handler.borrow_mut().pointer(instead);
+    /// Something about the displays' pointers, and what is to be seen then.
+    fn pointers(&self, change: impl FnOnce(&mut Pointers) -> Option<Shows>) {
+        let shows = change(&mut self.state.borrow_mut().pointers);
+        if let Some(shows) = shows {
+            self.handler.borrow_mut().pointer(match shows {
+                Shows::Default => PointerUpdate::Default,
+                Shows::Hidden => PointerUpdate::Hidden,
+                Shows::Shape(number) => PointerUpdate::Set { id: number as _ },
+            });
         }
     }
 
     fn shape(&self, number: i32, width: i32, height: i32, hotspot: (i32, i32), rgba: spice_sys::Pointer) {
-        let mut handler = self.handler.borrow_mut();
-        // None: a kind of shape the library doesn't draw.
+        let id = number as _;
+        // None: a kind of shape the library doesn't draw. The arrow shows for it.
         if rgba.is_null() {
-            return handler.pointer(PointerUpdate::Default);
+            self.handler.borrow_mut().pointer(PointerUpdate::Free { id });
+            return self.pointers(|p| p.set(number));
         }
         if !(1..=MAX_SHAPE).contains(&width) || !(1..=MAX_SHAPE).contains(&height) {
-            return handler.note(&format!("a pointer of {width}x{height} isn't shown"));
+            return self.handler.borrow_mut().note(&format!("a pointer of {width}x{height} isn't shown"));
         }
         let length = width as usize * height as usize * 4;
         // SAFETY: the signal's shape, four bytes a pixel, good while it is handled.
         let bgra = pixels::swapped(unsafe { std::slice::from_raw_parts(rgba.cast::<u8>(), length) });
         let (width, height) = (width as u32, height as u32);
         let inside = |v: i32, side: u32| (v.max(0) as u32).min(side - 1);
-        // One shape is all we keep: the library has the server's cache of them.
+        // One shape a display is all we keep: the library has the server's cache of them.
         let image = PointerImage { width, height, hotspot_x: inside(hotspot.0, width), hotspot_y: inside(hotspot.1, height), bgra: &bgra, source: PointerSource { width, height, xor_bpp: 32, xor_len: length as u32, and_len: 0 } };
-        let id = number as _;
-        handler.pointer(PointerUpdate::New { id, image });
-        handler.pointer(PointerUpdate::Set { id });
+        self.handler.borrow_mut().pointer(PointerUpdate::New { id, image });
+        self.pointers(|p| p.set(number));
     }
 
     /// The machine's sound begins, in this format, or ends.
@@ -1852,12 +2127,67 @@ mod tests {
     fn session(port: u16, encrypted_only: bool, trusts: bool) -> (EndReason, Vec<String>) {
         let (ends, rx) = mpsc::channel();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let options = Options { host: "127.0.0.1".into(), port, place: format!("127.0.0.1:{port}"), way: Way::default(), encrypted_only, clipboard: true, sound: true, microphone: true, patience: Duration::from_secs(1), reconnect: None, several: true };
+        let options = Options { host: "127.0.0.1".into(), port, place: format!("127.0.0.1:{port}"), way: Way::default(), encrypted_only, ends_there: false, clipboard: true, sound: true, microphone: true, patience: Duration::from_secs(1), reconnect: None, several: true, folders: Vec::new(), usb: false, compression: None, codec: None };
         let session = Session::connect(options, Ends { ends, trusts, heard: heard.clone() }).unwrap();
         let end = rx.recv_timeout(Duration::from_secs(10)).expect("an end");
         Box::new(session).join_it();
         let heard = heard.lock().unwrap().clone();
         (end, heard)
+    }
+
+    /// A machine with a USB redirection channel (RUSTYTSC_TEST_SPICE: its port) gets the one
+    /// device the session gives it, the library's own CD (RUSTYTSC_TEST_CD: its image), and
+    /// none of this computer's:
+    ///
+    /// `qemu-system-x86_64 -display none -spice port=P,disable-ticketing=on -device
+    /// qemu-xhci -chardev spicevmc,id=c,name=usbredir -device usb-redir,chardev=c,debug=4`
+    #[test]
+    #[ignore = "needs a QEMU"]
+    fn a_usb_device_is_handed_over() {
+        struct Gives(mpsc::Sender<String>);
+        impl Handler for Gives {
+            fn reached(&mut self, _: bool) -> bool {
+                true
+            }
+            fn certificate(&mut self, _: &Certificate) -> bool {
+                false
+            }
+            fn password(&mut self, _: bool) -> Option<Zeroizing<String>> {
+                None
+            }
+            fn connected(&mut self, _: u32, _: u32) {}
+            fn frame(&mut self, _: GfxFrame) {}
+            fn note(&mut self, what: &str) {
+                let _ = self.0.send(what.into());
+            }
+            fn usb(&mut self, bus: u16, address: u8, later: bool) -> Option<String> {
+                let _ = self.0.send(format!("asked for {bus}-{address}, later: {later}"));
+                (bus == u16::MAX).then(|| "the CD".into())
+            }
+            fn disconnected(&mut self, reason: EndReason) {
+                let _ = self.0.send(format!("ended: {reason:?}"));
+            }
+        }
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let port = std::env::var("RUSTYTSC_TEST_SPICE").unwrap().parse().unwrap();
+        let (heard, rx) = mpsc::channel();
+        let options = Options { host: "127.0.0.1".into(), port, place: String::new(), way: Way::default(), encrypted_only: false, ends_there: false, clipboard: false, sound: false, microphone: false, patience: Duration::from_secs(5), reconnect: None, several: false, folders: Vec::new(), usb: true, compression: None, codec: None };
+        let session = Session::connect(options, Gives(heard)).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        let mut all = Vec::new();
+        while let Ok(what) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            eprintln!("{what}");
+            let done = what.contains("the CD");
+            all.push(what);
+            if done {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        remote::Backend::disconnect(&session);
+        Box::new(session).join_it();
+        let wanted = std::env::var("RUSTYTSC_TEST_USB").unwrap_or_else(|_| "the CD is the machine's now".into());
+        assert!(all.iter().any(|w| w.contains(&wanted)), "{all:?}");
     }
 
     /// A TLS server that shows each of `acceptors` in turn, a connection each, and hangs up
@@ -1981,7 +2311,7 @@ mod tests {
 
         // Called off while the server is being reached: at once.
         let (ends, rx) = mpsc::channel();
-        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), place: String::new(), way: Way::default(), encrypted_only: false, clipboard: true, sound: false, microphone: false, patience: Duration::from_secs(9), reconnect: None, several: true };
+        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), place: String::new(), way: Way::default(), encrypted_only: false, ends_there: false, clipboard: true, sound: false, microphone: false, patience: Duration::from_secs(9), reconnect: None, several: true, folders: Vec::new(), usb: false, compression: None, codec: None };
         let started = Instant::now();
         let session = Session::connect(options, Ends { ends, trusts: true, heard: Arc::default() }).unwrap();
         remote::Backend::disconnect(&session);

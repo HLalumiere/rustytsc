@@ -46,6 +46,9 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 - **Its port:** `RUSTYTSC_LIVE_PORT=N` moves it off 33890, so two live runs can go on side by side (the smoke scripts have ports of their own, 33891 and up: `scripts/smoke.sh --check`) (a value that isn't a port stops the run: it never falls back to 33890); `{host}` in a test-server case's `require_log` or `forbid_log` is its address.
 - **Settings of a case's own:** `config = "NAME"` gives the case's session (or launcher) the settings folder `local/livetest/config/NAME` as `XDG_CONFIG_HOME`, emptied at the start of each run (not of a resumed one: the cases done aren't run again) and shared by the cases naming it. What a case remembers there (a consent answer kept with "don't ask again", A33) reaches the cases after it that name the same folder (A34, A35) and no other, and never your own `~/.config/rustytsc/consent`, even in a live run outside the headless environment.
 
+### SPICE: no live cases yet
+`scripts/spice-smoke.sh` checks SPICE against QEMU here. A machine to try it against on a Windows computer: [SPICE-ON-WINDOWS.md](SPICE-ON-WINDOWS.md).
+
 ### VNC servers: asked for apart
 Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a VNC server, not to the remote computer: the V cases.
 - **The runner asks** for it when a chosen case needs one, after the remote computer: its address (`host` or `host:port`; Enter for none, and its cases are skipped), what it is, a user name (Enter where the server asks for a password alone) and a password (Enter for none). They reach the session as the remote computer's do, through `--credentials-fd`.
