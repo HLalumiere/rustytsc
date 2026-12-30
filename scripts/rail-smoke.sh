@@ -813,8 +813,8 @@ restore() {
     m=$(smark restore)
     restarts restore 3
     expect "restore: only the program comes back" heard restore "$m" 'rail: exec "notepad" ""' 15
+    expect "restore: the window shows, one" eval 'settled 5 shows restore "Untitled - Notepad" && sleep 1 && count_is restore 1'
     expect "restore: one launch" [ "$(started restore "$m")" = 1 ]
-    expect "restore: the window shows" settled 5 shows restore "Untitled - Notepad"
     wm restore "Untitled - Notepad" kill
     expect "restore: the session ends" ended restore 12
 
