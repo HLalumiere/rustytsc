@@ -2867,10 +2867,148 @@ for the dmabuf scanout.
   frames a second in the same run made again). The server turns to video for some connections
   only, and the library drops frames that come late, which it can't make up for when no
   sound plays.
-- **Striped pictures on a slow link come from the server** (libspice-server 0.16.0, Ubuntu
-  26.04's): it turns to JPEG there, and its JPEG pictures already have the stripes when they
-  leave it. Every viewer shows them. "Compression" set to LZ4 or GLZ avoids it, and so does
-  `jpeg-wan-compression=never` on the server. Not reported to its makers.
+- **Striped pictures on a slow link come from the server:** see the next progress note.
+
+**Progress (2026-12-30): slow connections.** Measured with `scripts/compare-spice.sh --links`
+(new: one link that all channels share, with a delay, in a network of its own) and a small
+client that counted the server's messages. What was built from it is in the next note.
+- **A 1080p desktop: slow links are slow in every viewer** (GNOME 50 on virtio at 1920x1080,
+  Proxmox VE 9.3's QEMU 11.1.3 with libspice-server 0.15.2, each viewer full screen and drawing
+  in shared memory). *Mixed*: a 720p video beside a terminal that prints 10 lines a second.
+  *Full*: a 1080p video over the whole screen. The video pans over a photo at 30 frames a
+  second. Two runs of 11 s each, their mean: frames a second / from a key to its picture, half
+  within / processor:
+
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | Mixed, 10 Mbit/s, 30 ms | 3.1 / 782 ms / 5 % | 2.9 / 840 ms / 21 % | 3.1 / 827 ms / 19 % |
+    | Mixed, 50 Mbit/s, 20 ms | 3.1 / 979 ms / 6 % | 3.1 / 1006 ms / 20 % | 3.1 / 1005 ms / 20 % |
+    | Mixed, 1 Gbit/s, 1 ms | 22.9 / 107 ms / 45 % | 22.9 / 187 ms / 57 % | 23.3 / 195 ms / 58 % |
+    | Full, 10 Mbit/s, 30 ms | 7.8 / 490 ms / 9 % | 8.2 / 645 ms / 24 % | 7.4 / 592 ms / 24 % |
+    | Full, 50 Mbit/s, 20 ms | 5.9 / 811 ms / 16 % | 5.5 / 1014 ms / 32 % | 5.6 / 1010 ms / 33 % |
+    | Full, 1 Gbit/s, 1 ms | 25.7 / 113 ms / 96 % | 22.3 / 215 ms / 96 % | 22.8 / 192 ms / 96 % |
+
+  - *50 Mbit/s is no better than 10*, and for the full screen it is worse: the server takes it
+    for fast, so it sends photos without loss instead of as JPEG, and lets half as many messages
+    be on their way (40, not 80). The mixed desktop used 18 of the 50 Mbit/s.
+  - What rustytsc has over the others here is the time to a key's picture (little on a slow
+    link, about half on a fast one) and a quarter to a half of their processor time on slow
+    links. Its frames are theirs.
+  - At 1 Gbit/s a full-screen video keeps one processor core busy in all three.
+  - The scripts: `~/.cache/rustytsc/desktop-probes/spice-1080p` on the development machine.
+- **Where only a small part of the screen moves, rustytsc is ahead.** Proxmox VE 9.3's own QEMU 11.1.3 with
+  libspice-server 0.15.2, plain VGA, a film in a 320x240 window beside a page, keys pressed
+  meanwhile; medians of three runs of 12 s; the colours are right in all three:
+
+    | | rustytsc | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|
+    | 10 Mbit/s, 30 ms: frames a second | 22.5 | 20.5 | 20.3 |
+    | From a key to its picture, half within | 134 ms | 224 ms | 226 ms |
+    | Processor | 5.6 % | 21.8 % | 23.2 % |
+    | 3 Mbit/s, 60 ms: frames a second | 12.0 | 10.2 | 10.2 |
+    | From a key to its picture, half within | 383 ms | 437 ms | 470 ms |
+    | Processor | 2.5 % | 15.4 % | 16.2 % |
+
+- **libspice-server 0.16.0's JPEG is broken: a known fault of the server's.** Where it takes a
+  connection for slow (under 10 Mbit/s as it measures it, and distance counts: 100 Mbit/s at
+  80 ms is slow too), photos and films go out as JPEG, and its encoder is given 32-bit pixels
+  as if they were 24-bit (`jpeg-encoder.c`: the right format is set, then overwritten).
+  A quarter of the columns are missing and the rest have wrong colours, in every viewer.
+  Seen on plain VGA; the server's JPEG goes out on virtio and QXL as well, and the encoder
+  doesn't know the card. 0.15.2 has it right. A fix was sent to the spice-devel list.
+- **No workaround for it (the user, 2026-12-30):** slow connections are supported with servers
+  whose JPEG is right. Asking for GLZ instead was built, tried and taken out: the colours are
+  right on 0.16.0, but a film's pieces weigh 12 times as much (68 KB for 5.7), which working
+  servers would have paid for. With 0.16.0, "Compression" set to GLZ or LZ4 does the same by
+  hand, or `jpeg-wan-compression=never` on the server.
+- **What the machine's graphics card does** (GNOME 50, server 0.16.0; a terminal that prints 30
+  lines a second, and a film of 30 frames a second in 640x360; how often a point of it is drawn
+  anew, one run of 8 s each):
+
+    | | Plain VGA | virtio | QXL |
+    |---|---|---|---|
+    | Terminal: pieces, and KB, for one refresh | 1120, 234 | 1120, 233 | 1, 10.6 |
+    | Terminal: refreshes a second at 10 Mbit/s, 30 ms | 1.9 | 1.9 | 28 |
+    | at 1 Gbit/s | 15 | 15 | 28 |
+    | Film: KB for one refresh at 10 Mbit/s | 105 | 107 | 255 |
+    | Film: refreshes a second at 10 Mbit/s, 30 ms | 10.4 | 10.5 | 4.8 |
+    | at 1 Gbit/s | 26 | 26 | 31 |
+
+  - *virtio and VGA* go through QEMU's `ui/spice-display.c`. It compares the screen with a copy
+    in blocks 32 pixels wide, and each run of changed rows in a block is a drawing of its own
+    (`qemu_spice_create_update`); nothing puts neighbours together, and no option changes it. A
+    line of text is about one piece for every 32 pixels. The server lets 80 messages be on
+    their way, so 1100 take 14 round trips; and so small, they hardly pack.
+  - *QXL's* own driver in the machine sends one picture around all that changed, with the parts
+    as a clip list (`qxl_draw_dirty_fb`). GLZ then finds the last page in it, a line higher up.
+  - *Films* are the other way round: QXL's picture is the whole screen each time (1024x768
+    there, 1280x800 on the others), mostly packed without loss, where the others' pieces of film
+    go as JPEG. (A film that covers the screen: not tried.)
+  - So a Linux machine for text is better off with QXL, on a slow connection above all. It is
+    QEMU's doing, the same for every viewer; only QEMU could join the pieces.
+  - *virtio with 3D* (`gl=on`) doesn't cut the screen up: the viewer's own computer is handed
+    the picture by the graphics card (`spice+unix`), and since QEMU 10.2 with libspice-server
+    0.15.3 or newer a remote one gets the whole screen as H.264, up to 30 a second unless
+    `max-refresh-rate` says otherwise (read in both sources; older servers refuse a port with
+    `gl=on`). Not seen working: on this computer's NVIDIA card QEMU says "failed to get fd for
+    texture" and nothing is sent, which may be all there was to "shows no picture" under S2. To
+    be tried on an Intel or AMD card.
+- **Tried, and of no use:** another packing for text (the server's own choice is the lightest);
+  less on its way, by a small receive buffer (VGA: a key took 383 to 395 ms without, 393 to 432
+  ms with; virtio: no difference either); acknowledging more often (the server stops sending).
+- **Not tried:** a real distant server; QXL with a small receive buffer as seen on the screen;
+  films on QXL at 2 Mbit/s; Windows.
+
+**Progress (2026-12-30): faster over distance.** What the measurements above led to, both in
+rustytsc alone.
+- **A distant server is met calmly** (`crates/spice/src/link.rs`, `Link::meet`). The server
+  tests the connection as a session starts, with 256 KB on the main channel, and calls it slow
+  under 10 Mbit/s. What it then does suits every distant connection: photos and films as JPEG,
+  and 80 messages on their way, not 40. So where the server is 5 ms away or more, that
+  channel's receive buffer is kept small until the first picture, and the test takes 0.3 s.
+  Text and drawings are still exact. Nearer servers are left to judge for themselves.
+- **The same through an SSH tunnel** (`crates/session/src/beside.rs`): each channel goes by a
+  socket of rustytsc's before `ssh`'s, which holds the test back for 0.3 s where the server is
+  5 ms away or more. Nothing is run on the SSH computer for that.
+- **A script beside the server, through SSH** (`beside.sh`; "Speed up through the SSH computer
+  (experimental)", `rustytsc ssh helper`, **off by default: the user, 2026-12-30**).
+  [SSH-HELPER.md](SSH-HELPER.md) says what it does and needs, and shows it.
+  - It confirms the display's messages to the server at once, so the 80 no longer count.
+    rustytsc measures the connection and tells it how much may be on its way: what is carried in
+    the round trip and 60 ms. `ssh` packs the stream (`Compression=yes`), and runs the script
+    through the connection that is there (`-M`, `-S`).
+  - *Why bash:* it was Python first, and the bare images of Debian, Ubuntu, Fedora and Arch have
+    none. All four have bash; Debian and Ubuntu have Perl, Fedora and Arch GNU awk.
+  - *Counting is the hard part:* up to 17,000 messages a second, with zero bytes in them. `od`
+    and awk took 70 % of a core, and `od` kept back its last bytes, at which the server waited
+    for ever. Perl, or awk on lines that end at zero bytes (every length ends with one), take
+    0.3 to 1.9 % and 1.3 to 10 %. Debian's own awk (mawk) can't, but Perl is always there.
+  - *Tried against a strict server:* 1,440 short sessions with Perl and 180 with GNU awk, none of
+    which waited for ever or left anything running.
+- **Measured** as the 1080p table above, all in the same rounds: frames a second / from a key to
+  its picture, half within / processor:
+
+    | | rustytsc | rustytsc with the helper | remote-viewer 11.0 | Remmina 1.4.43 |
+    |---|---|---|---|---|
+    | Mixed, 10 Mbit/s, 30 ms | 3.1 / 748 ms / 5 % | 6.3 / 460 ms / 14 % | 3.0 / 831 ms / 18 % | 3.0 / 822 ms / 19 % |
+    | Mixed, 50 Mbit/s, 20 ms | 5.1 / 344 ms / 8 % | 28.2 / 111 ms / 33 % | 3.1 / 1010 ms / 21 % | 3.0 / 1010 ms / 21 % |
+    | Mixed, 1 Gbit/s, 1 ms | 22.6 / 94 ms / 46 % | 27.8 / 82 ms / 27 % | 22.3 / 195 ms / 59 % | 22.8 / 184 ms / 59 % |
+    | Full, 10 Mbit/s, 30 ms | 7.7 / 528 ms / 9 % | 8.3 / 542 ms / 13 % | 7.8 / 592 ms / 22 % | 7.2 / 566 ms / 22 % |
+    | Full, 50 Mbit/s, 20 ms | 27.0 / 122 ms / 33 % | 29.0 / 107 ms / 43 % | 5.6 / 1022 ms / 30 % | 5.9 / 1026 ms / 30 % |
+    | Full, 1 Gbit/s, 1 ms | 25.5 / 110 ms / 94 % | 29.2 / 85 ms / 34 % | 23.7 / 200 ms / 95 % | 23.8 / 200 ms / 96 % |
+
+  (With the helper as it was in Python. The script does the same: 6.5, 28.4 and 28.2 a second
+  for the mixed desktop, 8.6, 28.8 and 28.8 for the full screen.) A tunnel without it: 3.0, 5.1
+  and 22.3, and 8.1, 26.6 and 25.2. Both by a stand-in for `ssh` over the shaped link, packed as
+  `ssh` does. The real `ssh`, with the test Proxmox's server, was tried for its working, not its
+  speed.
+- **With libspice-server 0.16.0** distant connections over 10 Mbit/s now get its broken JPEG too,
+  which they didn't before: "Compression" set to GLZ or LZ4 keeps the pictures right.
+- **Tried, and left:** LZ4 on a fast network halves our processor time but takes 930 Mbit/s of a
+  gigabit, for no more frames.
+- **Checks:** unit tests, and `spice-smoke.sh`'s case `tunnel` (the script, neither Perl nor
+  awk, no commands allowed, nothing left running).
+- **Not tried:** a real distant server; the helper with Windows, or QXL.
 
 **Progress (2026-12-30): Windows 11 as the guest,** in QEMU on this computer, tried by the
 user with the SPICE guest tools and the latest virtio-win drivers.

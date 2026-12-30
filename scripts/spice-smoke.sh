@@ -70,7 +70,10 @@
 #   packing   the server is asked for the compression and the video codec the file names;
 #   tunnel    through a stand-in for ssh (tests/smoke/fake-ssh.py): its questions, a port
 #             without and with TLS and one nobody listens on, a tunnel that breaks, and an
-#             ssh that makes none.
+#             ssh that makes none; and with the helper beside the server: it runs, tells the
+#             server that the connection is slow, and ends; killed, the session comes back;
+#             without Perl or awk there, or
+#             where no command may be run, the session goes without it.
 #
 # USB devices are tried by hand, with the library's own emulated one and nothing of this
 # computer's: crates/spice/src/session.rs, a_usb_device_is_handed_over.
@@ -612,6 +615,45 @@ case_tunnel() {
     # (In well under the time that would mean it waits for ever.)
     FAKE_SSH_UNMADE=1 timeout 10 "$BIN/rustytsc-session" "$W/vm.rustytsc" --trust-file < /dev/null > "$W/unmade.log" 2>&1
     grep -aq "no SSH tunnel through ada@lab:2222: Could not request local forwarding" "$W/unmade.log" && pass "an ssh that makes no socket is said, and not waited for" || fail "without a socket: $(tail -2 "$W/unmade.log")"
+    # The helper beside the server.
+    beside() { pgrep -fc "^bash -s localhost $PORT\$"; }
+    stop_machine
+    export G_MESSAGES_DEBUG=Spice
+    machine -spice "$OPEN" || return
+    unset G_MESSAGES_DEBUG
+    cp "$W/vm.rustytsc" "$W/plain.rustytsc"
+    echo "rustytsc ssh helper:i:1" >> "$W/vm.rustytsc"
+    session || return
+    [ "$(beside)" -gt 0 ] && pass "with the helper, it runs beside the server" || fail "no helper runs"
+    grep -aq "net test: .*LOW BANDWIDTH" "$TRACE" && pass "and the server takes the connection for a slow one" || fail "with the helper: $(grep -a "net test" "$TRACE" | tail -1)"
+    G=$(mark "$SERIAL")
+    kb +31 -31
+    until_bytes k "1f 9f" "a key arrives, and the picture goes on"
+    close_window
+    # One that is killed, while the machine and ssh go on.
+    session || return
+    pkill -KILL -f "^bash -s localhost $PORT\$"
+    log_says "a helper that is killed doesn't end the session" "^reconnected" 20
+    grep -aq "the helper on ada@lab:2222 ended: the session goes on without it" "$LOG" && [ "$(beside)" = 0 ] && pass "which goes on without it" || fail "after the helper: $(grep -a "^ssh" "$LOG")"
+    close_window
+    sleep 0.5
+    [ "$(beside)" = 0 ] && pass "and it ends with the session" || fail "the helper still runs"
+    sed 's|^full address.*|full address:s:spice://localhost:1|' "$W/vm.rustytsc" > "$W/none.rustytsc"
+    timeout 20 "$BIN/rustytsc-session" "$W/none.rustytsc" --trust-file < /dev/null > "$W/none.log" 2>&1
+    grep -aq "ada@lab:2222 can't connect to it: Connection refused" "$W/none.log" && pass "a port nobody listens on is said as without it" || fail "with the helper, without a server: $(tail -2 "$W/none.log")"
+    local tool
+    mkdir -p "$W/few" && for tool in bash tee cat; do ln -sf "/usr/bin/$tool" "$W/few/$tool"; done
+    export FAKE_SSH_FEW="$W/few"
+    session || return
+    grep -aq "the helper can't run on ada@lab:2222" "$LOG" && [ "$(beside)" = 0 ] && pass "without Perl or awk there, the session goes without it" || fail "without Perl or awk: $(grep -a "^ssh" "$LOG")"
+    close_window
+    unset FAKE_SSH_FEW
+    export FAKE_SSH_NOSHELL=1
+    session || return
+    grep -aq "the helper can't run on ada@lab:2222" "$LOG" && pass "and so where no command may be run" || fail "without commands: $(grep -a "^ssh" "$LOG")"
+    close_window
+    unset FAKE_SSH_NOSHELL
+    cp "$W/plain.rustytsc" "$W/vm.rustytsc"
     # Someone else's file: no ssh is started.
     : > "$FAKE_SSH_LOG"
     python3 "$ROOT/tests/smoke/pty-run.py" "$W/else.log" 20 --answer "Connect to" n -- "$BIN/rustytsc-session" "$W/vm.rustytsc"

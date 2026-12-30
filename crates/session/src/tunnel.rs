@@ -3,6 +3,7 @@
 //! they do in a terminal. What it asks, it asks through this program, started once more as
 //! its `SSH_ASKPASS` ([`answer`]), and so in our dialogs. The ports it leads to are sockets
 //! in a folder that only this user can enter: a port on 127.0.0.1 would be everyone's here.
+//! A SPICE server's go by [`crate::beside`], which makes them faster over a distance.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -13,6 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,10 +22,13 @@ use rdpfile::{Address, RdpFile};
 use remote::NoTunnel;
 use zeroize::Zeroizing;
 
-use crate::prompt;
+use crate::{beside, prompt};
 
 /// The setting: the computer with SSH, as one would write it after `ssh`.
 pub const KEY: &str = "rustytsc ssh tunnel";
+
+/// The setting: a script is run there, which makes a SPICE session faster.
+pub const HELPER: &str = "rustytsc ssh helper";
 
 /// Tells this program that `ssh` started it to ask something: the socket to ask on.
 const ASK: &str = "RUSTYTSC_SSH_ASK";
@@ -104,6 +109,10 @@ pub struct Ssh {
     jump: Jump,
     host: String,
     ports: Vec<u16>,
+    /// To a SPICE server; and whether the script is to be run there, and could be so far.
+    spice: Option<Arc<AtomicBool>>,
+    /// The script ended by itself, and a channel with it: nobody was told yet.
+    fell: Arc<AtomicBool>,
     running: Mutex<Option<Running>>,
 }
 
@@ -116,12 +125,32 @@ impl Ssh {
         if !good {
             return Err(format!("{} can't be reached through an SSH tunnel: it isn't a computer's name", prompt::clean(host, false)));
         }
-        Ok(Self { jump, host: host.to_string(), ports, running: Mutex::default() })
+        Ok(Self { jump, host: host.to_string(), ports, spice: None, fell: Arc::default(), running: Mutex::default() })
+    }
+
+    /// The same, to a SPICE server, with the script beside it or not.
+    pub fn for_spice(self, helped: bool) -> Self {
+        // (It connects to ports alone.)
+        if helped && self.host.starts_with('/') {
+            eprintln!("ssh: the helper can't reach a socket: the tunnel goes without");
+        }
+        Self { spice: Some(Arc::new(AtomicBool::new(helped && !self.host.starts_with('/')))), ..self }
+    }
+
+    fn helped(&self) -> bool {
+        self.spice.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))
     }
 
     /// What `ssh` is told, for sockets in `folder`.
     fn arguments(&self, folder: &Path) -> Vec<OsString> {
-        let mut all: Vec<OsString> = ["-N", "-T", "-a", "-x", "-S", "none"].map(Into::into).into();
+        let mut all: Vec<OsString> = ["-N", "-T", "-a", "-x", "-S"].map(Into::into).into();
+        if self.helped() {
+            // The script is run through this one, with no new sign-in. (And the many small
+            // pieces of a page of text pack well together.)
+            all.extend([control(folder), "-M".into(), "-o".into(), "ControlPersist=no".into(), "-o".into(), "Compression=yes".into()]);
+        } else {
+            all.push("none".into());
+        }
         // (Its own words are read, so they are to come; a link that died is noticed. And the
         // user's settings for this computer may drop every forwarding, or send ssh off on its
         // own.)
@@ -180,12 +209,34 @@ impl Ssh {
         match started.recv() {
             Ok(Ok(())) => {
                 eprintln!("ssh: a tunnel through {}", prompt::clean(&self.jump.to_string(), false));
-                Ok(Running { folder, said })
+                Ok(Running { folder, said, served: Vec::new() })
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(NoTunnel::Refused("the SSH tunnel needs the ssh program, which isn't installed (openssh-client)".into())),
             Ok(Err(e)) => Err(failed(e)),
             Err(_) => Err(failed(std::io::Error::other("its thread ended"))),
         }
+    }
+
+    /// The way to `port` by `ssh`'s socket `to`, which is there: a socket of ours.
+    fn beside(&self, folder: &Path, port: u16, to: PathBuf) -> std::io::Result<(PathBuf, beside::Served)> {
+        let ours = folder.join(format!("{port}.way"));
+        let listener = UnixListener::bind(&ours)?;
+        let helper = self.spice.clone().filter(|_| self.helped()).map(|works| {
+            let (control, jump, host) = (control(folder), self.jump.clone(), self.host.clone());
+            let run = move || {
+                let mut ssh = Command::new("ssh");
+                bundle::restore(&mut ssh);
+                ssh.args(["-T", "-a", "-x", "-S"]).arg(&control);
+                // (By the one that runs, or not at all.)
+                for option in ["ControlMaster=no", "BatchMode=yes", "ProxyCommand=false", "RemoteCommand=none", "ClearAllForwardings=yes", "ForkAfterAuthentication=no", "StdinNull=no", "SessionType=default"] {
+                    ssh.args(["-o", option]);
+                }
+                ssh.args(["--", &jump.host, &format!("bash -s {host} {port}")]);
+                ssh
+            };
+            beside::Helper { run: Box::new(run), on: prompt::clean(&self.jump.to_string(), false), works, fell: self.fell.clone() }
+        });
+        beside::serve(listener, beside::Way::new(to, helper)).map(|served| (ours, served))
     }
 
     fn running(&self) -> MutexGuard<'_, Option<Running>> {
@@ -197,11 +248,13 @@ impl remote::Tunnel for Ssh {
     fn socket(&self, port: u16) -> Result<PathBuf, NoTunnel> {
         // (Held while it is made: the screens of one computer wait for the one tunnel.)
         let mut running = self.running();
+        // (What was so of the connection before.)
+        self.fell.store(false, Ordering::Release);
         if running.as_ref().is_none_or(|r| said(&r.said).ended) {
             *running = None;
             *running = Some(self.start()?);
         }
-        let now = running.as_ref().expect("just made");
+        let now = running.as_mut().expect("just made");
         let socket = now.folder.0.join(port.to_string());
         // (It makes them once it is signed in.)
         while !socket.exists() {
@@ -217,7 +270,15 @@ impl remote::Tunnel for Ssh {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(socket)
+        if self.spice.is_none() {
+            return Ok(socket);
+        }
+        if let Some((_, ours, _)) = now.served.iter().find(|(p, ..)| *p == port) {
+            return Ok(ours.clone());
+        }
+        let (ours, served) = self.beside(&now.folder.0, port, socket).map_err(|e| NoTunnel::Failed(format!("the SSH tunnel can't be used: {e}")))?;
+        now.served.push((port, ours.clone(), served));
+        Ok(ours)
     }
 
     fn trouble(&self, closed: bool) -> Option<String> {
@@ -231,8 +292,14 @@ impl remote::Tunnel for Ssh {
         let running = self.running();
         let Some(now) = running.as_ref() else { return true };
         // (Its streams close a moment before it is seen to have ended.)
-        soon(true, || said(&now.said).ended.then_some(())).is_some()
+        soon(true, || (self.fell.swap(false, Ordering::AcqRel) || said(&now.said).ended).then_some(())).is_some()
     }
+}
+
+/// The socket by which further commands go through the `ssh` that runs. (It puts words of its
+/// own in where it finds a "%".)
+fn control(folder: &Path) -> OsString {
+    folder.join("control").to_string_lossy().replace('%', "%%").into()
 }
 
 /// What `found` finds, now or (`wait`) in the next moments.
@@ -252,6 +319,8 @@ fn soon<T>(wait: bool, mut found: impl FnMut() -> Option<T>) -> Option<T> {
 struct Running {
     folder: Folder,
     said: Arc<Mutex<Said>>,
+    /// The ports that go by a socket of ours: until this is dropped.
+    served: Vec<(u16, PathBuf, beside::Served)>,
 }
 
 impl Drop for Running {
@@ -509,6 +578,22 @@ mod tests {
         }
         assert!(["localhost", "LocalHost", "127.0.0.1", "127.0.0.9", "::1", "/run/x"].into_iter().all(ends_there));
         assert!(!["lab", "10.0.0.1", "localhost.example", "::2"].into_iter().any(ends_there));
+    }
+
+    #[test]
+    fn only_with_the_helper_is_there_a_way_for_commands() {
+        let told = |helped: Option<bool>| {
+            let ssh = Ssh::new(Jump::parse("lab").unwrap(), "localhost", vec![5900]).unwrap();
+            let ssh = match helped {
+                Some(helped) => ssh.for_spice(helped),
+                None => ssh,
+            };
+            ssh.arguments(Path::new("/r%u")).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>().join(" ")
+        };
+        assert!(told(None).starts_with("-N -T -a -x -S none -o "));
+        assert_eq!(told(None), told(Some(false)));
+        assert!(told(Some(true)).starts_with("-N -T -a -x -S /r%%u/control -M -o ControlPersist=no -o Compression=yes -o "));
+        assert!(!Ssh::new(Jump::parse("lab").unwrap(), "/run/vm.sock", vec![5900]).unwrap().for_spice(true).helped());
     }
 
     #[test]

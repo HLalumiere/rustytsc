@@ -956,6 +956,9 @@ impl<H: Handler> Driver<H> {
         let mut s = self.state.borrow_mut();
         s.links.retain(|(o, _)| o != c);
         if let Ok(link) = link {
+            if s.main.as_ref() == Some(c) {
+                link.meet();
+            }
             s.links.push((c.clone(), link));
         }
     }
@@ -1917,6 +1920,9 @@ impl<H: Handler> Driver<H> {
             if first {
                 s.deadline = None;
                 (s.back, s.since) = (true, Some(now));
+                if let Some((_, link)) = s.links.iter().find(|(c, _)| s.main.as_ref() == Some(c)) {
+                    link.let_go();
+                }
                 s.grace = back.then(|| now + GRACE);
                 // (What was asked of the last connection's agent, this one's hears now.)
                 if let Some((by, _)) = &mut s.answer {

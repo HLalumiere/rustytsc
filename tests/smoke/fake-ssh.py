@@ -2,12 +2,29 @@
 """Stands in for ssh: takes the arguments rustytsc gives it, asks through SSH_ASKPASS as ssh
 does (whether to go on where FAKE_SSH_NEW is set, then for the password FAKE_SSH_PASSWORD,
 three times at most), and leads its -L sockets to where they say (where FAKE_SSH_UNMADE is
-set it makes none, and stays). What it was told goes to FAKE_SSH_LOG."""
+set it makes none, and stays). Told -M, further ones may run a command by its -S socket: they
+run it here, with no perl and no awk to be found where FAKE_SSH_FEW is set (a folder that has
+the rest), and not at all where FAKE_SSH_NOSHELL is (an account for tunnels alone). What it was
+told goes to FAKE_SSH_LOG."""
 import os, signal, socket, subprocess, sys, threading
 
 log = open(os.environ["FAKE_SSH_LOG"], "a", buffering=1)
 print("args", *sys.argv[1:], file=log)
 print("pid", os.getpid(), file=log)
+
+args = sys.argv[1:]
+control = args[args.index("-S") + 1]
+command = args[args.index("--") + 2:]
+if command:
+    if not os.path.exists(control):
+        sys.exit(255)
+    if "FAKE_SSH_NOSHELL" in os.environ:
+        print("This account is currently not available."); sys.exit(1)
+    env = dict(os.environ)
+    if "FAKE_SSH_FEW" in os.environ:
+        env["PATH"] = os.environ["FAKE_SSH_FEW"]
+    # (As sshd does: a session of its own, by the user's shell.)
+    sys.exit(subprocess.run(["/bin/sh", "-c", " ".join(command)], env=env, start_new_session=True).returncode)
 
 def say(text):
     sys.stderr.write(text + "\r\n")
@@ -58,8 +75,11 @@ if "FAKE_SSH_UNMADE" in os.environ:
     say("Could not request local forwarding.")
     signal.pause()
 
-args, threads = sys.argv[1:], []
+threads = []
 os.umask(0o177)
+if "-M" in args:
+    master = socket.socket(socket.AF_UNIX)
+    master.bind(control)
 for i, a in enumerate(args):
     if a == "-L":
         path, host, port = args[i + 1].rsplit(":", 2)

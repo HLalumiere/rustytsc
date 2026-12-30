@@ -6,6 +6,8 @@
   summary.py repair LOG                  what a rustytsc session's trace says it asked
                                          for again: "repair_parts=N repair_bytes=N"
   summary.py table RESULTS CONDITIONS    the runs' lines (key=value) as Markdown tables
+  summary.py medians RESULTS CONDITIONS  the same of runs made several times, over the links
+                                         they name: medians, with the least and the most
 """
 import re
 import sys
@@ -73,6 +75,7 @@ WORK = {
     "h264": "The film, sent as video (H.264)",
     "text": "Text scrolling by (exact, 30 frames a second)",
     "slow": "The film through a link of %s Mbit/s",
+    "window": "A film in a window of 320×240, and keys",
     "quiet": "A quiet desktop, a key a second",
 }
 STILL = {
@@ -146,12 +149,50 @@ def still_tables(all_runs, slow):
     return lines
 
 
+def medians(results, conditions):
+    cond = dict(line.rstrip("\n").split("=", 1) for line in open(conditions) if "=" in line)
+    all_runs, groups = runs(results), {}
+    for r in all_runs:
+        groups.setdefault((r.get("link", ""), r.get("work")), {}).setdefault(r.get("viewer"), []).append(r)
+
+    def spread(rs, value, form="%.0f"):
+        got = sorted(v for v in map(value, rs) if v is not None)
+        if not got:
+            return "n/a"
+        middle = (got[(len(got) - 1) // 2] + got[len(got) // 2]) / 2
+        return form % middle + (" (%s to %s)" % (form % got[0], form % got[-1]) if len(got) > 1 else "")
+
+    def per(key, by, times=1.0):
+        return lambda r: None if num(r, key) is None or not num(r, by) else times * num(r, key) / num(r, by)
+
+    lines = []
+    for (link, work), viewers in groups.items():
+        rate, _, delay = link.partition("/")
+        title = WORK.get(work, work or "?")
+        lines += ["### " + title + (", at %g Mbit/s and %s ms" % (int(rate) / 1000, delay) if link else ""), "",
+                  "| Viewer | Runs | Frames a second | Longest standstill, ms | From a key to its picture, ms: half within | 9 of 10 within | Keys lost | Sent, Mbit/s | Processor, % |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for viewer, rs in viewers.items():
+            good = [r for r in rs if "failed" not in r]
+            lost, pressed = (sum(int(num(r, k) or 0) for r in good) for k in ("lost", "sent"))
+            answered = [r for r in good if num(r, "answered")]
+            lines.append("| %s | %d%s | %s | %s | %s | %s | %d of %d | %s | %s |" % (
+                NAMES.get(viewer, viewer), len(good), " (%d no picture)" % (len(rs) - len(good)) if len(good) < len(rs) else "",
+                spread(good, per("distinct", "seconds"), "%.1f"), spread(good, lambda r: num(r, "longest_gap_ms")),
+                spread(answered, lambda r: num(r, "key_median_ms")), spread(answered, lambda r: num(r, "key_p90_ms")), lost, pressed,
+                spread(good, per("bytes", "connected_ms", 0.008), "%.1f"), spread(good, per("cpu_ms", "wall_ms", 100.0), "%.1f")))
+        lines.append("")
+    lines += ["Medians of the runs, with the least and the most. Measured %s. %s. rustytsc %s; %s; %s." % (
+        cond.get("date", "?"), cond.get("machine", "?"), cond.get("rustytsc", "?"), cond.get("server", "?"), cond.get("others", "?"))]
+    return "\n".join(lines)
+
+
 def table(results, conditions):
     cond = dict(line.rstrip("\n").split("=", 1) for line in open(conditions) if "=" in line)
     slow = re.search(r"slow_kbit=(\d+)", cond.get("date", ""))
     all_runs = runs(results)
     lines = []
-    for work in ("video", "stream", "h264", "text", "slow", "quiet"):
+    for work in ("video", "stream", "h264", "text", "window", "slow", "quiet"):
         mine = [r for r in all_runs if r.get("work") == work]
         if not mine:
             continue
@@ -207,5 +248,7 @@ if __name__ == "__main__":
         print("repair_parts=%d repair_bytes=%d" % repair(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "table":
         print(table(sys.argv[2], sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "medians":
+        print(medians(sys.argv[2], sys.argv[3]))
     else:
         sys.exit(__doc__)

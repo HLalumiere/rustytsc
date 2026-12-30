@@ -30,6 +30,7 @@ macro_rules! rail_log {
 
 pub(crate) mod app;
 mod arrange;
+mod beside;
 mod bridge;
 mod cli;
 mod clipformat;

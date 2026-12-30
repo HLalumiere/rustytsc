@@ -752,6 +752,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
     Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: TUNNELLED, ..S },
+    Setting { key: "rustytsc ssh helper", page: Page::Network, section: "Proxy", label: "Speed up through the SSH computer (experimental)", help: "Runs a small script there while you are connected; it needs bash", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: SPICE, ..BASE },
     Setting { key: "spice proxy", page: Page::Network, section: "Proxy", label: "Proxy", help: "Such as http://proxmox.example:3128", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "rustytsc tcp only", page: Page::Network, section: "Transport", label: "TCP only", help: "Decline the server's UDP transport", option: Some("--tcp-only"), applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "rustytsc connect timeout", page: Page::Network, section: "Transport", label: "Connect timeout", help: "How long to wait for the computer to answer", default: Default::Int(15000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpConnectTimeout"), advanced: true, ..BASE },

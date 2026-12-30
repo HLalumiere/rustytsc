@@ -85,9 +85,10 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
     };
     let mut out = tty.try_clone().ok()?;
     loop {
+        // (Before the question: an answer may come at once, and a password isn't to be shown.)
+        let mode = TtyMode::set(tty.as_raw_fd(), echo);
         write!(out, "{label}").ok()?;
         out.flush().ok()?;
-        let mode = TtyMode::set(tty.as_raw_fd(), echo);
         let mut buf = Vec::new();
         // The session's end cancels the question (see `signals`).
         let res = read_line(&tty, &mut buf, crate::signals::cancel_fd());

@@ -125,7 +125,7 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         if way.proxy.is_some() {
             return Err("a connection goes through an SSH tunnel or a proxy, not both".into());
         }
-        way.tunnel = Some(Arc::new(tunnel::Ssh::new(jump.clone(), &a.host, vec![a.port])?));
+        way.tunnel = Some(Arc::new(tunnel::Ssh::new(jump.clone(), &a.host, vec![a.port])?.for_spice(named.get_int(tunnel::HELPER).is_some_and(|v| v != 0))));
     }
     let new = SignIn::new(Protocol::Spice);
     let sign_in = SignIn {
