@@ -38,7 +38,7 @@ mod timing;
 
 pub use backend::Backend;
 pub use capabilities::Capabilities;
-pub use clipboard::{ClipFormat, ClipboardEvent, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+pub use clipboard::{text_from_windows, text_to_windows, ClipFormat, ClipboardEvent, CF_DIB, CF_DIBV5, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use end::EndReason;
 pub use files::{Copying, FileCopy, FILE_LIST_FORMAT};
 pub use frame::Frame;

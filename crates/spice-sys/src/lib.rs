@@ -38,6 +38,28 @@ pub mod channel {
     pub const CURSOR: i32 = 4;
 }
 
+/// What the machine's agent can do: a bit each in the main channel's `agent-caps-0`
+/// (`VD_AGENT_CAP_…`).
+pub mod agent {
+    /// It takes the monitors' sizes.
+    pub const MONITORS_CONFIG: u32 = 1 << 1;
+    /// Its clipboard says what it holds, and gives it when asked.
+    pub const CLIPBOARD_BY_DEMAND: u32 = 1 << 5;
+    /// Its text's lines end in CR LF.
+    pub const LINEEND_CRLF: u32 = 1 << 9;
+}
+
+/// The clipboard as the agent has it.
+pub mod clipboard {
+    /// `VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD`: what is copied, not what is only selected.
+    pub const COPIED: u32 = 0;
+    /// `VD_AGENT_CLIPBOARD_…`: what it holds.
+    pub const NONE: u32 = 0;
+    pub const UTF8_TEXT: u32 = 1;
+    pub const PNG: u32 = 2;
+    pub const BMP: u32 = 3;
+}
+
 /// `SpiceMouseMode`: the main channel's `mouse-mode` property.
 pub mod mouse {
     /// The guest's mouse takes how far ours moved.
@@ -129,6 +151,20 @@ library! {
     /// An XT set 1 scancode, with 0x100 for one behind an 0xe0.
     inputs_key_press: c"spice_inputs_channel_key_press", fn(*mut GObject, c_uint);
     inputs_key_release: c"spice_inputs_channel_key_release", fn(*mut GObject, c_uint);
+    /// Which display, whether it is on, and whether to tell the agent soon by itself.
+    main_update_display_enabled: c"spice_main_channel_update_display_enabled", fn(*mut GObject, c_int, c_int, c_int);
+    /// Which display, its place and size, and whether to tell the agent soon by itself.
+    main_update_display: c"spice_main_channel_update_display", fn(*mut GObject, c_int, c_int, c_int, c_int, c_int, c_int);
+    /// Tell the agent now. False when it isn't there.
+    main_send_monitor_config: c"spice_main_channel_send_monitor_config", fn(*mut GObject) -> c_int;
+    /// Our clipboard holds something else: which selection, the types, and how many.
+    main_clipboard_grab: c"spice_main_channel_clipboard_selection_grab", fn(*mut GObject, c_uint, *mut u32, c_int);
+    /// Our clipboard holds nothing any more.
+    main_clipboard_release: c"spice_main_channel_clipboard_selection_release", fn(*mut GObject, c_uint);
+    /// The machine's clipboard, please: which selection, and as which type.
+    main_clipboard_request: c"spice_main_channel_clipboard_selection_request", fn(*mut GObject, c_uint, u32);
+    /// Ours, as the machine asked for it: which selection, the type, the bytes (copied).
+    main_clipboard_notify: c"spice_main_channel_clipboard_selection_notify", fn(*mut GObject, c_uint, u32, *const u8, usize);
     /// Bit 0 scroll, 1 num, 2 caps lock.
     inputs_set_key_locks: c"spice_inputs_channel_set_key_locks", fn(*mut GObject, c_uint);
 }

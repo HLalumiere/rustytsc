@@ -99,12 +99,11 @@ impl Redirection {
 
     /// Whether `protocol` has this redirection at all: a file asks only for what its
     /// protocol could give. (VNC shares the clipboard and nothing else;
-    /// SPICE nothing yet: docs/PROTOCOLS-PLAN.md, S2 and S4.)
+    /// SPICE has no more yet: docs/PROTOCOLS-PLAN.md, S4.)
     pub fn offered_by(self, protocol: Protocol) -> bool {
         match protocol {
             Protocol::Rdp => true,
-            Protocol::Vnc => self == Self::Clipboard,
-            Protocol::Spice => false,
+            Protocol::Vnc | Protocol::Spice => self == Self::Clipboard,
         }
     }
 

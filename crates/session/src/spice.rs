@@ -6,7 +6,8 @@
 //! ([`crate::events`]), as VNC's does.
 //!
 //! What it has so far is the picture, the pointer, the keyboard and the mouse of a
-//! virtual machine's first display (docs/PROTOCOLS-PLAN.md, S1 and S2's first parts).
+//! virtual machine's first display, and through the machine's agent a desktop that takes
+//! its window's size, and the clipboard (docs/PROTOCOLS-PLAN.md, S1 and S2's first parts).
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,13 +15,13 @@ use std::time::Duration;
 
 use rdpfile::catalog::Protocol;
 use rdpfile::{Address, RdpFile};
-use remote::{EndReason, GfxFrame, PointerUpdate};
+use remote::{Capabilities, ClipboardEvent, EndReason, GfxFrame, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use zeroize::Zeroizing;
 
 use crate::cli;
-use crate::events::{Event, Shared};
-use crate::module::Module;
+use crate::events::{ClipEvent, Event, Shared};
+use crate::module::{can, clipboard_in_words, Module};
 use crate::pins::{self, Open};
 use crate::prompt;
 use crate::signin::SignIn;
@@ -56,6 +57,8 @@ pub struct Start {
     /// Where it goes; `None` when no computer was given.
     address: Option<Address>,
     encrypted_only: bool,
+    /// The clipboard is shared, once the machine has an agent for it.
+    clipboard: bool,
     sign_in: SignIn,
 }
 
@@ -73,7 +76,9 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Start {
         only: opts.cert_fingerprints.iter().filter_map(|f| pins::hex(f)).collect(),
         ..new
     };
-    Start { address, encrypted_only: encrypted_only(&named), sign_in }
+    // As for every protocol: a file from elsewhere shares it only if allowed to.
+    let clipboard = rdpfile::trust::Redirection::Clipboard.requested_by(&named);
+    Start { address, encrypted_only: encrypted_only(&named), clipboard, sign_in }
 }
 
 impl Module for Start {
@@ -94,7 +99,7 @@ impl Module for Start {
         let Some(address) = self.address else { return Err("no remote computer given (full address or /v:)".into()) };
         trace!("spice-client-glib {}", ::spice::available()?);
         let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
-        let options = ::spice::Options { host: address.host, port: address.port, encrypted_only: self.encrypted_only, patience: PATIENCE };
+        let options = ::spice::Options { host: address.host, port: address.port, encrypted_only: self.encrypted_only, clipboard: self.clipboard, patience: PATIENCE };
         Ok(Box::new(::spice::Session::connect(options, glue).map_err(|e| format!("session: {e}"))?))
     }
 }
@@ -184,6 +189,16 @@ impl ::spice::Handler for Glue {
         );
     }
 
+    fn capabilities(&mut self, caps: Capabilities) {
+        trace!("the connection can: {}", can(caps));
+        self.tell(Event::Capabilities(caps));
+    }
+
+    fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
+        trace!("{}", clipboard_in_words(&ev));
+        self.tell(Event::Clip(ClipEvent::of(ev)));
+    }
+
     fn note(&mut self, what: &str) {
         eprintln!("spice: {}", prompt::clean(what, false));
     }
@@ -220,6 +235,7 @@ mod tests {
         };
         let s = start(&["f.rustytsc"], "full address:s:spice://vm.example:5931\n");
         assert_eq!((s.sign_in.place().as_str(), s.sign_in.protocol), ("vm.example:5931", Protocol::Spice));
+        assert!(s.clipboard && !start(&["f.rustytsc"], "full address:s:spice://h\nredirectclipboard:i:0\n").clipboard);
         assert!(!s.encrypted_only && !s.sign_in.public && !s.sign_in.always_prompt && !s.sign_in.pinned);
         let fingerprint = format!("--cert-fingerprint=sha256:{}", ["ab"; 32].join(":"));
         let s = start(&["f.rustytsc", "/public", "/prompt", &fingerprint], "full address:s:spice://vm.example\n").sign_in;

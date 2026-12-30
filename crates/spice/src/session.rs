@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 use glib::prelude::*;
 use glib::translate::{from_glib_full, ToGlibPtr};
 use glib::{ControlFlow, MainContext, MainLoop, Object, Priority, Value};
-use remote::{Capabilities, ClipFormat, EndReason, GfxFrame, GfxOp, InputEvent, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
-use spice_sys::{channel, event, mouse, DisplayPrimary, Library};
+use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, GfxOp, InputEvent, PointerImage, PointerSource, PointerUpdate, Rect, Stats, MAX_BATCH_BYTES};
+use spice_sys::{agent, channel, event, mouse, DisplayPrimary, Library};
+use spice_sys::clipboard::{BMP, COPIED, NONE, PNG, UTF8_TEXT};
 use tls::Certificate;
 use zeroize::Zeroizing;
 
+use crate::clipboard::{format_of, from_agent, to_agent, type_of};
 use crate::damage::Damage;
 use crate::input::{Input, Step};
 use crate::pixels::{self, Format};
@@ -39,6 +41,10 @@ pub const MAX_PIXELS: u64 = 8192 * 8192;
 const MAX_SHAPE: i32 = 1024;
 /// The surface the picture is on.
 const SURFACE: u16 = 0;
+/// The most the clipboard carries at once, either way (what the session takes).
+const MAX_CLIPBOARD: i32 = 64 << 20;
+/// Questions of the agent's for our clipboard that may wait for their turn.
+const MAX_WANTED: usize = 64;
 /// How often the counters are read, and times looked at.
 const TICK: Duration = Duration::from_millis(500);
 /// How long the library gets to end its channels.
@@ -52,6 +58,8 @@ pub struct Options {
     pub port: u16,
     /// Without TLS there is no session.
     pub encrypted_only: bool,
+    /// The clipboard is shared, both ways.
+    pub clipboard: bool,
     /// How long the server may take to answer, and then to show its first picture.
     pub patience: Duration,
 }
@@ -77,6 +85,11 @@ pub trait Handler: Send + 'static {
     /// What the guest's mouse takes has changed: how far the pointer moved (`relative`),
     /// or where it is, as at the start.
     fn pointer_mode(&mut self, _relative: bool) {}
+    /// What the connection can do has changed: the machine's agent came or went. (Until
+    /// this is said: nothing but the picture, the keyboard and the mouse.)
+    fn capabilities(&mut self, _caps: Capabilities) {}
+    /// The clipboard: formats are Windows', text UTF-16.
+    fn clipboard(&mut self, _ev: ClipboardEvent<'_>) {}
     /// Something of the server's that isn't used, for the log.
     fn note(&mut self, _what: &str) {}
     /// The session ended. Called once, last.
@@ -87,6 +100,13 @@ enum Command {
     Input(InputEvent),
     Ack(u32),
     Show(bool),
+    Resize(u32, u32),
+    /// Our clipboard holds these.
+    Offer(Vec<ClipFormat>),
+    /// The machine's clipboard is wanted in this format.
+    Request(u32),
+    /// Our clipboard's data, as was asked.
+    Respond(Option<Vec<u8>>),
     Disconnect,
 }
 
@@ -132,32 +152,31 @@ impl SessionHandle {
         true
     }
 
-    /// For a call nothing is done on yet: whether the session still runs.
+    /// For a call nothing is done on: whether the session still runs.
     fn alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
 impl remote::Backend for SessionHandle {
-    /// The picture, the keyboard and the mouse: the agent's part (a new size, the
-    /// clipboard) and sound aren't built yet (docs/PROTOCOLS-PLAN.md, S2).
+    /// The rest is the machine's agent's, once it is there ([`Handler::capabilities`]).
     fn capabilities(&self) -> Capabilities {
         Capabilities::NONE
     }
     fn send(&self, ev: InputEvent) -> bool {
         self.queue(Command::Input(ev))
     }
-    fn clipboard_offer(&self, _: Vec<ClipFormat>) -> bool {
-        self.alive()
+    fn clipboard_offer(&self, formats: Vec<ClipFormat>) -> bool {
+        self.queue(Command::Offer(formats))
     }
-    fn clipboard_request(&self, _: u32) -> bool {
-        self.alive()
+    fn clipboard_request(&self, format: u32) -> bool {
+        self.queue(Command::Request(format))
     }
-    fn clipboard_respond(&self, _: Option<Vec<u8>>) -> bool {
-        self.alive()
+    fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
+        self.queue(Command::Respond(data))
     }
-    fn resize_desktop(&self, _: u32, _: u32) -> bool {
-        self.alive()
+    fn resize_desktop(&self, width: u32, height: u32) -> bool {
+        self.queue(Command::Resize(width, height))
     }
     fn send_layout(&self, _: &layout::Layout) -> bool {
         self.alive()
@@ -273,8 +292,12 @@ struct State {
     begun: bool,
     /// Every channel there is, for its counter.
     channels: Vec<Object>,
+    main: Option<Object>,
     display: Option<Object>,
     inputs: Option<Object>,
+    /// What the machine's agent can do ([`agent`]); 0 while there is none.
+    agent: u32,
+    clip: Clip,
     input: Input,
     /// What changed of the picture since it was last copied.
     damage: Damage,
@@ -303,6 +326,26 @@ struct State {
     /// Bytes of channels that are gone.
     bytes_before: u64,
     updates: u64,
+}
+
+/// The clipboard, between the session and the agent.
+#[derive(Default)]
+struct Clip {
+    /// What ours holds, as the session offered it.
+    ours: Vec<ClipFormat>,
+    /// Counts the offers: an answer of the session's is for the one it was asked under.
+    round: u64,
+    /// The agent was told that our clipboard holds something.
+    grabbed: bool,
+    /// Types the agent wants of ours, in its order.
+    wanted: VecDeque<u32>,
+    /// The session was asked for this type, in that round, and hasn't answered. One
+    /// question at a time: an answer doesn't say what it answers.
+    questioned: Option<(u64, u32)>,
+    /// The session wants the machine's in this format, which the agent has as that type.
+    asked: Option<(u32, u32)>,
+    /// Counts what the machine's clipboard has held.
+    list: u64,
 }
 
 impl<H: Handler> Driver<H> {
@@ -400,6 +443,15 @@ impl<H: Handler> Driver<H> {
         object.connect_local(signal, false, move |values| {
             on(&weak, |d| f(d, values));
             None
+        });
+    }
+
+    /// The same for a signal that wants to know whether it was dealt with.
+    fn signal_taken(self: &Rc<Self>, object: &Object, signal: &str, f: impl Fn(&Rc<Self>, &[Value]) + 'static) {
+        let weak = Rc::downgrade(self);
+        object.connect_local(signal, false, move |values| {
+            on(&weak, |d| f(d, values));
+            Some(true.to_value())
         });
     }
 
@@ -516,7 +568,177 @@ impl<H: Handler> Driver<H> {
                 }
             }
             Command::Show(shown) => self.state.borrow_mut().hidden = !shown,
+            Command::Resize(width, height) => self.resize(width, height),
+            Command::Offer(formats) => self.offer(formats),
+            Command::Request(format) => self.request(format),
+            Command::Respond(data) => self.respond(data),
             Command::Disconnect => self.end(EndReason::Local),
+        }
+    }
+
+    /// The main channel, where the agent there can do `what`.
+    fn agent(&self, what: u32) -> Option<Object> {
+        let s = self.state.borrow();
+        s.main.clone().filter(|_| s.agent & what != 0)
+    }
+
+    /// The agent came, went, or said what it can do.
+    fn agent_changed(&self) {
+        let (had, has) = {
+            let mut s = self.state.borrow_mut();
+            // (Said from the first picture on, when the session has its window.)
+            let Some(main) = s.main.clone().filter(|_| s.connected) else { return };
+            let has = if main.property::<bool>("agent-connected") { main.property::<i32>("agent-caps-0") as u32 } else { 0 };
+            (std::mem::replace(&mut s.agent, has), has)
+        };
+        let caps = |agent: u32| Capabilities {
+            resize: agent & agent::MONITORS_CONFIG != 0,
+            rich_clipboard: self.options.clipboard && agent & agent::CLIPBOARD_BY_DEMAND != 0,
+            ..Capabilities::NONE
+        };
+        let mut handler = self.handler.borrow_mut();
+        if caps(had) != caps(has) {
+            handler.capabilities(caps(has));
+        }
+        match (caps(had).rich_clipboard, caps(has).rich_clipboard) {
+            (false, true) => handler.clipboard(ClipboardEvent::Ready),
+            (true, false) => {
+                let (asked, list) = {
+                    let mut s = self.state.borrow_mut();
+                    let list = s.clip.list + 1;
+                    // (A question the session has not answered yet it still answers.)
+                    let before = std::mem::replace(&mut s.clip, Clip { list, ..Clip::default() });
+                    (s.clip.round, s.clip.questioned) = (before.round + 1, before.questioned);
+                    (before.asked, list)
+                };
+                if let Some((format, _)) = asked {
+                    handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list: list - 1 });
+                }
+                handler.clipboard(ClipboardEvent::RemoteFormats(&[]));
+            }
+            _ => {}
+        }
+    }
+
+    /// The machine's first display is to have this size.
+    fn resize(&self, width: u32, height: u32) {
+        let Some(main) = self.agent(agent::MONITORS_CONFIG) else { return };
+        let side = |v: u32| v.clamp(1, MAX_SIDE) as i32;
+        let (l, c) = (self.library, main.to_glib_none().0);
+        // SAFETY: the main channel, held by `main`.
+        unsafe {
+            (l.main_update_display_enabled)(c, 0, 1, 0);
+            (l.main_update_display)(c, 0, 0, 0, side(width), side(height), 0);
+            (l.main_send_monitor_config)(c);
+        }
+    }
+
+    /// Our clipboard holds `formats` from now on. What was asked of the last one gets no
+    /// answer: the agent has let go of those who waited for it.
+    fn offer(&self, formats: Vec<ClipFormat>) {
+        let Some(main) = self.agent(agent::CLIPBOARD_BY_DEMAND).filter(|_| self.options.clipboard) else { return };
+        let mut types: Vec<u32> = formats.iter().filter_map(type_of).collect();
+        types.dedup();
+        let grabbed = {
+            let mut s = self.state.borrow_mut();
+            s.clip.ours = formats;
+            s.clip.round += 1;
+            s.clip.wanted.clear();
+            std::mem::replace(&mut s.clip.grabbed, !types.is_empty())
+        };
+        let (l, c) = (self.library, main.to_glib_none().0);
+        // SAFETY: the main channel, held by `main`; the types are copied.
+        unsafe {
+            if !types.is_empty() {
+                (l.main_clipboard_grab)(c, COPIED, types.as_mut_ptr(), types.len() as i32);
+            } else if grabbed {
+                (l.main_clipboard_release)(c, COPIED);
+            }
+        }
+    }
+
+    /// Ask the session for the next type the agent wants, unless it has a question still.
+    fn give(&self) {
+        loop {
+            let (kind, format) = {
+                let mut s = self.state.borrow_mut();
+                let clip = &mut s.clip;
+                if clip.questioned.is_some() {
+                    return;
+                }
+                let Some(kind) = clip.wanted.pop_front() else { return };
+                let format = clip.ours.iter().find(|f| type_of(f) == Some(kind)).map(|f| f.id);
+                if format.is_some() {
+                    clip.questioned = Some((clip.round, kind));
+                }
+                (kind, format)
+            };
+            match format {
+                Some(format) => return self.handler.borrow_mut().clipboard(ClipboardEvent::DataRequest { format }),
+                None => self.notify(kind, &[]),
+            }
+        }
+    }
+
+    /// The session's answer to the question it had.
+    fn respond(&self, data: Option<Vec<u8>>) {
+        let (current, kind, crlf) = {
+            let mut s = self.state.borrow_mut();
+            let Some((round, kind)) = s.clip.questioned.take() else { return };
+            (round == s.clip.round, kind, s.agent & agent::LINEEND_CRLF != 0)
+        };
+        if current {
+            // (Nothing to give is an empty answer, so that the program there stops waiting.)
+            self.notify(kind, &data.map(|d| to_agent(kind, d, crlf)).filter(|d| d.len() <= MAX_CLIPBOARD as usize).unwrap_or_default());
+        }
+        self.give();
+    }
+
+    fn notify(&self, kind: u32, data: &[u8]) {
+        let Some(main) = self.agent(agent::CLIPBOARD_BY_DEMAND) else { return };
+        // SAFETY: the main channel, held by `main`; the bytes are copied.
+        unsafe { (self.library.main_clipboard_notify)(main.to_glib_none().0, COPIED, kind, data.as_ptr(), data.len()) };
+    }
+
+    /// The session wants the machine's clipboard in `format`.
+    fn request(&self, format: u32) {
+        let kind = [UTF8_TEXT, PNG, BMP].into_iter().find(|k| format_of(*k).is_some_and(|f| f.id == format));
+        let main = self.agent(agent::CLIPBOARD_BY_DEMAND).filter(|_| self.options.clipboard);
+        let list = self.state.borrow().clip.list;
+        let (Some(kind), Some(main)) = (kind, main) else {
+            return self.handler.borrow_mut().clipboard(ClipboardEvent::RemoteData { format, data: None, list });
+        };
+        self.state.borrow_mut().clip.asked = Some((format, kind));
+        // SAFETY: the main channel, held by `main`.
+        unsafe { (self.library.main_clipboard_request)(main.to_glib_none().0, COPIED, kind) };
+    }
+
+    /// Something was copied in the machine, as these types; or, with none, nothing is any
+    /// more. (What the session has asked for and not got yet, it knows to be the last one's.)
+    fn copied(&self, types: &[u32]) {
+        if !self.options.clipboard {
+            return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            // (Theirs takes the place of ours; theirs gone, ours stays as it is.)
+            s.clip.grabbed &= types.is_empty();
+            s.clip.list += 1;
+        }
+        let formats: Vec<ClipFormat> = types.iter().filter_map(|t| format_of(*t)).collect();
+        self.handler.borrow_mut().clipboard(ClipboardEvent::RemoteFormats(&formats));
+    }
+
+    /// The machine's clipboard, as it was asked for; as no type at all, the agent hasn't
+    /// got it.
+    fn came(&self, kind: u32, data: &[u8]) {
+        let (asked, list) = {
+            let mut s = self.state.borrow_mut();
+            (s.clip.asked.take_if(|(_, k)| kind == *k || kind == NONE), s.clip.list)
+        };
+        if let Some((format, kind)) = asked {
+            let data = if data.is_empty() { None } else { from_agent(kind, data) };
+            self.handler.borrow_mut().clipboard(ClipboardEvent::RemoteData { format, data: data.as_deref(), list });
         }
     }
 
@@ -555,11 +777,52 @@ impl<H: Handler> Driver<H> {
         let (kind, id) = (c.property::<i32>("channel-type"), c.property::<i32>("channel-id"));
         match (kind, id) {
             // (The library connects this one itself.)
-            (channel::MAIN, _) => self.signal(c, "main-mouse-update", |d, v| {
-                let relative = v[0].get::<Object>().expect("a channel").property::<i32>("mouse-mode") == mouse::SERVER;
-                d.state.borrow_mut().input.set_relative(relative);
-                poke_soon();
-            }),
+            (channel::MAIN, _) => {
+                self.signal(c, "main-mouse-update", |d, v| {
+                    let relative = v[0].get::<Object>().expect("a channel").property::<i32>("mouse-mode") == mouse::SERVER;
+                    d.state.borrow_mut().input.set_relative(relative);
+                    poke_soon();
+                });
+                c.set_property("max-clipboard", MAX_CLIPBOARD);
+                self.signal(c, "main-agent-update", |d, _| d.agent_changed());
+                let number = |v: &Value| v.get::<u32>().expect("a number");
+                self.signal_taken(c, "main-clipboard-selection-grab", move |d, v| {
+                    let (types, count) = (v[2].get::<spice_sys::Pointer>().expect("a pointer").cast::<u32>(), number(&v[3]) as usize);
+                    if number(&v[1]) == COPIED && !types.is_null() {
+                        // SAFETY: the library's `count` types, in the agent's message as it
+                        // came: read before we return, and wherever they begin.
+                        d.copied(&(0..count).map(|i| unsafe { types.add(i).read_unaligned() }).collect::<Vec<_>>());
+                    }
+                });
+                self.signal_taken(c, "main-clipboard-selection-request", move |d, v| {
+                    if number(&v[1]) == COPIED && d.options.clipboard {
+                        let kind = number(&v[2]);
+                        let room = {
+                            let wanted = &mut d.state.borrow_mut().clip.wanted;
+                            let room = wanted.len() < MAX_WANTED;
+                            if room {
+                                wanted.push_back(kind);
+                            }
+                            room
+                        };
+                        if room { d.give() } else { d.notify(kind, &[]) }
+                    }
+                });
+                self.signal(c, "main-clipboard-selection-release", move |d, v| {
+                    if number(&v[1]) == COPIED {
+                        d.copied(&[]);
+                    }
+                });
+                self.signal(c, "main-clipboard-selection", move |d, v| {
+                    let (data, size) = (v[3].get::<spice_sys::Pointer>().expect("a pointer").cast::<u8>(), number(&v[4]) as usize);
+                    if number(&v[1]) == COPIED {
+                        // SAFETY: the library's `size` bytes at `data`, good for this call.
+                        let data = if data.is_null() || size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, size) } };
+                        d.came(number(&v[2]), data);
+                    }
+                });
+                self.state.borrow_mut().main = Some(c.clone());
+            }
             (channel::DISPLAY, 0) => {
                 self.signal(c, "display-primary-create", |d, _| d.changed(None));
                 self.signal(c, "display-mark", |d, _| d.changed(None));
@@ -604,7 +867,7 @@ impl<H: Handler> Driver<H> {
             if at.is_some() {
                 s.bytes_before += bytes;
             }
-            (at.map(|i| s.channels.swap_remove(i)), s.display.take_if(|o| o == c), s.inputs.take_if(|o| o == c))
+            (at.map(|i| s.channels.swap_remove(i)), s.main.take_if(|o| o == c), s.display.take_if(|o| o == c), s.inputs.take_if(|o| o == c))
         };
     }
 
@@ -742,6 +1005,11 @@ impl<H: Handler> Driver<H> {
             ops.push(GfxOp::Upload { id: SURFACE, rect, bgra });
         }
         handler.frame(GfxFrame { ops, frame_id: Some(id), started, whole });
+        drop(handler);
+        if first {
+            // The agent may have been there before the picture.
+            self.agent_changed();
+        }
     }
 
     fn shape(&self, width: i32, height: i32, hotspot: (i32, i32), rgba: spice_sys::Pointer) {
@@ -843,7 +1111,7 @@ mod tests {
     fn session(port: u16, encrypted_only: bool, trusts: bool) -> (EndReason, Vec<String>) {
         let (ends, rx) = mpsc::channel();
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let options = Options { host: "127.0.0.1".into(), port, encrypted_only, patience: Duration::from_secs(1) };
+        let options = Options { host: "127.0.0.1".into(), port, encrypted_only, clipboard: true, patience: Duration::from_secs(1) };
         let session = Session::connect(options, Ends { ends, trusts, heard: heard.clone() }).unwrap();
         let end = rx.recv_timeout(Duration::from_secs(10)).expect("an end");
         Box::new(session).join_it();
@@ -972,7 +1240,7 @@ mod tests {
 
         // Called off while the server is being reached: at once.
         let (ends, rx) = mpsc::channel();
-        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), encrypted_only: false, patience: Duration::from_secs(9) };
+        let options = Options { host: "127.0.0.1".into(), port: silent.local_addr().unwrap().port(), encrypted_only: false, clipboard: true, patience: Duration::from_secs(9) };
         let started = Instant::now();
         let session = Session::connect(options, Ends { ends, trusts: true, heard: Arc::default() }).unwrap();
         remote::Backend::disconnect(&session);

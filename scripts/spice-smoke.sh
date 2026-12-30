@@ -26,16 +26,22 @@
 #             --cert-fingerprint names, or doesn't; "Require it" and a port without TLS; a
 #             server that keeps a channel out of TLS gets none of it; a saved password
 #             isn't sent without TLS unless the user goes on;
+#   agent     the agent of a real system (spice-vdagentd and spice-vdagent, run here with
+#             an X server of their own, the machine only passing their bytes on:
+#             tests/smoke/ses-agent.S): its desktop takes the window's new size;
+#             text and a picture copied on either side are pasted on the other, each
+#             side's line ends its own; with "Clipboard" off nothing goes either way;
 #   ends      nobody listening, and a machine that goes away: each says so.
 #
 # Usage: scripts/spice-smoke.sh [CASE...]   (all; they don't meet, and run at once)
 #   Build first: scripts/cargo.sh build -p rustytsc-session.
 #   Logs in /tmp/rt-spice-smoke/CASE (SMOKE_DIR). Needs QEMU with its SPICE module
-#   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib, gcc and openssl.
+#   (Ubuntu: qemu-system-x86, qemu-system-modules-spice), spice-client-glib, gcc and openssl; the
+#   case agent also spice-vdagent, Xvnc, xrandr, wl-clipboard and Python with GTK 4.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BASE=${SMOKE_DIR:-/tmp/rt-spice-smoke}
-ALL="console shm tablet ticket tls trust ends"
+ALL="console shm tablet ticket tls trust agent ends"
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     for tool in qemu-system-x86_64 gcc ld swaymsg python3 grim openssl; do command -v "$tool" > /dev/null || { echo "spice-smoke: $tool is missing"; exit 2; }; done
     [[ "$(qemu-system-x86_64 -machine none -spice help 2>&1)" == *port=* ]] || { echo "spice-smoke: this QEMU has no SPICE"; exit 2; }
@@ -66,7 +72,9 @@ W=$BASE/$CASE
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 # A port for each case.
-PORT=5974
+# (Away from the VNC scripts', whose X servers have those from 5900 on; 100, 200 and 300
+# above are for a case's further ones.)
+PORT=34000
 for c in $ALL; do PORT=$(( PORT + 1 )); [ "$c" = "$CASE" ] && break; done
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/input.sh"
@@ -85,6 +93,7 @@ stop() {
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     [ -n "${RELAY_PID:-}" ] && kill "$RELAY_PID" 2> /dev/null
+    for pid in ${GUEST_PIDS:-}; do kill "$pid" 2> /dev/null; done
     stop_machine
     smoke_stop_sway
 }
@@ -106,6 +115,8 @@ def walk(n):
 walk(json.load(sys.stdin))
 PY
 box() { read -r WX WY WW WH <<< "$(swaymsg -t get_tree | python3 "$W/wins.py" "$APP_ID" | head -1)"; }
+# sector NAME: the guest of one sector tests/smoke/NAME.S, as the disk NAME.img.
+sector() { gcc -c -m32 "$ROOT/tests/smoke/$1.S" -o "$W/$1.o" && ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$W/$1.o" -o "$W/$1.img" || { fail "the guest didn't build"; return 1; }; }
 # at X Y: the output's pixel for the desktop's (DW DH its size).
 DW=720 DH=400
 at() { echo "$(( WX + $1 * WW / DW )) $(( WY + $2 * WH / DH ))"; }
@@ -123,13 +134,14 @@ log_says() { if until_line "$LOG" "$2" "$3" "${4:-0}"; then pass "$1"; else fail
 # bare ARGS...: a machine with nothing to boot, its firmware's text on its SPICE display at
 # $PORT. machine ARGS...: the one-sector guest's. Set SERIAL and TRACE.
 bare() {
-    SERIAL=$W/serial TRACE=$W/trace
-    timeout 90 qemu-system-x86_64 -nodefaults -m 32 -vga std -display none -monitor none -serial "file:$SERIAL" "$@" > "$TRACE" 2>&1 &
+    TRACE=$W/trace
+    timeout 90 qemu-system-x86_64 -nodefaults -m 32 -vga std -display none -monitor none "$@" > "$TRACE" 2>&1 &
     QEMU_PID=$!
 }
 machine() {
-    gcc -c -m32 "$ROOT/tests/smoke/ses-boot.S" -o "$W/boot.o" && ld -m elf_i386 -Ttext 0x7c00 --oformat binary "$W/boot.o" -o "$W/boot.img" || { fail "the guest didn't build"; return 1; }
-    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/boot.img,if=floppy" "$@"
+    SERIAL=$W/serial
+    sector ses-boot || return 1
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-boot.img,if=floppy" -serial "file:$SERIAL" "$@"
     until_line "$SERIAL" "^ready" 20 || { fail "the guest didn't come up"; tail -3 "$TRACE"; return 1; }
 }
 OPEN="addr=127.0.0.1,port=$PORT,disable-ticketing=on"
@@ -408,6 +420,130 @@ case_trust() {
     grep -aq "with the saved password" "$LOG" && fail "the saved password was sent" || pass "and it isn't sent"
     on_terminal said --answer "Connect anyway" y
     window && log_says "sent once the user goes on" "with the saved password" 1
+    close_window
+}
+# on_x CMD...: in the machine's own desktop, or what stands for it.
+on_x() { env -u WAYLAND_DISPLAY DISPLAY=":$XD" GDK_BACKEND=x11 "$@"; }
+theirs() { on_x timeout -k 1 8 python3 -I "$W/clip.py" "$@" 2> /dev/null; }
+# they_copy FILE [TYPE]: the machine's clipboard holds FILE, for a minute. (After a key in
+# the session's window, as somebody who copies there has just pressed one: a compositor
+# lets a window take the clipboard with an input newer than the last copy only.)
+they_copy() {
+    kb +42 -42
+    sleep 0.3
+    on_x timeout -k 1 60 python3 -I "$W/clip.py" set "$@" 2> /dev/null &
+    GUEST_PIDS="$GUEST_PIDS $!"
+}
+# comes WHAT WANTED CMD...: what CMD prints becomes WANTED within 6 s.
+comes() {
+    local what=$1 wanted=$2 got= i
+    shift 2
+    for i in $(seq 20); do got=$("$@"); [ "$got" = "$wanted" ] && break; sleep 0.3; done
+    [ "$got" = "$wanted" ] && pass "$what" || fail "$what: '$(head -c 200 <<< "$got")', not '$(head -c 200 <<< "$wanted")'"
+}
+their_size() { on_x xrandr 2> /dev/null | sed -n 's/.*current \([0-9]*\) x \([0-9]*\).*/\1x\2/p'; }
+ours() { timeout -k 1 5 wl-paste -n 2> /dev/null; }
+sum() { sha256sum | cut -c1-16; }
+# our_sum ARGS...: of what a paste here gets, once the clipboard is the machine's (and not
+# ours still, which may hold the same).
+our_sum() { timeout -k 1 5 wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" && timeout -k 1 8 wl-paste -n "$@" 2> /dev/null | sum; }
+their_sum() { theirs get "$@" | sum; }
+case_agent() {
+    local tool theirs
+    for tool in spice-vdagentd spice-vdagent Xvnc xrandr wl-copy wl-paste; do
+        command -v "$tool" > /dev/null || [ -x "/usr/sbin/$tool" ] || { echo "SKIP: the machine's agent ($tool is missing)"; return; }
+    done
+    cat > "$W/clip.py" <<'PY'
+# The X clipboard: "set FILE [TYPE]" (until killed), "get [TYPE]"; as text without a TYPE.
+import sys
+import gi
+gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gio, Gtk
+Gtk.init()
+clip = Gdk.Display.get_default().get_clipboard()
+loop = GLib.MainLoop()
+what, rest = sys.argv[1], sys.argv[2:]
+if what == "set":
+    data = open(rest[0], "rb").read()
+    kinds = rest[1:] or ["text/plain;charset=utf-8", "UTF8_STRING"]
+    clip.set_content(Gdk.ContentProvider.new_union([Gdk.ContentProvider.new_for_bytes(k, GLib.Bytes.new(data)) for k in kinds]))
+    GLib.timeout_add_seconds(60, loop.quit)
+else:
+    def came(c, r):
+        try:
+            stream, _ = c.read_finish(r)
+        except GLib.Error as e:
+            print(e.message, file=sys.stderr)
+            return loop.quit()
+        # (Not all at once: the data comes through this same loop.)
+        out = Gio.MemoryOutputStream.new_resizable()
+        def done(o, r):
+            o.splice_finish(r)
+            sys.stdout.buffer.write(o.steal_as_bytes().get_data())
+            loop.quit()
+        out.splice_async(stream, Gio.OutputStreamSpliceFlags.CLOSE_TARGET, 0, None, done)
+    clip.read_async(rest or ["text/plain;charset=utf-8", "UTF8_STRING"], 0, None, came)
+    GLib.timeout_add_seconds(6, loop.quit)
+loop.run()
+PY
+    sector ses-agent || return
+    bare -machine pc,accel=kvm:tcg -drive "format=raw,file=$W/ses-agent.img,if=floppy" -chardev "socket,id=one,path=$W/port,server=on,wait=off" -device isa-serial,chardev=one \
+        -chardev spicevmc,id=two,name=vdagent -device isa-serial,chardev=two -spice "$OPEN"
+    exec 8> "$W/x-display"
+    Xvnc -displayfd 8 -SecurityTypes None -rfbport $(( PORT + 300 )) -interface 127.0.0.1 -geometry 800x600 -nolisten tcp > "$W/x.log" 2>&1 &
+    GUEST_PIDS=$!
+    exec 8>&-
+    until_line "$W/x-display" "^[0-9]+$" 10 || { fail "no X server for the agent"; tail -3 "$W/x.log"; return; }
+    XD=$(cat "$W/x-display")
+    # First without the agent: nothing is asked of a machine that has none.
+    session || return
+    grep -aq "the connection can:" "$LOG" && fail "without an agent the connection says that it can do more" || pass "without an agent there is only the picture, the keyboard and the mouse"
+    # (No sound card for it: it sets the volume it is told, and here that would be ours.)
+    : > "$W/uinput"
+    PATH=$PATH:/usr/sbin ALSA_CONFIG_PATH=/dev/null spice-vdagentd -x -d -d -f -X -u "$W/uinput" -s "$W/port" -S "$W/agentd" > "$W/vdagentd.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    for i in $(seq 30); do [ -S "$W/agentd" ] && break; sleep 0.1; done
+    ALSA_CONFIG_PATH=/dev/null on_x spice-vdagent -x -d -s "$W/port" -S "$W/agentd" > "$W/vdagent.log" 2>&1 &
+    GUEST_PIDS="$GUEST_PIDS $!"
+    until_line "$W/vdagentd.log" "guest xorg resolution" 5 || { fail "the agent didn't start"; tail -3 "$W/vdagentd.log"; return; }
+    log_says "the agent comes while the session runs, and with it what it can do" "the connection can: take a new size, copy more than text" 10
+    # (The window has the size of the machine's display already, so nothing was asked. The
+    # agent's screen isn't that display here, as it is in a real machine.)
+    swaymsg "[app_id=\"$APP_ID\"] resize set 1000 700" > /dev/null
+    sleep 0.5; box
+    comes "its desktop takes the window's size once that changes" "${WW}x$WH" their_size
+    # Text.
+    printf 'from the machine\nzwei Zeilen: ä€\U1f600' > "$W/text"
+    they_copy "$W/text"
+    comes "text copied in the machine is pasted here" "$(cat "$W/text")" ours
+    printf 'from here\nline two: ß€\U1f600' > "$W/text2"
+    wl-copy < "$W/text2"
+    comes "text copied here is pasted in the machine" "$(cat "$W/text2")" theirs get
+    # Much of it (the machine's one sector passes some 36 KB on in a second), and a picture.
+    python3 "$ROOT/tests/smoke/clipdata.py" big "$W/all" && head -n 1500 "$W/all" > "$W/big"
+    wl-copy < "$W/big"
+    comes "so is a text of $(( $(wc -c < "$W/big") / 1000 )) KB" "$(sum < "$W/big")" their_sum
+    python3 "$ROOT/tests/smoke/clipdata.py" png "$W/picture.png"
+    wl-copy -t image/png < "$W/picture.png"
+    comes "and a picture, as it was" "$(sum < "$W/picture.png")" their_sum image/png
+    wl-copy "in between"
+    they_copy "$W/picture.png" image/png
+    comes "and one copied in the machine" "$(sum < "$W/picture.png")" our_sum -t image/png
+    wl-copy "in between"
+    they_copy "$W/big"
+    comes "and the long text the other way" "$(sum < "$W/big")" our_sum
+    grep -aqE "zwei Zeilen|line two" "$LOG" && fail "what was copied is in the log" || pass "none of what was copied is in the log"
+    close_window
+    # The setting off.
+    echo "redirectclipboard:i:0" >> "$W/vm.rustytsc"
+    session || return
+    log_says "with the clipboard off, the agent still takes a size" "the connection can: take a new size$" 5
+    printf 'kept here' | wl-copy
+    sleep 1
+    theirs="$(theirs get)"
+    they_copy "$W/text"
+    sleep 2
+    [ "$(ours)" = "kept here" ] && [ "$theirs" != "kept here" ] && ! grep -aq "clipboard" <(grep -a "spice: " "$LOG") && pass "and nothing copied on one side reaches the other" || { fail "the clipboard is shared: '$(ours)'"; grep -a clipboard "$LOG" | tail -3; }
     close_window
 }
 case_ends() {

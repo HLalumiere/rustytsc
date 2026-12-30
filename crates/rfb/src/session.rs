@@ -60,7 +60,7 @@ use crate::pseudo::{Cause, Layout, Leds, Outcome, Screen};
 use crate::security::Ask;
 use crate::transport::{shut, Transport, Wake};
 use crate::{encoding, fence, MAX_SIDE};
-use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, InputEvent, MouseButton, PointerImage, PointerSource, PointerUpdate, Stats, CF_UNICODETEXT};
+use remote::{text_from_windows, text_to_windows, Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, InputEvent, MouseButton, PointerImage, PointerSource, PointerUpdate, Stats, CF_DIB, CF_DIBV5, CF_UNICODETEXT};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -69,10 +69,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
-pub const CF_DIBV5: u32 = 17;
-/// The same with an older header: either is a bitmap, whichever a program offers.
-pub const CF_DIB: u32 = 8;
 /// The numbers we give the two formats Windows knows by name alone.
 pub const HTML_ID: u32 = 0xC001;
 pub const RTF_ID: u32 = 0xC002;
@@ -900,27 +896,6 @@ fn keysym_of(c: u32) -> u32 {
         0x20..=0x7e | 0xa0..=0xff => c,
         _ => 0x0100_0000 | c,
     }
-}
-
-/// Windows' Unicode text (UTF-16, lines ending in CR LF, a NUL at its end) as ours.
-fn text_from_windows(data: &[u8]) -> String {
-    let units: Vec<u16> = data.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|u| *u != 0).collect();
-    String::from_utf16_lossy(&units).replace("\r\n", "\n")
-}
-
-fn text_to_windows(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() * 2 + 2);
-    let mut before = '\0';
-    for c in text.chars().filter(|c| *c != '\0') {
-        if c == '\n' && before != '\r' {
-            out.extend_from_slice(&[b'\r', 0]);
-        }
-        let mut units = [0u16; 2];
-        c.encode_utf16(&mut units).iter().for_each(|u| out.extend_from_slice(&u.to_le_bytes()));
-        before = c;
-    }
-    out.extend_from_slice(&[0, 0]);
-    out
 }
 
 /// The Extended Clipboard's format for one of Windows', by number or by name.

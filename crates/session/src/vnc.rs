@@ -16,7 +16,7 @@ use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
 use crate::events::{ClipEvent, Event, Shared};
-use crate::module::Module;
+use crate::module::{can, clipboard_in_words, Module};
 use crate::pins::{self, Open};
 use crate::prompt;
 use crate::signin::{Lead, SignIn};
@@ -493,12 +493,7 @@ impl rfb::Handler for Glue {
     }
 
     fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
-        match &ev {
-            ClipboardEvent::Ready => trace!("the clipboard is ready"),
-            ClipboardEvent::RemoteFormats(formats) => trace!("the server's clipboard holds {} format(s): {:?}", formats.len(), formats.iter().map(|f| f.id).collect::<Vec<_>>()),
-            ClipboardEvent::RemoteData { format, data, .. } => trace!("the server's clipboard in format {format}: {}", data.map_or("refused".into(), |d| format!("{} bytes", d.len()))),
-            ClipboardEvent::DataRequest { format } => trace!("the server pastes: our clipboard is asked for in format {format}"),
-        }
+        trace!("{}", clipboard_in_words(&ev));
         let _ = self.tx.send(Event::Clip(ClipEvent::of(ev)));
     }
 
@@ -599,17 +594,6 @@ fn mouse_in_words(relative: bool) -> &'static str {
         "vnc: the remote computer's mouse takes how far the pointer moved, not where it is: Ctrl+Alt+M locks the pointer to it"
     } else {
         "vnc: the remote computer's mouse takes the pointer's place again"
-    }
-}
-
-/// What `caps` holds, in words, for the trace.
-fn can(caps: Capabilities) -> String {
-    let named = [(caps.resize, "take a new size"), (caps.monitors, "take several monitors"), (caps.rich_clipboard, "copy more than text")];
-    let on: Vec<&str> = named.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
-    if on.is_empty() {
-        "the picture, the keyboard and the mouse".into()
-    } else {
-        on.join(", ")
     }
 }
 
@@ -779,11 +763,5 @@ mod tests {
     fn the_mouses_kind_in_words() {
         assert!(mouse_in_words(true).contains("Ctrl+Alt+M locks the pointer"));
         assert!(mouse_in_words(false).ends_with("the pointer's place again"));
-    }
-
-    #[test]
-    fn capabilities_in_words() {
-        assert_eq!(can(Capabilities::NONE), "the picture, the keyboard and the mouse");
-        assert_eq!(can(Capabilities { resize: true, rich_clipboard: true, ..Capabilities::NONE }), "take a new size, copy more than text");
     }
 }

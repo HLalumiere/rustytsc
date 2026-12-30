@@ -2446,7 +2446,7 @@ on a thread of its own, as FreeRDP runs on its own.
 
 **Progress (2026-12-29, branch `spice`):** the module is built,
 the packages' part isn't.
-- **`crates/spice-sys`** declares the fourteen functions used, by hand, and nothing is needed
+- **`crates/spice-sys`** declares the twenty-one functions used, by hand, and nothing is needed
   to build: the rest of the library is GObject's properties and signals, which the `glib`
   crate reaches by name. **`crates/spice`** runs it: `Session::connect`, a `Handler`, and
   a `SessionHandle` that is the `Backend`.
@@ -2483,11 +2483,10 @@ session with a virtual machine's screen, keyboard, mouse and password.
 - **Input:** keys by scancode, Pause, the locks, the wheel, five buttons; the mouse as a
   place or as motion, whichever the machine takes, with the pointer locked by Ctrl+Alt+M.
 - **Password:** three tries, saved and held in the keyring as VNC's are (below).
-- **Left of S2:** the CA and the host subject from a `.vv` file (S3's rows), the agent's part (the
-  window's size, several monitors, the clipboard), sound both ways, a machine's further
+- **Left of S2:** the CA and the host subject from a `.vv` file (S3's rows), several monitors, sound both ways, a machine's further
   displays (the log says that they aren't shown), Proxmox's proxy, reconnecting. The
   dialog already offers SPICE, and with it the rows every protocol has, some of which do
-  nothing for SPICE yet (sound, the clipboard, monitors, reconnecting): not to be released
+  nothing for SPICE yet (sound, monitors, reconnecting): not to be released
   before they do, or are hidden.
 - **Checks:** unit tests, and `scripts/spice-smoke.sh` against a real QEMU with the
   one-sector guest (30 s). **Not tried:** a guest with a system in it, so neither the
@@ -2517,6 +2516,24 @@ session with a virtual machine's screen, keyboard, mouse and password.
 - **Checks:** unit tests against the real library with servers that change their certificate
   between the two connections; `spice-smoke.sh`'s `tls` and `trust`, the second through a
   relay that sees each connection begin with TLS.
+
+**Progress (2026-12-29, the same branch), the agent: the window's size and the clipboard:**
+- **It may come and go:** the agent runs in the guest's system, so the session starts
+  without it and learns what it can do when it speaks (`Handler::capabilities`, which the
+  session's own `Event::Capabilities` carries on, as for VNC). Without it the picture is
+  scaled to the window.
+- **Size:** the first display takes the window's size, as "Resize the remote desktop" says.
+- **Clipboard:** text and pictures (PNG; from the machine a BMP too), both ways, 64 MiB at the
+  most; only what was copied, never what is merely selected. Text goes with the line ends the
+  agent asks for. The "Clipboard" setting turns it off, and a file from elsewhere has to be
+  allowed it, as for VNC. HTML, RTF and files don't go: the agent has no such types, but for
+  files in a folder it shares (S4).
+- **Checks:** unit tests of the conversions, and `spice-smoke.sh`'s `agent`: the real
+  spice-vdagent 0.23, run on this side with an X server of its own, behind a guest of one
+  sector that passes its bytes on (`tests/smoke/ses-agent.S`; some 36 KB a second).
+- **Not tried:** a guest with a system in it, so not whether its display and picture follow
+  the size asked for (the check reads the agent's X screen, which isn't the machine's display
+  there); the agent going away during a session; Windows' agent; more than 200 KB at once.
 
 ### S3. SPICE connections (weight 2)
 

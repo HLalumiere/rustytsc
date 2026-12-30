@@ -16,8 +16,7 @@ pub const RTF_FORMAT: &str = "Rich Text Format";
 /// The registered name Windows apps use for PNG images.
 pub const PNG_FORMAT: &str = "PNG";
 /// Standard bitmap formats.
-pub const CF_DIB: u32 = 8;
-pub const CF_DIBV5: u32 = 17;
+pub use remote::{CF_DIB, CF_DIBV5};
 
 /// Largest image converted, in pixels (enough for an 8K screenshot, twice over).
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
@@ -494,7 +493,7 @@ mod tests {
         assert_eq!(local_request(OUR_HTML).map(|(k, _)| k), Some(Kind::Html));
         assert_eq!(local_request(CF_DIB).map(|(k, _)| k), Some(Kind::Image));
         // The bitmap a VNC server is told of (the "PNG" format is Windows' own).
-        assert!(offer_for(&[Kind::Image]).contains(&(rfb::session::CF_DIB, None)));
+        assert!(offer_for(&[Kind::Image]).contains(&(CF_DIB, None)));
         assert!(local_request(0xBEEF).is_none());
         let (_, to_unicode) = local_request(13).unwrap();
         assert_eq!(to_unicode(b"a\nb".to_vec()).unwrap(), vec![b'a', 0, 13, 0, 10, 0, b'b', 0, 0, 0]);

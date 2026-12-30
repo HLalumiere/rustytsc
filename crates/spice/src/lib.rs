@@ -19,9 +19,14 @@
 //! handler. The library then takes that server's key, or a certificate that verifies for
 //! the host by itself, and nothing else, for each of the session's channels.
 //!
+//! **The machine's agent** (spice-vdagent, a program in the guest) takes a new size for the
+//! desktop and shares the clipboard. It comes with the guest's system and goes with it:
+//! [`Handler::capabilities`] says each time what the connection can do now.
+//!
 //! **The server is not trusted:** each size and pointer the library passes on is checked
 //! against the surface before memory is read by it.
 
+mod clipboard;
 mod damage;
 mod input;
 mod pixels;

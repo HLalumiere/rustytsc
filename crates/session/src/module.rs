@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use rdpfile::catalog::Protocol;
 use rdpfile::{RdpConfig, RdpFile};
+use remote::{Capabilities, ClipboardEvent};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
@@ -94,6 +95,27 @@ pub fn prepare(protocol: Protocol, opts: &cli::Options, file: Option<&RdpFile>, 
     })
 }
 
+/// What `caps` holds, in words, for a module's trace.
+pub fn can(caps: Capabilities) -> String {
+    let named = [(caps.resize, "take a new size"), (caps.monitors, "take several monitors"), (caps.rich_clipboard, "copy more than text")];
+    let on: Vec<&str> = named.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+    if on.is_empty() {
+        "the picture, the keyboard and the mouse".into()
+    } else {
+        on.join(", ")
+    }
+}
+
+/// What passed through the clipboard, in words, for a module's trace: never what it held.
+pub fn clipboard_in_words(ev: &ClipboardEvent<'_>) -> String {
+    match ev {
+        ClipboardEvent::Ready => "the clipboard is ready".into(),
+        ClipboardEvent::RemoteFormats(formats) => format!("the server's clipboard holds {} format(s): {:?}", formats.len(), formats.iter().map(|f| f.id).collect::<Vec<_>>()),
+        ClipboardEvent::RemoteData { format, data, .. } => format!("the server's clipboard in format {format}: {}", data.map_or("refused".into(), |d| format!("{} bytes", d.len()))),
+        ClipboardEvent::DataRequest { format } => format!("the server pastes: our clipboard is asked for in format {format}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +151,11 @@ mod tests {
         assert!(config(Protocol::Spice, cfg).remote_app.is_none());
         let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
         assert!(drives(Protocol::Vnc, &shares).is_none());
+    }
+
+    #[test]
+    fn capabilities_in_words() {
+        assert_eq!(can(Capabilities::NONE), "the picture, the keyboard and the mouse");
+        assert_eq!(can(Capabilities { resize: true, rich_clipboard: true, ..Capabilities::NONE }), "take a new size, copy more than text");
     }
 }
