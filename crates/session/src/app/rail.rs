@@ -1600,7 +1600,10 @@ impl Rail {
         let asked = |r: &Remote| r.asked_to_close.is_some_and(|t| broke.saturating_duration_since(t) <= CLOSED_UNHEARD);
         let closing = |id: &u32| self.windows.get(id).is_some_and(|r| asked(r) || self.windows.get(&r.owner).is_some_and(asked));
         let closed_unheard = self.windows.keys().copied().filter(closing).collect();
-        self.programs.reconnected(&closed_unheard);
+        self.programs.reconnected(&closed_unheard, |id| {
+            let r = self.windows.get(&id).filter(|r| r.was_shown && r.show != SW_HIDE && !r.cloaked && !r.is_popup())?;
+            r.application.as_ref()
+        });
         let mut shown: HashSet<u32> = self.windows.iter().filter(|(_, r)| r.was_shown).map(|(id, _)| *id).collect();
         // Broken again before it was settled whether the last connection's session was the
         // same one: the windows it went by, gone from `windows` with that one's list.
@@ -2202,7 +2205,7 @@ impl App {
     /// started again, unless one comes within [`START_AGAIN_AFTER`].
     fn rail_start_if_gone(&mut self) {
         let Some(round) = self.rail.as_ref().map(|r| r.back_round) else { return };
-        eprintln!("remoteapp: the program's windows are gone after the reconnect; starting it again in {} s, unless one comes", START_AGAIN_AFTER.as_secs());
+        eprintln!("remoteapp: the program's windows are gone after the reconnect; waiting {} s for them", START_AGAIN_AFTER.as_secs());
         let _ = self.loop_handle.insert_source(Timer::from_duration(START_AGAIN_AFTER), move |_, _, app: &mut App| {
             if app.rail.as_mut().is_some_and(|r| r.waited(round)) {
                 app.rail_start_again();
@@ -2216,9 +2219,21 @@ impl App {
     /// Start what ran again, in a new session: the old one's windows go.
     fn rail_start_again(&mut self) {
         let Some(old) = self.rail.as_mut().map(|r| r.leave_old(true)) else { return };
-        eprintln!("remoteapp: the connection came back to a new session; starting the program again");
+        eprintln!("remoteapp: the connection came back to a new session");
         old.into_iter().for_each(|id| self.rail_window_deleted(id));
-        let over = self.rail.as_mut().map(|r| r.programs.anew()).unwrap_or_default();
+        let Some(rail) = self.rail.as_mut() else { return };
+        let over = rail.programs.anew();
+        if rail.programs.is_empty() {
+            rail.starting_again = false;
+            eprintln!("remoteapp: no programs to start; disconnecting");
+            // (By the settings; there may have been nothing to begin with.)
+            if !over.is_empty() {
+                crate::notify::nothing_reopened();
+            }
+            self.ended.get_or_insert(remote::EndReason::Local);
+            self.tell_programs(over);
+            return;
+        }
         self.tell_programs(over);
         self.rail_send(RailCommand::Anew);
         self.start_programs();

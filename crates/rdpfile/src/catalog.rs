@@ -542,6 +542,7 @@ const AUDIO: &[(i64, &str)] = &[(0, "Play on this computer"), (1, "Play on remot
 const RECORD: &[(i64, &str)] = &[(0, "Do not record"), (1, "Record from this computer")];
 const AUDIO_QUALITY: &[(i64, &str)] = &[(0, "Adjust to the connection"), (1, "Medium"), (2, "High")];
 const HOOK: &[(i64, &str)] = &[(0, "On this computer"), (1, "On the remote computer"), (2, "Only when using the full screen")];
+const RESTORE: &[(i64, &str)] = &[(0, "Repeat the original launches"), (1, "Reopen confirmed programs only"), (2, "Reopen nothing")];
 const AUTH_LEVEL: &[(i64, &str)] = &[(0, "Connect and don't warn me"), (2, "Warn me"), (1, "Do not connect")];
 const GW_USAGE: &[(i64, &str)] =
     &[(0, "Don't use an RD Gateway server"), (1, "Always use this RD Gateway server"), (2, "Use it if a direct connection fails"), (3, "Detect the settings automatically"), (4, "Don't use an RD Gateway server (bypass for local addresses)")];
@@ -716,6 +717,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "remoteapplicationcmdline", page: Page::RemoteApp, section: "Program", label: "Arguments", help: "Arguments for the program", option: Some("--app-args"), needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationname", page: Page::RemoteApp, section: "Program", label: "Name", help: "Shown while it starts", needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationfile", page: Page::RemoteApp, section: "Program", label: "File to open", help: "A file the program opens", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "rustytsc remoteapp restore", page: Page::RemoteApp, section: "Program", label: "If reconnecting starts a new session", help: "What to reopen when the old session is gone", widget: Widget::Choice(RESTORE), applies: Applies::Rustytsc, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "remoteapplicationexpandcmdline", page: Page::RemoteApp, section: "Program", label: "Expand variables in the arguments on the server", help: "Expand %VARIABLES% in the arguments on the remote computer", default: ON, applies: Applies::Ignored("the program gets its arguments as written"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "remoteapplicationexpandworkingdir", page: Page::RemoteApp, section: "Program", label: "Expand variables in the working folder on the server", help: "Expand %VARIABLES% in the working folder on the remote computer", default: ON, applies: Applies::Ignored("the program gets its working folder as written"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "remoteapplicationguid", page: Page::RemoteApp, section: "Program", label: "Program ID", help: "The published program's ID", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
@@ -935,7 +937,7 @@ mod tests {
     /// program's left in would keep every two programs apart.
     #[test]
     fn every_remoteapp_setting_is_the_programs_or_the_sessions() {
-        const SESSIONS: &[&str] = &["remoteapplicationmode", "disableremoteappcapscheck", "rustytsc enlarge filter", "rustytsc sharpen", "rustytsc plain windows"];
+        const SESSIONS: &[&str] = &["remoteapplicationmode", "rustytsc remoteapp restore", "disableremoteappcapscheck", "rustytsc enlarge filter", "rustytsc sharpen", "rustytsc plain windows"];
         const IGNORED: &[&str] = &["remoteappmousemoveinject", "workspace id"];
         let of = |own: bool| page(Page::RemoteApp).map(|s| s.key).filter(move |k| may_differ_in_a_session(k) == own).collect::<Vec<_>>();
         assert_eq!(of(false), SESSIONS);
