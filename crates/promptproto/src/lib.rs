@@ -29,7 +29,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// The exit status of a session that ended because it couldn't ask its question: the
 /// launcher was gone, or had closed the socket as it speaks another version. (Not part of
@@ -193,6 +193,29 @@ impl Redirected {
     }
 }
 
+/// How far a remote computer's restart is, while the session waits for it. `left`: seconds
+/// of waiting left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// It still answers.
+    GoingDown { left: u32 },
+    ComingBack { left: u32 },
+    /// It is back: signing in.
+    Connecting,
+}
+
+impl Restart {
+    /// What the user is told of `host`.
+    pub fn text(self, host: &str) -> String {
+        let step = match self {
+            Self::GoingDown { left } => format!("Waiting for it to shut down. It may be installing updates first. {left} s left."),
+            Self::ComingBack { left } => format!("It's down. Waiting for it to start again. {left} s left."),
+            Self::Connecting => "It's back. Connecting…".into(),
+        };
+        format!("{host} is restarting. You will be reconnected once it's back.\n\n{step}")
+    }
+}
+
 /// How the connection goes, for the launcher (no answer expected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -202,6 +225,8 @@ pub enum Status {
     Connected,
     /// The connection dropped; trying again.
     Reconnecting { attempt: u32, max: u32 },
+    /// The remote computer restarts; told about once a second until it is back.
+    Restarting(Restart),
     /// The user declined to connect (the file's consent or the gateway's terms): nothing
     /// to report.
     Cancelled,
@@ -287,6 +312,8 @@ pub enum JoinAnswer {
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
+    /// The computer that restarts isn't back in time: whether to wait on.
+    StillRestarting { id: u32 },
     /// Sign-in: an account and password (or a PIN, or a password alone). `user` is the
     /// account to pre-fill (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the
     /// last ones were rejected. `remember`: offer to save them in the keyring (mstsc's
@@ -357,6 +384,8 @@ pub enum ToSession {
     /// The primary monitor and each monitor's place (id, x, y); `None`: not now.
     Screens { id: u32, answer: Option<ScreensAnswer> },
     Join { id: u32, answer: JoinAnswer },
+    /// Whether to wait on for a computer that restarts.
+    StillRestarting { id: u32, wait: bool },
 }
 
 /// How the monitors lie, as the user says.
@@ -370,7 +399,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::StillRestarting { id, .. } => *id,
         }
     }
 }
@@ -573,10 +602,19 @@ impl ToLauncher {
                 // Not cut short: a key cut could match another's.
                 line(&fields)
             }
+            Self::StillRestarting { id } => line(&["still-restarting", &id.to_string()]),
             Self::Status(s) => match s {
                 Status::Connecting { host } => line_within(&["connecting", host]),
                 Status::Connected => line_within(&["connected"]),
                 Status::Reconnecting { attempt, max } => line_within(&["reconnecting", &attempt.to_string(), &max.to_string()]),
+                Status::Restarting(r) => {
+                    let (step, left) = match r {
+                        Restart::GoingDown { left } => ("down", *left),
+                        Restart::ComingBack { left } => ("back", *left),
+                        Restart::Connecting => ("connecting", 0),
+                    };
+                    line_within(&["restarting", step, &left.to_string()])
+                }
                 Status::Cancelled => line_within(&["cancelled"]),
                 Status::Ended { ok, message } => line_within(&["ended", b(*ok), message]),
             },
@@ -674,6 +712,16 @@ impl ToLauncher {
             ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
             ("connected", 1) => Self::Status(Status::Connected),
             ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
+            ("restarting", 3) => {
+                let left = f.num(2)?;
+                Self::Status(Status::Restarting(match f.0[1].as_str() {
+                    "down" => Restart::GoingDown { left },
+                    "back" => Restart::ComingBack { left },
+                    "connecting" => Restart::Connecting,
+                    _ => return None,
+                }))
+            }
+            ("still-restarting", 2) => Self::StillRestarting { id: f.num(1)? },
             ("cancelled", 1) => Self::Status(Status::Cancelled),
             ("ended", 3) => Self::Status(Status::Ended { ok: f.flag(1)?, message: f.take(2) }),
             _ => return None,
@@ -692,6 +740,7 @@ impl ToSession {
             Self::Certificate { id, decision } => line(&["certificate", &id.to_string(), decision.name()]),
             Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
+            Self::StillRestarting { id, wait } => line(&["still-restarting", &id.to_string(), b(*wait)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
             Self::Screens { id, answer: None } => line(&["screens", &id.to_string(), "0"]),
             Self::Join { id, answer } => {
@@ -721,6 +770,7 @@ impl ToSession {
             },
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
+            ("still-restarting", 3) => Self::StillRestarting { id: f.num(1)?, wait: f.flag(2)? },
             ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
             ("join", 4) => Self::Join {
                 id: f.num(1)?,
@@ -933,6 +983,10 @@ mod tests {
             ToLauncher::Status(Status::Connecting { host: "h".into() }),
             ToLauncher::Status(Status::Connected),
             ToLauncher::Status(Status::Reconnecting { attempt: 2, max: 20 }),
+            ToLauncher::Status(Status::Restarting(Restart::GoingDown { left: 60 })),
+            ToLauncher::Status(Status::Restarting(Restart::ComingBack { left: 7 })),
+            ToLauncher::Status(Status::Restarting(Restart::Connecting)),
+            ToLauncher::StillRestarting { id: 9 },
             ToLauncher::Status(Status::Cancelled),
             ToLauncher::Status(Status::Ended { ok: false, message: "Connection failed: refused".into() }),
             ToLauncher::Status(Status::Ended { ok: true, message: String::new() }),
@@ -1003,6 +1057,7 @@ mod tests {
             ToSession::Consent { id: 6, allowed: Some(vec!["clipboard".into(), "drives".into()]), remember: false },
             ToSession::Gateway { id: 7, accepted: true },
             ToSession::Gateway { id: 8, accepted: false },
+            ToSession::StillRestarting { id: 9, wait: true },
             ToSession::Join { id: 10, answer: JoinAnswer::Connect },
             ToSession::Join { id: 11, answer: JoinAnswer::Joined },
             ToSession::Join { id: 12, answer: JoinAnswer::Cancelled },

@@ -509,15 +509,30 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     // into `next` (see carry_to_retry), as the context's own settings are freed with it.
     let mut settings = settings;
     let mut attempt = 1;
+    // The one attempt without NLA, for a computer that can't reach its domain.
+    let mut without_nla = false;
+    crate::nlalog::listen();
     let reason = loop {
         unsafe { &*state }.redirections.begin();
-        let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
+        crate::nlalog::no_logon_servers();
+        let mut next = if attempt < MAX_LOGON_ATTEMPTS || !without_nla { settings.try_clone().ok() } else { None };
         let (reason, refused) = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
         let refused = refused
             .filter(|_| !st.disconnect_requested() && !st.connected_once.load(Ordering::SeqCst));
+        if without_nla && needs_nla(&reason) {
+            break DisconnectReason::Error(Error::NoLogonServers);
+        }
         match next {
-            Some(s) if refused.is_some() => {
+            Some(mut s) if refused == Some(Refused::Unchecked) => {
+                if without_nla || !may_go_without_nla(&s) || drop_nla(&mut s).is_err() {
+                    break DisconnectReason::Error(Error::NoLogonServers);
+                }
+                eprintln!("{WITHOUT_NLA}");
+                without_nla = true;
+                settings = s;
+            }
+            Some(s) if refused.is_some() && attempt < MAX_LOGON_ATTEMPTS => {
                 *st.refused.lock().unwrap_or_else(PoisonError::into_inner) = refused;
                 settings = s;
                 attempt += 1;
@@ -563,7 +578,7 @@ unsafe fn run_inner(
     install_callbacks(ctx, instance);
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
-    let reason = caught(|| session_loop(ctx, instance, rx, shared));
+    let reason = settled(caught(|| session_loop(ctx, instance, rx, shared)));
     let refused = refused(&SettingsRef::from_raw((*ctx).settings), &reason);
 
     *shared.ctx.lock().unwrap() = None;
@@ -577,18 +592,59 @@ unsafe fn run_inner(
     (reason, refused)
 }
 
+const WITHOUT_NLA: &str = "sign-in: the remote computer can't reach its domain to check the account; trying its own sign-in, without NLA";
+
 /// Who rejected a sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
     Computer,
     Gateway,
+    /// Nobody: the computer can't reach its domain, so the account wasn't checked.
+    Unchecked,
 }
 
 impl Refused {
     /// Whether a credentials request (`gateway`: for the RD Gateway) asks for what was
     /// rejected: any does when both take the `same` credentials.
     fn asked_again(self, gateway: bool, same: bool) -> bool {
-        same || (self == Refused::Gateway) == gateway
+        self != Refused::Unchecked && (same || (self == Refused::Gateway) == gateway)
+    }
+}
+
+/// Whether the computer may be given the password without NLA, inside TLS alone, for its
+/// own sign-in (which knows the accounts that signed in there before, as mstsc relies on).
+/// Unlike NLA, that gives it to whoever answers: only where the certificate was checked, or
+/// accepted by the user, and only if the settings allow TLS without NLA. Not for a sign-in
+/// that is to give the computer no password.
+fn may_go_without_nla(s: &SettingsRef) -> bool {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    s.get_bool(B::FreeRDP_NlaSecurity)
+        && s.get_bool(B::FreeRDP_TlsSecurity)
+        && s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AuthenticationLevel) != 0
+        && ![B::FreeRDP_IgnoreCertificate, B::FreeRDP_AutoAcceptCertificate, B::FreeRDP_RestrictedAdminModeRequired, B::FreeRDP_RemoteCredentialGuard, B::FreeRDP_SmartcardLogon]
+            .into_iter()
+            .any(|b| s.get_bool(b))
+}
+
+fn drop_nla(s: &mut SettingsRef) -> Result<(), Error> {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    s.set_bool(B::FreeRDP_NlaSecurity, false)?;
+    s.set_bool(B::FreeRDP_ExtSecurity, false)
+}
+
+/// The computer takes no connection without NLA. (Before FreeRDP 3.31 the error is the one
+/// for any security that both sides don't share.)
+fn needs_nla(reason: &DisconnectReason) -> bool {
+    matches!(reason, DisconnectReason::Error(Error::FreeRdp { name, .. })
+        if name.contains("HYBRID_REQUIRED_BY_SERVER") || name.contains("SECURITY_NEGO_CONNECT_FAILED"))
+}
+
+/// A computer that shuts down or restarts says so as it ends the session: no failure,
+/// wherever FreeRDP noticed.
+fn settled(reason: DisconnectReason) -> DisconnectReason {
+    match reason {
+        DisconnectReason::Error(Error::FreeRdp { error_info, .. }) if shutting_down(error_info) || restarting(error_info) => DisconnectReason::Server { error_info },
+        other => other,
     }
 }
 
@@ -605,7 +661,7 @@ fn refused(s: &SettingsRef, reason: &DisconnectReason) -> Option<Refused> {
     use sys::FreeRDP_Settings_Keys_Bool as B;
     let DisconnectReason::Error(e) = reason else { return None };
     if e.is_auth_failure() {
-        return Some(Refused::Computer);
+        return Some(if crate::nlalog::no_logon_servers() { Refused::Unchecked } else { Refused::Computer });
     }
     let by_gateway = e.is_access_denied()
         && s.get_bool(B::FreeRDP_GatewayEnabled)
@@ -643,6 +699,9 @@ fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef, refused: Refuse
     let same = attempt.get_bool(B::FreeRDP_GatewayUseSameCredentials);
     if refused.asked_again(false, same) {
         next.set_string(S::FreeRDP_Password, None)?;
+    } else if refused == Refused::Unchecked {
+        let value = attempt.get_string(S::FreeRDP_Password).map(zeroize::Zeroizing::new);
+        next.set_string(S::FreeRDP_Password, value.as_ref().map(|v| v.as_str()))?;
     }
     if refused.asked_again(true, same) {
         next.set_string(S::FreeRDP_GatewayPassword, None)?;
@@ -704,7 +763,11 @@ unsafe fn session_loop(
     let mut graphics_failed: Option<std::time::Instant> = None;
     loop {
         if sys::freerdp_shall_disconnect_context(ctx) != 0 {
-            break;
+            match after_restart(ctx, rx, &mut locks, &mut hidden) {
+                Restart::None => break,
+                Restart::Back => continue,
+                Restart::Ended(reason) => return reason,
+            }
         }
         if sys::freerdp_focus_required(instance) != 0 {
             sys::freerdp_input_send_focus_in_event((*ctx).input, locks);
@@ -775,7 +838,11 @@ unsafe fn session_loop(
             // Reconnect with the size and the monitors there are now, not those at the start.
             use_latest_size(ctx);
             if ended_here(state(ctx)).is_some() || sys::client_auto_reconnect(instance) == 0 {
-                break;
+                match after_restart(ctx, rx, &mut locks, &mut hidden) {
+                    Restart::None => break,
+                    Restart::Back => continue,
+                    Restart::Ended(reason) => return reason,
+                }
             }
             eprintln!("reconnected");
             if let Some(reason) = connected_again(ctx, rx, &mut locks, &mut hidden, |h| h.reconnected()) {
@@ -803,6 +870,107 @@ unsafe fn session_loop(
         DisconnectReason::Server { error_info: info }
     } else {
         DisconnectReason::Error(last_error(ctx))
+    }
+}
+
+/// What became of a session whose computer may have restarted.
+enum Restart {
+    /// It didn't, or it isn't to be waited for: the session ends as it would.
+    None,
+    /// The session is on a new connection.
+    Back,
+    Ended(DisconnectReason),
+}
+
+/// The computer to watch while it restarts, if that can be told by reaching it, and the
+/// settings want a lost connection back. Not behind a gateway or a proxy (which answers
+/// instead of it), nor for a farm's (the next connection may go to another), a virtual
+/// machine's console, or a RemoteApp, whose programs are gone.
+fn watchable(s: &SettingsRef) -> Option<(String, u16)> {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    let direct = s.get_bool(B::FreeRDP_AutoReconnectionEnabled)
+        && ![B::FreeRDP_GatewayEnabled, B::FreeRDP_RemoteApplicationMode, B::FreeRDP_SendPreconnectionPdu].into_iter().any(|b| s.get_bool(b))
+        && s.get_u32(U::FreeRDP_ProxyType) == 0
+        && s.get_u32(U::FreeRDP_RedirectionFlags) == 0;
+    let host = s.server_hostname().filter(|h| direct && !h.is_empty() && !h.contains('/'))?;
+    Some((host, u16::try_from(s.get_u32(U::FreeRDP_ServerPort)).ok()?))
+}
+
+/// The connection is over. If that is because the computer restarts, wait for it to go and
+/// come back, and connect again: a new sign-in, with the credentials held for the session.
+/// A computer that is back but not ready yet is tried again until the time is up.
+///
+/// # Safety
+/// `ctx` must be a live context, on the session thread, its connection over.
+unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks: &mut u16, hidden: &mut bool) -> Restart {
+    use crate::restart::{tries, wait, Waited, Watch, PATIENCE};
+    let instance = (*ctx).instance;
+    let st = state(ctx);
+    let info = sys::freerdp_error_info(instance);
+    if !restarting(info) || ended_here(st).is_some() {
+        return Restart::None;
+    }
+    let Some((host, port)) = watchable(&SettingsRef::from_raw((*ctx).settings)) else { return Restart::None };
+    let Ok(tries) = tries(host, port, std::time::Duration::from_secs(1)) else { return Restart::None };
+    eprintln!("restarting: waiting for the remote computer to go down and come back");
+    let mut watch = Watch::default();
+    let mut until = std::time::Instant::now() + PATIENCE;
+    let mut without_nla = false;
+    loop {
+        match wait(&mut watch, &tries, until, || ended_here(st).is_some(), |step| st.handler().restarting(step)) {
+            Waited::Back => {}
+            Waited::Stopped => return Restart::Ended(ended_here(st).unwrap_or(DisconnectReason::Local)),
+            Waited::TimeUp => {
+                eprintln!("restarting: not back after {} s", PATIENCE.as_secs());
+                let on = st.handler().still_restarting();
+                match on {
+                    Some(true) => until = std::time::Instant::now() + PATIENCE,
+                    Some(false) => return Restart::Ended(DisconnectReason::Local),
+                    None => return Restart::Ended(DisconnectReason::Server { error_info: info }),
+                }
+                continue;
+            }
+        }
+        // (Twice at most: again without NLA, if it can't reach its domain yet.)
+        loop {
+            eprintln!("restarting: the remote computer is back; connecting");
+            st.handler().restarting(crate::Restarting::Connecting);
+            forget_token((*ctx).settings);
+            use_latest_size(ctx);
+            st.redirections.begin();
+            crate::nlalog::no_logon_servers();
+            if sys::freerdp_reconnect(instance) != 0 {
+                eprintln!("reconnected");
+                return match connected_again(ctx, rx, locks, hidden, |h| h.reconnected()) {
+                    Some(reason) => Restart::Ended(reason),
+                    None => Restart::Back,
+                };
+            }
+            if let Some(reason) = ended_here(st) {
+                return Restart::Ended(reason);
+            }
+            let failed = last_error(ctx);
+            if failed.is_auth_failure() && crate::nlalog::no_logon_servers() {
+                let mut settings = SettingsRef::from_raw((*ctx).settings);
+                if without_nla || !may_go_without_nla(&settings) || drop_nla(&mut settings).is_err() {
+                    return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
+                }
+                eprintln!("{WITHOUT_NLA}");
+                without_nla = true;
+                continue;
+            }
+            // Refused for good: asking again and again could lock the account.
+            if failed.is_auth_failure() || failed.is_access_denied() {
+                return Restart::Ended(DisconnectReason::Error(failed));
+            }
+            let failed = DisconnectReason::Error(failed);
+            if without_nla && needs_nla(&failed) {
+                return Restart::Ended(DisconnectReason::Error(Error::NoLogonServers));
+            }
+            eprintln!("restarting: not ready yet");
+            break;
+        }
     }
 }
 
@@ -944,6 +1112,16 @@ pub fn ended_on_purpose(error_info: u32) -> bool {
 /// Nothing failed, and FreeRDP doesn't connect again after it.
 pub fn taken_over(error_info: u32) -> bool {
     error_info == 0x5
+}
+
+/// ERRINFO says the remote computer is shutting down.
+pub fn shutting_down(error_info: u32) -> bool {
+    error_info == 0x19
+}
+
+/// ERRINFO says the remote computer is restarting.
+pub fn restarting(error_info: u32) -> bool {
+    error_info == 0x1A
 }
 
 /// ERRINFO says the session was logged off (rather than disconnected).
@@ -2328,6 +2506,54 @@ pub(crate) mod tests {
         // PROTOCOL_RDP, _SSL, _HYBRID, _RDSTLS, _HYBRID_EX, _RDSAAD.
         assert!(!checked_by_nla(0) && !checked_by_nla(0x1) && !checked_by_nla(0x4) && !checked_by_nla(0x10));
         assert!(checked_by_nla(0x2) && checked_by_nla(0x8) && checked_by_nla(0x1 | 0x8));
+    }
+
+    #[test]
+    fn without_nla_only_to_a_checked_computer() {
+        use sys::FreeRDP_Settings_Keys_Bool as B;
+        let usual = || {
+            let mut s = Settings::new().unwrap();
+            s.set_bool(B::FreeRDP_NlaSecurity, true).unwrap();
+            s.set_bool(B::FreeRDP_TlsSecurity, true).unwrap();
+            s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AuthenticationLevel, 2).unwrap();
+            s
+        };
+        let mut s = usual();
+        assert!(may_go_without_nla(&s));
+        drop_nla(&mut s).unwrap();
+        assert!(!s.get_bool(B::FreeRDP_NlaSecurity) && s.get_bool(B::FreeRDP_TlsSecurity) && !may_go_without_nla(&s));
+        for (key, value) in [(B::FreeRDP_TlsSecurity, false), (B::FreeRDP_IgnoreCertificate, true), (B::FreeRDP_AutoAcceptCertificate, true), (B::FreeRDP_RestrictedAdminModeRequired, true), (B::FreeRDP_RemoteCredentialGuard, true), (B::FreeRDP_SmartcardLogon, true)] {
+            let mut s = usual();
+            s.set_bool(key, value).unwrap();
+            assert!(!may_go_without_nla(&s));
+        }
+        let mut s = usual();
+        s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AuthenticationLevel, 0).unwrap();
+        assert!(!may_go_without_nla(&s), "its certificate isn't checked");
+    }
+
+    /// The account wasn't refused: what was given goes along, and nothing is asked again.
+    #[test]
+    fn an_unchecked_password_is_kept_for_the_next_attempt() {
+        use sys::FreeRDP_Settings_Keys_String as S;
+        let (mut attempt, mut next) = (Settings::new().unwrap(), Settings::new().unwrap());
+        attempt.set_string(S::FreeRDP_Username, Some("ada")).unwrap();
+        attempt.set_string(S::FreeRDP_Password, Some("typed")).unwrap();
+        carry_to_retry(&attempt, &mut next, Refused::Unchecked).unwrap();
+        assert_eq!((next.get_string(S::FreeRDP_Username).as_deref(), next.get_string(S::FreeRDP_Password).as_deref()), (Some("ada"), Some("typed")));
+        for (gateway, same) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(!Refused::Unchecked.asked_again(gateway, same));
+        }
+    }
+
+    #[test]
+    fn a_restart_or_shutdown_is_no_failure() {
+        let failed = |info| DisconnectReason::Error(Error::from_code(0x10000 | info, info));
+        for info in [0x19, 0x1A] {
+            assert_eq!(settled(failed(info)), DisconnectReason::Server { error_info: info });
+        }
+        assert_eq!(settled(failed(3)), failed(3));
+        assert_eq!(settled(DisconnectReason::Local), DisconnectReason::Local);
     }
 
     #[test]

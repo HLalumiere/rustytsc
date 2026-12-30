@@ -493,6 +493,61 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     d
 }
 
+/// A remote computer restarts and its session waits for it: how far that is, and Cancel.
+pub struct Waiting {
+    dialog: adw::AlertDialog,
+    /// Closed by us: that is no Cancel.
+    over: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Waiting {
+    pub fn new(text: &str, cancel: impl Fn() + 'static) -> Self {
+        let dialog = adw::AlertDialog::new(Some("Please wait"), Some(text));
+        dialog.set_body_use_markup(false);
+        let spinner = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).build();
+        dialog.set_extra_child(Some(&spinner));
+        dialog.add_response("cancel", "_Cancel");
+        dialog.set_close_response("cancel");
+        let over = std::rc::Rc::new(std::cell::Cell::new(false));
+        let o = over.clone();
+        dialog.connect_response(None, move |_, _| {
+            if !o.replace(true) {
+                cancel();
+            }
+        });
+        Waiting { dialog, over }
+    }
+
+    pub fn dialog(&self) -> &adw::AlertDialog {
+        &self.dialog
+    }
+
+    pub fn say(&self, text: &str) {
+        self.dialog.set_body(text);
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        // (Not one closed already: see `Launcher::present_question`.)
+        if !self.over.replace(true) && self.dialog.root().is_some() {
+            self.dialog.force_close();
+        }
+    }
+}
+
+/// A computer that restarts isn't back in time: whether to wait on.
+pub fn still_restarting(id: u32, host: &str, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some("Keep waiting?"), Some(&format!("{host} isn't back after a minute. It may still be installing updates.")));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("close", "_Disconnect"), ("wait", "Keep _Waiting")]);
+    d.set_response_appearance("wait", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("wait"));
+    d.set_close_response("close");
+    d.connect_response(None, move |_, resp| reply(ToSession::StillRestarting { id, wait: resp == "wait" }));
+    d
+}
+
 /// Whether to connect a second time to a computer that a RemoteApp session is open to,
 /// `why` that is needed. Answered "connect", or anything else for no.
 pub fn second_connection(why: &str) -> adw::AlertDialog {

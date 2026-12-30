@@ -57,7 +57,13 @@ impl App {
             self.notice = None;
             return;
         };
-        let Some((attempt, max)) = self.reconnecting else {
+        // (The launcher shows a restart in a window of its own.)
+        let restarting = self.restarting.filter(|_| !crate::launcher::present()).map(|step| {
+            let mut l: Vec<String> = step.text(&self.host).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+            l.push("Close the window to stop.".into());
+            l
+        });
+        let Some(lines) = restarting.or_else(|| self.reconnecting.map(|(attempt, max)| lines(&self.host, attempt, max))) else {
             if self.notice.take().is_some() {
                 win.window.commit();
             }
@@ -70,7 +76,7 @@ impl App {
         let scale = win.scale;
         let size = (win.size.0 as i32, win.size.1 as i32);
         let bscale = ui::buffer_scale(scale);
-        let Some(img) = ui::text_panel(&lines(&self.host, attempt, max), bscale) else { return };
+        let Some(img) = ui::text_panel(&lines, bscale) else { return };
         if self.notice.is_none() {
             let Some(sc) = &self.subcompositor else { return };
             let (sub, surface) = sc.create_subsurface(parent.clone(), &self.qh);

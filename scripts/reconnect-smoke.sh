@@ -27,6 +27,9 @@
 #        pictures of two attempts differ there and nowhere else); once the relay lets
 #        connections through again the notice goes, the picture is the one from before,
 #        pixel for pixel, and nobody was asked for a password a second time.
+#   U31  the computer restarts under U30's tab (ERRINFO 1A, then the relay cut and back):
+#        "Please wait" until it was seen to go and come back, then connected again with the
+#        credentials held; after a minute, whether to wait on; Cancel ends it, silently.
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
@@ -34,7 +37,7 @@
 # session's length: one set while it runs, none after it.
 #
 # Usage: scripts/reconnect-smoke.sh [--keep]
-#   CASES="A24" or "U30" runs only that. It runs itself inside tests/smoke/headless-env.sh.
+#   CASES="A24" or "U30" runs only that ("U31": U30 too, 2 minutes more). It runs itself inside tests/smoke/headless-env.sh.
 #   Build first: scripts/cargo.sh build -p rustytsc-session -p rustytsc; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Needs wl-clipboard. Logs in
 #   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT), U30's relay 200 above; the session's
@@ -49,7 +52,7 @@
 #   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
 #   the reconnect at the old connection's number; =stale copies no new text after it (the
 #   old text is all there is); =nodrop breaks nothing (in U30 too).
-#   Interrupted (INT, TERM, a hangup), past 4 minutes, or ended early by an error, it
+#   Interrupted (INT, TERM, a hangup), past 5.5 minutes, or ended early by an error, it
 #   stops the session, wl-copy, the keyboard and pointer, the server and sway, and
 #   unmounts what FUSE mounts a session killed outright leaves in its folder.
 set -u
@@ -78,7 +81,7 @@ GRID="python3 $ROOT/tests/smoke/grid.py"
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
-for c in ${CASES:-}; do [[ $c = A24 || $c = U30 ]] || { echo "CASES: no case $c here (these are: A24 U30)"; exit 2; }; done
+for c in ${CASES:-}; do [[ $c = A24 || $c = U30 || $c = U31 ]] || { echo "CASES: no case $c here (these are: A24 U30 U31)"; exit 2; }; done
 want() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
 case "$BY/$BREAK" in
     client/ | server/ | client/oldconn | client/stale | client/nodrop) ;;
@@ -137,7 +140,7 @@ mkdir -p "$W/home" "$W/tmp" "$W/cache"
 smoke_build_helpers || exit 2
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
-SECS=240
+SECS=330
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 rt_start_server --nla --display-grid || { stop; exit 2; }
@@ -549,8 +552,50 @@ def walk(n):
         walk(c)
 walk(json.load(sys.stdin))'
 }
-if want U30; then
-    u30
+# seen N TEXT SECS: the app's log has TEXT (a whole line, grep -E) N times within SECS.
+seen() {
+    local i
+    for i in $(seq $(( $3 * 5 ))); do [ "$(grep -acxE -- "$2" "$LOG")" -ge "$1" ] && return 0; sleep 0.2; done
+    return 1
+}
+u31() {
+    local asked again i ok
+    asked=$(grep -ac "asks for credentials" "$LOG")
+    again=$(grep -acx "reconnected" "$LOG")
+    restart() { rt_command "errinfo 1A" "errinfo 1A .*, close sent$" && seen "$1" "session 1: its computer restarts; waiting for it" 5; }
+    tab_shot running
+    restart 1 && pass "U31: 'Please wait' once the computer restarts" || { fail "U31: no wait: $(tail -2 "$LOG" | tr '\n' ';')"; return 1; }
+    sleep 4; tab_shot down
+    counted "U31: no connection while it still answers" 0 "$(grep -ac "the remote computer is back" "$LOG")"
+    relay cut "cut [0-9]+" || fail "U31: the relay cut nothing"
+    sleep 4; tab_shot back
+    counted "U31: nor while it is gone" 0 "$(grep -ac "the remote computer is back" "$LOG")"
+    relay back back || fail "U31: the relay didn't listen again"
+    seen $(( again + 1 )) reconnected 15 && pass "U31: connected again once it is back" || fail "U31: not connected again"
+    ok=
+    for i in $(seq 20); do sleep 0.5; tab_shot over; same_as over running 0 0 1600 1000 && { ok=1; break; }; done
+    [ -n "$ok" ] && pass "U31: the window goes, and the picture is the one from before" || fail "U31: the picture isn't the one from before ($W/U30-over.ppm)"
+    # It never goes down: asked after a minute; Enter waits on.
+    restart 2 || fail "U31: no second wait"
+    sleep 50
+    counted "U31: not asked before the minute is over" 0 "$(grep -ac "asks whether to wait on" "$LOG")"
+    seen 1 "session 1: its computer isn't back; asks whether to wait on" 15 && pass "U31: asked after a minute" || fail "U31: not asked"
+    sleep 1; tab_shot ask; key 28
+    relay cut "cut [0-9]+"; sleep 4; relay back back
+    seen $(( again + 2 )) reconnected 15 && pass "U31: waits on, and connects again" || fail "U31: not connected after waiting on"
+    counted "U31: nobody was asked for a password" "$asked" "$(grep -ac "asks for credentials" "$LOG")"
+    # Escape is Cancel.
+    sleep 1
+    restart 4 || fail "U31: no third wait"
+    sleep 1; key 1
+    seen 1 "session 1: exited \(status 0\)" 8 && pass "U31: Cancel ends the session" || fail "U31: the session goes on after Cancel"
+    counted "U31: and nothing is said of it" 0 "$(grep -ac "^error shown" "$LOG")"
+    has panicked && fail "U31: a panic ($(grep -a -m1 panicked "$LOG"))"
+    return 0
+}
+if want U30 || want U31; then
+    # (U31 goes on in U30's tab.)
+    u30 && { want U31 && u31; }
     tab_ends
 fi
 

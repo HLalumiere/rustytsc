@@ -5,6 +5,28 @@
 ## Where it stands
 Main is at 1.10.2 (2026-12-29), the latest release and the seventeenth: Dependabot's updates (below). Before it came 1.0.0 and 1.0.2 (both 2026-12-21), 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it), 1.6.1 to 1.6.4, 1.7.0, 1.8.0 to 1.8.3, 1.8.6 (1.8.4 and 1.8.5 were its pre-releases), 1.9.0 (each RemoteApp window at its screen's own scale), 1.10.0 (several RemoteApp programs in one session) and 1.10.1 (Word's Find and Replace, a refused reconnect, FreeRDP 3.35.1). Versions are semantic: PLAN.md, "Versions". M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
+## A computer that can't reach its domain (2026-12-30, branch `no-logon-servers`)
+
+- **What happened:** a domain computer whose domain is behind a VPN, just restarted, refused
+  the right password by NLA (STATUS_NO_LOGON_SERVERS) until someone signed in at it. FreeRDP
+  has no error of its own for that, so rustytsc took it for a wrong password and asked again.
+  mstsc gets in; that computer takes TLS without NLA too.
+- **Now:** after that answer alone (read from FreeRDP's log line, `nlalog.rs`), one attempt
+  without NLA with the same credentials: the computer's own sign-in knows the accounts that
+  signed in there before. The password then goes to the computer inside TLS alone, so not
+  where its certificate isn't checked (`authentication level` 0), where the settings allow no
+  TLS without NLA, nor with restricted admin, Remote Guard or a smart card. Where it can't be
+  done, the message says that the computer can't reach its domain.
+- **A restart** (ERRINFO 1A) is waited for, by the session (`freerdp/src/restart.rs`), which
+  still has its credentials: it tries the computer's port each second (not a ping, which
+  Windows' firewall may drop) until that was seen to go (updates may come first) and come
+  back, then signs in again, without NLA if need be as above. The app shows "Please wait"
+  with Cancel; after a minute it asks whether to wait on. Not through a gateway or proxy, for
+  a farm, a RemoteApp, or with automatic reconnecting off: there it is only said. A shutdown
+  is said too, not "Connection failed".
+- **Checks:** `rt-server-smoke.sh`'s N and A14d, A14e, `reconnect-smoke.sh`'s U31. **Not
+  tried yet** on that computer.
+
 ## Dependencies (2026-12-29, 1.10.2)
 Dependabot's #60 to #65, taken together: two of them don't build with our code as it was, and no CI runs for a pull request.
 - **`smithay-client-toolkit` 0.21, `sctk-adwaita` 0.12:** the seat is bound up to version 10 now. A wheel then says how far it turned in 120ths of a notch (`wheel_steps` in `app.rs`), a fine one in less than a notch at a time; and KWin repeats held keys itself, telling us not to (`repeat_key`). Held in a headless KWin, a key repeats as before; the title bar, in a headless GNOME, is as it was but for a bluer tint.

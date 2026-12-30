@@ -275,6 +275,20 @@ pub trait Handler: Send + 'static {
     /// Auto-reconnect succeeded: the session is back on a new connection, same desktop.
     fn reconnected(&mut self) {}
 
+    /// The remote computer restarts, and the session waits for it (session thread): told at
+    /// each change, about once a second, and before each connection tried once it is back,
+    /// which signs in as [`reconnecting`](Self::reconnecting)'s do.
+    /// [`reconnected`](Self::reconnected) follows if one succeeds.
+    fn restarting(&mut self, step: crate::Restarting) {
+        let _ = step;
+    }
+
+    /// It isn't back after [`PATIENCE`](crate::PATIENCE): whether to wait as long again.
+    /// `None`: nobody to ask.
+    fn still_restarting(&mut self) -> Option<bool> {
+        None
+    }
+
     /// The server sent the running session on to another computer, and the connection to
     /// it is up: a new one, as after [`reconnected`](Self::reconnected), but no
     /// [`reconnecting`](Self::reconnecting) came before. (A redirection before
