@@ -375,6 +375,9 @@ pub struct App {
     mods: Modifiers,
     /// Send printable text in the local layout, including repeats.
     pub local_text: bool,
+    /// The evdev keys seen to pick a character ([`picks_a_character`]): held while they are
+    /// in `swallowed`.
+    level_keys: HashSet<u32>,
     /// Dead keys and Compose, for `local_text`.
     compose: crate::compose::Composer,
     /// Scancodes currently held down on the server, released if focus is lost.
@@ -593,6 +596,7 @@ impl App {
             pointer: None,
             mods: Modifiers::default(),
             local_text: false,
+            level_keys: HashSet::new(),
             compose: Default::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
@@ -711,6 +715,11 @@ impl App {
     /// Handle a message from the session threads.
     pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
         match ev {
+            Event::NoUnicode => {
+                if std::mem::take(&mut self.local_text) {
+                    eprintln!("keyboard: the remote computer takes no characters, only keys; its own layout says what they type");
+                }
+            }
             Event::Connected(w, h) => {
                 // Authenticated and connected. The live test runner waits for this line.
                 if !self.signed_in_said {
@@ -1648,10 +1657,18 @@ impl App {
         }
         // With local text, the keysym says what a press types, after any dead key.
         let mut composed = None;
+        let level_held = self.level_keys.iter().any(|k| self.swallowed.contains(k));
+        if down && self.local_text && keysym == 0 && level_held && !self.mods.ctrl && !self.mods.alt && !self.mods.logo {
+            // Nothing on the key at that level: Windows, not told of AltGr, would type the
+            // plain character.
+            self.swallow(evdev);
+            return;
+        }
         if down && self.local_text && keysym != 0 {
             if picks_a_character(Keysym::new(keysym)) {
                 // Its part is done here. A Windows layout without AltGr takes it for Alt,
                 // and drops the character that comes with it.
+                self.level_keys.insert(evdev);
                 self.swallow(evdev);
                 return;
             }
@@ -2229,7 +2246,10 @@ impl KeyboardHandler for App {
 /// AltGr, and the like: they only choose which of a key's characters it types. (The right
 /// Alt of a layout without AltGr is an Alt.)
 fn picks_a_character(key: Keysym) -> bool {
-    matches!(key, Keysym::ISO_Level3_Shift | Keysym::ISO_Level5_Shift | Keysym::Mode_switch)
+    matches!(
+        key,
+        Keysym::ISO_Level3_Shift | Keysym::ISO_Level3_Latch | Keysym::ISO_Level3_Lock | Keysym::ISO_Level5_Shift | Keysym::ISO_Level5_Latch | Keysym::ISO_Level5_Lock | Keysym::Mode_switch
+    )
 }
 
 /// Shift and level selectors such as AltGr can make text. A shortcut can also
@@ -2904,7 +2924,7 @@ mod tests {
     #[test]
     fn local_text_keeps_altgr_here_but_not_alt() {
         use super::{picks_a_character, Keysym};
-        assert!(picks_a_character(Keysym::ISO_Level3_Shift));
+        assert!([Keysym::ISO_Level3_Shift, Keysym::ISO_Level5_Latch, Keysym::ISO_Level3_Lock].into_iter().all(picks_a_character));
         assert!(![Keysym::Alt_L, Keysym::Alt_R, Keysym::Shift_L, Keysym::Control_R].into_iter().any(picks_a_character));
     }
 
