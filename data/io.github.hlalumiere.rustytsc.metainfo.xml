@@ -71,6 +71,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.11.0" date="2026-12-30" type="stable">
+      <description>
+        <p>Virtual machines, over SPICE: QEMU's, Proxmox VE's and libvirt's.</p>
+        <ul>
+          <li>Choose SPICE in the connection dialog, type spice://host, or open a .vv file from Proxmox or virt-viewer.</li>
+          <li>Sound, the microphone, USB devices, shared folders, several monitors, TLS and reconnecting.</li>
+          <li>With the machine's SPICE agent, the desktop takes the window's size, and text, pictures and files can be copied and pasted.</li>
+          <li>Several times as many pictures a second as other viewers over a distant connection.</li>
+          <li>VNC and SPICE connections can go through an SSH tunnel.</li>
+          <li>A password typed the moment a terminal asks for it no longer shows there.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.10.2" date="2026-12-29" type="stable">
       <description>
         <p>Newer libraries under the windows, the keyboard and the mouse.</p>
