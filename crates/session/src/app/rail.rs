@@ -1577,16 +1577,18 @@ impl Rail {
         for _ in 0..self.windows.len() {
             let Some(r) = self.windows.get(&id) else { break };
             if found.is_none() {
+                let mut identified = false;
                 if let Some(a) = &r.application {
                     // The extended reply can also carry a bare executable name.
                     let name = if a.image.is_empty() { programs::image_name(a) } else { programs::program_name(&a.image) };
-                    if name != programs::APP_HOST {
+                    if !name.is_empty() && name != programs::APP_HOST {
+                        identified = true;
                         found = launchers.get(&name).cloned().flatten();
                     }
                 }
                 // A dialog may have been attributed to the next launch before its
                 // owner arrived. Only use the launch queue for an unowned window.
-                if found.is_none() && r.owner == 0 {
+                if !identified && r.owner == 0 {
                     found = self.programs.name_of(id).and_then(|name| launchers.get(&name).cloned().flatten());
                 }
             }
@@ -4296,6 +4298,21 @@ fn application(process: u32, image: &str) -> freerdp::RailApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_different_executable_overrides_the_launch_queue() {
+        let mut rail = Rail::new("editor.exe", String::new(), true, None);
+        let entries = HashMap::from([("editor".into(), Some("remote-editor".into()))]);
+        let now = std::time::Instant::now();
+        rail.programs.began(now);
+        rail.entry(1).unwrap();
+        rail.programs.window_came(1, now);
+        assert_eq!(rail.launcher(1, &entries).as_deref(), Some("remote-editor"));
+        let actual = application(10, r"C:\Browser.exe");
+        rail.programs.window_named(1, &actual);
+        rail.entry(1).unwrap().application = Some(actual);
+        assert_eq!(rail.launcher(1, &entries), None);
+    }
 
     #[test]
     fn launcher_follows_late_images_and_owners_without_local_surfaces() {

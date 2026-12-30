@@ -879,8 +879,19 @@ shared() {
 
     # One program gone to the notification area, say, and the other one closed: the session is
     # left, not logged off, which would end the first.
-    hosted asks connect --app=notepad --debug=rail --logoff-after=3
+    # Give this session a local launcher with an unrelated desktop file name.
+    mkdir -p "$W/launchers/applications"
+    printf '[Desktop Entry]\nType=Application\nName=Remote editor\nExec=true\nX-Rustytsc-RemoteApp=notepad.exe;\n' \
+        > "$W/launchers/applications/remote-editor.desktop"
+    HOME="$W/launchers" XDG_DATA_HOME="$W/launchers" XDG_DATA_DIRS="$W/launchers" hosted asks connect --app=notepad --debug=rail --logoff-after=3
     opens asks || return
+    expect "shared: the editor uses its local launcher" settled 3 eval '[ "$(app_id asks "Untitled - Notepad")" = remote-editor ]'
+    tell asks "rail names off"
+    tell asks "rail window 400 60,60 300x200 $RED dialog owner=100 Save As"
+    expect "shared: its dialog uses the same launcher" settled 3 eval '[ "$(app_id asks "Save As")" = remote-editor ]'
+    tell asks "rail names on"
+    tell asks "rail delete 400"
+    expect "shared: closing the dialog leaves the editor" settled 3 count_is asks 1
     wants asks 1 paint
     expect "shared: hidden: two programs" settled 5 count_is asks 2
     tell asks "rail show 101 hidden"

@@ -294,7 +294,8 @@ program, with a unique file name made of letters (ASCII), digits, dots, dashes o
 underscores. Start a new session after editing. `--debug=rail` shows each window's `app_id`.
 
 The desktop sees `remote-word` in this example. Dialogs follow their owner unless they
-have a match of their own. An executable reported later can correct the initial match.
+have a match of their own. A reported executable takes precedence over a launch
+alias, even if the executable has no matching launcher.
 The list applies across hosts: a server can claim a listed executable, so only opt in
 dedicated remote launchers. Window titles and remote IDs cannot supply a launcher ID.
 If two launchers list the same name, that name is ignored. Unmatched windows keep the
