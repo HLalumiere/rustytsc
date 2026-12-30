@@ -207,6 +207,7 @@ pub struct RdpConfig {
     pub alternate_shell: Option<String>,
     pub shell_working_directory: Option<String>,
     pub keyboard_hook: KeyboardHook,
+    pub local_text: bool,
     pub auto_reconnect: bool,
     pub auto_reconnect_max_retries: u32,
     pub display: DisplayConfig,
@@ -296,6 +297,7 @@ impl RdpConfig {
             kdc_proxy: non_empty(f.get_str("kdcproxyname")),
             alternate_shell: non_empty(f.get_str("alternate shell")),
             shell_working_directory: non_empty(f.get_str("shell working directory")),
+            local_text: b("rustytsc local text", false) && b("rustytsc unicode input", true),
             keyboard_hook: match i("keyboardhook", 2) {
                 0 => KeyboardHook::Local,
                 1 => KeyboardHook::Remote,
@@ -426,6 +428,7 @@ mod tests {
         assert_eq!(c.display.bpp, 32);
         assert!(c.redirection.clipboard);
         assert_eq!(c.keyboard_hook, KeyboardHook::FullscreenOnly);
+        assert!(!c.local_text);
         assert!(c.remote_app.is_none());
         assert!(c.security.signed_scope.is_none());
     }

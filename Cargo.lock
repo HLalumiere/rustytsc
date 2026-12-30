@@ -1458,6 +1458,7 @@ dependencies = [
  "wayland-egl",
  "wayland-protocols",
  "wayland-scanner",
+ "xkbcommon",
  "zeroize",
 ]
 

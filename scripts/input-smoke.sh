@@ -19,7 +19,10 @@
 #        and let go when the window loses the keyboard;
 #   E1   every kind of key reaches the server as its scancode (extended keys, Pause,
 #        Ctrl+Break, Shift); keys held when focus leaves are released there, nothing
-#        repeats or is pressed again on return, nothing sticks;
+#        repeats or is pressed again on return, nothing sticks; with local text, a
+#        character as Unicode while Ctrl+A, Enter and Space stay scancodes, and AltGr not sent;
+#   E1T  local text in the app (the view a tab has too): the same characters, and the right
+#        Alt an Alt or AltGr as the layout has it;
 #   E2   lock keys set or cleared while another window has focus reach the server on
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
@@ -118,7 +121,7 @@ rm -rf "$W"
 mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 smoke_build_helpers || exit 2
 smoke_build_server || exit 2
-{ run E6 || run E6T; } && { rt_build_server || exit 2; }
+{ run E6 || run E6T || run E1T; } && { rt_build_server || exit 2; }
 # sway 1.9 locks a pointer only for a seat with a config (sway_cursor_constrain): E6.
 smoke_start_sway <<< "seat * pointer_constraint enable" || { stop; exit 2; }
 export WLOG_FILTER=$SAMPLE_WLOG
@@ -967,6 +970,80 @@ case_E5() {
     nothing_held "E5: no key left down" "$m"
 }
 
+case_E1_unicode() {
+    local m
+    smoke_rdp "$W/unicode.rdp" "screen mode id:i:1" "rustytsc local text:i:1"
+    start_session unicode "$W/unicode.rdp" /w:1600 /h:900 || return
+    focus_session
+    kb m0 l0 s300
+    m=$(server_mark)
+    kb +30 -30 +29 m4 +30 -30 m0 -29 +28 -28 +57 -57 s300
+    printf '%s\n' "unicode 0000 0061" "unicode 8000 0061" \
+        "key 0000 001D" "key 0000 001E" "key 8000 001E" "key 8000 001D" \
+        "key 0000 001C" "key 8000 001C" "key 0000 0039" "key 8000 0039" > "$W/unicode.want"
+    settled 5 events_are "$W/unicode.want" "$m" key unicode
+    same "E1: local text sends a as Unicode, Ctrl+A, Enter and Space as keys" "$W/unicode.want"
+    nothing_held "E1: no key left down after local text and shortcuts" "$m"
+    kb_stop
+    VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "E1: Spanish keyboard failed to start"; end_session 0; return; }
+    kb m0 l0 s300
+    m=$(server_mark)
+    kb +40 -40 +30 -30 +40 -40 +18 -18 s300
+    printf '%s\n' "unicode 0000 00E1" "unicode 8000 00E1" \
+        "unicode 0000 00E9" "unicode 8000 00E9" > "$W/accents.want"
+    settled 3 events_are "$W/accents.want" "$m" key unicode
+    same "E1: two Spanish accents send only á and é, without physical dead keys" "$W/accents.want"
+    nothing_held "E1: no key left down after accents" "$m"
+    m=$(server_mark)
+    kb +100 m128 +3 -3 m0 -100 s300
+    printf '%s\n' "unicode 0000 0040" "unicode 8000 0040" > "$W/altgr.want"
+    settled 3 events_are "$W/altgr.want" "$m" key unicode
+    same "E1: AltGr+2 on a Spanish keyboard sends only @, without AltGr" "$W/altgr.want"
+    kb_stop
+    kb_start || fail "E1: could not restore the US keyboard"
+    end_session 0
+}
+
+case_E1T() {
+    local m d=$W/E1T
+    mouse_server E1T || return
+    [ -x "$BIN/rustytsc" ] || { fail "E1T: $BIN/rustytsc is missing: scripts/cargo.sh build -p rustytsc"; return; }
+    mkdir -p "$d/config/freerdp/server" "$d/data"
+    cp "$W/rt.crt" "$d/config/freerdp/server/127.0.0.1_$RT_PORT.pem"
+    printf 'full address:s:%s\r\nusername:s:%s\r\nscreen mode id:i:1\r\nrustytsc local text:i:1\r\n' "$RT_HOST" "$RT_USER" > "$d/E1T.rdp"
+    LOG=$d/app.log
+    env XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data" timeout 20 "$BIN/rustytsc" --import="$d/E1T.rdp" < /dev/null > "$d/import.log" 2>&1
+    env XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data" GDK_BACKEND=wayland setsid timeout 100 "$BIN/rustytsc" --new-instance \
+        --session-binary="$BIN/rustytsc-session" --session-output=inherit --connect=E1T --credentials-fd=3 \
+        3< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") {KB_IN}>&- {KB_OUT}<&- < /dev/null > "$LOG" 2>&1 &
+    wait_log "session 1: connected" 40 || { fail "E1T: no connection"; tail -5 "$LOG"; return; }
+    wait_win '^E1T' 10 || { fail "E1T: no window: $(wins)"; return; }
+    sleep 1
+    kb m0 l0 s300
+    m=$(server_mark)
+    kb +30 -30 +29 m4 +46 -46 m0 -29 +100 m8 +33 -33 m0 -100 +57 -57 s300
+    printf '%s\n' "unicode 0000 0061" "unicode 8000 0061" \
+        "key 0000 001D" "key 0000 002E" "key 8000 002E" "key 8000 001D" \
+        "key 0100 0038" "key 0000 0021" "key 8000 0021" "key 8100 0038" \
+        "key 0000 0039" "key 8000 0039" > "$W/e1t.want"
+    settled 5 events_are "$W/e1t.want" "$m" key unicode
+    same "E1T: in the app: a as Unicode; Ctrl+C, the right Alt+F and Space as keys" "$W/e1t.want"
+    kb_stop
+    VK_SYMBOLS="pc+es+inet(evdev)" kb_start || { fail "E1T: Spanish keyboard failed to start"; return; }
+    kb m0 l0 s500
+    m=$(server_mark)
+    kb +40 -40 +30 -30 +100 m128 +3 -3 m0 -100 s300
+    printf '%s\n' "unicode 0000 00E1" "unicode 8000 00E1" "unicode 0000 0040" "unicode 8000 0040" > "$W/e1t.want"
+    settled 5 events_are "$W/e1t.want" "$m" key unicode
+    same "E1T: in the app, on a Spanish keyboard: only á and @, neither the dead key nor AltGr" "$W/e1t.want"
+    nothing_held "E1T: no key left down" "$m"
+    kb_stop
+    kb_start || fail "E1T: could not restore the US keyboard"
+    grep -aqE "panicked|CRITICAL" "$LOG" && fail "E1T: in the app's log: $(grep -aE -m2 "panicked|CRITICAL" "$LOG" | tr '\n' ';')"
+    smoke_term "^$BIN/rustytsc "
+    smoke_term "^$BIN/rustytsc-session "
+}
+
 # The shared session first, then the cases with sessions of their own.
 for c in E3 E1 E2 E5; do
     run "$c" || continue
@@ -978,7 +1055,8 @@ for c in E3 E1 E2 E5; do
     "case_$c"
 done
 [ -n "${INPUT_UP:-}" ] && end_session 0
-for c in E6 E6T R5 G6 B5; do
+run E1 && case_E1_unicode
+for c in E1T E6 E6T R5 G6 B5; do
     run "$c" || continue
     echo "--- $c"
     LOG=/dev/null SERVER_LOG=

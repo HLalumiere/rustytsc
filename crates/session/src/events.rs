@@ -38,6 +38,8 @@ pub enum Event {
     /// The server changed the pointer shape.
     Cursor(CursorShape),
     Clip(ClipEvent),
+    /// The server takes no Unicode input.
+    NoUnicode,
     /// The connection broke; auto-reconnect tries again (attempt, of at most).
     Reconnecting(u32, u32),
     /// The session is on a new connection: auto-reconnect brought it back, or the server

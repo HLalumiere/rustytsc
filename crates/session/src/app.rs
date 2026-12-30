@@ -76,10 +76,13 @@ mod shortcuts;
 mod testpanel;
 
 /// evdev codes used for local shortcuts and pointer buttons.
+const KEY_TAB: u32 = 15;
+const KEY_RIGHT_ALT: u32 = 100;
 const KEY_ENTER: u32 = 28;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const KEY_M: u32 = 50;
+const KEY_SPACE: u32 = 57;
 const KEY_V: u32 = 47;
 const KEY_INSERT: u32 = 110;
 const KEY_PAGEUP: u32 = 104;
@@ -370,6 +373,13 @@ pub struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer<()>>,
     mods: Modifiers,
+    /// Send printable text in the local layout, including repeats.
+    pub local_text: bool,
+    /// The evdev keys seen to pick a character ([`picks_a_character`]): held while they are
+    /// in `swallowed`.
+    level_keys: HashSet<u32>,
+    /// Dead keys and Compose, for `local_text`.
+    compose: crate::compose::Composer,
     /// Scancodes currently held down on the server, released if focus is lost.
     pressed: HashSet<u32>,
     /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
@@ -585,6 +595,9 @@ impl App {
             keyboard: None,
             pointer: None,
             mods: Modifiers::default(),
+            local_text: false,
+            level_keys: HashSet::new(),
+            compose: Default::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
             alt_alone: false,
@@ -702,6 +715,11 @@ impl App {
     /// Handle a message from the session threads.
     pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
         match ev {
+            Event::NoUnicode => {
+                if std::mem::take(&mut self.local_text) {
+                    eprintln!("keyboard: the remote computer takes no characters, only keys; its own layout says what they type");
+                }
+            }
             Event::Connected(w, h) => {
                 // Authenticated and connected. The live test runner waits for this line.
                 if !self.signed_in_said {
@@ -1586,9 +1604,8 @@ impl App {
     /// locally, as in mstsc. Pause without Ctrl uses FreeRDP's pause sequence. A key with no
     /// scancode that still produced `text` (keyboard-specific symbol keys) is sent as Unicode.
     ///
-    /// Keys go to the server as physical positions, so the remote session's own keyboard
-    /// layout and IME turn them into characters; the local layout and any local IME
-    /// (this client doesn't use text-input) play no part. `keysym` goes with each: what
+    /// By default keys go as physical positions, so the remote session's own keyboard
+    /// layout and IME turn them into characters. `keysym` goes with each: what
     /// the key types in the local layout as it is now (its level, its group; a dead key
     /// as the dead key it is, uncomposed), or 0 where nobody knows. A protocol that names
     /// keys by what they type goes by that, and the server makes characters of dead keys.
@@ -1631,7 +1648,46 @@ impl App {
             }
             return;
         }
-        let Some(sc) = keymap::scancode(evdev) else {
+        if down && evdev == KEY_TAB && self.rail.is_some() && !self.shortcuts_wanted() && altgr_held(&self.pressed, &self.swallowed) {
+            // Desktops keep Alt+Tab, but not AltGr+Tab, which is Alt+Tab to Windows: its
+            // window switcher has no place among a program's windows here. (An AltGr kept
+            // here counts too: a Tab by itself isn't what was meant.)
+            // One held since before AltGr is down there: its release has to go.
+            if !keymap::scancode(evdev).is_some_and(|sc| self.pressed.contains(&sc)) {
+                self.swallow(evdev);
+            }
+            return;
+        }
+        // With local text, the keysym says what a press types, after any dead key.
+        let mut composed = None;
+        let level_held = self.level_keys.iter().any(|k| self.swallowed.contains(k));
+        if down && self.local_text && keysym == 0 && level_held && !self.mods.ctrl && !self.mods.alt && !self.mods.logo {
+            // Nothing on the key at that level: Windows, not told of AltGr, would type the
+            // plain character.
+            self.swallow(evdev);
+            return;
+        }
+        if down && self.local_text && keysym != 0 {
+            if picks_a_character(Keysym::new(keysym)) {
+                // Its part is done here. A Windows layout without AltGr takes it for Alt,
+                // and drops the character that comes with it.
+                self.level_keys.insert(evdev);
+                self.swallow(evdev);
+                return;
+            }
+            let shortcut = self.mods.ctrl || self.mods.alt || self.mods.logo;
+            let Some(t) = self.compose.press(evdev, Keysym::new(keysym), repeat, shortcut) else {
+                // Part of a sequence: the server hears nothing of it, repeats and release too.
+                self.swallow(evdev);
+                return;
+            };
+            composed = Some(t);
+        }
+        let text = composed.as_deref().or(text);
+        let unicode = down && self.local_text && printable_text(&self.mods, text) && !is_space(evdev, text);
+        let Some(sc) = keymap::scancode(evdev).filter(|_| !unicode) else {
+            // Each repeat supplies its own text. Nothing goes into `pressed`, so
+            // the physical release (even with different modifiers) has no key to lift.
             if let (true, Some(t)) = (down, text) {
                 for code in t.encode_utf16() {
                     self.send(InputEvent::Unicode { code, down: true });
@@ -2190,6 +2246,33 @@ impl KeyboardHandler for App {
     }
 }
 
+/// AltGr, and the like: they only choose which of a key's characters it types. (The right
+/// Alt of a layout without AltGr is an Alt.)
+fn picks_a_character(key: Keysym) -> bool {
+    matches!(
+        key,
+        Keysym::ISO_Level3_Shift | Keysym::ISO_Level3_Latch | Keysym::ISO_Level3_Lock | Keysym::ISO_Level5_Shift | Keysym::ISO_Level5_Latch | Keysym::ISO_Level5_Lock | Keysym::Mode_switch
+    )
+}
+
+/// Shift and level selectors such as AltGr can make text. A shortcut can also
+/// carry printable text, and Enter, Tab and Backspace can carry control characters.
+fn printable_text(mods: &Modifiers, text: Option<&str>) -> bool {
+    !mods.ctrl && !mods.alt && !mods.logo && text.is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+/// The space bar typing a space goes as a key: every layout has it there, and Windows'
+/// buttons and check boxes act on the key, not on the character. (After a dead key it may
+/// type something else, which goes as text.)
+fn is_space(evdev: u32, text: Option<&str>) -> bool {
+    evdev == KEY_SPACE && text == Some(" ")
+}
+
+/// AltGr is held: on the server (`pressed`), or only here (`swallowed`).
+fn altgr_held(pressed: &HashSet<u32>, swallowed: &HashSet<u32>) -> bool {
+    pressed.contains(&keymap::ALT_GR) || swallowed.contains(&KEY_RIGHT_ALT)
+}
+
 /// How far a frame's scrolling turns the wheel, in 120ths of a notch (Wayland's sign:
 /// positive = down/right). A wheel says it in them since wl_pointer 8, less than a notch at
 /// a time where it is a fine one, and in whole notches before. A touchpad has neither: 15 px
@@ -2234,6 +2317,7 @@ impl App {
     pub(super) fn keys_left(&mut self) {
         self.held_on_leave.extend(std::mem::take(&mut self.pressed));
         self.win_key = None;
+        self.compose.reset();
         if let Some(t) = self.release_timer.take() {
             self.loop_handle.remove(t);
         }
@@ -2809,6 +2893,50 @@ mod tests {
         assert!(!waits_for_frame(true, false, Some(drawn), soon));
         assert!(!waits_for_frame(true, true, None, soon));
         assert!(!waits_for_frame(true, true, Some(drawn), drawn + RESIZE_FRAME_WAIT));
+    }
+
+    #[test]
+    fn local_text_leaves_shortcuts_and_control_keys_alone() {
+        use super::{printable_text, Modifiers};
+        let mut mods = Modifiers::default();
+        assert!(printable_text(&mods, Some("ñ🎉")));
+        for text in [None, Some(""), Some("\r"), Some("\t"), Some("\u{8}"), Some("\u{7f}")] {
+            assert!(!printable_text(&mods, text));
+        }
+        mods.shift = true;
+        assert!(printable_text(&mods, Some("A")));
+        mods.ctrl = true;
+        assert!(!printable_text(&mods, Some("C")));
+        mods.ctrl = false;
+        mods.alt = true;
+        assert!(!printable_text(&mods, Some("F")));
+        mods.alt = false;
+        mods.logo = true;
+        assert!(!printable_text(&mods, Some("E")));
+    }
+
+    #[test]
+    fn the_space_bar_stays_a_key_unless_it_types_something_else() {
+        use super::{is_space, KEY_ENTER, KEY_SPACE};
+        assert!(is_space(KEY_SPACE, Some(" ")));
+        for (key, text) in [(KEY_SPACE, Some("'")), (KEY_SPACE, Some("\u{a0}")), (KEY_SPACE, None), (KEY_ENTER, Some(" "))] {
+            assert!(!is_space(key, text));
+        }
+    }
+
+    #[test]
+    fn local_text_keeps_altgr_here_but_not_alt() {
+        use super::{picks_a_character, Keysym};
+        assert!([Keysym::ISO_Level3_Shift, Keysym::ISO_Level5_Latch, Keysym::ISO_Level3_Lock].into_iter().all(picks_a_character));
+        assert!(![Keysym::Alt_L, Keysym::Alt_R, Keysym::Shift_L, Keysym::Control_R].into_iter().any(picks_a_character));
+    }
+
+    #[test]
+    fn altgr_is_held_whether_the_server_has_it_or_not() {
+        use super::{altgr_held, keymap, HashSet, KEY_RIGHT_ALT, KEY_TAB};
+        let none = HashSet::new();
+        assert!(altgr_held(&HashSet::from([keymap::ALT_GR]), &none) && altgr_held(&none, &HashSet::from([KEY_RIGHT_ALT])));
+        assert!(!altgr_held(&HashSet::from([0x38]), &HashSet::from([KEY_TAB])), "the left Alt isn't it");
     }
 
     #[test]

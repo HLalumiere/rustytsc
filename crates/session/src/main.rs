@@ -36,6 +36,7 @@ mod cli;
 mod clipformat;
 mod consent;
 mod cliptext;
+mod compose;
 mod cursor;
 mod desktop;
 mod events;
@@ -534,6 +535,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.set_keyboard_hook(cfg.keyboard_hook);
+    app.local_text = cfg.local_text;
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();
