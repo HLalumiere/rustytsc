@@ -292,7 +292,7 @@ EOF
 
 # mouse_server: rt-server for a case (E6, E6T): sevents and the like read its log.
 mouse_server() {
-    [ -n "${RT_PID:-}" ] || rt_start_server || { fail "$1: no rt-server"; return 1; }
+    [ -n "${RT_PID:-}" ] || rt_start_server --log-keys || { fail "$1: no rt-server"; return 1; }
     SERVER_LOG=$W/rt-server.log
 }
 # watch_mouse CASE: CONN, the connection just made, whose mouse events go in the log.
