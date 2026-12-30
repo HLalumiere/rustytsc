@@ -244,6 +244,11 @@ that both ask share a session, and the second doesn't ask; the session is open o
 - **A program hidden away** (in the notification area, say) isn't ended by another one's
   last window closing: the session is then disconnected with a notice, not logged off.
 - **A session that is never shared** logs off after 2 s, as before: nothing can join it.
+- **A desktop on the same computer** (reported live, 2026-12-30): a session whose last window
+  closed is told to log off now, and the desktop connects after it. Before, Windows asked in
+  that session, about 4 s later, whether to let the desktop in: a question about a session
+  nobody used. When the 15 s were over first, it signed both out instead. With windows open the desktop connects as ever: Windows' question
+  shows among them. Control: `rail-smoke.sh`, `together`.
 - **When a program is over:** 5 s after its last window went, where the server names the
   windows' programs. Otherwise, when the session ends.
 - **An open session set never to be shared** is asked about too, as a second connection may

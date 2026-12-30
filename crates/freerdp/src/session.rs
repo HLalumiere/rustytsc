@@ -1952,6 +1952,10 @@ unsafe extern "C" fn on_activated(context: *mut c_void, e: *const sys::Activated
             state(ctx).reconnect.store(false, Ordering::SeqCst);
             state(ctx).graphics_failed.store(false, Ordering::SeqCst);
             fit_surface(ctx);
+            // FreeRDP has turned it off if the server didn't say that it takes it.
+            if !SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_UnicodeInput) {
+                state(ctx).handler().no_unicode_input();
+            }
         });
     }
 }
@@ -2802,6 +2806,25 @@ pub(crate) mod tests {
             // The same connection activated anew (a resize, say): they are its own.
             assert_eq!(activated(0), (true, true));
         });
+    }
+
+    #[test]
+    fn a_server_without_unicode_input_is_told_of() {
+        struct Told(Sender<()>);
+        impl Handler for Told {
+            fn no_unicode_input(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        for on in [true, false] {
+            let (tx, rx) = channel();
+            let mut s = settings_for("192.0.2.1", 3389);
+            s.set_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_UnicodeInput, on).unwrap();
+            with_context(s, Told(tx), |ctx| unsafe {
+                on_activated(ctx.cast(), &sys::ActivatedEventArgs { firstActivation: 1, ..Default::default() });
+            });
+            assert_eq!(rx.try_iter().count(), usize::from(!on));
+        }
     }
 
     /// Review 2026-12-26 #29.

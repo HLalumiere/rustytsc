@@ -104,9 +104,12 @@ pub fn is_ctrl(scancode: u32) -> bool {
     matches!(scancode, LEFT_CTRL | 0x11D)
 }
 
+/// AltGr's scancode, the right Alt.
+pub const ALT_GR: u32 = 0x138;
+
 /// Either Alt (AltGr is the right one).
 pub fn is_alt(scancode: u32) -> bool {
-    matches!(scancode, 0x38 | 0x138)
+    matches!(scancode, 0x38 | ALT_GR)
 }
 
 /// Either Windows key.

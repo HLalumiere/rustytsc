@@ -133,8 +133,18 @@ pub struct GatewayConfig {
     pub access_token: Option<String>,
 }
 
+/// What to start when reconnecting leads to a new RemoteApp session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteAppRestore {
+    #[default]
+    Repeat,
+    Programs,
+    Never,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteAppConfig {
+    pub restore: RemoteAppRestore,
     pub program: String,
     pub name: Option<String>,
     pub cmdline: Option<String>,
@@ -207,6 +217,7 @@ pub struct RdpConfig {
     pub alternate_shell: Option<String>,
     pub shell_working_directory: Option<String>,
     pub keyboard_hook: KeyboardHook,
+    pub local_text: bool,
     pub auto_reconnect: bool,
     pub auto_reconnect_max_retries: u32,
     pub display: DisplayConfig,
@@ -255,6 +266,11 @@ impl RdpConfig {
             .unwrap_or_default();
 
         let remote_app = (i("remoteapplicationmode", 0) != 0).then(|| RemoteAppConfig {
+            restore: match i("rustytsc remoteapp restore", 0) {
+                1 => RemoteAppRestore::Programs,
+                2 => RemoteAppRestore::Never,
+                _ => RemoteAppRestore::Repeat,
+            },
             program: f.get_str("remoteapplicationprogram").unwrap_or_default().to_string(),
             name: non_empty(f.get_str("remoteapplicationname")),
             cmdline: non_empty(f.get_str("remoteapplicationcmdline")),
@@ -296,6 +312,7 @@ impl RdpConfig {
             kdc_proxy: non_empty(f.get_str("kdcproxyname")),
             alternate_shell: non_empty(f.get_str("alternate shell")),
             shell_working_directory: non_empty(f.get_str("shell working directory")),
+            local_text: b("rustytsc local text", false) && b("rustytsc unicode input", true),
             keyboard_hook: match i("keyboardhook", 2) {
                 0 => KeyboardHook::Local,
                 1 => KeyboardHook::Remote,
@@ -398,6 +415,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remoteapp_restore_is_per_connection() {
+        let restore = |line: &str| RdpFile::parse_str(&format!("remoteapplicationmode:i:1\n{line}\n")).config().remote_app.unwrap().restore;
+        assert_eq!(restore(""), RemoteAppRestore::Repeat);
+        assert_eq!(restore("rustytsc remoteapp restore:i:0"), RemoteAppRestore::Repeat);
+        assert_eq!(restore("rustytsc remoteapp restore:i:1"), RemoteAppRestore::Programs);
+        assert_eq!(restore("rustytsc remoteapp restore:i:2"), RemoteAppRestore::Never);
+    }
+
+    #[test]
     fn address_forms() {
         let p = |s| Address::parse(s, 3389);
         assert_eq!(p("srv"), Some(Address { host: "srv".into(), port: 3389 }));
@@ -426,6 +452,7 @@ mod tests {
         assert_eq!(c.display.bpp, 32);
         assert!(c.redirection.clipboard);
         assert_eq!(c.keyboard_hook, KeyboardHook::FullscreenOnly);
+        assert!(!c.local_text);
         assert!(c.remote_app.is_none());
         assert!(c.security.signed_scope.is_none());
     }

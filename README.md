@@ -218,6 +218,7 @@ New since 1.5.1:
 - **Word's Find and Replace** (1.10.1, RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
 - **Reconnecting after a sign-out** (1.10.1): if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
 - **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
+- **RemoteApp after a reconnect:** under RemoteApp → “If reconnecting starts a new session”, choose what to reopen (`rustytsc remoteapp restore:i:0` in the connection file). `0` keeps the original behaviour, including arguments and files. `1` starts each confirmed executable once without arguments: Windows must have acknowledged the launch and identified a matching open window. Use an executable name or path; published aliases, which may run commands, are skipped. `2` reopens nothing. All three keep new requests and leave a session that comes back with its windows alone. If nothing is left to start in a new session, the client disconnects without asking Windows to log off, and a notification says so.
 - **`rustytsc --wait`** (1.10.0) stays until the program or connection it started is over, for scripts and tools such as WinApps.
 - **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 - **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
@@ -297,6 +298,15 @@ Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](ht
 - `rustytsc work.rdp "--app=||excel"` opens one remote program in windows of its own ([RemoteApp](https://github.com/HLalumiere/rustytsc/wiki/RemoteApp)).
 
 [Getting Started](https://github.com/HLalumiere/rustytsc/wiki/Getting-Started) walks through the first connection.
+
+### Keyboard layout per RDP connection
+
+In **Local Resources → Keyboard**, the same settings apply to a desktop and to RemoteApp:
+
+- **Windows keyboard layout** defaults to `0`: the remote account keeps its layout. To request another, enter its Windows layout ID in decimal, for example `1034` for Spanish (`rustytsc keyboard layout:i:1034` in the `.rdp` file).
+- **Type text with the local layout** (`rustytsc local text:i:1`) sends printable characters as Unicode. Shortcuts, navigation and the space bar still use key positions, so you can also choose a Windows layout for them. The advanced **Unicode input** setting must be on (the default).
+
+Local text takes the symbols of the local layout, in windows and tabs, and combines dead keys and the Compose key here, with the locale's compose table. It doesn't connect to a local input method. For a remote input method, dead keys composed by Windows or programs that read physical keys, leave local text off.
 
 ## Documentation
 

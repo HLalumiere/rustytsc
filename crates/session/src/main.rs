@@ -36,6 +36,7 @@ mod cli;
 mod clipformat;
 mod consent;
 mod cliptext;
+mod compose;
 mod cursor;
 mod desktop;
 mod events;
@@ -304,6 +305,14 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
             join::Next::Failed(why) => return Err(why),
         }
     }
+    // A desktop has a RemoteApp session there end first, if that one has no window left.
+    if protocol == Protocol::Rdp && cfg.remote_app.is_none() && connects {
+        match join::ask_desktop(&opts, &with_switches(&opts, &applied.clone().unwrap_or_default())) {
+            join::Next::Connect => {}
+            join::Next::Done => return Ok(ExitCode::SUCCESS),
+            join::Next::Failed(why) => return Err(why),
+        }
+    }
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
@@ -390,7 +399,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     if let Some(r) = &cfg.remote_app {
         // (Nothing joins one that is never shared: it needn't wait for the next program.)
         let alone = applied.as_ref().and_then(|f| f.get_bool("disableconnectionsharing")).unwrap_or(false);
-        app.enable_remote_app(&r.program, join::arguments(r), opts.host_fd.is_some() && !alone, opts.logoff_after)?;
+        app.enable_remote_app(r, opts.host_fd.is_some() && !alone, opts.logoff_after)?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
     // Shown by the app (in a tab or a window of its own): it gets our pictures, we get
@@ -526,6 +535,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.set_keyboard_hook(cfg.keyboard_hook);
+    app.local_text = cfg.local_text;
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();

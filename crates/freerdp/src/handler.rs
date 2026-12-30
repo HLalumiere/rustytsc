@@ -272,6 +272,10 @@ pub trait Handler: Send + 'static {
         let _ = (attempt, max);
     }
 
+    /// The server takes no Unicode input, or the settings allow none: characters sent are
+    /// lost (session thread, at each new connection).
+    fn no_unicode_input(&mut self) {}
+
     /// Auto-reconnect succeeded: the session is back on a new connection, same desktop.
     fn reconnected(&mut self) {}
 

@@ -24,6 +24,8 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
 
 use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
+use smithay_client_toolkit::seat::keyboard::Keysym;
+
 use crate::cursor::CursorShape;
 use crate::render::ReadInto;
 use crate::desktop::add_damage;
@@ -47,9 +49,9 @@ pub struct Hosted {
     drawn_as: Option<Shown>,
     /// The pointer's last place on the desktop (buttons go there).
     at: (i32, i32),
-    /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
+    /// Modifier keys held in the app (evdev code, [`modifier_bit`]): our shortcuts read Ctrl and Alt
     /// from the Wayland keyboard, which the app's keys don't go through.
-    held_mods: u8,
+    held_mods: Vec<(u32, u8)>,
     /// Keys held in the app (evdev codes): a press of one already held is GTK's
     /// auto-repeat, which the protocol doesn't mark.
     held_keys: Vec<u32>,
@@ -322,9 +324,24 @@ impl Hosted {
     }
 }
 
-/// The bit for a modifier key (evdev code) held in the app: Ctrl, Alt (not AltGr, as
-/// the keyboard's own Alt), Shift, Win, left and right apart.
-fn modifier_bit(code: u32) -> Option<u8> {
+/// The bit for a modifier key pressed in the app: Ctrl, Alt (not AltGr), Shift, Win, left
+/// and right apart. By what the layout makes of it (`keysym`), as for our own windows: the
+/// right Alt is an Alt on some and AltGr on others, and the right Ctrl a level key on a few.
+/// Where nobody knows (0), by its place (evdev `code`).
+fn modifier_bit(code: u32, keysym: u32) -> Option<u8> {
+    if keysym != 0 {
+        return Some(match Keysym::new(keysym) {
+            Keysym::Control_L => 1,
+            Keysym::Control_R => 2,
+            Keysym::Alt_L | Keysym::Meta_L => 4,
+            Keysym::Alt_R | Keysym::Meta_R => 128,
+            Keysym::Shift_L => 8,
+            Keysym::Shift_R => 16,
+            Keysym::Super_L => 32,
+            Keysym::Super_R => 64,
+            _ => return None,
+        });
+    }
     Some(match code {
         29 => 1,    // left Ctrl
         97 => 2,    // right Ctrl
@@ -339,7 +356,7 @@ fn modifier_bit(code: u32) -> Option<u8> {
 
 /// Ctrl, Alt, Shift and Win from the modifier keys `held`.
 fn modifiers(held: u8) -> (bool, bool, bool, bool) {
-    (held & 3 != 0, held & 4 != 0, held & 24 != 0, held & 96 != 0)
+    (held & 3 != 0, held & 132 != 0, held & 24 != 0, held & 96 != 0)
 }
 
 /// Where two rectangles overlap, if they do.
@@ -472,7 +489,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, asked_back: Cell::new(false), attention, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), drawn_as: None, at: (0, 0), held_mods: Vec::new(), held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, asked_back: Cell::new(false), attention, bye: false, shares: false, shared: false, reading: Default::default(), polling: false, fences: 0, flushing: Default::default(), perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         // One that keeps its socket open without reading it is found out meanwhile, so
         // that nothing waits for it to show us.
         self.loop_handle
@@ -797,6 +814,7 @@ impl App {
         let held = std::mem::take(&mut self.pressed);
         self.let_go_all(held);
         self.swallowed.clear();
+        self.compose.reset();
         self.host_modifiers(None);
         if let Some(h) = self.hosted.as_mut() {
             h.held_keys.clear();
@@ -815,12 +833,13 @@ impl App {
         // In its own window: the tab's input and size no longer apply.
         // The clipboard still goes through the app (a paste there of a remote copy).
         if self.hosted.as_ref().is_some_and(|h| h.detached)
-            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::StartProgram { .. } | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+            && !matches!(m, ToSession::Attach | ToSession::Dmabuf(_) | ToSession::Disconnect | ToSession::StartProgram { .. } | ToSession::MakeWay | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
         {
             return;
         }
         match m {
             ToSession::StartProgram { id, program, arguments } => self.start_program(id, program, arguments),
+            ToSession::MakeWay => self.rail_make_way(),
             ToSession::Size { width, height, scale } => {
                 if let Some(h) = self.hosted.as_mut() {
                     h.scale = scale;
@@ -864,7 +883,7 @@ impl App {
                 self.host_sync_locks();
             }
             ToSession::Key { code, pressed, keysym } => {
-                self.host_modifiers(Some((code, pressed)));
+                self.host_modifiers(Some((code, pressed, keysym)));
                 // A repeat is passed as one, so shortcuts held down act once.
                 let repeat = self.hosted.as_mut().is_some_and(|h| is_repeat(&mut h.held_keys, code, pressed));
                 self.key(code, keysym, None, pressed, repeat);
@@ -1097,20 +1116,19 @@ impl App {
         Some((index, ids.len() as u32, r.width.max(0) as u32, r.height.max(0) as u32))
     }
 
-    /// Note modifier key `key` (evdev code, pressed) from the app, or none held (`None`:
+    /// Note modifier key `key` (evdev code, pressed, keysym) from the app, or none held (`None`:
     /// the view lost the keyboard), for our shortcuts (Ctrl+Alt+PgDn, F12, ...).
-    fn host_modifiers(&mut self, key: Option<(u32, bool)>) {
+    fn host_modifiers(&mut self, key: Option<(u32, bool, u32)>) {
         let Some(h) = self.hosted.as_mut() else { return };
         match key {
-            None => h.held_mods = 0,
-            Some((code, pressed)) => {
-                let Some(bit) = modifier_bit(code) else { return };
-                if pressed {
-                    h.held_mods |= bit;
-                } else {
-                    h.held_mods &= !bit;
-                }
+            None => h.held_mods.clear(),
+            Some((code, true, keysym)) => {
+                let Some(bit) = modifier_bit(code, keysym) else { return };
+                h.held_mods.retain(|(c, _)| *c != code);
+                h.held_mods.push((code, bit));
             }
+            // What it was as it was pressed: a release names no keysym, or another level's.
+            Some((code, false, _)) => h.held_mods.retain(|(c, _)| *c != code),
         }
         self.host_apply_modifiers();
     }
@@ -1118,7 +1136,7 @@ impl App {
     /// Our shortcuts' modifiers from those held in the app.
     fn host_apply_modifiers(&mut self) {
         let Some(h) = self.hosted.as_ref() else { return };
-        let (ctrl, alt, shift, logo) = modifiers(h.held_mods);
+        let (ctrl, alt, shift, logo) = modifiers(h.held_mods.iter().fold(0, |all, (_, bit)| all | bit));
         self.mods.ctrl = ctrl;
         self.mods.alt = alt;
         self.mods.shift = shift;
@@ -1714,15 +1732,20 @@ mod tests {
     fn modifiers_from_the_apps_keys() {
         let mut held = 0;
         for code in [29, 56] {
-            held |= modifier_bit(code).unwrap();
+            held |= modifier_bit(code, 0).unwrap();
         }
         assert_eq!(modifiers(held), (true, true, false, false));
-        held &= !modifier_bit(29).unwrap();
+        held &= !modifier_bit(29, 0).unwrap();
         assert_eq!(modifiers(held), (false, true, false, false));
-        assert_eq!(modifiers(modifier_bit(97).unwrap() | modifier_bit(54).unwrap() | modifier_bit(126).unwrap()), (true, false, true, true));
+        assert_eq!(modifiers(modifier_bit(97, 0).unwrap() | modifier_bit(54, 0).unwrap() | modifier_bit(126, 0).unwrap()), (true, false, true, true));
         // AltGr and letters are no modifiers here.
-        assert_eq!(modifier_bit(100), None);
-        assert_eq!(modifier_bit(30), None);
+        assert_eq!(modifier_bit(100, 0), None);
+        assert_eq!(modifier_bit(30, 0), None);
+        // The layout's word first: the right Alt as an Alt or as AltGr, the right Ctrl as a
+        // level key.
+        assert_eq!(modifiers(modifier_bit(100, Keysym::Alt_R.raw()).unwrap()), (false, true, false, false));
+        assert_eq!(modifier_bit(100, Keysym::ISO_Level3_Shift.raw()), None);
+        assert_eq!(modifier_bit(97, Keysym::ISO_Level5_Shift.raw()), None);
     }
 
     #[test]
