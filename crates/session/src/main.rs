@@ -383,7 +383,7 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
     if let Some(r) = &cfg.remote_app {
         // (Nothing joins one that is never shared: it needn't wait for the next program.)
         let alone = applied.as_ref().and_then(|f| f.get_bool("disableconnectionsharing")).unwrap_or(false);
-        app.enable_remote_app(&r.program, join::arguments(r), opts.host_fd.is_some() && !alone, opts.logoff_after)?;
+        app.enable_remote_app(r, opts.host_fd.is_some() && !alone, opts.logoff_after)?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
     // Shown by the app (in a tab or a window of its own): it gets our pictures, we get

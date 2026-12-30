@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use freerdp::{RailApplication, RailCommand};
 use hostproto::ToApp;
+use rdpfile::RemoteAppRestore;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 
 use super::App;
@@ -73,6 +74,23 @@ impl Program {
         !name.is_empty() && (self.image == name || program_name(&self.program) == name)
     }
 
+    /// Only a literal executable we requested can be repeated without a command line.
+    /// A published alias may itself stand for a command. Never run a server-supplied path.
+    fn confirmed(&self, a: &RailApplication) -> Option<String> {
+        let path = if a.image.is_empty() { &a.id } else { &a.image };
+        let path = path.to_ascii_lowercase();
+        let (_, file) = path.rsplit_once('\\')?;
+        let stem = file.strip_suffix(".exe")?;
+        if stem.is_empty() || stem == APP_HOST || self.program.starts_with('|') {
+            return None;
+        }
+        let requested = self.program.to_ascii_lowercase().replace('/', "\\");
+        // A bare name such as "notepad" is fine. Don't mistake a script, a document
+        // or a command with switches for an executable with its suffix left off.
+        let bare = requested == stem && !stem.contains('.') && !stem.contains(char::is_whitespace);
+        (requested == path || requested == file || bare).then_some(path)
+    }
+
     fn takes(&mut self, window: u32) {
         self.windows.insert(window);
         (self.seen, self.bare) = (true, None);
@@ -128,6 +146,7 @@ impl From<Told> for ToApp {
 #[derive(Default)]
 pub(super) struct Programs {
     list: Vec<Program>,
+    pub(super) restore: RemoteAppRestore,
     /// The server takes programs: not before it is ready, nor while the connection is down.
     ready: bool,
     /// The connection was made again, and it isn't clear yet to which session: what is
@@ -223,11 +242,19 @@ impl Programs {
 
     /// The connection is made again, perhaps to another session, with the user having closed
     /// the windows `closing` just before.
-    pub(super) fn reconnected(&mut self, closing: &HashSet<u32>) {
+    pub(super) fn reconnected<'a>(&mut self, closing: &HashSet<u32>, shown: impl Fn(u32) -> Option<&'a RailApplication>) {
         // Broken again before that was settled: it is as it was then.
         if !std::mem::replace(&mut self.unsettled, true) {
+            let mut confirmed = HashSet::new();
             for p in &mut self.list {
-                p.again = !p.seen || p.windows.iter().any(|w| !closing.contains(w));
+                let mut open = p.windows.iter().filter(|w| !closing.contains(*w));
+                p.again = match self.restore {
+                    RemoteAppRestore::Repeat => !p.seen || open.next().is_some(),
+                    RemoteAppRestore::Programs => {
+                        p.started && open.filter_map(|&w| shown(w)).filter_map(|a| p.confirmed(a)).any(|path| confirmed.insert(path))
+                    }
+                    RemoteAppRestore::Never => false,
+                };
             }
         }
     }
@@ -239,16 +266,23 @@ impl Programs {
         self.unsettled = false;
     }
 
-    /// The session is a new one: what ran is to be started again, all of it. The others are
-    /// over: what to tell the app.
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Only now do we know the session is new. Requests that haven't gone out yet
+    /// keep their arguments, even if they came after the snapshot.
     pub(super) fn anew(&mut self) -> Vec<Told> {
         self.settled();
         // The user closed all of them, or so it looks: the caller knows better.
-        if !self.list.iter().any(|p| p.again) {
+        if self.restore == RemoteAppRestore::Repeat && !self.list.iter().any(|p| p.again) {
             self.list.iter_mut().for_each(|p| p.again = true);
         }
-        let over = self.list.extract_if(.., |p| !p.again).map(|p| Told::Over(p.id)).collect();
+        let over = self.list.extract_if(.., |p| !p.again && (p.asked.is_some() || p.told)).map(|p| Told::Over(p.id)).collect();
         for p in &mut self.list {
+            if self.restore == RemoteAppRestore::Programs && p.asked.is_some() {
+                p.arguments.clear();
+            }
             (p.asked, p.started, p.seen, p.bare) = (None, false, false, None);
             p.windows.clear();
             p.processes.clear();
@@ -588,7 +622,7 @@ mod tests {
         p.lost();
         let later = now + OVER_AFTER * 2;
         assert!(p.over(later).is_empty());
-        p.reconnected(&HashSet::new());
+        p.reconnected(&HashSet::new(), |_| None);
         p.settled();
         assert_eq!(p.next(later), None, "no timer would tell");
         assert_eq!(p.over(later), [Told::Over(1)]);
@@ -636,7 +670,7 @@ mod tests {
         assert_eq!(p.answered("||excel", None), None, "it isn't mistaken for a later one");
         p.ask(2, "||paint".into(), String::new()).unwrap();
         assert!(p.due(now).is_empty(), "nothing is asked for while it is down");
-        p.reconnected(&HashSet::new());
+        p.reconnected(&HashSet::new(), |_| None);
         assert!(p.due(now).is_empty() && p.lost().is_empty(), "nor before the server is ready");
         p.settled();
         assert_eq!(p.due(now), [("||paint".to_string(), String::new())]);
@@ -660,12 +694,12 @@ mod tests {
         // Excel's window was asked to close just before the break. The old windows go before
         // it is known that the session is a new one.
         p.lost();
-        p.reconnected(&HashSet::from([2]));
+        p.reconnected(&HashSet::from([2]), |_| None);
         (1..=3).for_each(|w| p.window_gone(w, now));
         assert!(p.over(now + OVER_AFTER).is_empty(), "not settled yet");
         // Broken once more, before it was.
         p.lost();
-        p.reconnected(&HashSet::new());
+        p.reconnected(&HashSet::new(), |_| None);
         assert_eq!(p.anew(), [Told::Over(1)]);
         assert_eq!(p.due(now).into_iter().map(|(p, _)| p).collect::<Vec<_>>(), ["||word", "||paint"]);
         assert_eq!(p.answered("||word", None), None);
@@ -677,16 +711,77 @@ mod tests {
         with(&mut p, 3, "||excel", now);
         p.answered("||excel", None);
         p.lost();
-        p.reconnected(&HashSet::new());
+        p.reconnected(&HashSet::new(), |_| None);
         p.anew();
         p.due(now);
         assert_eq!(p.answered("||paint", Some("gone")), Some(Told::Failed(2, "gone".into())));
         // Nothing but closed ones: whoever calls has reasons to start them.
         let mut p = word(now);
         p.lost();
-        p.reconnected(&HashSet::from([1]));
+        p.reconnected(&HashSet::from([1]), |_| None);
         assert!(p.anew().is_empty());
         assert_eq!(p.due(now).len(), 1);
+    }
+
+    #[test]
+    fn only_confirmed_executables_once_and_new_requests_intact() {
+        let now = Instant::now();
+        let path = r"C:\Program Files\Editor.exe";
+        let editor = windows_says(1, path);
+        let mut p = Programs::first(path, "old.txt".into());
+        p.restore = RemoteAppRestore::Programs;
+        p.began(now);
+        p.answered(path, None);
+        p.window_came(1, now);
+        for (id, name) in [(1, "editor"), (2, "other.exe"), (3, "||editor"), (4, "cmd.exe /c run"), (5, "paint"), (6, "unknown")] {
+            with(&mut p, id, name, now);
+            p.answered(name, None);
+            p.window_came(id + 1, now);
+        }
+        p.lost();
+        p.ask(7, "paint".into(), "new.png".into()).unwrap();
+        let paint = windows_says(2, r"C:\Windows\paint.exe");
+        p.reconnected(&HashSet::from([6]), |id| match id {
+            6 => Some(&paint),
+            7 => None,
+            _ => Some(&editor),
+        });
+        p.window_gone(1, now);
+        p.lost();
+        p.reconnected(&HashSet::new(), |_| None);
+        assert_eq!(p.anew(), (1..=6).map(Told::Over).collect::<Vec<_>>());
+        assert_eq!(p.due(now), [(path.into(), String::new()), ("paint".into(), "new.png".into())]);
+        assert_eq!(p.answered("paint", None), started(7));
+    }
+
+    #[test]
+    fn no_fallback_for_unconfirmed_or_disabled_restore() {
+        let now = Instant::now();
+        for restore in [RemoteAppRestore::Programs, RemoteAppRestore::Never] {
+            let mut p = word(now);
+            p.restore = restore;
+            p.lost();
+            p.reconnected(&HashSet::new(), |_| None);
+            assert_eq!(p.anew(), [Told::Over(FIRST)]);
+            assert!(p.is_empty());
+        }
+    }
+
+    #[test]
+    fn disabled_restore_keeps_the_old_session_and_new_requests() {
+        let now = Instant::now();
+        let mut p = word(now);
+        p.restore = RemoteAppRestore::Never;
+        p.lost();
+        p.reconnected(&HashSet::new(), |_| None);
+        p.settled();
+        assert!(p.due(now).is_empty());
+        assert_eq!(p.number_of(1), Some(FIRST));
+        p.lost();
+        p.reconnected(&HashSet::new(), |_| None);
+        p.ask(1, "paint".into(), "new.png".into()).unwrap();
+        assert_eq!(p.anew(), [Told::Over(FIRST)]);
+        assert_eq!(p.due(now), [("paint".into(), "new.png".into())]);
     }
 
     #[test]
