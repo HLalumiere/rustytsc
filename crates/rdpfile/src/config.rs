@@ -133,8 +133,18 @@ pub struct GatewayConfig {
     pub access_token: Option<String>,
 }
 
+/// What to start when reconnecting leads to a new RemoteApp session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteAppRestore {
+    #[default]
+    Repeat,
+    Programs,
+    Never,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteAppConfig {
+    pub restore: RemoteAppRestore,
     pub program: String,
     pub name: Option<String>,
     pub cmdline: Option<String>,
@@ -256,6 +266,11 @@ impl RdpConfig {
             .unwrap_or_default();
 
         let remote_app = (i("remoteapplicationmode", 0) != 0).then(|| RemoteAppConfig {
+            restore: match i("rustytsc remoteapp restore", 0) {
+                1 => RemoteAppRestore::Programs,
+                2 => RemoteAppRestore::Never,
+                _ => RemoteAppRestore::Repeat,
+            },
             program: f.get_str("remoteapplicationprogram").unwrap_or_default().to_string(),
             name: non_empty(f.get_str("remoteapplicationname")),
             cmdline: non_empty(f.get_str("remoteapplicationcmdline")),
@@ -398,6 +413,15 @@ impl RdpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remoteapp_restore_is_per_connection() {
+        let restore = |line: &str| RdpFile::parse_str(&format!("remoteapplicationmode:i:1\n{line}\n")).config().remote_app.unwrap().restore;
+        assert_eq!(restore(""), RemoteAppRestore::Repeat);
+        assert_eq!(restore("rustytsc remoteapp restore:i:0"), RemoteAppRestore::Repeat);
+        assert_eq!(restore("rustytsc remoteapp restore:i:1"), RemoteAppRestore::Programs);
+        assert_eq!(restore("rustytsc remoteapp restore:i:2"), RemoteAppRestore::Never);
+    }
 
     #[test]
     fn address_forms() {

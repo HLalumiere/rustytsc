@@ -670,15 +670,17 @@ impl App {
     }
 
     /// Show RemoteApp windows instead of the desktop. Needs the GPU (the windows are
-    /// drawn from the graphics pipeline's surfaces). `program` is what it starts, with
-    /// `arguments`; `shared`: the app that shows the session can start more in it.
+    /// drawn from the graphics pipeline's surfaces). `shared`: the app that shows the
+    /// session can start more programs in it.
     /// `logoff_after`: see `--logoff-after`.
-    pub fn enable_remote_app(&mut self, program: &str, arguments: String, shared: bool, logoff_after: Option<u32>) -> Result<(), String> {
+    pub fn enable_remote_app(&mut self, app: &rdpfile::RemoteAppConfig, shared: bool, logoff_after: Option<u32>) -> Result<(), String> {
         if self.gpu.is_none() {
             return Err("RemoteApp needs the GPU renderer for now (not --renderer=shm)".into());
         }
-        self.rail = Some(rail::Rail::new(program, arguments, shared, logoff_after));
-        self.toplevel_icons.set_program(program);
+        let mut rail = rail::Rail::new(&app.program, crate::join::arguments(app), shared, logoff_after);
+        rail.programs.restore = app.restore;
+        self.rail = Some(rail);
+        self.toplevel_icons.set_program(&app.program);
         Ok(())
     }
 

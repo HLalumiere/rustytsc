@@ -122,6 +122,7 @@ const TIPS: &[(&str, &str)] = &[
     // RemoteApp.
     ("remoteapplicationmode", "On: only one program runs, in its own windows on your desktop, as if it were installed here.\nOff: the whole remote desktop is shown."),
     ("remoteapplicationprogram", "The program to run, as published on the server (||name) or its full path there.\nYour administrator can tell you which."),
+    ("rustytsc remoteapp restore", "Repeat the original launches: start the programs again with their arguments, including files and commands.\nReopen confirmed programs only: start each matching executable once, without arguments. Skip aliases and programs whose open windows the server couldn't identify.\nReopen nothing: only start newly requested programs.\nReturning to an existing session leaves its programs alone."),
     ("remoteapplicationcmdline", "Extra words passed to the program when it starts, such as a file name or an option.\nLeave empty for none."),
     ("remoteapplicationname", "A friendly name shown while the program starts.\nIt doesn't change which program runs."),
     ("remoteapplicationfile", "A file on the remote computer the program opens as it starts.\nLeave empty to just start the program."),

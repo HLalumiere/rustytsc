@@ -185,7 +185,7 @@ rt_wait "$W/notifications.log" "^notifications ready" 10 || { echo "the stand-in
 declare -A ADDRESS=([main]=127.0.0.1 [none]=127.0.0.2 [restart]=127.0.0.3 [closed]=127.0.0.4
     [closed2]=127.0.0.5 [farm]=127.0.0.6 [farm2]=127.0.0.7
     [app]=127.0.0.8 [app2]=127.0.0.9 [scale]=127.0.0.10 [smooth]=127.0.0.11 [gone]=127.0.0.12 [follow]=127.0.0.13
-    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21 [local]=127.0.0.22)
+    [taken]=127.0.0.14 [taker]=127.0.0.14 [shared]=127.0.0.15 [asks]=127.0.0.16 [together]=127.0.0.17 [alone]=127.0.0.18 [refused]=127.0.0.19 [marked]=127.0.0.20 [plain]=127.0.0.21 [local]=127.0.0.22 [restore]=127.0.0.23 [off]=127.0.0.24)
 # serve NAME [OPTION...]
 serve() {
     local name=$1
@@ -819,7 +819,7 @@ restart() {
     restarts restart 2
     said restart "^reconnected" 15 "$l"
     t=$(date +%s%N)
-    expect "restart, the same session number: 'the program's windows are gone after the reconnect'" said restart "remoteapp: the program's windows are gone after the reconnect; starting it again in 5 s" 3 "$l"
+    expect "restart, the same session number: 'the program's windows are gone after the reconnect'" said restart "remoteapp: the program's windows are gone after the reconnect; waiting 5 s" 3 "$l"
     expect "restart, the same session number: the program is started again" heard restart "$m" 'rail: exec "notepad"' 8
     t=$(( ($(date +%s%N) - t) / 1000000 ))
     expect "restart, the same session number: after about 5 s ($t ms)" [ "$t" -ge 4000 -a "$t" -lt 7000 ]
@@ -831,7 +831,7 @@ restart() {
     expect "restart, another session number: the program is started again" heard restart "$m" 'rail: exec "notepad"' 8
     t=$(( ($(date +%s%N) - t) / 1000000 ))
     expect "restart, another session number: at once ($t ms)" [ "$t" -lt 2000 ]
-    expect "restart, another session number: 'the connection came back to a new session'" said restart "remoteapp: the connection came back to a new session; starting the program again" 1 "$l"
+    expect "restart, another session number: 'the connection came back to a new session'" said restart "remoteapp: the connection came back to a new session" 1 "$l"
     expect "restart, another session number: its window shows, one" eval 'settled 5 shows restart "Untitled - Notepad" && sleep 0.5 && count_is restart 1'
     m=$(smark restart); l=$(lmark restart)
     tell restart drop drop
@@ -843,6 +843,29 @@ restart() {
     wm restart "Untitled - Notepad" kill
     expect "restart: the session ends with its last window, status 0" eval 'ended restart 12 && [ "$STATUS" = 0 ]'
     expect "restart: no panic" no_panic restart
+}
+restore() {
+    local m
+    session restore --app=notepad --app-args=old.txt "--set=rustytsc remoteapp restore:i:1" --debug=rail
+    opens restore || return
+    expect "restore: the first launch opens the file" heard restore 0 'rail: exec "notepad" "old.txt"' 1
+    expect "restore: the server identifies the window" heard restore 0 'rail: application of 100 told' 3
+    m=$(smark restore)
+    restarts restore 3
+    expect "restore: only the program comes back" heard restore "$m" 'rail: exec "notepad" ""' 15
+    expect "restore: the window shows, one" eval 'settled 5 shows restore "Untitled - Notepad" && sleep 1 && count_is restore 1'
+    expect "restore: one launch" [ "$(started restore "$m")" = 1 ]
+    wm restore "Untitled - Notepad" kill
+    expect "restore: the session ends" ended restore 12
+
+    session off --app=notepad "--set=rustytsc remoteapp restore:i:2" --debug=rail
+    opens off || return
+    m=$(smark off)
+    restarts off 3
+    expect "restore off: the client disconnects" said off "no programs to start; disconnecting" 15
+    expect "restore off: the session ends" ended off 5
+    expect "restore off: a notification says why" rt_wait "$W/notifications.log" "^notify .*weren't opened again" 3
+    expect "restore off: no program or logoff command" [ "$(times off "$m" 'rail: exec "')" = 0 ]
 }
 # The user is signed out just as the connection breaks: Windows refuses the session's own
 # reconnect again and again, and lets a new connection in (seen 2026-12-29).
@@ -1436,13 +1459,14 @@ if [ -n "$GPU" ]; then
         main_windows && MAIN=1
     fi
     if want restart; then serve restart --gfx --rail; serve closed --gfx --rail; serve closed2 --gfx --rail; serve refused --gfx --rail --reconnect-tokens; fi
+    if want restart; then serve restore --gfx --rail; serve off --gfx --rail; fi
 fi
 if want farm; then serve farm; serve farm2; fi
 echo "--- side by side from here ($(( SECONDS - T0 )) s)"
 # They have no use for the focus but the farm, which asks for it: no window opened takes it.
 swaymsg 'no_focus [title="Notepad"]' > /dev/null
 if [ -n "$GPU" ] && want restart; then
-    for p in restart closed_same closed_other refused; do part $p & PARTS+=("$p $!"); done
+    for p in restart restore closed_same closed_other refused; do part $p & PARTS+=("$p $!"); done
 fi
 if [ -n "$GPU" ] && want shared; then serve shared --gfx --rail; serve asks --gfx --rail; part shared & PARTS+=("shared $!"); fi
 if [ -n "$GPU" ] && want takeover; then serve taken --gfx --rail --single-session; part takeover & PARTS+=("takeover $!"); fi
