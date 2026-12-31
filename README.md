@@ -231,9 +231,13 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.14.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.14.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.1)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.14.1 (2026-12-31)
+
+- **A connection through an RD Gateway no longer stalls now and then** at the sign-in, to end after some seconds in "Timeout waiting for activation". It came with FreeRDP 3.35.0, in rustytsc 1.5.1.
 
 ### 1.14.0 (2026-12-31)
 
