@@ -872,6 +872,10 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
             summary.truncate(i);
         }
     }
+    if untrusted.is_none() {
+        // (The summary is the question's, where it is someone else's file.)
+        summary = summary.replace("\nSSH tunnel, not used from this file: ", "\nThrough the SSH tunnel: ");
+    }
     let mut out = format!("{summary}\n");
     for note in module::notes(Protocol::of_file(&eff), opts, &eff) {
         out += &format!("{note}\n");

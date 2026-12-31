@@ -5,6 +5,29 @@
 ## Where it stands
 Main is at 1.12.1 (2026-12-30), the latest release and the twentieth: back into a session left open, and windows at the size asked for (below). 1.12.0, the same day, brought a restart waited for, a sign-in without the domain, local text, and RemoteApp's choices (below). Before it came 1.0.0 and 1.0.2 (both 2026-12-21), 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it), 1.6.1 to 1.6.4, 1.7.0, 1.8.0 to 1.8.3, 1.8.6 (1.8.4 and 1.8.5 were its pre-releases), 1.9.0 (each RemoteApp window at its screen's own scale), 1.10.0 (several RemoteApp programs in one session), 1.10.1 (Word's Find and Replace, a refused reconnect, FreeRDP 3.35.1), 1.10.2 (Dependabot's updates) and 1.11.0 (SPICE, and SSH tunnels for it and VNC). Versions are semantic: PLAN.md, "Versions". M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
+## RDP through an SSH tunnel (2026-12-31, not released)
+- **What it is:** "SSH tunnel" (Network, advanced; `rustytsc ssh tunnel`) takes RDP connections too. FreeRDP makes each of a session's TCP connections by a callback (`TCPConnect`); ours (`freerdp/src/way.rs`) asks the tunnel for a socket that leads there. So the computer keeps its own name for its certificate and Kerberos, and a gateway or proxy is reached through the tunnel as well.
+- **A server that sends the session on** (a farm): the `ssh` that runs is told to lead there too (`ssh -O forward`), with no new sign-in.
+- **Left out through one:** UDP, the environment's proxy, looking for a way past the gateway, and waiting for a computer that restarts (as behind a gateway). Kerberos still asks its own server directly.
+- **Kept apart by the tunnel:** saved passwords, and certificates accepted (`freerdp/ssh-NAME/server`), since a name is looked up there.
+- **Remmina's RDP profiles** bring their tunnel now. A file from elsewhere still can't name one.
+- **Checks:** unit tests; `rt-server-smoke.sh` T and `gateway-smoke.sh` T, with a stand-in for ssh; by hand the real ssh to the test Proxmox's sshd (a new computer, sent on to a second one, a tunnel that breaks, a port nobody listens on).
+- **Not tried:** Windows, a real farm or gateway, an SSH computer far away.
+- **SPICE's helper script isn't for RDP** (asked 2026-12-31). RDP is TLS to the computer, so nothing on the way can read or confirm its frames; and it has one confirmation a frame, where SPICE has hundreds. What confirming sooner could gain was measured with a throwaway build against FreeRDP's shadow server (1280x720, 8 frames on their way at most), medians of three runs of 10 s, frames shown a second:
+
+  | Link, one work | As it is (once shown) | On arrival | The server never waits |
+  |---|---|---|---|
+  | 50 Mbit/s, 20 ms, text | 30 | 30 | 30 |
+  | 100 Mbit/s, 80 ms, text | 21 | 22 | 25 |
+  | 100 Mbit/s, 80 ms, film | 22 | 22 | 23 |
+  | 100 Mbit/s, 150 ms, text | 11 | 11 | 11 |
+  | 100 Mbit/s, 150 ms, film | 11 | 11 | 11 |
+
+  One run each at 50 Mbit/s, 20 ms and 10 Mbit/s, 30 ms with the film: no difference (30 and 15). Nothing was changed for it. Windows' own limit isn't known, and wasn't measured.
+
+## `/v:` and its protocol (2026-12-31, not released)
+Without a file, `/v:host` had the protocol of the dialog's last connection. Now the address says it (`vnc://`, `spice://`), else its port (5900 to 5999 VNC, 5930 SPICE), else it is RDP; a file or `--set=rustytsc protocol` says it by itself. Unit tests; `launcher-smoke.sh` V1 and V3.
+
 ## Back into a session left open (2026-12-30, 1.12.1)
 - **What happened:** on a Windows 11 24H2 virtual machine, 1.12.0 and xfreerdp didn't get back into the account's open session: `ERRCONNECT_ACTIVATION_TIMEOUT`, or `ERRINFO_RPC_INITIATED_DISCONNECT` at once. Remmina did. Windows' logs showed a new session made for the sign-in first, which failed (Winlogon, event 4005); Remmina went straight to the open one.
 - **Now:** the password goes with `INFO_AUTOLOGON`, as Remmina's does; FreeRDP sets it by itself only without NLA. Not with restricted admin, Remote Credential Guard or a smart card.
@@ -321,7 +344,7 @@ Thirteen smoke scripts were run there against the installed package (GTK 4.24, l
 
 ## Left to do
 To build:
-- **RDP through an SSH tunnel** (asked for 2026-12-30), as VNC and SPICE connections have (`session/src/tunnel.rs`, `rustytsc ssh tunnel`); Remmina and KRDC have it. The certificate, saved credentials and Kerberos have to go by the computer's own name, not the tunnel's end here, and UDP can't go through it. Remmina's RDP profiles would then bring their tunnel, which the import names as left out now.
+- Nothing asked for is waiting.
 
 RemoteApp, still to try (what can be is checked against our own test server):
 - **Several programs in one session (1.10.0):** K18 again, since the review's last fixes came after it and change when a shared session logs off; the question where settings differ; `--wait`; the programs started again after a reconnect to a new session; Office programs sharing a session; the programs' icons on GNOME, by a desktop entry. Scarpy19 was asked in #50 to try Office and WinApps on GNOME.

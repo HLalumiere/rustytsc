@@ -67,7 +67,7 @@ everything around them is rustytsc as it runs.</sub>
   - encrypted where the server can (TLS), and said plainly where it can't;
   - quick over a distance: see [Performance](#performance). The
     [SPICE page](https://github.com/HLalumiere/rustytsc/wiki/SPICE-Connections) has the rest.
-- **An SSH tunnel for VNC and SPICE:** name the computer to go through, as you would after
+- **An SSH tunnel for any of them:** name the computer to go through, as you would after
   `ssh`. Your keys and `~/.ssh/config` are used.
 
 ## Why
