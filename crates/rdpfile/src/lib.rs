@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod folders;
 pub mod foreign;
 pub mod keys;
+pub mod link;
 pub mod sign;
 pub mod tips;
 pub mod trust;

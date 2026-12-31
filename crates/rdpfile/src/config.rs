@@ -70,6 +70,17 @@ impl Address {
         }
     }
 
+    /// RDP's reading of `s`, which `rdp://` may be before. (mstsc knows no such thing, so
+    /// nothing is written so.)
+    pub fn of_rdp(s: &str) -> Option<Self> {
+        match crate::catalog::Protocol::of_address(s) {
+            (Some(crate::catalog::Protocol::Rdp), rest) => Self::parse(crate::catalog::only_a_computer(rest)?, DEFAULT_PORT),
+            // (A name has no slash in it. What is kept for a computer behind an SSH tunnel is
+            // under a name with one, which a file mustn't claim for its own.)
+            _ => Self::parse(s, DEFAULT_PORT).filter(|a| a.socket() || !a.host.contains('/')),
+        }
+    }
+
     /// The virtual machine a ticket of Proxmox's stands for, in words ("machine 100 on
     /// pve"), when that is what `host` is: its `.vv` files name no computer but give this
     /// to the proxy they name, which knows by it where to connect
@@ -291,7 +302,7 @@ impl RdpConfig {
         // fails the whole file). One that isn't a port leaves no address we can name.
         let server_port = f.get_int("server port").map(|p| u16::try_from(p).ok().filter(|p| *p != 0));
         let parse = |a: &str| {
-            let a = Address::parse(a, DEFAULT_PORT)?;
+            let a = Address::of_rdp(a)?;
             match server_port {
                 Some(port) => Some(Address { port: port?, ..a }),
                 None => Some(a),

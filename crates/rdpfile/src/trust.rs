@@ -341,7 +341,7 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
         proxy: spice("spice proxy"),
-        tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !rdp && !v.trim().is_empty()),
+        tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !v.trim().is_empty()),
         brings_authority: spice("spice ca").is_some(),
         subject: spice("spice host subject"),
         signature,
@@ -476,9 +476,11 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         assert!(said.contains("Through the proxy: http://p:3128\nCertificate: checked with an authority this file names\nCertificate: for CN=evil.example instead of the computer's name\n"), "{said}");
         assert!(!text("vnc").contains("roxy") && !text("vnc").contains("evil.example"));
         // An SSH computer is never gone to on a file's word, and that is said.
-        let file = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:localhost\nrustytsc ssh tunnel:s:x@evil.example\n");
-        assert!(assess(&file).to_string().contains("SSH tunnel, not used from this file: x@evil.example\n"));
-        assert!(restrict(&file, &[]).get("rustytsc ssh tunnel").is_none());
+        for p in Protocol::ALL {
+            let file = RdpFile::parse_str(&format!("rustytsc protocol:s:{}\nfull address:s:localhost\nrustytsc ssh tunnel:s:x@evil.example\n", p.name()));
+            assert!(assess(&file).to_string().contains("SSH tunnel, not used from this file: x@evil.example\n"));
+            assert!(restrict(&file, &[]).get("rustytsc ssh tunnel").is_none());
+        }
     }
 
     #[test]

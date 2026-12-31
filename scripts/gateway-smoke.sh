@@ -20,6 +20,7 @@
 #   R9   (#9) a saved password that the gateway refuses is sent once, then asked for
 #        (the new one connects, and is saved in its place); with nobody to ask, the
 #        session ends after that one refusal.
+#   T    the gateway reached through an SSH tunnel.
 # Not covered here: a real gateway (its two HTTP channels, RPC and UDP transports,
 # Kerberos, terms of use, policies): A12's live case keeps that. The questions in the
 # app's dialogs rather than on a terminal have their words from the same request.
@@ -215,6 +216,22 @@ case_A36() {
     end_session
 }
 
+# T: the gateway itself through an SSH tunnel (tests/smoke/fake-ssh.py stands in for ssh).
+case_T() {
+    mkdir -p "$W/bin" && ln -sf "$ROOT/tests/smoke/fake-ssh.py" "$W/bin/ssh"
+    { cat "$W/apart.rdp"; printf 'rustytsc ssh tunnel:s:ada@lab\r\n'; } > "$W/tunnel.rdp"
+    mark
+    FAKE_SSH_LOG=$W/ssh.log PATH=$W/bin:$PATH asked "$W/T.log" "$W/tunnel.rdp" \
+        --answer "Username for the gateway" "$GW_USER" --answer "Password:" "$GW_PASSWORD" --answer "Remember these credentials" n \
+        --answer "Username for the remote computer" "$RT_USER" --answer "Password:" "$RT_PASSWORD" --answer "Remember these credentials" n \
+        -- --trust-file
+    signed_in "T: signed in through the gateway, and that through the tunnel"
+    grep -q -- "-L [^ ]*:$GATEWAY:$GATEWAY_PORT " "$W/ssh.log" && pass "T: ssh leads to the gateway" || fail "T: ssh was told $(grep ^args "$W/ssh.log")"
+    grep -qF "$COMPUTER" "$W/ssh.log" && fail "T: ssh was sent to the computer" || pass "T: which alone knows the computer"
+    equal "T: the gateway passed one connection through" "$(gw "passed through")" 1
+    end_session
+}
+
 # R19, R6 and R9: the gateway's credentials saved, then a file from elsewhere, then changed.
 case_R() {
     mark
@@ -273,7 +290,7 @@ rt_start_server --nla || { stop; exit 2; }
 gw_start || { stop; exit 2; }
 file apart 0
 file same 1
-for c in A36 R; do
+for c in A36 T R; do
     run "$c" && "case_$c"
 done
 grep -a "trouble:" "$GW_LOG" && fail "the gateway met something it didn't expect"

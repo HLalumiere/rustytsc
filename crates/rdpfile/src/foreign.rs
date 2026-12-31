@@ -459,7 +459,7 @@ fn from_remmina(ini: &Ini) -> Result<Read, String> {
         left_out.push(PASSWORD);
     }
     if flag("ssh_tunnel_enabled") == Some(true) {
-        match protocol.target(&f).filter(|server| protocol != Protocol::Rdp && !server.socket()) {
+        match protocol.target(&f).filter(|server| !server.socket()) {
             Some(server) => {
                 // Without a computer of its own it is the server.
                 let jump = get("ssh_tunnel_server").map_or_else(|| if server.host.contains(':') { format!("[{}]", server.host) } else { server.host.clone() }, str::to_string);
@@ -711,7 +711,12 @@ mod tests {
         // Through the server itself, as Remmina does without another computer's name.
         let own = remmina("[remmina]\nprotocol=VNC\nserver=lab:5901\nssh_tunnel_enabled=1\nssh_tunnel_loopback=1\nssh_tunnel_username=ada\n");
         assert_eq!((own.file.get_str("rustytsc ssh tunnel"), Protocol::Vnc.target(&own.file)), (Some("ada@lab"), Some(Address { host: "localhost".into(), port: 5901 })));
-        assert!(remmina("[remmina]\nprotocol=RDP\nserver=lab\nssh_tunnel_enabled=1\n").left_out[0].contains("SSH tunnel"));
+        // RDP's as well: "loopback" is the SSH computer there too.
+        let pc = remmina("[remmina]\nprotocol=RDP\nserver=pc.lab:3390\nssh_tunnel_enabled=1\nssh_tunnel_server=gate.example:2222\nssh_tunnel_username=ada\n");
+        assert_eq!((pc.file.get_str("rustytsc ssh tunnel"), Protocol::Rdp.target(&pc.file)), (Some("ada@gate.example:2222"), Some(Address { host: "pc.lab".into(), port: 3390 })));
+        assert!(pc.left_out.is_empty(), "{:?}", pc.left_out);
+        let own = remmina("[remmina]\nprotocol=RDP\nserver=lab\nssh_tunnel_enabled=1\nssh_tunnel_loopback=1\n");
+        assert_eq!((own.file.get_str("rustytsc ssh tunnel"), own.file.get_str("full address")), (Some("lab"), Some("localhost")));
         for (theirs, ours) in [(2, 8), (1, 5), (0, 2)] {
             assert_eq!(remmina(&format!("[remmina]\nprotocol=vnc\nserver=h\nquality={theirs}\n")).file.get_int("vnc quality"), Some(ours));
         }

@@ -4,8 +4,9 @@ does (whether to go on where FAKE_SSH_NEW is set, then for the password FAKE_SSH
 three times at most), and leads its -L sockets to where they say (where FAKE_SSH_UNMADE is
 set it makes none, and stays). Told -M, further ones may run a command by its -S socket: they
 run it here, with no perl and no awk to be found where FAKE_SSH_FEW is set (a folder that has
-the rest), and not at all where FAKE_SSH_NOSHELL is (an account for tunnels alone). What it was
-told goes to FAKE_SSH_LOG."""
+the rest), and not at all where FAKE_SSH_NOSHELL is (an account for tunnels alone). Told
+-O forward, the one that runs leads on to another computer too. FAKE_SSH_HOSTS has the names it
+knows and nobody else does ("NAME=ADDRESS ..."). What it was told goes to FAKE_SSH_LOG."""
 import os, signal, socket, subprocess, sys, threading
 
 log = open(os.environ["FAKE_SSH_LOG"], "a", buffering=1)
@@ -15,6 +16,15 @@ print("pid", os.getpid(), file=log)
 args = sys.argv[1:]
 control = args[args.index("-S") + 1]
 command = args[args.index("--") + 2:]
+if "-O" in args:
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(control)
+        except OSError as e:
+            sys.exit(f"Control socket connect({control}): {e.strerror}")
+        s.sendall(args[args.index("-L") + 1].encode())
+        s.shutdown(socket.SHUT_WR)
+        sys.exit(0 if s.recv(16) == b"ok" else "mux_client_forward: forwarding request failed: Port forwarding failed")
 if command:
     if not os.path.exists(control):
         sys.exit(255)
@@ -58,6 +68,24 @@ def copy(a, b):
         try: s.shutdown(socket.SHUT_RDWR)
         except OSError: pass
 
+hosts = dict(h.split("=") for h in os.environ.get("FAKE_SSH_HOSTS", "").split())
+
+def lead(way):
+    path, host, port = way.rsplit(":", 2)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen()
+    print("mode", oct(os.stat(os.path.dirname(path)).st_mode & 0o777), file=log)
+    return threading.Thread(target=serve, args=(listener, (hosts.get(host, host), int(port))), daemon=True)
+
+def lead_on(master):
+    while True:
+        c, _ = master.accept()
+        with c:
+            way = b"".join(iter(lambda: c.recv(4096), b"")).decode()
+            lead(way).start()
+            c.sendall(b"ok")
+
 def serve(listener, to):
     while True:
         ours, _ = listener.accept()
@@ -80,13 +108,10 @@ os.umask(0o177)
 if "-M" in args:
     master = socket.socket(socket.AF_UNIX)
     master.bind(control)
+    master.listen()
+    threading.Thread(target=lead_on, args=(master,), daemon=True).start()
 for i, a in enumerate(args):
     if a == "-L":
-        path, host, port = args[i + 1].rsplit(":", 2)
-        listener = socket.socket(socket.AF_UNIX)
-        listener.bind(path)
-        listener.listen()
-        print("mode", oct(os.stat(os.path.dirname(path)).st_mode & 0o777), file=log)
-        threads.append(threading.Thread(target=serve, args=(listener, (host, int(port))), daemon=True))
+        threads.append(lead(args[i + 1]))
 for t in threads: t.start()
 for t in threads: t.join()

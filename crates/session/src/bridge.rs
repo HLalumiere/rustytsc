@@ -20,6 +20,7 @@ use crate::cli;
 use crate::events::{ClipEvent, Event, Shared};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
+use crate::tunnel::{self, Jump};
 
 /// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
 /// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
@@ -57,19 +58,33 @@ pub struct Start {
     native_audio: Option<u32>,
     audio_quality: u16,
     location: Option<freerdp::Position>,
+    /// The SSH tunnel that every connection of the session's goes through.
+    tunnel: Option<tunnel::Ssh>,
 }
 
 /// RDP's connection from `file` (as applied) and the switches, with a desktop of
 /// `width`×`height`.
 pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Start, String> {
+    let mut settings = build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?;
+    let jump = file.map_or(Ok(None), Jump::of)?;
+    let tunnel = match &jump {
+        Some(jump) => {
+            settings.through_a_tunnel(&jump.folder()).map_err(|e| format!("settings: {e}"))?;
+            // (No computer: the shared start says so.)
+            settings.first_stop().map(|(host, port)| tunnel::Ssh::new(jump.clone(), &host, vec![port]).map(tunnel::Ssh::and_further)).transpose()?
+        }
+        None => None,
+    };
     Ok(Start {
-        settings: build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?,
+        settings,
+        tunnel,
         public: opts.public,
         pinned: !opts.cert_fingerprints.is_empty(),
         keyring: KeyringState {
             allowed: !opts.public,
             always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
             from_elsewhere: opts.file_from_elsewhere(),
+            through: jump,
             ..Default::default()
         },
         native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
@@ -97,6 +112,10 @@ impl crate::module::Module for Start {
     }
 
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
+        // Never around the tunnel that was asked for.
+        if self.keyring.through.is_some() && self.tunnel.is_none() {
+            return Err("the SSH tunnel leads nowhere: no computer to connect to was given".into());
+        }
         let bridge = Bridge {
             audio: self.native_audio.map(|ms| (ms, shared.audio.clone())),
             shared,
@@ -111,7 +130,8 @@ impl crate::module::Module for Start {
             location: self.location,
             gateway: Default::default(),
         };
-        let session = freerdp::Session::start(self.settings, bridge).map_err(|e| format!("session: {e}"))?;
+        let tunnel = self.tunnel.map(|t| Arc::new(t) as Arc<dyn remote::Tunnel>);
+        let session = freerdp::Session::start_through(self.settings, tunnel, bridge).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
 }
@@ -128,7 +148,7 @@ pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &
         s.apply_rdp_file(f, FileTrust::Trusted)?;
     }
     if let Some(v) = &opts.server {
-        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
+        let a = rdpfile::Address::of_rdp(v).ok_or(freerdp::Error::Setting("/v: address"))?;
         s.set_server(&a.host, a.port)?;
     }
     if let Some(g) = &opts.gateway {
@@ -253,6 +273,8 @@ pub struct KeyringState {
     /// The file that names the computer isn't the user's own: a saved gateway password
     /// that the computer would get too isn't given unasked ([`credentials_for`]).
     pub from_elsewhere: bool,
+    /// The SSH computer the way goes through: what is saved is kept apart by it.
+    pub through: Option<Jump>,
     /// Hosts whose saved credentials were offered once; a second request for one means
     /// they were rejected, so it prompts.
     pub tried: std::collections::HashSet<Target>,
@@ -320,7 +342,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         return None;
     }
     let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
-    let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| keyring.allowed);
+    let target = req.host.as_deref().and_then(|h| Target::through(kind, h, keyring.through.as_ref())).filter(|_| keyring.allowed);
     let asked = target.clone().map(|t| (t, req.reason == AuthReason::SmartcardPin));
     // Signed in here before in this session: what the keyring holds for it, unless it was
     // turned down. The gateway is the user's own choice, wherever a server redirects to,
@@ -351,7 +373,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     }
     let mut can_save = false;
     let shared = shared_with(req).filter(|_| keyring.from_elsewhere);
-    let computer = shared.and_then(|h| Target::new(Kind::Server, h));
+    let computer = shared.and_then(|h| Target::through(Kind::Server, h, keyring.through.as_ref()));
     if !keyring.allowed && !keyring.said_unavailable {
         keyring.said_unavailable = true;
         eprintln!("keyring: not used (/public)");
@@ -781,6 +803,20 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_that_was_named_is_there_whatever_else_is_not() {
+        let tunnelled = |text: &str| {
+            let file = RdpFile::parse_str(text);
+            prepare(&cli::parse(["f.rdp".to_string()]).unwrap(), Some(&file), &file.config(), 1024, 768).unwrap().tunnel.is_some()
+        };
+        let to = "full address:s:pc\nrustytsc ssh tunnel:s:me@gate\n";
+        assert!(!tunnelled("full address:s:pc\n") && tunnelled(to));
+        // (A gateway or proxy with no name is passed over by FreeRDP.)
+        for more in ["gatewayusagemethod:i:1\n", "gatewayusagemethod:i:2\ngatewayhostname:s:\n", "rustytsc proxy type:i:1\n", "gatewayhostname:s:gw\ngatewayusagemethod:i:1\n"] {
+            assert!(tunnelled(&format!("{to}{more}")), "{more}");
+        }
+    }
 
     #[test]
     fn rdps_sign_ins_in_the_prompts_terms() {

@@ -2740,8 +2740,8 @@ authority. For SPICE and for VNC (without a proxy).
 - **Encryption:** where the SSH computer is the server's own (`localhost`, or a socket
   there), the session counts as protected; else it is unencrypted from there on, and that is
   said. Saved passwords are kept apart by the tunnel they go through.
-- **Remmina's VNC and SPICE profiles** bring their SSH tunnel; for RDP it is named as left
-  out.
+- **Remmina's VNC and SPICE profiles** bring their SSH tunnel. (RDP's too since 2026-12-31,
+  when RDP connections could go through one: STATUS.md.)
 - **Limits:** SPICE goes through one only to a port without TLS (the library refuses TLS on a
   socket). Not together with a SPICE proxy.
 - **Checked:** `spice-smoke.sh`'s cases `packing` and `tunnel`, `vnc-smoke.sh`'s section on

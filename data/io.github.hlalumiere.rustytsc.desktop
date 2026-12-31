@@ -7,6 +7,6 @@ Exec=rustytsc %u
 Icon=io.github.hlalumiere.rustytsc
 Terminal=false
 Categories=Network;RemoteAccess;
-MimeType=application/x-rdp;application/x-rustytsc;application/x-virt-viewer;x-scheme-handler/vnc;x-scheme-handler/spice;x-scheme-handler/spice+unix;
+MimeType=application/x-rdp;application/x-rustytsc;application/x-virt-viewer;x-scheme-handler/rdp;x-scheme-handler/vnc;x-scheme-handler/spice;x-scheme-handler/spice+unix;
 Keywords=RDP;VNC;mstsc;remote;desktop;Windows;
 StartupWMClass=io.github.hlalumiere.rustytsc

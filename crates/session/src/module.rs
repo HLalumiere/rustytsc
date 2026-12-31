@@ -146,6 +146,11 @@ mod tests {
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example:5901\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5900));
         assert_eq!(prepared(&["f.rdp", "/v:b.example"], "full address:s:vnc://a.example:5901\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3389));
         assert_eq!(prepared(&["f.rdp"], "full address:s:spice://a.example:5930\n").unwrap(), (Protocol::Spice, "a.example".into(), 5930));
+        // A name before it is the user's word, over the port's and the file's.
+        assert_eq!(prepared(&["/v:rdp://b.example:5901"], "").unwrap(), (Protocol::Rdp, "b.example".into(), 5901));
+        assert_eq!(prepared(&["f.rdp", "/v:rdp://b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3389));
+        assert_eq!(prepared(&["f.rdp", "/v:spice://b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example\n").unwrap(), (Protocol::Spice, "b.example".into(), 5900));
+        assert_eq!(prepared(&["f.rdp"], "full address:s:rdp://a.example:3390\n").unwrap(), (Protocol::Rdp, "a.example".into(), 3390));
         // No computer: an empty name, for the shared start to report.
         assert_eq!(prepared(&["f.rdp"], "rustytsc protocol:s:vnc\n").unwrap().1, "");
     }

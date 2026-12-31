@@ -807,6 +807,10 @@ fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
         f.remove("alternate full address");
         f.remove("server port");
         f.set_str("full address", v.as_str());
+        // One that names a protocol makes it that one's, whatever the file is for.
+        if let Some(protocol) = Protocol::of_address(v).0 {
+            protocol.set_in(&mut f);
+        }
     }
     if let Some(g) = &opts.gateway {
         f.set_str("gatewayhostname", g.as_str());
@@ -823,8 +827,10 @@ fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::T
     match Protocol::of_file(&named) {
         Protocol::Rdp => {
             // Saved per computer FreeRDP connects to: the alternate address when there is one.
-            let server = given("alternate full address").or_else(|| given("full address"));
-            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
+            let target = Protocol::Rdp.target(&named).map(|a| a.host);
+            let server = target.as_deref().or_else(|| given("alternate full address")).or_else(|| given("full address"));
+            let jump = tunnel::Jump::of(&named).ok().flatten();
+            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::through(k, h?, jump.as_ref())).collect()
         }
         // These servers' passwords are kept for the host and port together.
         protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| {
@@ -870,6 +876,10 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         if let Some(i) = summary.rfind("\nRequests access to:") {
             summary.truncate(i);
         }
+    }
+    if untrusted.is_none() {
+        // (The summary is the question's, where it is someone else's file.)
+        summary = summary.replace("\nSSH tunnel, not used from this file: ", "\nThrough the SSH tunnel: ");
     }
     let mut out = format!("{summary}\n");
     for note in module::notes(Protocol::of_file(&eff), opts, &eff) {
@@ -1009,6 +1019,8 @@ mod tests {
         assert_eq!(targets(&["f.rdp", "/v:typed.example:3390", "/g:gw2.example"], file), ["the remote computer typed.example", "the gateway gw2.example"]);
         assert_eq!(targets(&["f.rdp"], Some("full address:s:a\nalternate full address:s:b\n")), ["the remote computer b"]);
         assert_eq!(targets(&["f.rdp", "--set", "full address:s:vnc://v.example:5901"], file), ["the VNC server v.example:5901"]);
+        assert_eq!(targets(&["/v:rdp://pc.example:5901"], None), ["the remote computer pc.example"]);
+        assert_eq!(targets(&["f.rdp"], Some("full address:s:rdp://pc.example\n")), ["the remote computer pc.example"]);
         assert!(targets(&["f.rdp"], Some("gatewayhostname:s:\n")).is_empty());
     }
 

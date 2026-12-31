@@ -1,5 +1,7 @@
 //! Typed access to `rdpSettings`.
 
+use std::os::unix::fs::DirBuilderExt;
+
 use crate::ffi_util::{cstr_opt, cstring, wipe_cstring};
 use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S,
     FreeRDP_Settings_Keys_UInt32 as U};
@@ -491,6 +493,48 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// For a session that goes through a tunnel, where TCP connections alone do: no UDP, not to
+    /// the gateway either; no look for a way past the gateway, since the tunnel takes any
+    /// computer and says later that it isn't there; and not the proxy that this computer's
+    /// environment names, which is for the network here. `kept` names the folder for what is
+    /// kept of the computers there: a name is another computer's behind another tunnel.
+    pub fn through_a_tunnel(&mut self, kept: &str) -> Result<(), Error> {
+        self.decline_udp()?;
+        self.set_bool(B::FreeRDP_GatewayUdpTransport, false)?;
+        self.set_bool(B::FreeRDP_GatewayBypassLocal, false)?;
+        if self.get_u32(U::FreeRDP_ProxyType) == sys::PROXY_TYPE_NONE {
+            self.set_u32(U::FreeRDP_ProxyType, sys::PROXY_TYPE_IGNORE)?;
+        }
+        let Some(config) = self.get_string(S::FreeRDP_ConfigPath) else { return Ok(()) };
+        let config = std::path::Path::new(&config);
+        let text = |p: std::path::PathBuf| p.into_os_string().into_string().ok();
+        // The licences stay where they are, and so do the authorities the user trusts.
+        if self.get_string(S::FreeRDP_LicenseStorePath).is_none() {
+            self.set_string(S::FreeRDP_LicenseStorePath, text(config.join("licenses")).as_deref())?;
+        }
+        let apart = config.join(kept);
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&apart);
+        if config.join("certs").is_dir() {
+            let _ = std::os::unix::fs::symlink("../certs", apart.join("certs"));
+        }
+        self.set_string(S::FreeRDP_ConfigPath, text(apart).as_deref())
+    }
+
+    /// The computer and port that the first connection goes to: the proxy, else the gateway,
+    /// else the remote computer. (FreeRDP goes past a proxy or gateway that has no name.)
+    pub fn first_stop(&self) -> Option<(String, u16)> {
+        let proxy = ![sys::PROXY_TYPE_NONE, sys::PROXY_TYPE_IGNORE].contains(&self.get_u32(U::FreeRDP_ProxyType));
+        let proxy_port = self.get_by_name("ProxyPort").and_then(|p| p.parse().ok()).unwrap_or(0);
+        [
+            (proxy, S::FreeRDP_ProxyHostname, proxy_port),
+            (self.get_bool(B::FreeRDP_GatewayEnabled), S::FreeRDP_GatewayHostname, self.get_u32(U::FreeRDP_GatewayPort)),
+            (true, S::FreeRDP_ServerHostname, self.get_u32(U::FreeRDP_ServerPort)),
+        ]
+        .into_iter()
+        .filter(|(on, ..)| *on)
+        .find_map(|(_, host, port)| Some((self.get_string(host).filter(|h| !h.is_empty())?, u16::try_from(port).ok()?)))
+    }
+
     /// The target host (not the gateway), if set.
     pub fn server_hostname(&self) -> Option<String> {
         self.get_string(S::FreeRDP_ServerHostname)
@@ -690,6 +734,24 @@ mod tests {
         assert!(with(&format!("{gateway}promptcredentialonce:i:1\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
+    }
+
+    #[test]
+    fn a_stop_without_a_name_is_none() {
+        let first = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(&format!("full address:s:pc:3390\n{text}")), FileTrust::Trusted).unwrap();
+            s.first_stop().unwrap()
+        };
+        let to = |host: &str, port| (host.to_string(), port);
+        assert_eq!(first(""), to("pc", 3390));
+        assert_eq!(first("gatewayhostname:s:gw:444\ngatewayusagemethod:i:1\n"), to("gw", 444));
+        assert_eq!(first("gatewayhostname:s:gw\ngatewayusagemethod:i:1\nrustytsc proxy type:i:1\nrustytsc proxy host:s:proxy\nrustytsc proxy port:i:8080\n"), to("proxy", 8080));
+        // Turned on with no name: FreeRDP connects to the next itself.
+        assert_eq!(first("gatewayusagemethod:i:1\n"), to("pc", 3390));
+        assert_eq!(first("rustytsc proxy type:i:1\n"), to("pc", 3390));
+        assert_eq!(first("rustytsc proxy type:i:2\ngatewayhostname:s:gw\ngatewayusagemethod:i:1\n"), to("gw", 443));
     }
 
     /// UDP through the RD Gateway waits for the file to ask, as the editor shows it.

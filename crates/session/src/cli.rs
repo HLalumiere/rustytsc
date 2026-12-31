@@ -18,6 +18,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use rdpfile::catalog::{Protocol, PROTOCOL_KEY};
 use rdpfile::trust::Redirection;
 use crate::render::EnlargeFilter;
 
@@ -189,7 +190,9 @@ pub const USAGE: &str = "\
 usage: rustytsc-session [file.rdp] [/v:host[:port]] [switches]
 
 mstsc's switches:
-  /v:host[:port]       the remote computer (overrides the file's address)
+  /v:host[:port]       the remote computer (overrides the file's address); without a
+                       file, a port from 5900 to 5999 means VNC and 5930 SPICE, unless
+                       rdp://, vnc:// or spice:// is before the computer
   /g:gateway[:port]    connect through this RD Gateway
   /f                   start fullscreen
   /w:width /h:height   window and desktop size, both together, 200 to 8192
@@ -402,6 +405,10 @@ pub fn parse<A: Into<OsString>, I: IntoIterator<Item = A>>(args: I) -> Result<Op
         lines.extend(o.app_args.as_ref().map(|a| format!("remoteapplicationcmdline:s:{a}")));
         lines.append(&mut o.set);
         o.set = lines;
+    }
+    // Without a file to say the protocol, `/v:` does, by its port if by nothing else.
+    if let Some(server) = o.server.as_mut().filter(|_| o.file.is_none() && !o.set.iter().any(|l| rdpfile::RdpFile::parse_str(l).get(PROTOCOL_KEY).is_some())) {
+        *server = Protocol::guessed(server).named(server);
     }
     if o.file.is_none() && o.server.is_none() && !o.set.iter().any(|l| l.to_ascii_lowercase().starts_with("full address:")) {
         return Err("give a .rdp file or /v:host".into());
@@ -742,6 +749,15 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(!o.multimon && !o.span && !o.trust_file);
         let o = p("a.rdp /SPAN /multimon /remoteGuard /restrictedAdmin").unwrap();
         assert!(o.multimon && o.span && o.remote_guard && o.restricted_admin);
+    }
+
+    #[test]
+    fn a_port_says_the_protocol_where_no_file_does() {
+        let server = |s: &str| p(s).unwrap().server.unwrap();
+        assert_eq!((server("/v:h"), server("/v:h:3390"), server("/v:h:5901"), server("/v:h:5930")), ("h".into(), "h:3390".into(), "vnc://h:5901".into(), "spice://h:5930".into()));
+        assert_eq!((server("/v:spice://h:5901"), server("a.rdp /v:h:5901")), ("spice://h:5901".into(), "h:5901".into()));
+        let o = parse(["/v:h:5901", "--set=rustytsc protocol:s:rdp"].map(String::from)).unwrap();
+        assert_eq!(o.server.as_deref(), Some("h:5901"), "said by the user");
     }
 
     #[test]

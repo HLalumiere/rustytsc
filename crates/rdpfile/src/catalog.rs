@@ -89,8 +89,8 @@ impl Protocol {
     }
 
     /// The protocol `address` begins with (`vnc://host`), and the address after it.
-    /// RDP's addresses have none: mstsc's are a name and a port, and `rdp://` is
-    /// another thing altogether (a list of settings). A SPICE server's socket on this
+    /// mstsc's own addresses have none, but others write `rdp://host` as well; with a list of
+    /// settings after it, it is a link of Microsoft's ([`crate::link`]). A SPICE server's socket on this
     /// computer is `spice+unix:///its/path`, and the path the address after it.
     pub fn of_address(address: &str) -> (Option<Protocol>, &str) {
         let address = address.trim();
@@ -99,13 +99,33 @@ impl Protocol {
                 return (Some(Protocol::Spice), path);
             }
         }
-        for p in Self::ALL.iter().copied().filter(|p| *p != Protocol::Rdp) {
+        for p in Self::ALL.iter().copied() {
             let n = p.name().len();
             if address.len() >= n + 3 && address.is_char_boundary(n) && address[..n].eq_ignore_ascii_case(p.name()) && address[n..].starts_with("://") {
                 return (Some(p), &address[n + 3..]);
             }
         }
         (None, address)
+    }
+
+    /// The protocol that servers on `port` usually speak, where there is a usual one.
+    pub fn of_port(port: u16) -> Option<Protocol> {
+        match port {
+            crate::config::DEFAULT_PORT => Some(Protocol::Rdp),
+            // (QEMU's displays of either kind may have any of VNC's; this is the one that the
+            // examples of a SPICE display have, as in Fedora's guide.)
+            5930 => Some(Protocol::Spice),
+            // VNC's displays, 0 to 99.
+            5900..=5999 => Some(Protocol::Vnc),
+            _ => None,
+        }
+    }
+
+    /// The protocol for `address`, as typed where nothing else says which: the one it begins
+    /// with, else what its port is usually for, else RDP.
+    pub fn guessed(address: &str) -> Protocol {
+        let by_port = || crate::Address::parse(address, crate::config::DEFAULT_PORT).and_then(|a| Self::of_port(a.port));
+        Self::of_address(address).0.or_else(by_port).unwrap_or_default()
     }
 
     /// The protocol of `f`'s connection: what its [`PROTOCOL_KEY`] names, else what its
@@ -138,7 +158,7 @@ impl Protocol {
             // An address that begins with another protocol's name isn't RDP's.
             Protocol::Rdp => {
                 let used = f.get_str("alternate full address").filter(|a| !a.is_empty()).or_else(|| f.get_str("full address"));
-                f.config().target.filter(|_| Self::of_address(used.unwrap_or_default()).0.is_none())
+                f.config().target.filter(|_| matches!(Self::of_address(used.unwrap_or_default()).0, None | Some(Protocol::Rdp)))
             }
             _ => {
                 let (named, rest) = Self::of_address(f.get_str("full address")?);
@@ -150,11 +170,7 @@ impl Protocol {
                     let is = rest.len() > 1 && !rest.ends_with('/') && !rest.chars().any(char::is_control);
                     return is.then(|| crate::Address { host: rest.to_string(), port: self.default_port() });
                 }
-                let rest = rest.strip_suffix('/').unwrap_or(rest);
-                if rest.contains(['/', '?', '#', '@']) || rest.chars().any(char::is_whitespace) {
-                    return None;
-                }
-                let a = crate::Address::parse(rest, self.default_port()).filter(|a| !a.host.is_empty())?;
+                let a = crate::Address::parse(only_a_computer(rest)?, self.default_port()).filter(|a| !a.host.is_empty())?;
                 match f.get_int("server port") {
                     Some(p) => Some(crate::Address { port: u16::try_from(p).ok().filter(|p| *p != 0)?, ..a }),
                     None => Some(a),
@@ -170,8 +186,9 @@ impl Protocol {
     pub fn set_in(self, f: &mut crate::RdpFile) {
         if let Some(address) = f.get_str("full address").map(str::to_string) {
             let (named, rest) = Self::of_address(&address);
-            if named.is_some_and(|p| p != self) {
-                f.set_str("full address", rest);
+            // (RDP's own goes too, where a computer is left: mstsc can't read it.)
+            if named.is_some_and(|p| p != self || p == Protocol::Rdp && (rest.is_empty() || crate::Address::of_rdp(&address).is_some())) {
+                f.set_str("full address", rest.strip_suffix('/').unwrap_or(rest));
             }
         }
         match self {
@@ -238,6 +255,13 @@ impl Protocol {
     pub fn fits(self, path: &std::path::Path) -> bool {
         self == Protocol::Rdp || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
     }
+}
+
+/// What follows a protocol's name in an address, if that is a computer and nothing more: no
+/// user name, path or parameters, which aren't read.
+pub(crate) fn only_a_computer(rest: &str) -> Option<&str> {
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    (!rest.contains(['/', '?', '#', '@', '=', '|']) && !rest.chars().any(char::is_whitespace)).then_some(rest)
 }
 
 /// The editor's pages, in order. The first five are mstsc's tabs.
@@ -528,9 +552,6 @@ const SPICE: &[Protocol] = &[Protocol::Spice];
 /// them.
 const DEVICES: &[Protocol] = &[Protocol::Rdp, Protocol::Spice];
 
-/// A row of those that an SSH tunnel can take: RDP has its gateway.
-const TUNNELLED: &[Protocol] = &[Protocol::Vnc, Protocol::Spice];
-
 const ON: Default = Default::Int(1);
 
 /// The largest `i` value a file can hold ([`crate::Entry::int_value`]): larger ones are
@@ -755,7 +776,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "signature", page: Page::Security, section: "Signature", label: "Signature", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
-    Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: TUNNELLED, ..S },
+    Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc ssh helper", page: Page::Network, section: "Proxy", label: "Speed up through the SSH computer (experimental)", help: "Runs a small script there while you are connected; it needs bash", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: SPICE, ..BASE },
     Setting { key: "spice proxy", page: Page::Network, section: "Proxy", label: "Proxy", help: "Such as http://proxmox.example:3128", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "rustytsc tcp only", page: Page::Network, section: "Transport", label: "TCP only", help: "Decline the server's UDP transport", option: Some("--tcp-only"), applies: Applies::Rustytsc, advanced: true, ..BASE },
@@ -1031,10 +1052,38 @@ mod tests {
         }
         assert_eq!(Protocol::of_address("vnc://h"), (Some(Protocol::Vnc), "h"));
         assert_eq!(Protocol::of_address(" vnc://"), (Some(Protocol::Vnc), ""));
-        assert_eq!(Protocol::of_address("rdp://h"), (None, "rdp://h"));
+        assert_eq!(Protocol::of_address("RDP://h"), (Some(Protocol::Rdp), "h"));
         assert_eq!(Protocol::of_address("vnc:h"), (None, "vnc:h"));
         assert_eq!(Protocol::of_address("vn\u{e9}://h"), (None, "vn\u{e9}://h"));
         assert_eq!(Protocol::of_address("\u{e9}\u{e9}://h").0, None);
+    }
+
+    #[test]
+    fn a_protocol_is_guessed_by_the_port() {
+        for (typed, is) in [
+            ("host", Protocol::Rdp),
+            ("host:3389", Protocol::Rdp),
+            ("host:3390", Protocol::Rdp),
+            ("host:33890", Protocol::Rdp),
+            ("host:5899", Protocol::Rdp),
+            ("host:5900", Protocol::Vnc),
+            (" host:5901 ", Protocol::Vnc),
+            ("[fe80::1]:5999", Protocol::Vnc),
+            ("host:6000", Protocol::Rdp),
+            ("host:5930", Protocol::Spice),
+            // What it says goes before what its port is for.
+            ("vnc://host:3389", Protocol::Vnc),
+            ("rdp://host:5901", Protocol::Rdp),
+            ("spice://host:5900", Protocol::Spice),
+            // No port in these, whatever the numbers.
+            ("fe80::5901", Protocol::Rdp),
+            ("host:", Protocol::Rdp),
+            ("", Protocol::Rdp),
+        ] {
+            assert_eq!(Protocol::guessed(typed), is, "{typed}");
+        }
+        // Each one's own port is guessed as it, or as the one it shares the port with.
+        assert!(Protocol::ALL.iter().all(|p| Protocol::of_port(p.default_port()).is_some_and(|g| g.default_port() == p.default_port())));
     }
 
     #[test]
@@ -1085,6 +1134,25 @@ mod tests {
         assert_eq!(rdp("full address:s:host\n"), a("host", 3389));
         assert_eq!(rdp("full address:s:host:3390\nalternate full address:s:other\n"), a("other", 3389));
         assert_eq!(rdp("rustytsc protocol:s:rdp\nfull address:s:vnc://host\n"), None);
+        // With its name before it, which goes where a connection is made RDP's.
+        assert_eq!(rdp("full address:s:rdp://host\n"), a("host", 3389));
+        assert_eq!(rdp("full address:s:rdp://[fe80::1]:3390/\n"), a("fe80::1", 3390));
+        assert_eq!(rdp("full address:s:rdp://host:3390\nserver port:i:4000\n"), a("host", 4000));
+        for bad in ["rdp://", "rdp://host:", "rdp://host:x", "rdp://me@host", "rdp://host/x", "rdp://host?x", "rdp://full address=s:host"] {
+            assert_eq!(rdp(&format!("full address:s:{bad}\n")), None, "{bad}");
+        }
+        // The name that a computer behind an SSH tunnel is kept under is no computer's.
+        for bad in ["[pc/ssh:ada@lab]", "pc/ssh:ada@lab", "[pc/ssh:ada@lab:22]:3389", "pc/x"] {
+            assert_eq!(rdp(&format!("full address:s:{bad}\n")), None, "{bad}");
+            assert_eq!(rdp(&format!("full address:s:h\nalternate full address:s:{bad}\n")), None, "{bad}");
+        }
+        let made = |text: &str| {
+            let mut f = RdpFile::parse_str(text);
+            Protocol::Rdp.set_in(&mut f);
+            f.get_str("full address").unwrap().to_string()
+        };
+        assert_eq!((made("full address:s:rdp://host:5901/\n"), made("rustytsc protocol:s:vnc\nfull address:s:RDP://host\n"), made("full address:s:rdp://\n")), ("host:5901".into(), "host".into(), String::new()));
+        assert_eq!(made("full address:s:rdp://me@host\n"), "rdp://me@host", "said as it was given, when it can't be read");
         assert_eq!(rdp("full address:s:host\nalternate full address:s:vnc://other\n"), None);
         assert_eq!(rdp("full address:s:vnc://host\nalternate full address:s:other\n"), a("other", 3389));
         // And written back as each reads it.

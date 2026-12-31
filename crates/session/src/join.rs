@@ -13,6 +13,7 @@ use rdpfile::catalog::{self, Protocol};
 use rdpfile::RemoteAppConfig;
 use rdpfile::RdpFile;
 
+use crate::tunnel::Jump;
 use crate::{cli, launcher, prompt};
 
 /// Between a setting's value in the file and a switch's for it, and the like: in neither.
@@ -39,7 +40,7 @@ fn question(protocol: Protocol, opts: &cli::Options, file: &RdpFile, app: &Remot
         program: app.program.clone(),
         arguments: arguments(app),
         name: prompt::clean(app.name.as_deref().unwrap_or(&app.program), false),
-        computer: computer(&at.host, at.port),
+        computer: computer(file, &at.host, at.port),
         account: account(opts, file),
         settings: settings(opts, file),
         alone: file.get_bool("disableconnectionsharing").unwrap_or(false),
@@ -49,11 +50,12 @@ fn question(protocol: Protocol, opts: &cli::Options, file: &RdpFile, app: &Remot
 /// The question for a desktop: only where, and as whom.
 fn desktop(opts: &cli::Options, file: &RdpFile) -> Option<Join> {
     let at = Protocol::Rdp.target(file).filter(|a| !a.host.is_empty())?;
-    Some(Join { computer: computer(&at.host, at.port), account: account(opts, file), ..Join::default() })
+    Some(Join { computer: computer(file, &at.host, at.port), account: account(opts, file), ..Join::default() })
 }
 
-/// The computer, as it is compared.
-fn computer(host: &str, port: u16) -> String {
+/// The computer, as it is compared: behind an SSH tunnel the same name may be another's.
+fn computer(file: &RdpFile, host: &str, port: u16) -> String {
+    let host = Jump::of(file).ok().flatten().map_or_else(|| host.to_string(), |j| j.kept(host));
     prompt::clean(&format!("{}:{port}", host.to_lowercase()), false)
 }
 

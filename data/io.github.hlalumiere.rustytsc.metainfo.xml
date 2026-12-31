@@ -61,6 +61,7 @@
     <mediatype>application/x-rdp</mediatype>
     <mediatype>application/x-rustytsc</mediatype>
     <mediatype>application/x-virt-viewer</mediatype>
+    <mediatype>x-scheme-handler/rdp</mediatype>
     <mediatype>x-scheme-handler/vnc</mediatype>
     <mediatype>x-scheme-handler/spice</mediatype>
     <mediatype>x-scheme-handler/spice+unix</mediatype>
@@ -71,6 +72,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.13.0" date="2026-12-31" type="stable">
+      <description>
+        <p>RDP through an SSH tunnel, and rdp:// links.</p>
+        <ul>
+          <li>RDP connections can go through an SSH tunnel, as VNC and SPICE ones do, an RD Gateway's too.</li>
+          <li>rdp:// addresses and links open, Microsoft's with settings too. A link asks before it connects.</li>
+          <li>/v: with a computer alone is RDP, or what its port is usually for, whatever was connected to last.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.12.1" date="2026-12-30" type="stable">
       <description>
         <p>Two fixes: getting back into a session left open, and the size of new windows.</p>

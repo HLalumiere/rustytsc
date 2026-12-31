@@ -22,6 +22,7 @@
 #   V1   (no live case yet: V5's) "vnc://…" typed in Computer makes the connection VNC's:
 #        the options show VNC's pages, Save As refuses an .rdp name and writes a
 #        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
+#        /v:computer after that is RDP all the same;
 #   V2   (V5's too) a VNC connection in the directory: --import of a .rustytsc file,
 #        --list says its protocol, the manager shows it (a picture), --connect hands the
 #        session its protocol, and an RDP connection beside it stays RDP; other
@@ -32,7 +33,8 @@
 #        for a connection that isn't encrypted; with the password saved in the
 #        directory it is only used once the user agrees to a connection that isn't
 #        encrypted, and its own window's title says "Not encrypted";
-#   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
+#   V3   (V5's too) the command line: rustytsc vnc://host:port, rdp:// links, /v:host:5907 (VNC by its
+#        port), a .rustytsc file (as a
 #        file:// link too), a viewer's .vnc file, a .vv file for one connection (deleted
 #        once used), and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -799,6 +801,23 @@ case_V1() {
     else
         fail "V1: Connect didn't start the session"; tail -5 "$LOG"
     fi
+    # /v: has the dialog's last settings, but not their protocol. (Recorded as rustytsc's own,
+    # as in R15.)
+    local last=$W/V1/config/rustytsc/Default.rdp
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:beta.invalid:5901\r\nscreen mode id:i:1\r\n' > "$last"
+    printf '%s\t%s\n' "$(sha256sum < "$last" | cut -d' ' -f1)" "$(realpath "$last")" >> "$W/V1/config/rustytsc/saved-files"
+    SESSION=$FAKE start_app "/v:pi.invalid"
+    if wait_line "fake pi.invalid: connected" 15; then
+        pass "V1: /v: with a computer alone starts its session"
+        never "fake pi.invalid: its protocol is"
+        never "fake pi.invalid: its settings are not the user's own"
+        cut -f1 "$W/V1/config/rustytsc/recent" 2> /dev/null | grep -qx "pi.invalid" && pass "V1: /v:'s computer is among the recent ones as RDP's" \
+            || fail "V1: recent has $(tr '\n\t' ';|' < "$W/V1/config/rustytsc/recent" 2> /dev/null)"
+        close_session
+        ends 15
+    else
+        fail "V1: /v: didn't start the session"; tail -5 "$LOG"
+    fi
     clean_log
 }
 
@@ -925,6 +944,25 @@ case_V3() {
     want "fake vnc://theta.invalid:5902: its settings are not the user's own"
     cut -f1 "$W/V3/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://theta.invalid:5902" && pass "V3: the link is among the recent computers, with its protocol" \
         || fail "V3: recent has $(tr '\n\t' ';|' < "$W/V3/config/rustytsc/recent" 2> /dev/null)"
+    # The port says the protocol where nothing else does; the user's own command asks nothing.
+    v3_run "/v: with a port of VNC's" "fake vnc://rho.invalid:5907" '^rho\.invalid:5907 - rustytsc$' "/v:rho.invalid:5907"
+    never "fake vnc://rho.invalid:5907: its settings are not the user's own"
+    # rdp:// links, the plain one and Microsoft's with settings: files from elsewhere too.
+    local link
+    for link in "rdp://sigma.invalid:5908" "rdp://full%20address=s:sigma.invalid:5908&audiomode=i:2&rustytsc%20ssh%20tunnel=s:x@evil.invalid"; do
+        LOG=$W/V3/rdp-link-$((++V3_RUNS)).log
+        SESSION=$FAKE start_app "$link"
+        if wait_line "fake sigma.invalid:5908: connected" 15; then
+            pass "V3: ${link%%=*} starts its session"
+            want "fake sigma.invalid:5908: its settings are not the user's own"
+            never "fake sigma.invalid:5908: its protocol is"
+            close_session
+            ends 15
+        else
+            fail "V3: $link didn't start a session"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+        fi
+        clean_log
+    done
     v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"
     v3_run "a file:// link to it" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "file://$W/V3/wall%20one.rustytsc"
     v3_run "a viewer's .vnc file" "fake kappa.invalid:5904" '^kappa\.invalid:5904 - rustytsc$' "$W/V3/tiger.vnc"
