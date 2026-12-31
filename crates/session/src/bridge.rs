@@ -79,7 +79,14 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, wid
         None => None,
     };
     let kerberos = match (&tunnel, file) {
-        (Some(tunnel), Some(file)) => Kerberos::new(tunnel.clone(), file)?,
+        (Some(tunnel), Some(file)) => {
+            let kerberos = Kerberos::new(tunnel.clone(), file)?;
+            // (As the switches and the file have it: FreeRDP doesn't always ask.)
+            if let Some(k) = &kerberos {
+                k.account(settings.get_string(S::FreeRDP_Username).as_deref(), settings.get_string(S::FreeRDP_Domain).as_deref(), settings.server_hostname().as_deref());
+            }
+            kerberos
+        }
         _ => None,
     };
     Ok(Start {

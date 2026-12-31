@@ -1865,6 +1865,8 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
             .get_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Username)
             .filter(|u| !u.is_empty());
         state(ctx).connected_once.store(true, Ordering::SeqCst);
+        // (It came through: whatever fails later isn't that.)
+        state(ctx).way.begin();
         let mut h = state(ctx).handler();
         if let Some(u) = user {
             h.signed_in(&u);

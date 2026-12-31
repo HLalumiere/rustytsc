@@ -285,9 +285,17 @@ impl Ssh {
         Err(said.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| "ssh doesn't say why".to_string(), |l| prompt::clean(l.trim(), false)))
     }
 
+    /// A stream to a computer beside the server was given up, with no word of whether it had
+    /// come through: when `ssh` says that it didn't, that isn't of the session's own.
+    pub fn gave_up(&self) {
+        if let Some(now) = self.running().as_ref() {
+            said(&now.said).given_up += 1;
+        }
+    }
+
     /// The DNS servers that the SSH computer uses, by its /etc/resolv.conf: the one thing it is
-    /// asked to run something for (`cat`). None where it can't or won't.
-    pub fn resolvers(&self) -> Vec<String> {
+    /// asked to run something for (`cat`). None where it can't or won't, or hasn't by `until`.
+    pub fn resolvers(&self, until: std::time::Instant) -> Vec<String> {
         let Some(folder) = self.running().as_ref().map(|now| now.folder.0.clone()) else { return Vec::new() };
         let mut ssh = Command::new("ssh");
         bundle::restore(&mut ssh);
@@ -296,14 +304,25 @@ impl Ssh {
         ssh.args(["-F", "none", "-T", "-a", "-x", "-S"]).arg(control(&folder)).args(["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]);
         ssh.args(["--", &self.jump.host, "cat /etc/resolv.conf"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         let Ok(mut child) = ssh.spawn() else { return Vec::new() };
-        let until = std::time::Instant::now() + Duration::from_secs(3);
-        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        let mut out = child.stdout.take().expect("piped");
+        // SAFETY: flags of a descriptor that is open.
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let mut text = Vec::new();
+        // (What is there, never waited for: something else may hold the other end.)
+        let mut take = |text: &mut Vec<u8>| {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                let room = (16 << 10) - text.len().min(16 << 10);
+                text.extend_from_slice(&buf[..n.min(room)]);
+            }
+        };
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until && !crate::signals::cancelled() {
+            take(&mut text);
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = child.kill();
         let _ = child.wait();
-        let mut text = Vec::new();
-        let _ = child.stdout.take().map(|out| out.take(16 << 10).read_to_end(&mut text));
+        take(&mut text);
         named_resolvers(&String::from_utf8_lossy(&text))
     }
 
@@ -445,6 +464,8 @@ struct Said {
     lines: VecDeque<String>,
     /// Why it couldn't take a stream to the server.
     unopened: Option<String>,
+    /// Streams given up before it had said whether they came through ([`Ssh::gave_up`]).
+    given_up: usize,
     /// Why it couldn't make our sockets: it stays all the same.
     unmade: Option<String>,
 }
@@ -462,6 +483,11 @@ impl Said {
         eprintln!("ssh: {line}");
         // "channel 2: open failed: connect failed: Connection refused"
         if let Some((_, why)) = line.split_once(": open failed: ") {
+            // (It names a channel and no computer. One that was given up fails late.)
+            if self.given_up > 0 {
+                self.given_up -= 1;
+                return;
+            }
             self.unopened = Some(why.strip_prefix("connect failed: ").unwrap_or(why).to_string());
         }
         // "unix_listener: cannot bind to path /run/user/1000/...: No space left on device"
@@ -738,7 +764,13 @@ mod tests {
         assert!(matches!(why(&[]), NoTunnel::Failed(_)));
         let mut s = Said::default();
         s.line("channel 2: open failed: connect failed: Connection refused");
-        assert_eq!(s.unopened.as_deref(), Some("Connection refused"));
+        assert_eq!(s.unopened.take().as_deref(), Some("Connection refused"));
+        // One that was given up may fail minutes later, and that is no word on the next.
+        s.given_up = 1;
+        s.line("channel 3: open failed: connect failed: Connection timed out");
+        assert_eq!((s.unopened.as_deref(), s.given_up), (None, 0));
+        s.line("channel 4: open failed: connect failed: No route to host");
+        assert_eq!(s.unopened.as_deref(), Some("No route to host"));
         assert!(s.unmade.is_none());
         s.line("bind [127.0.0.1]:8080: Address already in use");
         s.line("unix_listener: cannot bind to path /home/me/x: No such file or directory");

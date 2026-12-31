@@ -12,12 +12,16 @@
 //! ([`crate::srv`]), for which the SSH computer is asked which DNS server it uses. Names are
 //! looked up by the SSH computer, all of them. With no server Kerberos fails, and the sign-in
 //! goes on without it where it may.
+//!
+//! Not led so: a KDC proxy, which FreeRDP names to the library itself. And what the system's
+//! configuration says of single realms isn't seen, since its servers would be too.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,7 +38,7 @@ pub const KDC: &str = "rustytsc kerberos server";
 const REALM: &str = "rustytsc kerberos realm";
 
 const PORT: u16 = 88;
-/// The library waits 10 s for an answer.
+/// How long a server is looked for: a library before 1.22 waits 10 s for an answer.
 const PATIENCE: Duration = Duration::from_secs(9);
 /// One server's part of that: it may be there and never answer.
 const EACH: Duration = Duration::from_secs(3);
@@ -42,6 +46,8 @@ const EACH: Duration = Duration::from_secs(3);
 const NONE_FOR: Duration = Duration::from_secs(30);
 /// The largest message taken, either way.
 const LARGEST: usize = 1 << 20;
+/// The most realms with a socket: a server may send the session on to others.
+const MOST: usize = 24;
 
 /// What the environment was, for the programs we start.
 static BEFORE: OnceLock<Vec<(&'static str, Option<OsString>)>> = OnceLock::new();
@@ -74,8 +80,12 @@ pub fn enter(file: &RdpFile) -> Result<Option<Entered>, String> {
     let mut all = folder.0.join("krb5.conf").into_os_string();
     all.push(":");
     all.push(theirs);
-    // (The second: SSSD's plugin tells the library of servers it found from here.)
-    let set = [("KRB5_CONFIG", all), ("SSSD_KRB5_LOCATOR_DISABLE", "1".into())];
+    // Plugins are asked before the configuration, and name servers found from here: SSSD's,
+    // and Samba's. (The latter's word is for all of winbind, so only where it is.)
+    let mut set = vec![("KRB5_CONFIG", all), ("SSSD_KRB5_LOCATOR_DISABLE", "1".into())];
+    if ["/usr/lib64", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"].iter().any(|d| std::path::Path::new(d).join("krb5/plugins/libkrb5/winbind_krb5_locator.so").exists()) {
+        set.push(("_NO_WINBINDD", "1".into()));
+    }
     let _ = BEFORE.set(set.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect());
     for (name, value) in set {
         std::env::set_var(name, value);
@@ -98,7 +108,7 @@ pub fn leave(command: &mut Command) {
 /// comes after it, so what isn't here is as it says there, but for its realms.
 fn write(folder: &Folder, default: Option<&str>, realms: &[(String, String)]) -> io::Result<()> {
     let mut text = String::from(
-        "[libdefaults]\n dns_lookup_kdc = false\n dns_lookup_realm = false\n dns_uri_lookup = false\n dns_canonicalize_hostname = false\n rdns = false\n qualify_shortname = \"\"\n udp_preference_limit = 1\n",
+        "[libdefaults]\n dns_lookup_kdc = false\n dns_lookup_realm = false\n dns_uri_lookup = false\n dns_canonicalize_hostname = false\n rdns = false\n noaddresses = true\n qualify_shortname = \"\"\n udp_preference_limit = 1\n",
     );
     text += &default.map_or(String::new(), |realm| format!(" default_realm = {realm}\n"));
     text += "[realms]*\n";
@@ -123,7 +133,7 @@ fn realm(name: &str) -> Option<String> {
 struct Realm {
     name: String,
     /// The account's, which the server that the user names is for.
-    account: bool,
+    account: AtomicBool,
     found: Mutex<Found>,
 }
 
@@ -138,7 +148,24 @@ struct Found {
 enum End {
     Socket(UnixListener),
     /// For a library before 1.22, which knows no sockets: a port, for this user's programs.
-    Port(TcpListener),
+    /// The library would try the same port by UDP when we give no answer: that is held, so that
+    /// nobody else has it, and refuses.
+    Port(TcpListener, #[allow(dead_code)] UdpSocket),
+}
+
+/// A port of 127.0.0.1's, by TCP, with nobody at the same by UDP.
+fn port() -> io::Result<(TcpListener, UdpSocket)> {
+    let mut last = io::Error::other("no port is free");
+    for _ in 0..20 {
+        let end = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let at = end.local_addr()?;
+        // (Connected to itself, it takes nothing from anyone else, who is told so at once.)
+        match UdpSocket::bind(at).and_then(|udp| udp.connect(at).map(|()| udp)) {
+            Ok(udp) => return Ok((end, udp)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// The Kerberos servers behind a session's tunnel.
@@ -159,9 +186,10 @@ impl Kerberos {
             Some(v) => Some(Address::parse(v, PORT).filter(|a| !a.socket()).map(|a| (a.host, a.port)).ok_or_else(|| format!("the Kerberos server can't be read ({})", prompt::clean(v, false)))?),
         };
         let default = file.get_str(REALM).and_then(realm);
-        let this = Arc::new(Self { tunnel, folder, server, default: default.clone(), realms: Mutex::default() });
-        this.know([(default, true)]);
-        this.account(file.get_str("username"), file.get_str("domain"), None);
+        // (Else the system's, for an account that names none.)
+        let its = default.clone().or_else(systems_realm);
+        let this = Arc::new(Self { tunnel, folder, server, default, realms: Mutex::default() });
+        this.know(&[(its, true)]);
         Ok(Some(this))
     }
 
@@ -171,15 +199,28 @@ impl Kerberos {
         let own = user.and_then(|u| u.rsplit_once('@')).map(|(_, d)| d);
         // (The account's domain may send the library on to the computer's.)
         let theirs = host.filter(|h| h.parse::<IpAddr>().is_err()).and_then(|h| h.split_once('.')).map(|(_, d)| d);
-        self.know([(own.and_then(realm), true), (domain.and_then(realm), true), (theirs.and_then(realm), false)]);
+        self.know(&[(own.and_then(realm), true), (domain.and_then(realm), true), (theirs.and_then(realm), false)]);
     }
 
-    fn know<const N: usize>(self: &Arc<Self>, names: [(Option<String>, bool); N]) {
+    /// Have a socket for each of these realms and those above them, by which domains of one
+    /// forest lead to each other. The account's (`true`) come first.
+    fn know(self: &Arc<Self>, names: &[(Option<String>, bool)]) {
         let mut realms = locked(&self.realms);
         let before = realms.len();
-        for (name, account) in names {
-            let Some(name) = name.filter(|n| !realms.iter().any(|(r, _)| r.name == *n)) else { continue };
-            let realm = Arc::new(Realm { name, account, found: Mutex::default() });
+        for (name, account) in names.iter().filter_map(|(n, account)| Some((n.as_ref()?, account))).flat_map(|(n, account)| above(n).enumerate().map(|(i, n)| (n, *account && i == 0))) {
+            if let Some((known, _)) = realms.iter().find(|(r, _)| r.name == name) {
+                if account && !known.account.swap(true, Ordering::AcqRel) {
+                    // (The server that the user names wasn't asked for it yet.)
+                    if let Ok(mut found) = known.found.try_lock() {
+                        found.none = None;
+                    }
+                }
+                continue;
+            }
+            if realms.len() == MOST {
+                break;
+            }
+            let realm = Arc::new(Realm { name: name.to_string(), account: AtomicBool::new(account), found: Mutex::default() });
             match self.serve(&realm, realms.len()) {
                 Ok(at) => realms.push((realm, at)),
                 Err(e) => eprintln!("kerberos: no way to {}'s server: {e}", realm.name),
@@ -202,10 +243,10 @@ impl Kerberos {
             end.set_nonblocking(true)?;
             (End::Socket(end), path.to_string_lossy().into_owned())
         } else {
-            let end = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let (end, udp) = port()?;
             end.set_nonblocking(true)?;
             let at = end.local_addr()?.to_string();
-            (End::Port(end), at)
+            (End::Port(end, udp), at)
         };
         let (this, realm) = (Arc::downgrade(self), realm.clone());
         std::thread::Builder::new().name("kerberos".into()).spawn(move || attend(&end, &this, &realm))?;
@@ -226,15 +267,21 @@ impl Kerberos {
         if found.none.is_some_and(|t| t.elapsed() < NONE_FOR) {
             return None;
         }
-        let named = self.server.clone().filter(|_| realm.account);
+        let named = self.server.clone().filter(|_| realm.account.load(Ordering::Acquire));
         let itself = Some((realm.name.to_ascii_lowercase(), PORT));
         let by_dns = std::iter::once_with(|| self.by_dns(realm, until)).flatten();
         for (host, port) in named.into_iter().chain(itself).chain(by_dns) {
+            if crate::signals::cancelled() {
+                return None;
+            }
             if let Some(answer) = self.exchange(&host, port, request, until) {
                 eprintln!("kerberos: {}'s server is {}:{port}, through the SSH tunnel", realm.name, prompt::clean(&host, false));
                 *found = Found { at: Some((host, port)), none: None };
                 return Some(answer);
             }
+        }
+        if crate::signals::cancelled() {
+            return None;
         }
         eprintln!("kerberos: no server of {}'s was found through the SSH tunnel", realm.name);
         found.none = Some(Instant::now());
@@ -243,46 +290,122 @@ impl Kerberos {
 
     fn by_dns(&self, realm: &Realm, until: Instant) -> Vec<(String, u16)> {
         let name = format!("_kerberos._tcp.{}", realm.name.to_ascii_lowercase());
-        for server in self.tunnel.resolvers() {
-            let asked = srv::question(&name).and_then(|(id, question)| {
-                let mut stream = self.reach(&server, srv::PORT, until)?;
-                stream.write_all(&(question.len() as u16).to_be_bytes()).and_then(|()| stream.write_all(&question)).ok()?;
+        for server in self.tunnel.resolvers(until.min(Instant::now() + EACH)) {
+            let Some((id, question)) = srv::question(&name) else { break };
+            let answer = self.with(&server, srv::PORT, until, |stream| {
+                stream.write_all(&[&(question.len() as u16).to_be_bytes()[..], &question].concat())?;
                 let mut len = [0; 2];
-                stream.read_exact(&mut len).ok()?;
+                stream.read_exact(&mut len)?;
                 let mut answer = vec![0; u16::from_be_bytes(len).into()];
-                stream.read_exact(&mut answer).ok()?;
-                srv::answer(id, &answer)
+                stream.read_exact(&mut answer)?;
+                Ok(answer)
             });
-            match asked {
-                Some(servers) => return servers,
-                None => self.reached_nothing(),
+            if let Some(servers) = answer.and_then(|a| srv::answer(id, &a)) {
+                return servers;
             }
         }
         Vec::new()
     }
 
-    /// A stream to `host` at the tunnel's end.
-    fn reach(&self, host: &str, port: u16, until: Instant) -> Option<UnixStream> {
-        let left = until.checked_duration_since(Instant::now()).filter(|d| *d > Duration::from_millis(100))?.min(EACH);
-        let stream = UnixStream::connect(self.tunnel.socket_to(host, port).ok()?).ok()?;
-        stream.set_read_timeout(Some(left)).and_then(|()| stream.set_write_timeout(Some(left))).ok()?;
-        Some(stream)
-    }
-
     fn exchange(&self, host: &str, port: u16, request: &[u8], until: Instant) -> Option<Vec<u8>> {
-        let answer = self.reach(host, port, until).and_then(|mut stream| {
-            send(&mut stream, request).ok()?;
-            receive(&mut stream).ok()
-        });
-        if answer.is_none() {
-            self.reached_nothing();
-        }
-        answer
+        self.with(host, port, until, |stream| {
+            send(stream, request)?;
+            receive(stream)
+        })
     }
 
-    /// Take what `ssh` said of a computer it couldn't reach: it is no word on the session's own.
-    fn reached_nothing(&self) {
-        self.tunnel.trouble(true);
+    /// What `talk` gets from `host` at the tunnel's end, within one server's part of the time.
+    fn with<T>(&self, host: &str, port: u16, until: Instant, talk: impl FnOnce(&mut Limited) -> io::Result<T>) -> Option<T> {
+        let until = until.min(Instant::now() + EACH);
+        if until.saturating_duration_since(Instant::now()) < Duration::from_millis(100) {
+            return None;
+        }
+        let stream = UnixStream::connect(self.tunnel.socket_to(host, port).ok()?).ok()?;
+        match talk(&mut Limited { stream, until }) {
+            Ok(got) => Some(got),
+            Err(e) => {
+                // What `ssh` says of a computer it couldn't reach is no word on the session's
+                // own. If nothing was heard at all, it may say so much later.
+                if self.tunnel.trouble(true).is_none() && e.kind() == io::ErrorKind::TimedOut {
+                    self.tunnel.gave_up();
+                }
+                None
+            }
+        }
+    }
+}
+
+/// A stream with a time for all that goes over it, and not for each piece: one that comes a
+/// byte at a time ends too, and so does all of it when the session is asked to.
+struct Limited {
+    stream: UnixStream,
+    until: Instant,
+}
+
+impl Limited {
+    fn step<T>(&mut self, mut now: impl FnMut(&mut UnixStream) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
+            if left.is_zero() || crate::signals::cancelled() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left)).and_then(|()| self.stream.set_write_timeout(Some(left)))?;
+            match now(&mut self.stream) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
+                done => return done,
+            }
+        }
+    }
+}
+
+impl Read for Limited {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.step(|s| s.read(buf))
+    }
+}
+
+impl Write for Limited {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.step(|s| s.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `realm` and the domains above it, but for the last of its name.
+fn above(realm: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(realm), |r| r.split_once('.').map(|(_, up)| up)).filter(|r| r.contains('.'))
+}
+
+/// The realm of accounts that name none, by the system's configuration (which comes after
+/// ours): as the library has it.
+fn systems_realm() -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+    type Make = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+    type Get = unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> i32;
+    type Give = unsafe extern "C" fn(*mut c_void, *mut c_char);
+    type End = unsafe extern "C" fn(*mut c_void);
+    // SAFETY: the library's functions as krb5.h has them, on a context of our own, each result
+    // given back by the function for it.
+    unsafe {
+        let named = |n: &CStr| Some(libc::dlsym(libc::RTLD_DEFAULT, n.as_ptr())).filter(|p| !p.is_null());
+        let make = std::mem::transmute::<*mut c_void, Make>(named(c"krb5_init_context")?);
+        let get = std::mem::transmute::<*mut c_void, Get>(named(c"krb5_get_default_realm")?);
+        let give = std::mem::transmute::<*mut c_void, Give>(named(c"krb5_free_default_realm")?);
+        let end = std::mem::transmute::<*mut c_void, End>(named(c"krb5_free_context")?);
+        let mut ctx = std::ptr::null_mut();
+        if make(&mut ctx) != 0 {
+            return None;
+        }
+        let mut name = std::ptr::null_mut();
+        let its = (get(ctx, &mut name) == 0 && !name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned());
+        if !name.is_null() {
+            give(ctx, name);
+        }
+        end(ctx);
+        its.as_deref().and_then(realm)
     }
 }
 
@@ -311,7 +434,7 @@ fn attend(end: &End, of: &Weak<Kerberos>, realm: &Realm) {
     use std::os::fd::AsRawFd;
     let fd = match end {
         End::Socket(l) => l.as_raw_fd(),
-        End::Port(l) => l.as_raw_fd(),
+        End::Port(l, _) => l.as_raw_fd(),
     };
     loop {
         let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -327,7 +450,7 @@ fn attend(end: &End, of: &Weak<Kerberos>, realm: &Realm) {
                 s.set_read_timeout(Some(EACH))?;
                 one(s, &kerberos, realm)
             })),
-            End::Port(l) => drop(l.accept().and_then(|(s, _)| {
+            End::Port(l, _) => drop(l.accept().and_then(|(s, _)| {
                 if !ours(&s) {
                     return Ok(());
                 }
@@ -387,6 +510,38 @@ mod tests {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         assert!(ours(&l.accept().unwrap().0));
+    }
+
+    #[test]
+    fn nobody_else_has_the_port_by_udp() {
+        let (tcp, _held) = port().unwrap();
+        let at = tcp.local_addr().unwrap();
+        assert!(UdpSocket::bind(at).is_err());
+        let asks = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        asks.connect(at).unwrap();
+        asks.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        asks.send(b"who").unwrap();
+        assert_eq!(asks.recv(&mut [0; 9]).unwrap_err().kind(), io::ErrorKind::ConnectionRefused, "told at once");
+    }
+
+    #[test]
+    fn a_stream_has_one_time_for_all() {
+        let (mut far, near) = UnixStream::pair().unwrap();
+        // A byte now and then, of a message that is said to be long.
+        std::thread::spawn(move || while far.write_all(&[0]).is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let start = Instant::now();
+        let mut limited = Limited { stream: near, until: start + Duration::from_millis(400) };
+        assert_eq!(limited.read_exact(&mut [0; 1000]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let (_, gone) = UnixStream::pair().unwrap();
+        assert_eq!(Limited { stream: gone, until: start + Duration::from_secs(9) }.read_exact(&mut [0]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_domain_leads_to_those_above_it() {
+        assert_eq!(above("EU.SALES.CORP.EXAMPLE").collect::<Vec<_>>(), ["EU.SALES.CORP.EXAMPLE", "SALES.CORP.EXAMPLE", "CORP.EXAMPLE"]);
     }
 
     #[test]

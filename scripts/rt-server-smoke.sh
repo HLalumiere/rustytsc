@@ -616,7 +616,7 @@ if want T; then
         shift 3
         KDC_MARK=$(mark "$W/kdc.log") SSH_MARK=$(mark "$FAKE_SSH_LOG")
         local started=$(date +%s)
-        RT_USER="corp.smoke.invalid\\rustytsc-test" session "$id" "$RT_PASSWORD" -- "$@"
+        RT_USER=${K_USER:-"corp.smoke.invalid\\rustytsc-test"} session "$id" "$RT_PASSWORD" -- "$@"
         signed_in || return 1
         TOOK=$(( $(date +%s) - started ))
         pass "$id: signed in ($TOOK s)"
@@ -641,6 +641,13 @@ if want T; then
         [ "$TOOK" -le 12 ] && pass "K4: and no long wait for one" || fail "K4: it took $TOOK s"
         expect "K4: no configuration is left" not ls -d "$XDG_RUNTIME_DIR"/rustytsc-krb5-*
     fi
+    # An account that names no domain is of this computer's own.
+    printf '[libdefaults]\n default_realm = CORP.SMOKE.INVALID\n[realms]\n CORP.SMOKE.INVALID = {\n  kdc = 127.0.0.1:1\n }\n' > "$W/krb5.conf"
+    export KRB5_CONFIG=$W/krb5.conf
+    if K_USER=rustytsc-test k_session K5 "corp.smoke.invalid:88=127.0.0.1:$KDC_PORT" no; then
+        [ "$(kdc_count "^kdc: asked for CORP.SMOKE.INVALID about rustytsc-test")" -ge 1 ] && pass "K5: this computer's own domain, asked through the tunnel" || fail "K5: not asked: $(grep -a erberos "$LOG" | tail -3)"
+    fi
+    unset KRB5_CONFIG
     kill "$FAKE_KDC"; wait "$FAKE_KDC" 2> /dev/null; FAKE_KDC=
     export FAKE_SSH_HOSTS=$HOSTS; unset FAKE_SSH_RESOLV
 
