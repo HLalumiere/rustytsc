@@ -308,12 +308,13 @@ impl Ssh {
         // SAFETY: flags of a descriptor that is open.
         unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         let mut text = Vec::new();
-        // (What is there, never waited for: something else may hold the other end.)
+        // (What is there, never waited for: something else may hold the other end. And no more
+        // than such a file has: what it runs instead may never stop.)
         let mut take = |text: &mut Vec<u8>| {
             let mut buf = [0; 4096];
-            while let Ok(n @ 1..) = out.read(&mut buf) {
-                let room = (16 << 10) - text.len().min(16 << 10);
-                text.extend_from_slice(&buf[..n.min(room)]);
+            while text.len() < 16 << 10 {
+                let Ok(n @ 1..) = out.read(&mut buf) else { break };
+                text.extend_from_slice(&buf[..n]);
             }
         };
         while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until && !crate::signals::cancelled() {
