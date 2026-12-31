@@ -257,18 +257,16 @@ fn prefer_gl() {
 /// `rustytsc file.rdp` or `rustytsc /v:host`: connect without the dialog, as mstsc. A
 /// file rustytsc saved is applied as written; any other asks first (in the session's
 /// consent dialog). With `/v:` and no file, the dialog's last settings (Default.rdp)
-/// come along when they are rustytsc's own. Another program's file (a VNC viewer's, a
+/// come along when they are rustytsc's own, but not its protocol: the address or its port
+/// says that ([`model::settle_protocol`]). Another program's file (a VNC viewer's, a
 /// Remmina profile, virt-viewer's) connects with what rustytsc reads of it, asking first
 /// too. One that is for one connection and says to delete it (Proxmox's) is deleted once
 /// the session has started, as virt-viewer does: it holds a password.
 pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pass: &[String], wait: Option<Rc<app::joining::Wait>>) {
-    let server = pass.iter().rev().find_map(|s| {
-        let l = s.to_ascii_lowercase();
-        (l.starts_with("/v:") || l.starts_with("-v:")).then(|| s[3..].to_string())
-    });
     // Each file is read once: how far it is trusted is decided on these bytes, and the
     // session gets a private copy of them, not a path it would read again.
     let mut used = None;
+    let mut pass = pass.to_vec();
     let Opened { settings, trust, bytes, password, .. } = match file {
         Some(f) => {
             let abs: PathBuf = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
@@ -282,14 +280,22 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
         }
         None => {
             let own = store::default_rdp().and_then(|p| read_opened(&SavedFiles::load(), &p).ok()).filter(|o| o.trust.trusted());
-            own.unwrap_or_else(|| Opened::new(rdpfile::RdpFile::new(), Trust::None, Vec::new()))
+            let mut last = own.unwrap_or_else(|| Opened::new(rdpfile::RdpFile::new(), Trust::None, Vec::new()));
+            if model::settle_protocol(&mut last.settings, &mut pass) {
+                last.bytes = last.settings.to_bytes();
+            }
+            last
         }
     };
+    let server = pass.iter().rev().find_map(|s| {
+        let l = s.to_ascii_lowercase();
+        (l.starts_with("/v:") || l.starts_with("-v:")).then(|| s[3..].to_string())
+    });
     let temp = match (file.is_some() || trust.trusted()).then(|| private_copy(&bytes)).transpose() {
         Ok(t) => t,
         Err(e) => return launcher.show_error(&format!("Couldn't connect: {e}."), None, None),
     };
-    let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trust, switches: pass.to_vec() };
+    let launch = Launch { file: temp.as_ref().map(|t| t.path().to_path_buf()), trust, switches: pass };
     // (Default.rdp's own computer isn't the one meant: `/v:` says which.)
     let (host, recent) = named(file.map(|_| settings.clone()), server.as_deref());
     if let Some(id) = launcher.start_opened(launch, Some(&settings), &host, recent, temp) {

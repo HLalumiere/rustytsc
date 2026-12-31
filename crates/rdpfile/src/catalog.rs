@@ -108,6 +108,26 @@ impl Protocol {
         (None, address)
     }
 
+    /// The protocol that servers on `port` usually speak, where there is a usual one.
+    pub fn of_port(port: u16) -> Option<Protocol> {
+        match port {
+            crate::config::DEFAULT_PORT => Some(Protocol::Rdp),
+            // (QEMU's displays of either kind may have any of VNC's; this is the one that the
+            // examples of a SPICE display have, as in Fedora's guide.)
+            5930 => Some(Protocol::Spice),
+            // VNC's displays, 0 to 99.
+            5900..=5999 => Some(Protocol::Vnc),
+            _ => None,
+        }
+    }
+
+    /// The protocol for `address`, as typed where nothing else says which: the one it begins
+    /// with, else what its port is usually for, else RDP.
+    pub fn guessed(address: &str) -> Protocol {
+        let by_port = || crate::Address::parse(address, crate::config::DEFAULT_PORT).and_then(|a| Self::of_port(a.port));
+        Self::of_address(address).0.or_else(by_port).unwrap_or_default()
+    }
+
     /// The protocol of `f`'s connection: what its [`PROTOCOL_KEY`] names, else what its
     /// address begins with, else RDP. A key that names none of ours is RDP here too, for
     /// showing the file; nothing connects with one ([`Protocol::unknown`]).
@@ -1035,6 +1055,33 @@ mod tests {
         assert_eq!(Protocol::of_address("vnc:h"), (None, "vnc:h"));
         assert_eq!(Protocol::of_address("vn\u{e9}://h"), (None, "vn\u{e9}://h"));
         assert_eq!(Protocol::of_address("\u{e9}\u{e9}://h").0, None);
+    }
+
+    #[test]
+    fn a_protocol_is_guessed_by_the_port() {
+        for (typed, is) in [
+            ("host", Protocol::Rdp),
+            ("host:3389", Protocol::Rdp),
+            ("host:3390", Protocol::Rdp),
+            ("host:33890", Protocol::Rdp),
+            ("host:5899", Protocol::Rdp),
+            ("host:5900", Protocol::Vnc),
+            (" host:5901 ", Protocol::Vnc),
+            ("[fe80::1]:5999", Protocol::Vnc),
+            ("host:6000", Protocol::Rdp),
+            ("host:5930", Protocol::Spice),
+            // What it says goes before what its port is for.
+            ("vnc://host:3389", Protocol::Vnc),
+            ("spice://host:5900", Protocol::Spice),
+            // No port in these, whatever the numbers.
+            ("fe80::5901", Protocol::Rdp),
+            ("host:", Protocol::Rdp),
+            ("", Protocol::Rdp),
+        ] {
+            assert_eq!(Protocol::guessed(typed), is, "{typed}");
+        }
+        // Each one's own port is guessed as it, or as the one it shares the port with.
+        assert!(Protocol::ALL.iter().all(|p| Protocol::of_port(p.default_port()).is_some_and(|g| g.default_port() == p.default_port())));
     }
 
     #[test]

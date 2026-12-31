@@ -97,7 +97,10 @@ usage: rustytsc [file] [/v:host[:port]] [switches]
                    profile (.remmina) and a virt-viewer file (.vv, as Proxmox gives)
                    connect with what rustytsc reads of them; a .vv file that says it
                    is for one connection is deleted once it is used, as virt-viewer does
-  /v:host[:port]   connect to this computer, with the dialog's last settings
+  /v:host[:port]   connect to this computer, with the dialog's last settings: over RDP,
+                   or over what the port is usually for (5900 to 5999 VNC, 5930 SPICE);
+                   vnc:// or spice:// before the computer says it instead. With a file,
+                   the file says the protocol
   vnc://host[:port]  connect to this computer over VNC, from a link (a desktop hands
                    one over). A link may come from anywhere, so it asks first, as a
                    file from elsewhere does; /v:vnc://host[:port] is your own command

@@ -475,6 +475,23 @@ pub fn save_refusal(f: &RdpFile, path: &std::path::Path) -> Option<String> {
     (!protocol.fits(path)).then(|| format!("A {} connection is saved as .{}, not .rdp", protocol.label(), protocol.extension()))
 }
 
+/// `/v:` with no file beside it: the protocol is what the address names, else what its port
+/// is usually for, else RDP, whatever the dialog's last connection (`f`) was. That is made
+/// one of this protocol's, and the switch says which. A `--set=` that names one stands.
+/// Returns whether `f` changed.
+pub fn settle_protocol(f: &mut RdpFile, switches: &mut [String]) -> bool {
+    if switches.iter().filter_map(|s| s.strip_prefix("--set=")).any(|line| RdpFile::parse_str(line).get(catalog::PROTOCOL_KEY).is_some()) {
+        return false;
+    }
+    let is_server = |s: &&mut String| s.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("/v:") || start.eq_ignore_ascii_case("-v:"));
+    let Some(server) = switches.iter_mut().rev().find(is_server) else { return false };
+    let protocol = Protocol::guessed(&server[3..]);
+    *server = format!("{}{}", &server[..3], protocol.named(&server[3..]));
+    let before = Protocol::of_file(f);
+    protocol.set_in(f);
+    before != protocol
+}
+
 /// The settings a session started with `f` and these `switches` uses: the switches written
 /// into it where a setting says the same, as the session puts them over the file (each
 /// `--set=` first, then the others; the last of a kind wins). What only that one run was
@@ -589,6 +606,33 @@ mod tests {
         let f = switched("", &["/v:vnc://wall:5901", "/admin"]);
         assert_eq!((Protocol::of_file(&f).name(), computer(&f).as_deref()), ("vnc", Some("wall:5901")));
         assert!(f.get("administrative session").is_none());
+    }
+
+    #[test]
+    fn a_computer_without_a_file_gets_its_protocol_from_its_port() {
+        let [first, second, third] = Protocol::ALL else { panic!("another protocol: try it here") };
+        let settled = |last: &str, switches: &[&str]| {
+            let mut f = RdpFile::parse_str(last);
+            let mut s: Vec<String> = switches.iter().map(|s| s.to_string()).collect();
+            let changed = settle_protocol(&mut f, &mut s);
+            assert_eq!(changed, f.to_text() != RdpFile::parse_str(last).to_text(), "{last} {switches:?}");
+            // As the session takes them: the file, and the switches over it.
+            let used = with_switches(&f, &s);
+            (Protocol::of_file(&used), computer(&used).unwrap(), s)
+        };
+        // The dialog's last connection was another protocol's: that isn't this one's.
+        let last = format!("{}:s:{}\nfull address:s:old\naudiomode:i:2\n", catalog::PROTOCOL_KEY, second.name());
+        for last in ["", "full address:s:old\n", &last] {
+            assert_eq!(settled(last, &["/v:pc", "/f"]), (*first, "pc".into(), vec!["/v:pc".into(), "/f".into()]), "{last}");
+            assert_eq!(settled(last, &["/v:pc:3390"]), (*first, "pc:3390".into(), vec!["/v:pc:3390".into()]));
+            assert_eq!(settled(last, &["/v:other", "-V:wall:5901"]), (*second, "wall:5901".into(), vec!["/v:other".into(), format!("-V:{}://wall:5901", second.name())]));
+            assert_eq!(settled(last, &["/v:vm:5930"]), (*third, "vm:5930".into(), vec![format!("/v:{}://vm:5930", third.name())]));
+            // Said by the user, it is so.
+            assert_eq!(settled(last, &[&format!("/v:{}://vm:5901", third.name())]).0, *third);
+        }
+        let mut s = vec![format!("--set={}:s:{}", catalog::PROTOCOL_KEY, second.name()), "/v:pc:3389".to_string()];
+        let before = s.clone();
+        assert!(!settle_protocol(&mut RdpFile::new(), &mut s) && s == before);
     }
 
     #[test]
