@@ -20,7 +20,9 @@
 #   R9   (#9) a saved password that the gateway refuses is sent once, then asked for
 #        (the new one connects, and is saved in its place); with nobody to ask, the
 #        session ends after that one refusal.
-#   T    the gateway reached through an SSH tunnel.
+#   T    the gateway reached through an SSH tunnel;
+#   G    what the computer sends right after its TLS handshake comes in one packet of the
+#        gateway's, behind a keep-alive: the sign-in goes on (FreeRDP 3.35 waited for more).
 # Not covered here: a real gateway (its two HTTP channels, RPC and UDP transports,
 # Kerberos, terms of use, policies): A12's live case keeps that. The questions in the
 # app's dialogs rather than on a terminal have their words from the same request.
@@ -232,6 +234,20 @@ case_T() {
     end_session
 }
 
+# G: the computer's session tickets and its answer to the sign-in in one packet.
+case_G() {
+    mark
+    touch "$W/accounts.together"
+    asked "$W/G.log" "$W/apart.rdp" \
+        --answer "Username for the gateway" "$GW_USER" --answer "Password:" "$GW_PASSWORD" --answer "Remember these credentials" n \
+        --answer "Username for the remote computer" "$RT_USER" --answer "Password:" "$RT_PASSWORD" --answer "Remember these credentials" n \
+        -- --trust-file
+    signed_in "G: signed in with the computer's first messages in one packet"
+    [ "$(gw "bytes behind a keep-alive")" -ge 1 ] && pass "G: they came so" || fail "G: they didn't come so (see $GW_LOG)"
+    rm "$W/accounts.together"
+    end_session
+}
+
 # R19, R6 and R9: the gateway's credentials saved, then a file from elsewhere, then changed.
 case_R() {
     mark
@@ -290,7 +306,7 @@ rt_start_server --nla || { stop; exit 2; }
 gw_start || { stop; exit 2; }
 file apart 0
 file same 1
-for c in A36 T R; do
+for c in A36 T G R; do
     run "$c" && "case_$c"
 done
 grep -a "trouble:" "$GW_LOG" && fail "the gateway met something it didn't expect"

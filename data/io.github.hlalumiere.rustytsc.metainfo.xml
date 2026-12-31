@@ -72,6 +72,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.14.1" date="2026-12-31" type="stable">
+      <description>
+        <p>A fix for connections through an RD Gateway.</p>
+        <ul>
+          <li>Now and then the sign-in through a gateway stalled, and ended after some seconds in "Timeout waiting for activation".</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.14.0" date="2026-12-31" type="stable">
       <description>
         <p>Kerberos goes through the SSH tunnel too.</p>
