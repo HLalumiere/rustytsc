@@ -75,7 +75,7 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/tabs-smoke.sh`, `scripts/prefs-smoke.sh` | the manager's tabs (R17); the app's preferences: U24's start mode, files in a tab and the notification area (R18) |
 | `scripts/shortcut-smoke.sh` | U19, E4, E5 |
 | `scripts/input-smoke.sh` | E1, E2, E3, E6 (in a window, and in the app: U14), G6 (in part), B5, R5 |
-| `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, U29 (which monitor is primary, and where they are, asked for), R6; B11 |
+| `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, U29 (which monitor is primary, and where they are, asked for), R6; B11; a window of the app beside a small first monitor (`SMALL`) |
 | `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14 |
 | `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30); V31 against our own RFB test server, playing a tone as QEMU's display sends sound |
