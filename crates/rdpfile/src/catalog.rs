@@ -89,8 +89,8 @@ impl Protocol {
     }
 
     /// The protocol `address` begins with (`vnc://host`), and the address after it.
-    /// RDP's addresses have none: mstsc's are a name and a port, and `rdp://` is
-    /// another thing altogether (a list of settings). A SPICE server's socket on this
+    /// mstsc's own addresses have none, but others write `rdp://host` as well; with a list of
+    /// settings after it, it is a link of Microsoft's ([`crate::link`]). A SPICE server's socket on this
     /// computer is `spice+unix:///its/path`, and the path the address after it.
     pub fn of_address(address: &str) -> (Option<Protocol>, &str) {
         let address = address.trim();
@@ -99,7 +99,7 @@ impl Protocol {
                 return (Some(Protocol::Spice), path);
             }
         }
-        for p in Self::ALL.iter().copied().filter(|p| *p != Protocol::Rdp) {
+        for p in Self::ALL.iter().copied() {
             let n = p.name().len();
             if address.len() >= n + 3 && address.is_char_boundary(n) && address[..n].eq_ignore_ascii_case(p.name()) && address[n..].starts_with("://") {
                 return (Some(p), &address[n + 3..]);
@@ -158,7 +158,7 @@ impl Protocol {
             // An address that begins with another protocol's name isn't RDP's.
             Protocol::Rdp => {
                 let used = f.get_str("alternate full address").filter(|a| !a.is_empty()).or_else(|| f.get_str("full address"));
-                f.config().target.filter(|_| Self::of_address(used.unwrap_or_default()).0.is_none())
+                f.config().target.filter(|_| matches!(Self::of_address(used.unwrap_or_default()).0, None | Some(Protocol::Rdp)))
             }
             _ => {
                 let (named, rest) = Self::of_address(f.get_str("full address")?);
@@ -170,11 +170,7 @@ impl Protocol {
                     let is = rest.len() > 1 && !rest.ends_with('/') && !rest.chars().any(char::is_control);
                     return is.then(|| crate::Address { host: rest.to_string(), port: self.default_port() });
                 }
-                let rest = rest.strip_suffix('/').unwrap_or(rest);
-                if rest.contains(['/', '?', '#', '@']) || rest.chars().any(char::is_whitespace) {
-                    return None;
-                }
-                let a = crate::Address::parse(rest, self.default_port()).filter(|a| !a.host.is_empty())?;
+                let a = crate::Address::parse(only_a_computer(rest)?, self.default_port()).filter(|a| !a.host.is_empty())?;
                 match f.get_int("server port") {
                     Some(p) => Some(crate::Address { port: u16::try_from(p).ok().filter(|p| *p != 0)?, ..a }),
                     None => Some(a),
@@ -190,8 +186,9 @@ impl Protocol {
     pub fn set_in(self, f: &mut crate::RdpFile) {
         if let Some(address) = f.get_str("full address").map(str::to_string) {
             let (named, rest) = Self::of_address(&address);
-            if named.is_some_and(|p| p != self) {
-                f.set_str("full address", rest);
+            // (RDP's own goes too, where a computer is left: mstsc can't read it.)
+            if named.is_some_and(|p| p != self || p == Protocol::Rdp && (rest.is_empty() || crate::Address::of_rdp(&address).is_some())) {
+                f.set_str("full address", rest.strip_suffix('/').unwrap_or(rest));
             }
         }
         match self {
@@ -258,6 +255,13 @@ impl Protocol {
     pub fn fits(self, path: &std::path::Path) -> bool {
         self == Protocol::Rdp || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
     }
+}
+
+/// What follows a protocol's name in an address, if that is a computer and nothing more: no
+/// user name, path or parameters, which aren't read.
+pub(crate) fn only_a_computer(rest: &str) -> Option<&str> {
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    (!rest.contains(['/', '?', '#', '@', '=']) && !rest.chars().any(char::is_whitespace)).then_some(rest)
 }
 
 /// The editor's pages, in order. The first five are mstsc's tabs.
@@ -1048,7 +1052,7 @@ mod tests {
         }
         assert_eq!(Protocol::of_address("vnc://h"), (Some(Protocol::Vnc), "h"));
         assert_eq!(Protocol::of_address(" vnc://"), (Some(Protocol::Vnc), ""));
-        assert_eq!(Protocol::of_address("rdp://h"), (None, "rdp://h"));
+        assert_eq!(Protocol::of_address("RDP://h"), (Some(Protocol::Rdp), "h"));
         assert_eq!(Protocol::of_address("vnc:h"), (None, "vnc:h"));
         assert_eq!(Protocol::of_address("vn\u{e9}://h"), (None, "vn\u{e9}://h"));
         assert_eq!(Protocol::of_address("\u{e9}\u{e9}://h").0, None);
@@ -1069,6 +1073,7 @@ mod tests {
             ("host:5930", Protocol::Spice),
             // What it says goes before what its port is for.
             ("vnc://host:3389", Protocol::Vnc),
+            ("rdp://host:5901", Protocol::Rdp),
             ("spice://host:5900", Protocol::Spice),
             // No port in these, whatever the numbers.
             ("fe80::5901", Protocol::Rdp),
@@ -1129,6 +1134,20 @@ mod tests {
         assert_eq!(rdp("full address:s:host\n"), a("host", 3389));
         assert_eq!(rdp("full address:s:host:3390\nalternate full address:s:other\n"), a("other", 3389));
         assert_eq!(rdp("rustytsc protocol:s:rdp\nfull address:s:vnc://host\n"), None);
+        // With its name before it, which goes where a connection is made RDP's.
+        assert_eq!(rdp("full address:s:rdp://host\n"), a("host", 3389));
+        assert_eq!(rdp("full address:s:rdp://[fe80::1]:3390/\n"), a("fe80::1", 3390));
+        assert_eq!(rdp("full address:s:rdp://host:3390\nserver port:i:4000\n"), a("host", 4000));
+        for bad in ["rdp://", "rdp://host:", "rdp://host:x", "rdp://me@host", "rdp://host/x", "rdp://host?x", "rdp://full address=s:host"] {
+            assert_eq!(rdp(&format!("full address:s:{bad}\n")), None, "{bad}");
+        }
+        let made = |text: &str| {
+            let mut f = RdpFile::parse_str(text);
+            Protocol::Rdp.set_in(&mut f);
+            f.get_str("full address").unwrap().to_string()
+        };
+        assert_eq!((made("full address:s:rdp://host:5901/\n"), made("rustytsc protocol:s:vnc\nfull address:s:RDP://host\n"), made("full address:s:rdp://\n")), ("host:5901".into(), "host".into(), String::new()));
+        assert_eq!(made("full address:s:rdp://me@host\n"), "rdp://me@host", "said as it was given, when it can't be read");
         assert_eq!(rdp("full address:s:host\nalternate full address:s:vnc://other\n"), None);
         assert_eq!(rdp("full address:s:vnc://host\nalternate full address:s:other\n"), a("other", 3389));
         // And written back as each reads it.

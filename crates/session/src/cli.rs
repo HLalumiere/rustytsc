@@ -192,7 +192,7 @@ usage: rustytsc-session [file.rdp] [/v:host[:port]] [switches]
 mstsc's switches:
   /v:host[:port]       the remote computer (overrides the file's address); without a
                        file, a port from 5900 to 5999 means VNC and 5930 SPICE, unless
-                       vnc:// or spice:// is before the computer
+                       rdp://, vnc:// or spice:// is before the computer
   /g:gateway[:port]    connect through this RD Gateway
   /f                   start fullscreen
   /w:width /h:height   window and desktop size, both together, 200 to 8192

@@ -11,7 +11,7 @@ pub fn tip(key: &str) -> Option<&'static str> {
 const TIPS: &[(&str, &str)] = &[
     // General.
     ("rustytsc protocol", "RDP: Remote Desktop, as Windows computers and xrdp have it.\nVNC: the screen sharing of most other systems, virtual machines and many devices; it has fewer features, and how well it is protected depends on the server.\nThe pages show the settings the chosen protocol has. For a group of the Connection Manager: the protocol its new connections start with."),
-    ("full address", "Type the name or address of the computer you want to use, such as pc.example.com or 192.168.1.20.\nAdd :port at the end only if that computer listens somewhere other than the usual port (3389 for RDP, 5900 for VNC).\nAn address that begins with vnc:// picks VNC."),
+    ("full address", "Type the name or address of the computer you want to use, such as pc.example.com or 192.168.1.20.\nAdd :port at the end only if that computer listens somewhere other than the usual port (3389 for RDP, 5900 for VNC).\nAn address that begins with rdp://, vnc:// or spice:// picks that protocol."),
     ("vnc view only", "On: you only watch. Nothing you type, click or copy here reaches the remote computer; what it copies still comes here.\nOff: the keyboard, the mouse and the clipboard work as usual."),
     ("vnc shared", "On: others who are looking at the same desktop stay connected.\nOff: you ask to be the only one. The server then ends its other viewers' connections or refuses yours, as it is set up."),
     ("username", "The account you sign in with on the remote computer.\nWrite it as DOMAIN\\name or name@domain for a work account, or just the name for an account on that computer."),

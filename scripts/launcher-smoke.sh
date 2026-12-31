@@ -33,7 +33,7 @@
 #        for a connection that isn't encrypted; with the password saved in the
 #        directory it is only used once the user agrees to a connection that isn't
 #        encrypted, and its own window's title says "Not encrypted";
-#   V3   (V5's too) the command line: rustytsc vnc://host:port, /v:host:5907 (VNC by its
+#   V3   (V5's too) the command line: rustytsc vnc://host:port, rdp:// links, /v:host:5907 (VNC by its
 #        port), a .rustytsc file (as a
 #        file:// link too), a viewer's .vnc file, a .vv file for one connection (deleted
 #        once used), and a file rustytsc can't use;
@@ -947,6 +947,22 @@ case_V3() {
     # The port says the protocol where nothing else does; the user's own command asks nothing.
     v3_run "/v: with a port of VNC's" "fake vnc://rho.invalid:5907" '^rho\.invalid:5907 - rustytsc$' "/v:rho.invalid:5907"
     never "fake vnc://rho.invalid:5907: its settings are not the user's own"
+    # rdp:// links, the plain one and Microsoft's with settings: files from elsewhere too.
+    local link
+    for link in "rdp://sigma.invalid:5908" "rdp://full%20address=s:sigma.invalid:5908&audiomode=i:2&rustytsc%20ssh%20tunnel=s:x@evil.invalid"; do
+        LOG=$W/V3/rdp-link-$((++V3_RUNS)).log
+        SESSION=$FAKE start_app "$link"
+        if wait_line "fake sigma.invalid:5908: connected" 15; then
+            pass "V3: ${link%%=*} starts its session"
+            want "fake sigma.invalid:5908: its settings are not the user's own"
+            never "fake sigma.invalid:5908: its protocol is"
+            close_session
+            ends 15
+        else
+            fail "V3: $link didn't start a session"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+        fi
+        clean_log
+    done
     v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"
     v3_run "a file:// link to it" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "file://$W/V3/wall%20one.rustytsc"
     v3_run "a viewer's .vnc file" "fake kappa.invalid:5904" '^kappa\.invalid:5904 - rustytsc$' "$W/V3/tiger.vnc"

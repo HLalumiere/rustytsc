@@ -99,11 +99,13 @@ usage: rustytsc [file] [/v:host[:port]] [switches]
                    is for one connection is deleted once it is used, as virt-viewer does
   /v:host[:port]   connect to this computer, with the dialog's last settings: over RDP,
                    or over what the port is usually for (5900 to 5999 VNC, 5930 SPICE);
-                   vnc:// or spice:// before the computer says it instead. With a file,
-                   the file says the protocol
+                   rdp://, vnc:// or spice:// before the computer says it instead. With
+                   a file, the file says the protocol
   vnc://host[:port]  connect to this computer over VNC, from a link (a desktop hands
-                   one over). A link may come from anywhere, so it asks first, as a
-                   file from elsewhere does; /v:vnc://host[:port] is your own command
+                   one over); rdp:// and spice:// too, and Microsoft's links with settings
+                   (rdp://full%20address=s:host&audiomode=i:2). A link may come from
+                   anywhere, so it asks first, as a file from elsewhere does;
+                   /v:vnc://host[:port] is your own command
   /edit file       open this file in the connection dialog
   --wait           with any of these but /edit: end only when the connection has, or a
                    RemoteApp program its last window (where the server tells whose they
@@ -391,8 +393,11 @@ mod tests {
             assert!(pv(with).is_err(), "{with:?}");
         }
         assert_eq!(pv(&["--", "vnc://h"]).unwrap().action, Action::Connect(Some("vnc://h".into())));
+        for link in ["rdp://h:3390", "rdp://full%20address=s:h&audiomode=i:2"] {
+            assert_eq!(pv(&[link]).unwrap().action, Action::Link(link.into()));
+        }
         // Other links aren't ours: a file by that name, which won't be there.
-        assert_eq!(pv(&["rdp://h"]).unwrap().action, Action::Connect(Some("rdp://h".into())));
+        assert_eq!(pv(&["ssh://h"]).unwrap().action, Action::Connect(Some("ssh://h".into())));
         // file:// is the file it names.
         for (link, path) in [("file:///home/me/pc.rdp", "/home/me/pc.rdp"), ("file://localhost/home/me/a%20b.rustytsc", "/home/me/a b.rustytsc"), ("file:///x/100%25%2f.vnc", "/x/100%/.vnc"), ("file:///x/odd%zz%4", "/x/odd%zz%4")] {
             assert_eq!(pv(&[link]).unwrap().action, Action::Connect(Some(path.into())), "{link}");

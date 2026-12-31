@@ -316,10 +316,19 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
 /// from a web page or a document, so it is taken as a connection file from elsewhere
 /// that says where to connect and nothing more: the session asks before it connects,
 /// with the clipboard off unless the user allows it, and none of the dialog's last
-/// settings come along (they may allow what only the user's own connections may).
+/// settings come along (they may allow what only the user's own connections may). One of
+/// Microsoft's, which lists settings ([`rdpfile::link`]), is a file from elsewhere with those.
 pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String], wait: Option<Rc<app::joining::Wait>>) {
-    let mut settings = rdpfile::RdpFile::new();
-    model::set_computer(&mut settings, link);
+    let settings = if rdpfile::link::lists_settings(link) {
+        match rdpfile::link::read(link) {
+            Ok(f) => f,
+            Err(why) => return launcher.show_error(&format!("The link can't be opened: {why}."), None, None),
+        }
+    } else {
+        let mut f = rdpfile::RdpFile::new();
+        model::set_computer(&mut f, link);
+        f
+    };
     let copy = match private_copy(&settings.to_bytes()) {
         Ok(c) => c,
         Err(e) => return launcher.show_error(&format!("{link} can't be opened: {e}."), None, None),

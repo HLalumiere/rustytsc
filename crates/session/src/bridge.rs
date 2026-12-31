@@ -144,7 +144,7 @@ pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &
         s.apply_rdp_file(f, FileTrust::Trusted)?;
     }
     if let Some(v) = &opts.server {
-        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
+        let a = rdpfile::Address::of_rdp(v).ok_or(freerdp::Error::Setting("/v: address"))?;
         s.set_server(&a.host, a.port)?;
     }
     if let Some(g) = &opts.gateway {

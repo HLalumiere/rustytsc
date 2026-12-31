@@ -628,6 +628,7 @@ mod tests {
             assert_eq!(settled(last, &["/v:other", "-V:wall:5901"]), (*second, "wall:5901".into(), vec!["/v:other".into(), format!("-V:{}://wall:5901", second.name())]));
             assert_eq!(settled(last, &["/v:vm:5930"]), (*third, "vm:5930".into(), vec![format!("/v:{}://vm:5930", third.name())]));
             // Said by the user, it is so.
+            assert_eq!(settled(last, &["/v:rdp://pc:5901"]), (*first, "pc:5901".into(), vec!["/v:rdp://pc:5901".into()]));
             assert_eq!(settled(last, &[&format!("/v:{}://vm:5901", third.name())]).0, *third);
         }
         let mut s = vec![format!("--set={}:s:{}", catalog::PROTOCOL_KEY, second.name()), "/v:pc:3389".to_string()];

@@ -61,6 +61,7 @@
     <mediatype>application/x-rdp</mediatype>
     <mediatype>application/x-rustytsc</mediatype>
     <mediatype>application/x-virt-viewer</mediatype>
+    <mediatype>x-scheme-handler/rdp</mediatype>
     <mediatype>x-scheme-handler/vnc</mediatype>
     <mediatype>x-scheme-handler/spice</mediatype>
     <mediatype>x-scheme-handler/spice+unix</mediatype>
