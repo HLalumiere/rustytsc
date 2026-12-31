@@ -112,6 +112,10 @@ impl crate::module::Module for Start {
     }
 
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
+        // Never around the tunnel that was asked for.
+        if self.keyring.through.is_some() && self.tunnel.is_none() {
+            return Err("the SSH tunnel leads nowhere: no computer to connect to was given".into());
+        }
         let bridge = Bridge {
             audio: self.native_audio.map(|ms| (ms, shared.audio.clone())),
             shared,
@@ -799,6 +803,20 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_that_was_named_is_there_whatever_else_is_not() {
+        let tunnelled = |text: &str| {
+            let file = RdpFile::parse_str(text);
+            prepare(&cli::parse(["f.rdp".to_string()]).unwrap(), Some(&file), &file.config(), 1024, 768).unwrap().tunnel.is_some()
+        };
+        let to = "full address:s:pc\nrustytsc ssh tunnel:s:me@gate\n";
+        assert!(!tunnelled("full address:s:pc\n") && tunnelled(to));
+        // (A gateway or proxy with no name is passed over by FreeRDP.)
+        for more in ["gatewayusagemethod:i:1\n", "gatewayusagemethod:i:2\ngatewayhostname:s:\n", "rustytsc proxy type:i:1\n", "gatewayhostname:s:gw\ngatewayusagemethod:i:1\n"] {
+            assert!(tunnelled(&format!("{to}{more}")), "{more}");
+        }
+    }
 
     #[test]
     fn rdps_sign_ins_in_the_prompts_terms() {

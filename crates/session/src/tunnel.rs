@@ -272,7 +272,8 @@ impl Ssh {
     fn lead_on(&self, folder: &Path, ours: &Path, host: &str, port: u16) -> Result<(), String> {
         let mut ssh = Command::new("ssh");
         bundle::restore(&mut ssh);
-        ssh.arg("-S").arg(control(folder)).args(["-O", "forward", "-L"]).arg(way(ours, host, port)).args(["--", &self.jump.host]);
+        // (Not by the user's configuration: that may drop all forwardings, or ask for others.)
+        ssh.args(["-F", "none", "-S"]).arg(control(folder)).args(["-O", "forward", "-L"]).arg(way(ours, host, port)).args(["--", &self.jump.host]);
         let done = ssh.stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
         if done.status.success() {
             return Ok(());
