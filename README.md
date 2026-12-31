@@ -96,21 +96,21 @@ each one builds around it. This is as of December 2026, read from each project's
 
 | | **rustytsc 1.12** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
-| **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ [^sdl] | ❌ | ❌ |
-| **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ [^hw] | ❌ | ❌ |
-| **RemoteApp, each program in its own Wayland window** | ✅ **several in one session** | ❌ | 🟡 X11 windows [^sdl] | ❌ | ❌ |
+| **Draws on the GPU** | ✅ **OpenGL ES** | ❌ | ❌ <sup>1</sup> | ❌ | ❌ |
+| **H.264 from the GPU's decoder to the screen without copies** | ✅ **NVDEC, VA-API** | ❌ | ❌ <sup>2</sup> | ❌ | ❌ |
+| **RemoteApp, each program in its own Wayland window** | ✅ **several in one session** | ❌ | 🟡 X11 windows <sup>1</sup> | ❌ | ❌ |
 | **Waits for a computer that restarts, then connects again** | ✅ **with a countdown** | ❌ | ❌ | ❌ | ❌ |
 | **Sends the characters you type, whatever Windows' keyboard layout** | ✅ **dead keys and Compose too** | ❌ | 🟡 `/kbd:unicode`, dead keys don't combine | ❌ | ❌ |
 | **Groups that hand their settings down** | ✅ **nested** | 🟡 groups, no inheritance | ❌ no manager | ❌ | 🟡 bookmark folders, no inheritance |
 | **The whole connection list encrypted** | ✅ **one file** | 🟡 passwords only | ❌ no manager | 🟡 passwords only | 🟡 passwords only |
 | **`.rdp` files** | ✅ **edited in place, unknown settings kept** | 🟡 import and export | 🟡 opens | ❌ | 🟡 opens, some settings |
 | **Signed `.rdp` files checked** | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **UDP transport** | ✅ **on by default** | 🟡 a setting, off [^udp] | 🟡 build option [^udp] | ❌ | ❌ |
+| **UDP transport** | ✅ **on by default** | 🟡 a setting, off <sup>3</sup> | 🟡 build option <sup>3</sup> | ❌ | ❌ |
 | **Cameras** | ✅ | ❌ | 🟡 build option, off | ❌ | ❌ |
 | **Location, from the desktop's service** | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Runs natively on Wayland | ✅ GTK4 | ✅ GTK3 | ❌ through XWayland [^sdl] | ✅ GTK3 | ✅ Qt 6 |
+| Runs natively on Wayland | ✅ GTK4 | ✅ GTK3 | ❌ through XWayland <sup>1</sup> | ✅ GTK3 | ✅ Qt 6 |
 | Full screen on several monitors | ✅ those you pick, or spanned | ✅ | ✅ | ❌ | ✅ |
-| H.264 video (AVC420, AVC444) | ✅ | ✅ but not in Ubuntu 26.04 [^no264] | ✅ | ✅ | ✅ |
+| H.264 video (AVC420, AVC444) | ✅ | ✅ but not in Ubuntu 26.04 <sup>4</sup> | ✅ | ✅ | ✅ |
 | Sessions in tabs | ✅ | ✅ | ❌ | ❌ | ✅ |
 | Tells Windows your screen's scale by itself | ✅ each monitor's | 🟡 set by hand | 🟡 set by hand | ❌ always 100 % | ✅ |
 | Drives, microphone | ✅ | ✅ | ✅ | ❌ | ✅ |
@@ -119,9 +119,10 @@ each one builds around it. This is as of December 2026, read from each project's
 | RD Gateway | ✅ | ✅ | ✅ | ❌ | ✅ |
 | Other protocols | VNC, SPICE | VNC, SPICE, SSH and more | none | VNC | VNC, SPICE |
 
-[^sdl]: FreeRDP also has `sdl-freerdp`, a client on SDL3 that runs natively on Wayland and draws through SDL's renderer. Its RemoteApp support is new (3.32) and still marked experimental.
-[^hw]: FreeRDP's library, which all of these clients use, can be built to decode H.264 on the GPU (`WITH_FFMPEG_HWACCEL`: experimental, off by default). The picture is then copied back to memory to be drawn.
-[^udp]: Only with a FreeRDP built with its UDP support, which is experimental and off by default. rustytsc brings its own FreeRDP, built with it.
+<sup>1</sup> FreeRDP also has `sdl-freerdp`, a client on SDL3 that runs natively on Wayland and draws through SDL's renderer. Its RemoteApp support is new (3.32) and still marked experimental.<br>
+<sup>2</sup> FreeRDP's library, which all of these clients use, can be built to decode H.264 on the GPU (`WITH_FFMPEG_HWACCEL`: experimental, off by default). The picture is then copied back to memory to be drawn.<br>
+<sup>3</sup> Only with a FreeRDP built with its UDP support, which is experimental and off by default. rustytsc brings its own FreeRDP, built with it.<br>
+<sup>4</sup> Ubuntu 26.04 builds the FreeRDP that Remmina uses without it: see [Performance](#performance).
 
 Sources:
 - Remmina:
@@ -151,17 +152,22 @@ Sources:
 share of one core. Each showed the film's 30 frames a second, or very nearly; rustytsc decodes
 and draws them on the graphics card, the others on the processor:
 
-| | **rustytsc** | Remmina, with H.264 [^no264] | Remmina, as Ubuntu has it [^no264] | xfreerdp [^xwl] |
+| | **rustytsc** | Remmina, with H.264 <sup>1</sup> | Remmina, as Ubuntu has it <sup>1</sup> | xfreerdp <sup>2</sup> |
 |---|---|---|---|---|
 | Processor, a film over the whole desktop | **10.6 %** | 75 % | 231 % | 52 % |
 | Processor, text scrolling by | **13.0 %** | 49 % | 28 % | 51 % |
 | From a key to its picture during the film, half within | **37 ms** | 47 ms | 68 ms | 55 ms |
 | The same on a quiet desktop | **6 ms** | – | 8 ms | 10 ms |
-| Full screen video at 2560×1440 [^alone] | **4.1 %** | – | – | – |
-| Dragging a window without stopping at 2560×1440, 60 frames a second [^alone] | **7.5 %** | – | – | – |
-| 4K H.264, NVIDIA (NVDEC) [^4k] | **2.5 %** | – | – | – |
-| 4K H.264, AMD (VA-API) [^4k] | **2.2 %** | – | – | – |
-| A 2238×1313 tab repainted whole 60 times a second, app and session together [^alone] | **6 to 7 %** | – | – | – |
+| Full screen video at 2560×1440 <sup>3</sup> | **4.1 %** | – | – | – |
+| Dragging a window without stopping at 2560×1440, 60 frames a second <sup>3</sup> | **7.5 %** | – | – | – |
+| 4K H.264, NVIDIA (NVDEC) <sup>4</sup> | **2.5 %** | – | – | – |
+| 4K H.264, AMD (VA-API) <sup>4</sup> | **2.2 %** | – | – | – |
+| A 2238×1313 tab repainted whole 60 times a second, app and session together <sup>3</sup> | **6 to 7 %** | – | – | – |
+
+<sup>1</sup> Ubuntu 26.04 builds the FreeRDP that Remmina uses without H.264. Windows then sends films as RemoteFX Progressive, decoded on many threads: more than 100 % is more than one core, and it went from 116 to 248 % between runs. "With H.264" is the same Remmina with the same version of FreeRDP, built with it.<br>
+<sup>2</sup> With the part of Xwayland, which it needs on a Wayland desktop: about 6 %.<br>
+<sup>3</sup> Measured for rustytsc only, in an earlier round with other pictures, the first two with another Windows computer on the local network: not to be compared with the rows above.<br>
+<sup>4</sup> A 3840×2160 desktop in a 1600×900 window, from our own test server: about 42 updates a second, each changing a small part.
 
 **VNC,** beside other viewers on the same desktop, film and keys (1280×720), the processor
 again as a share of one core:
@@ -183,14 +189,17 @@ simulated connections: frames a second, and the time from a key to its picture, 
 | Full screen video, 1 Gbit/s, 1 ms | **26, 110 ms** | 24, 200 ms | 24, 200 ms |
 | Full screen video, 10 Mbit/s, 30 ms | 7.7, **528 ms** | 7.8, 592 ms | 7.2, 566 ms |
 | A 720p video beside scrolling text, 50 Mbit/s, 20 ms | **5.1, 344 ms** | 3.1, 1010 ms | 3.0, 1010 ms |
-| The same with the helper (experimental) [^helper] | **28, 111 ms** | – | – |
+| The same with the helper (experimental) <sup>1</sup> | **28, 111 ms** | – | – |
+
+<sup>1</sup> A small script that rustytsc can run on the computer of an SSH tunnel, off unless you turn it on: [what it does, and all of it](docs/SSH-HELPER.md).
 
 Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti:
 - **RDP beside other clients:** rustytsc 1.12.0, Remmina 1.4.43 and xfreerdp 3.35.1, against
   Windows 11 24H2 in a virtual machine on the same computer, without a graphics card, with
   Windows' settings for H.264 in full colour (AVC444) and for 60 frames a second turned on; the
   middle of three runs, or of six for Ubuntu's Remmina.
-  rustytsc and xfreerdp each had one small change, to get back into a session left open there.
+  rustytsc and xfreerdp each had one small change, to get back into a session left open there:
+  rustytsc's is in 1.12.1.
 - **RDP, rustytsc alone:** 1.6.1; the 4K rows, the AMD one on the processor's own graphics, and
   the tab row on a desktop without a screen.
 - **VNC:** 1.6.2, against TigerVNC's server on the same computer.
@@ -200,12 +209,6 @@ Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti:
 [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance)
 has every VNC figure. The scripts to run them yourself are `scripts/compare-rdp.sh`,
 `scripts/compare-vnc.sh`, `scripts/compare-spice.sh` and `scripts/profile-session.sh`.
-
-[^helper]: A small script that rustytsc can run on the computer of an SSH tunnel, off unless you turn it on: [what it does, and all of it](docs/SSH-HELPER.md).
-[^no264]: Ubuntu 26.04 builds the FreeRDP that Remmina uses without H.264. Windows then sends films as RemoteFX Progressive, decoded on many threads: more than 100 % is more than one core, and it went from 116 to 248 % between runs. "With H.264" is the same Remmina with the same version of FreeRDP, built with it.
-[^xwl]: With the part of Xwayland, which it needs on a Wayland desktop: about 6 %.
-[^alone]: Measured for rustytsc only, in an earlier round with other pictures, the first two with another Windows computer on the local network: not to be compared with the rows above.
-[^4k]: A 3840×2160 desktop in a 1600×900 window, from our own test server: about 42 updates a second, each changing a small part.
 
 ## A note on how this is made
 
@@ -228,39 +231,91 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.12.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.12.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.1)); the first, 1.0.0, came out 2026-12-21.
 
-New since 1.5.1:
-- **A restarting computer is waited for** (1.12.0): rustytsc says so, with a countdown and Cancel, and connects again once it is back.
-- **Signing in where the domain can't be reached** (1.12.0): a computer whose VPN isn't up yet refused the right password. rustytsc now asks whether to use the computer's own sign-in, and says what that means for your password.
-- **Type with your own keyboard layout** (1.12.0): "Type text with the local layout" sends the characters you type, dead keys and Compose included, whatever layout Windows has. The work of [@Scarpy19](https://github.com/Scarpy19), as are the next three.
-- **What to reopen as RemoteApp** (1.12.0) when a reconnect leads to a new session: the same launches again, only the programs, or nothing.
-- **Plain RemoteApp windows** (1.12.0), without the outline and the account's name, if you ask for them.
-- **RemoteApp and the full desktop** (1.12.0): opening the desktop just after closing a program's last window no longer makes Windows ask about a session nobody uses, and AltGr+Tab no longer opens Windows' own window switcher.
-- **SPICE** (1.11.0): the screens of virtual machines on QEMU, Proxmox VE and libvirt, with sound, the microphone, USB devices, shared folders, several monitors and the clipboard. Tried with Linux machines (GNOME, Plasma), Windows 11 and Proxmox VE 9.3, all on one computer; not yet with a server far away.
-- **SSH tunnel** (1.11.0) for VNC and SPICE connections, with your own keys and `~/.ssh/config`. For SPICE, an experimental [helper](docs/SSH-HELPER.md) makes text that scrolls several times quicker over a distance.
-- **High-resolution mouse wheels** (1.10.2) scroll by as much of a notch as the desktop says they turned.
-- **Word's Find and Replace** (1.10.1, RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
-- **Reconnecting after a sign-out** (1.10.1): if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
-- **Several RemoteApp programs in one session** (1.10.0): the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
-- **`rustytsc --wait`** (1.10.0) stays until the program or connection it started is over, for scripts and tools such as WinApps.
-- **RemoteApp windows at each screen's own scale** (1.9.0): moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
-- **Office as RemoteApp** (1.8.6): Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
-- **Passwords in the Flatpak** (1.8.3): the password a running session keeps for reconnecting is no longer written to disk.
-- **An AppImage** (1.8.0): one file for most distributions, nothing to install. And a recipe for Arch Linux (1.8.1).
-- **Updates with your system** (1.7.0): apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
-- **Save an open connection** (1.7.0) to the directory, from its tab or its window.
-- **Your monitor's scale** (1.6.4): the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
-- **Full screen from the manager** (1.6.4): a connection set to full screen opens so, not in a tab.
-- **A full review of the code** (1.6.3): 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
-- **Lighter VNC** (1.6.2): a film takes a fifth of the processor time it took, where the network has room.
-- **Video without copies** (1.6.1): H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
-- **Tabs without copies** (1.6.1): a tab's picture is shared with the app on the GPU, where the driver can.
-- **Relative mouse in tabs** (1.6.1), which lets go while the remote computer shows its pointer.
-- **Location** (1.6.1) from the desktop's own location service.
-- **The primary monitor** (1.6.1) is asked of GNOME and KDE Plasma, or of you where the desktop doesn't say.
-- **RemoteApp** (1.6.1): maximizing and tiling on GNOME, each program's icon in KDE Plasma's taskbar.
-- **No more frozen picture** (1.6.1) when the graphics card's decoder fails.
+What is new, by the version it came in:
+
+### 1.12.1 (2026-12-30)
+
+- **Back into a session left open**: some Windows computers ended the connection instead of showing the session you had left. rustytsc now signs in there directly.
+- **Windows at the size you chose**, also when a small monitor is listed before the large ones.
+
+### 1.12.0 (2026-12-30)
+
+- **A restarting computer is waited for**: rustytsc says so, with a countdown and Cancel, and connects again once it is back.
+- **Signing in where the domain can't be reached**: a computer whose VPN isn't up yet refused the right password. rustytsc now asks whether to use the computer's own sign-in, and says what that means for your password.
+- **Type with your own keyboard layout**: "Type text with the local layout" sends the characters you type, dead keys and Compose included, whatever layout Windows has. The work of [@Scarpy19](https://github.com/Scarpy19), as are the next three.
+- **What to reopen as RemoteApp** when a reconnect leads to a new session: the same launches again, only the programs, or nothing.
+- **Plain RemoteApp windows**, without the outline and the account's name, if you ask for them.
+- **RemoteApp and the full desktop**: opening the desktop just after closing a program's last window no longer makes Windows ask about a session nobody uses, and AltGr+Tab no longer opens Windows' own window switcher.
+
+### 1.11.0 (2026-12-30)
+
+- **SPICE**: the screens of virtual machines on QEMU, Proxmox VE and libvirt, with sound, the microphone, USB devices, shared folders, several monitors and the clipboard. Tried with Linux machines (GNOME, Plasma), Windows 11 and Proxmox VE 9.3, all on one computer; not yet with a server far away.
+- **SSH tunnel** for VNC and SPICE connections, with your own keys and `~/.ssh/config`. For SPICE, an experimental [helper](docs/SSH-HELPER.md) makes text that scrolls several times quicker over a distance.
+
+### 1.10.2 (2026-12-29)
+
+- **High-resolution mouse wheels** scroll by as much of a notch as the desktop says they turned.
+
+### 1.10.1 (2026-12-29)
+
+- **Word's Find and Replace** (RemoteApp): clicks on the document no longer land in the dialog, and it keeps its size on a screen at 125 %. The first is [@Scarpy19](https://github.com/Scarpy19)'s work.
+- **Reconnecting after a sign-out**: if Windows signed you out just as the connection broke, rustytsc now signs in anew instead of being refused until it gives up.
+
+### 1.10.0 (2026-12-29)
+
+- **Several RemoteApp programs in one session**: the second program opens in the session that is open, without signing in again. If the settings differ, rustytsc asks before it makes a second connection, and "Never share a RemoteApp session" keeps a program apart. Tried on Windows with Notepad and Paint, not yet with Office.
+- **`rustytsc --wait`** stays until the program or connection it started is over, for scripts and tools such as WinApps.
+
+<details>
+<summary>1.9.0 to 1.6.1</summary>
+
+### 1.9.0 (2026-12-29)
+
+- **RemoteApp windows at each screen's own scale**: moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
+
+### 1.8.6 (2026-12-29)
+
+- **Office as RemoteApp**: Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
+
+### 1.8.3 (2026-12-28)
+
+- **Passwords in the Flatpak**: the password a running session keeps for reconnecting is no longer written to disk.
+
+### 1.8.0 (2026-12-27)
+
+- **An AppImage**: one file for most distributions, nothing to install. And a recipe for Arch Linux (1.8.1).
+
+### 1.7.0 (2026-12-27)
+
+- **Updates with your system**: apt and dnf repositories, and packages for Ubuntu 26.04 and Debian 13 too.
+- **Save an open connection** to the directory, from its tab or its window.
+
+### 1.6.4 (2026-12-27)
+
+- **Your monitor's scale**: the remote computer draws at it, so its text is as large as your own, and tabs are sharp at 125 %.
+- **Full screen from the manager**: a connection set to full screen opens so, not in a tab.
+
+### 1.6.3 (2026-12-26)
+
+- **A full review of the code**: 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
+
+### 1.6.2 (2026-12-26)
+
+- **Lighter VNC**: a film takes a fifth of the processor time it took, where the network has room.
+
+### 1.6.1 (2026-12-26)
+
+- **Video without copies**: H.264 is drawn straight from the video decoder's memory (NVDEC or VA-API), for about 40 % less processor time in our measurements.
+- **Tabs without copies**: a tab's picture is shared with the app on the GPU, where the driver can.
+- **Relative mouse in tabs**, which lets go while the remote computer shows its pointer.
+- **Location** from the desktop's own location service.
+- **The primary monitor** is asked of GNOME and KDE Plasma, or of you where the desktop doesn't say.
+- **RemoteApp**: maximizing and tiling on GNOME, each program's icon in KDE Plasma's taskbar.
+- **No more frozen picture** when the graphics card's decoder fails.
+
+</details>
 
 What came before is in the [releases](https://github.com/HLalumiere/rustytsc/releases). [SECURITY.md](SECURITY.md) says what is protected and how.
 
