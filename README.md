@@ -231,9 +231,13 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.13.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.13.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.14.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.0)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.14.0 (2026-12-31)
+
+- **Kerberos goes through the SSH tunnel** with the RDP connection that uses one: a company's sign-in works from outside its network, and nothing of it is looked up on yours. rustytsc finds the Kerberos server from the SSH computer. Tried with MIT's Kerberos, not yet with a Windows domain.
 
 ### 1.13.0 (2026-12-31)
 
