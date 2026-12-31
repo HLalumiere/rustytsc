@@ -522,6 +522,7 @@ impl Manager {
         view.add_top_bar(&header);
         view.set_content(Some(&self.toasts));
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
+        crate::viewport::keep_alt_letters(&self.win);
     }
 
     /// One tree row: expander, icon, name, protocol, computer; a menu on right-click;

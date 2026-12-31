@@ -23,7 +23,11 @@
 #  10. Disconnect: only Alpha disconnects, Charlie's window stays.
 # Then a new manager, files opening in tabs:
 #  11. a file's connection (no entry in the tree) in a tab, then Alpha's: closing
-#      Alpha's leaves the file's shown, and Show in Active sessions brings it back.
+#      Alpha's leaves the file's shown, and Show in Active sessions brings it back;
+#      Alt+1 and Alt+2 go to the first tab and the second.
+# Then a manager without connections, whose sidebar has buttons with an underlined letter:
+#  12. in a tab, Alt+F, Alt+N and Alt+I are the remote computer's, their releases too, and
+#      press none of them; with the keyboard elsewhere in the window, Alt+N does.
 # A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png (all
 # in SMOKE_DIR, else /tmp/rt-tabs). Clicks are at fixed points of the 1600x1000 output: a
 # change in the tree or tab bar layout needs them updated (--keep leaves everything
@@ -198,11 +202,15 @@ printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/rdp/Delta.
 GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$W/rdp/Delta.rdp" > "$W/app.log" 2>&1 < /dev/null &
 for _ in $(seq 25); do grep -aq "^fake delta.invalid: connected" "$W/app.log" && has_window "$MANAGER" && break; sleep 0.2; done
 sleep 1
+# alt CODE: Alt and that key, as a person presses them.
+alt() { timeout 10 "$W/vk" s300 +56 m8 s100 +"$1" s50 -"$1" s50 m0 -56 s300; }
 px() { grim -t ppm -g "960,540 1x1" - | tail -c 3 | od -An -tu1 | xargs; }
 DELTA=$(px)
 click 100 "${ROW_Y[0]}" 2; sleep 1.5
 ALPHA=$(px)
 [ -n "$DELTA" ] && [ "$DELTA" != "$ALPHA" ] && pass "the file's tab, then Alpha's (colours $DELTA, $ALPHA)" || fail "two tabs: colours [$DELTA] [$ALPHA]"
+alt 2; sleep 0.5; first=$(px); alt 3; sleep 0.5
+[ "$first" = "$DELTA" ] && [ "$(px)" = "$ALPHA" ] && pass "Alt+1 and Alt+2 go to the first tab and the second" || fail "Alt+1 showed [$first], Alt+2 [$(px)]"
 mark; click "$ALPHA_CLOSE_X" "$BAR_Y"
 expect "Alpha's ✕ disconnects Alpha" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
 sleep 0.5
@@ -213,6 +221,31 @@ now=$(px)
 [ "$now" != "$DELTA" ] && [ "$now" != "$ALPHA" ] && pass "Bravo's details" || fail "Bravo clicked: [$now]"
 click "$SHOW_X" "$SHOW_Y"; sleep 1
 [ "$(px)" = "$DELTA" ] && pass "Active sessions' Show brings the file's tab back" || fail "Show: [$(px)], not the file's [$DELTA]"
+
+# 12. Alt and a letter that one of the manager's own buttons has underlined.
+smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+smoke_kill TERM "^$BIN/examples/fakesession"; sleep 0.5
+mv "$W/app.log" "$W/app-2.log"
+XDG_DATA_HOME=$W/data-empty GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$W/rdp/Delta.rdp" > "$W/app.log" 2>&1 < /dev/null &
+for _ in $(seq 50); do grep -aq "^fake delta.invalid: connected" "$W/app.log" && has_window "$MANAGER" && break; sleep 0.2; done
+sleep 1
+click 960 540
+grim -s 0.5 "$W/no-connections.png"
+# keys: the keys the fakes were told of since the mark, "+CODE" down and "-CODE" up.
+keys() { tail -n +"$((MARK + 1))" "$W/app.log" | grep -a "^fake .*: Key " | sed -E 's/.*code: ([0-9]+), pressed: true.*/+\1/; s/.*code: ([0-9]+), pressed: false.*/-\1/' | xargs; }
+DELTA=$(px)
+for k in "F 33" "N 49" "I 23"; do
+    set -- $k
+    mark; alt "$2"; sleep 0.5
+    [ "$(keys)" = "+56 +$2 -$2 -56" ] && pass "Alt+$1 in a tab goes to the remote computer" || fail "Alt+$1 in a tab: the remote computer got [$(keys)]"
+done
+mark; timeout 10 "$W/vk" s300 +56 m8 s100 +33 s50 m0 -56 s50 -33 s300; sleep 0.3
+[ "$(keys)" = "+56 +33 -56 -33" ] && pass "with Alt let go first, no key stays down" || fail "Alt let go before F: the remote computer got [$(keys)]"
+# (The Statistics button has the keyboard once clicked.)
+click "$STATS_X" "$BAR_Y"
+mark; alt 49; sleep 1
+[ "$(px)" != "$DELTA" ] && [ -z "$(keys)" ] && pass "Alt+N outside the tab is the manager's New Connection" || fail "Alt+N outside the tab: the remote computer got [$(keys)], the tab's middle is [$(px)]"
+grim -s 0.5 "$W/alt-n.png"
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
