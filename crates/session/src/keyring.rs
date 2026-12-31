@@ -70,7 +70,8 @@ impl Target {
     pub fn new(kind: Kind, host: &str) -> Option<Self> {
         let host = rdpfile::Address::parse(host.trim(), 0).map_or_else(|| host.trim().to_string(), |a| a.host);
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        (!host.is_empty()).then_some(Self { kind, host })
+        // (Nor for a name that only [`Target::through`] makes: nobody else may claim it.)
+        (!host.is_empty() && !host.contains("/ssh:")).then_some(Self { kind, host })
     }
 
     /// The same for a computer reached through an SSH tunnel: kept apart, since its name is
@@ -952,6 +953,15 @@ mod tests {
         assert_eq!(t.host, "host.example");
         assert_eq!(Target::new(Kind::Gateway, "GW.corp").unwrap().host, "gw.corp");
         assert_eq!(Target::new(Kind::Server, "[fe80::1]:3389").unwrap().host, "fe80::1");
+        // Behind a tunnel, a name of its own that no computer can have.
+        let jump = crate::tunnel::Jump::parse("Ada@Lab:2222").unwrap();
+        let behind = Target::through(Kind::Server, "PC.example:3390", Some(&jump)).unwrap();
+        assert_eq!(behind.host, "pc.example/ssh:ada@lab:2222");
+        assert_eq!(Target::through(Kind::Server, "PC.example", None), Target::new(Kind::Server, "pc.example"));
+        for claimed in [behind.host.clone(), format!("[{}]", behind.host), format!("[{}]:3389", behind.host)] {
+            assert_eq!(Target::new(Kind::Server, &claimed), None, "{claimed}");
+            assert_eq!(Target::through(Kind::Server, &claimed, Some(&jump)), None, "{claimed}");
+        }
         assert!(Target::new(Kind::Server, "  ").is_none());
     }
 

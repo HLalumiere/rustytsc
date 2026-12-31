@@ -332,7 +332,10 @@ impl remote::Tunnel for Ssh {
         if host.eq_ignore_ascii_case(&self.host) && self.ports.contains(&port) {
             return self.socket(port);
         }
-        // (A server may have named it.)
+        // (A server may have named it: a computer, and no socket on the SSH computer.)
+        if host.starts_with('/') {
+            return Err(NoTunnel::Failed("the session was sent on to a socket, which is no computer".into()));
+        }
         can_be_led_to(host).map_err(NoTunnel::Failed)?;
         let mut running = self.up(self.ports[0])?;
         let now = running.as_mut().expect("it is up");

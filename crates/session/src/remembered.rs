@@ -42,7 +42,8 @@ impl Place {
         let t = a.target.as_ref()?;
         // An answer is about a computer: the way the file takes to it, and how the computer
         // is known, are the file's own here, and another file's may differ.
-        if a.proxy.is_some() || a.brings_authority || a.subject.is_some() {
+        // (A tunnel it names isn't used, which is to be said each time.)
+        if a.proxy.is_some() || a.tunnel.is_some() || a.brings_authority || a.subject.is_some() {
             return None;
         }
         // An IPv6 host is always bracketed, its port after it unless 3389, so
@@ -244,6 +245,12 @@ mod tests {
         v.retain(|old| old.place != new.place);
         v.push(new);
         Ok(())
+    }
+
+    #[test]
+    fn a_file_whose_tunnel_isnt_used_is_asked_about_each_time() {
+        let of = |text: &str| Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str(text)), String::new());
+        assert!(of("full address:s:h\n").is_some() && of("full address:s:h\nrustytsc ssh tunnel:s:me@gate\n").is_none());
     }
 
     #[test]

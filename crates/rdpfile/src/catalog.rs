@@ -261,7 +261,7 @@ impl Protocol {
 /// user name, path or parameters, which aren't read.
 pub(crate) fn only_a_computer(rest: &str) -> Option<&str> {
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    (!rest.contains(['/', '?', '#', '@', '=']) && !rest.chars().any(char::is_whitespace)).then_some(rest)
+    (!rest.contains(['/', '?', '#', '@', '=', '|']) && !rest.chars().any(char::is_whitespace)).then_some(rest)
 }
 
 /// The editor's pages, in order. The first five are mstsc's tabs.
@@ -1140,6 +1140,11 @@ mod tests {
         assert_eq!(rdp("full address:s:rdp://host:3390\nserver port:i:4000\n"), a("host", 4000));
         for bad in ["rdp://", "rdp://host:", "rdp://host:x", "rdp://me@host", "rdp://host/x", "rdp://host?x", "rdp://full address=s:host"] {
             assert_eq!(rdp(&format!("full address:s:{bad}\n")), None, "{bad}");
+        }
+        // The name that a computer behind an SSH tunnel is kept under is no computer's.
+        for bad in ["[pc/ssh:ada@lab]", "pc/ssh:ada@lab", "[pc/ssh:ada@lab:22]:3389", "pc/x"] {
+            assert_eq!(rdp(&format!("full address:s:{bad}\n")), None, "{bad}");
+            assert_eq!(rdp(&format!("full address:s:h\nalternate full address:s:{bad}\n")), None, "{bad}");
         }
         let made = |text: &str| {
             let mut f = RdpFile::parse_str(text);

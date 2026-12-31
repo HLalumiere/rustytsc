@@ -43,7 +43,10 @@ pub fn read(link: &str) -> Result<RdpFile, &'static str> {
         }
     }
     // (Another protocol's name in the address would make it that one's.)
-    if Protocol::of_file(&f) != Protocol::Rdp || Protocol::Rdp.target(&f).is_none() {
+    // Nor may a web page name what a file may: a socket on this computer, or an open file of
+    // the session's, which FreeRDP takes "|" for.
+    let named = Protocol::Rdp.target(&f).filter(|a| !a.host.starts_with(['/', '|']) && !a.host.contains("://"));
+    if Protocol::of_file(&f) != Protocol::Rdp || named.is_none() {
         return Err("it names no computer");
     }
     Ok(f)
@@ -106,6 +109,11 @@ mod tests {
             "rdp://full%20address=s:%ff",
             "rdp://full%20address=s:vnc://h",
             "rdp://full%20address=i:3",
+            "rdp://full%20address=s:%2Frun%2Fuser%2F1000%2Fbus",
+            "rdp://full%20address=s:%7Cx:5",
+            "rdp://full%20address=s:h&alternate%20full%20address=s:%7Cx:5",
+            "rdp://full%20address=s:%5Bvsock://2%5D",
+            "rdp://full%20address=s:%5Bpc%2Fssh:ada@lab%5D",
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }

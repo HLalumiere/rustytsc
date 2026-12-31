@@ -75,7 +75,9 @@ impl Address {
     pub fn of_rdp(s: &str) -> Option<Self> {
         match crate::catalog::Protocol::of_address(s) {
             (Some(crate::catalog::Protocol::Rdp), rest) => Self::parse(crate::catalog::only_a_computer(rest)?, DEFAULT_PORT),
-            _ => Self::parse(s, DEFAULT_PORT),
+            // (A name has no slash in it. What is kept for a computer behind an SSH tunnel is
+            // under a name with one, which a file mustn't claim for its own.)
+            _ => Self::parse(s, DEFAULT_PORT).filter(|a| a.socket() || !a.host.contains('/')),
         }
     }
 
