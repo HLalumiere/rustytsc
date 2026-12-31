@@ -601,7 +601,7 @@ unsafe fn run_inner(
     (*(ctx as *mut Ctx)).state = state;
     let instance = (*ctx).instance;
     install_callbacks(ctx, instance);
-    if !crate::way::install(ctx) {
+    if !crate::way::install(ctx) || !crate::reread::install(ctx) {
         sys::freerdp_client_context_free(ctx);
         return (DisconnectReason::Error(Error::Context), None);
     }

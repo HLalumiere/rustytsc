@@ -44,6 +44,7 @@ mod session;
 mod planar;
 mod pointer;
 mod rail;
+mod reread;
 mod settings;
 mod sndclose;
 mod stats;

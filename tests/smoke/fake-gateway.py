@@ -12,6 +12,10 @@ address (one ending in .invalid has none), so a session that reached NAME came t
 here. FILE has an account a line, `user:password`, read again at each sign-in: a changed
 line is a changed password.
 
+While FILE.together is there, what the computer sends right after its TLS handshake (the
+session tickets and its answer to the sign-in) comes to the client in one packet, behind a
+keep-alive: a gateway may put them so, and they do come so by themselves now and then.
+
 What it says, a line each, never a password (N counts the connections):
     gateway: listening on 127.0.0.1:PORT
     gateway: connection N: open
@@ -20,6 +24,7 @@ What it says, a line each, never a password (N counts the connections):
     gateway: connection N: asked for NAME:PORT
     gateway: connection N: passed through
     gateway: connection N: computer refused
+    gateway: connection N: SIZE bytes behind a keep-alive
     gateway: connection N: closed
 and "gateway: connection N: trouble: WHY" for what it didn't expect.
 """
@@ -257,8 +262,22 @@ class Connection:
                 return
 
     async def downstream(self, reader):
-        while data := await reader.read(16384):
-            await self.send(DATA, struct.pack("<H", len(data)) + data)
+        together, reads = os.path.exists(self.args.accounts + ".together"), 0
+        while True:
+            # The third read is the first after the handshake (the fourth, where that took two).
+            gather = together and reads in (2, 3)
+            if gather:
+                await asyncio.sleep(0.3)
+            data = await reader.read(16384)
+            if not data:
+                break
+            reads += 1
+            if gather:
+                self.say("%d bytes behind a keep-alive" % len(data))
+                self.send_frame(2, struct.pack("<HHI", KEEPALIVE, 0, 8) + struct.pack("<HHIH", DATA, 0, 10 + len(data), len(data)) + data)
+                await self.writer.drain()
+            else:
+                await self.send(DATA, struct.pack("<H", len(data)) + data)
         await self.send(CLOSE_CHANNEL, bytes(4))
 
     async def run(self):
