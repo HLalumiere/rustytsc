@@ -72,6 +72,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.14.2" date="2026-12-31" type="stable">
+      <description>
+        <p>A fix for Alt keys in tabs.</p>
+        <ul>
+          <li>Alt+F and other Alt+letter keys reach the remote computer from a tab. With no connections saved, the app's own buttons took some of them.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.14.1" date="2026-12-31" type="stable">
       <description>
         <p>A fix for connections through an RD Gateway.</p>

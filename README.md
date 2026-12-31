@@ -231,9 +231,13 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.14.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.1)); the first, 1.0.0, came out 2026-12-21.
+Version **1.14.2** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.2)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.14.2 (2026-12-31)
+
+- **Alt+F and other Alt+letter keys reach the remote computer from a tab.** With no connections saved, the app's own buttons took some of them.
 
 ### 1.14.1 (2026-12-31)
 
