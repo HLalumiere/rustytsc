@@ -190,7 +190,8 @@ Measured in December 2026 on a Ryzen 7 9800X3D with an NVIDIA RTX 4070 Ti:
   Windows 11 24H2 in a virtual machine on the same computer, without a graphics card, with
   Windows' settings for H.264 in full colour (AVC444) and for 60 frames a second turned on; the
   middle of three runs, or of six for Ubuntu's Remmina.
-  rustytsc and xfreerdp each had one small change, to get back into a session left open there.
+  rustytsc and xfreerdp each had one small change, to get back into a session left open there:
+  rustytsc's is in 1.12.1.
 - **RDP, rustytsc alone:** 1.6.1; the 4K rows, the AMD one on the processor's own graphics, and
   the tab row on a desktop without a screen.
 - **VNC:** 1.6.2, against TigerVNC's server on the same computer.
@@ -228,9 +229,11 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.12.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.0)); the first, 1.0.0, came out 2026-12-21.
+Version **1.12.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.1)); the first, 1.0.0, came out 2026-12-21.
 
 New since 1.5.1:
+- **Back into a session left open** (1.12.1): some Windows computers ended the connection instead of showing the session you had left. rustytsc now signs in there directly.
+- **Windows at the size you chose** (1.12.1), also when a small monitor is listed before the large ones.
 - **A restarting computer is waited for** (1.12.0): rustytsc says so, with a countdown and Cancel, and connects again once it is back.
 - **Signing in where the domain can't be reached** (1.12.0): a computer whose VPN isn't up yet refused the right password. rustytsc now asks whether to use the computer's own sign-in, and says what that means for your password.
 - **Type with your own keyboard layout** (1.12.0): "Type text with the local layout" sends the characters you type, dead keys and Compose included, whatever layout Windows has. The work of [@Scarpy19](https://github.com/Scarpy19), as are the next three.
