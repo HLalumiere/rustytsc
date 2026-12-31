@@ -18,6 +18,7 @@ use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
 use crate::events::{ClipEvent, Event, Shared};
+use crate::kerberos::Kerberos;
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
 use crate::tunnel::{self, Jump};
@@ -59,7 +60,9 @@ pub struct Start {
     audio_quality: u16,
     location: Option<freerdp::Position>,
     /// The SSH tunnel that every connection of the session's goes through.
-    tunnel: Option<tunnel::Ssh>,
+    tunnel: Option<Arc<tunnel::Ssh>>,
+    /// Kerberos through it.
+    kerberos: Option<Arc<Kerberos>>,
 }
 
 /// RDP's connection from `file` (as applied) and the switches, with a desktop of
@@ -71,13 +74,18 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, wid
         Some(jump) => {
             settings.through_a_tunnel(&jump.folder()).map_err(|e| format!("settings: {e}"))?;
             // (No computer: the shared start says so.)
-            settings.first_stop().map(|(host, port)| tunnel::Ssh::new(jump.clone(), &host, vec![port]).map(tunnel::Ssh::and_further)).transpose()?
+            settings.first_stop().map(|(host, port)| tunnel::Ssh::new(jump.clone(), &host, vec![port]).map(tunnel::Ssh::and_further)).transpose()?.map(Arc::new)
         }
         None => None,
+    };
+    let kerberos = match (&tunnel, file) {
+        (Some(tunnel), Some(file)) => Kerberos::new(tunnel.clone(), file)?,
+        _ => None,
     };
     Ok(Start {
         settings,
         tunnel,
+        kerberos,
         public: opts.public,
         pinned: !opts.cert_fingerprints.is_empty(),
         keyring: KeyringState {
@@ -129,8 +137,9 @@ impl crate::module::Module for Start {
             audio_quality: self.audio_quality,
             location: self.location,
             gateway: Default::default(),
+            kerberos: self.kerberos,
         };
-        let tunnel = self.tunnel.map(|t| Arc::new(t) as Arc<dyn remote::Tunnel>);
+        let tunnel = self.tunnel.map(|t| t as Arc<dyn remote::Tunnel>);
         let session = freerdp::Session::start_through(self.settings, tunnel, bridge).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
@@ -233,6 +242,8 @@ pub struct Bridge {
     pub location: Option<freerdp::Position>,
     /// The RD Gateway's messages answered so far.
     pub gateway: crate::gateway::Seen,
+    /// Kerberos through the SSH tunnel, which is told who signs in, and where.
+    pub kerberos: Option<Arc<Kerberos>>,
 }
 
 /// Credentials requests answered so far, counted apart for the RD Gateway and the remote
@@ -542,7 +553,11 @@ impl Handler for Bridge {
     }
 
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
-        credentials_for(&mut self.attempts, &mut self.keyring, req)
+        let given = credentials_for(&mut self.attempts, &mut self.keyring, req);
+        if let (Some(kerberos), Some(c)) = (&self.kerberos, &given) {
+            kerberos.account(c.username.as_deref(), c.domain.as_deref(), req.host.as_deref());
+        }
+        given
     }
 
     /// A `None` from `authenticate` was too many attempts, not the user cancelling.
@@ -1148,6 +1163,7 @@ mod tests {
                 audio_quality: 0,
                 location: None,
                 gateway: Default::default(),
+                kerberos: None,
             };
             // As many tries as there may be, the last one right.
             assert_eq!(password(b.authenticate(&req(AuthReason::Gateway, gateway))), its);

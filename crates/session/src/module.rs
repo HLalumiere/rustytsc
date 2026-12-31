@@ -81,6 +81,15 @@ pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<Str
     }
 }
 
+/// What must be set up for `file`'s connection while this process has one thread. What it
+/// gives is to be kept until the session is over.
+pub fn enter(protocol: Protocol, file: &RdpFile) -> Result<Option<crate::kerberos::Entered>, String> {
+    match protocol {
+        Protocol::Rdp => crate::kerberos::enter(file),
+        Protocol::Vnc | Protocol::Spice => Ok(None),
+    }
+}
+
 /// `cfg` without what `protocol` hasn't: a file may carry any key, and the shared start
 /// acts on what it reads here.
 pub fn config(protocol: Protocol, cfg: RdpConfig) -> RdpConfig {
