@@ -323,6 +323,41 @@ pub enum ProgramNews {
     Unused(bool),
 }
 
+/// Alt and a letter go to the session that has the keyboard in `win`: GTK gives them to a
+/// button of ours with that letter underlined first, wherever in the window the keyboard
+/// is. Alt and a digit stay the tab bar's, which goes to that tab.
+pub fn keep_alt_letters(win: &adw::ApplicationWindow) {
+    let keys = gtk::EventControllerKey::new();
+    // On the window on the way down, and added after GTK's own there, so asked before it.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let view = |keys: &gtk::EventControllerKey| {
+        let win = keys.widget().and_downcast::<gtk::Window>()?;
+        gtk::prelude::GtkWindowExt::focus(&win).filter(|f| f.is::<gtk::GLArea>())
+    };
+    // Those passed on and still down: their releases come here too, and nowhere else.
+    let down = Rc::new(RefCell::new(std::collections::HashSet::new()));
+    let passed = down.clone();
+    keys.connect_key_pressed(move |keys, key, code, state| {
+        if !state.contains(gdk::ModifierType::ALT_MASK) || key.to_unicode().is_some_and(|c| c.is_ascii_digit()) {
+            return glib::Propagation::Proceed;
+        }
+        match view(keys) {
+            Some(area) if keys.forward(&area) => {
+                passed.borrow_mut().insert(code);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    keys.connect_key_released(move |keys, _, code, _| {
+        let was = down.borrow_mut().remove(&code);
+        if let Some(area) = view(keys).filter(|_| was) {
+            keys.forward(&area);
+        }
+    });
+    win.add_controller(keys);
+}
+
 impl Viewport {
     /// A viewport for the session at the other end of `sock` (its `--host-fd`).
     pub fn new(sock: UnixStream) -> Viewport {
