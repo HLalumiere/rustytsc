@@ -22,17 +22,13 @@ use hostproto::{Capabilities, Marks, Scaling};
 
 /// The window's size when the connection doesn't say, in logical pixels.
 const DEFAULT: (i32, i32) = (1280, 800);
-/// Room for the header bar above the desktop, in logical pixels.
-const HEADER: i32 = 47;
 
 /// Show viewport `v` in a new window, with room for about `size` device pixels of
-/// desktop if given (within the screen).
-pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
+/// desktop if given (within the screen: `monitor`, where the window it was started from
+/// is, see [`monitor_of`]).
+pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>, monitor: Option<gdk::Monitor>) -> adw::ApplicationWindow {
     let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor(), v.marks())).build();
     win.set_widget_name(WINDOW_NAME);
-    let (w, h) = logical_size(size);
-    // The frame around the picture (sides and bottom) while the window isn't maximized.
-    win.set_default_size(w + 2 * crate::resize::EDGE, h + HEADER + crate::resize::EDGE);
 
     let header = crate::manager::header_bar();
     let menu = gio::Menu::new();
@@ -170,6 +166,12 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
             glib::Propagation::Proceed
         });
     }
+    // The header bar's height is its own: it differs by libadwaita's version and the font,
+    // and a pixel off would be one in the remote desktop's size.
+    let (_, bar, _, _) = header.measure(gtk::Orientation::Vertical, -1);
+    let (w, h) = logical_size(size, monitor, bar);
+    // The frame around the picture (sides and bottom) while the window isn't maximized.
+    win.set_default_size(w + 2 * crate::resize::EDGE, h + bar + crate::resize::EDGE);
     crate::window::fix_app_id(win.upcast_ref());
     crate::surfaces::fix_popups(win.upcast_ref());
     win.present();
@@ -302,13 +304,33 @@ fn add_action(win: &adw::ApplicationWindow, v: &Viewport, name: &str, f: impl Fn
     win.add_action(&a);
 }
 
-/// `size` device pixels as logical ones on the first monitor, within 90 % of it;
-/// [`DEFAULT`] without one.
-fn logical_size(size: Option<(u32, u32)>) -> (i32, i32) {
-    let monitor = gdk::Display::default().and_then(|d| d.monitors().item(0)).and_then(|m| m.downcast::<gdk::Monitor>().ok());
+/// The monitor window `w` is on, while it shows.
+pub fn monitor_of(w: &gtk::Window) -> Option<gdk::Monitor> {
+    let surface = w.surface().filter(|_| w.is_visible())?;
+    WidgetExt::display(w).monitor_at_surface(&surface)
+}
+
+/// `size` device pixels as logical ones on `monitor`, within 90 % of it less the window's
+/// header `bar`; [`DEFAULT`] without a size. Wayland neither says where a window will open
+/// nor lets us choose, so `monitor` is a guess (that of the window it was started from).
+/// Without one, or with one unplugged since, it is the largest: the first one listed may
+/// be a small one beside the others.
+fn logical_size(size: Option<(u32, u32)>, monitor: Option<gdk::Monitor>, bar: i32) -> (i32, i32) {
+    let monitor = monitor.filter(|m| m.is_valid()).or_else(|| {
+        let all: Vec<gdk::Monitor> = gdk::Display::default()?.monitors().iter::<gdk::Monitor>().flatten().collect();
+        let sizes: Vec<_> = all.iter().map(|m| (m.geometry().width(), m.geometry().height(), m.scale())).collect();
+        all.get(largest(&sizes)?).cloned()
+    });
     let scale = monitor.as_ref().map_or(1.0, |m| m.scale());
-    let room = monitor.map(|m| m.geometry()).map(|g| ((g.width() as f64 * 0.9) as i32, (g.height() as f64 * 0.9) as i32 - HEADER));
+    let room = monitor.map(|m| m.geometry()).map(|g| ((g.width() as f64 * 0.9) as i32, (g.height() as f64 * 0.9) as i32 - bar));
     fit(size, scale, room)
+}
+
+/// Which of `monitors` (logical width and height, scale) has the most device pixels; the
+/// first of equal ones.
+fn largest(monitors: &[(i32, i32, f64)]) -> Option<usize> {
+    let pixels = |&(w, h, scale): &(i32, i32, f64)| f64::from(w) * f64::from(h) * scale * scale;
+    (0..monitors.len()).rev().max_by(|&a, &b| pixels(&monitors[a]).total_cmp(&pixels(&monitors[b])))
 }
 
 fn fit(size: Option<(u32, u32)>, scale: f64, room: Option<(i32, i32)>) -> (i32, i32) {
@@ -364,5 +386,19 @@ mod tests {
         assert_eq!(fit(Some((3200, 1800)), 2.0, None), (1600, 900));
         assert_eq!(fit(Some((4000, 3000)), 1.0, Some((2304, 1250))), (2304, 1250));
         assert_eq!(fit(None, 1.0, None), DEFAULT);
+        assert_eq!(fit(None, 1.0, Some((648, 385))), (648, 385));
+        // 1920x1080 beside a 720x480 monitor: whole on a 3840x2160 one, also at 200 %.
+        assert_eq!(fit(Some((1920, 1080)), 1.0, Some((3456, 1897))), (1920, 1080));
+        assert_eq!(fit(Some((1920, 1080)), 2.0, Some((1728, 925))), (960, 540));
+    }
+
+    #[test]
+    fn the_largest_monitor_is_not_the_first() {
+        assert_eq!(largest(&[(720, 480, 1.0), (1920, 1080, 1.0), (3840, 2160, 1.0), (2560, 1440, 1.0)]), Some(2));
+        // By device pixels: a 3840x2160 one at 200 % over a 2560x1440 one at 100 %.
+        assert_eq!(largest(&[(2560, 1440, 1.0), (1920, 1080, 2.0)]), Some(1));
+        assert_eq!(largest(&[(720, 480, 1.0), (1920, 1080, 1.0), (1920, 1080, 1.0)]), Some(1));
+        assert_eq!(largest(&[(720, 480, 1.0)]), Some(0));
+        assert_eq!(largest(&[]), None);
     }
 }

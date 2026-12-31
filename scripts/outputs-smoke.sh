@@ -29,6 +29,9 @@
 #   B11  a full-screen start on one monitor of two, dynamic resolution off, the smaller one
 #        said to be the primary: it opens there, with the pointer and the focus on the
 #        other, asks the server for that monitor's size and draws it 1:1, no black bars;
+#   SMALL  a small output listed first, larger ones beside it: a window of the app starts at
+#        the desktop size asked for (1920x1080), not at what fits the first one; started
+#        from the dialog, at what fits the output the dialog is on;
 #   U16  the app's window with several monitors at mixed scales: one monitor at a time,
 #        Next/Previous Monitor, edge clicks where they point (the 125 % bug), the
 #        statistics' state, full screen on both and back; closing ends it.
@@ -796,6 +799,63 @@ if XDG_CONFIG_HOME=$W/B11 start_session b11 "$W/b11.rdp"; then
     check "B11: no black anywhere" $PIX "$W/b11.ppm" black 0 0 1280 720 0.005
     end_session
 fi
+fi
+
+# --- SMALL: a window of the app beside a small first output -------------------------------
+# small NAME WANT ARGS...: the app started so (ARGS), its session asks the server for a
+# desktop of WANT (a pattern), and for no other once it shows. small_go runs once the app is up.
+small() {
+    local name=$1 want=$2 i app got
+    shift 2
+    LOG=$S/$name.log
+    SERVER_MARK=$(mark "$W/server.log")
+    env XDG_CONFIG_HOME="$S/config" XDG_DATA_HOME="$S/data" GDK_BACKEND=wayland RUSTYTSC_DEBUG=host setsid "$BIN/rustytsc" --new-instance \
+        --session-binary="$BIN/rustytsc-session" --session-output=inherit "$@" \
+        --credentials-fd=3 3< <(printf '%s\n%s\n' "$SAMPLE_USER" "$SAMPLE_PASSWORD") > "$LOG" 2>&1 < /dev/null &
+    app=$!
+    small_go
+    if smoke_wait "$LOG" "session 1: connected" 40; then
+        sleep 1
+        got=$(grep -a "^connecting to" "$LOG")
+        [[ $got == "connecting to 127.0.0.1 ("$want")" ]] && pass "SMALL: $name: the session starts at the size asked for ($got)" || fail "SMALL: $name: '$got', not $want"
+        got=$(grep -a "^host: Size { width: " "$LOG" | sed 's/.*width: \([0-9]*\), height: \([0-9]*\), .*/\1x\2/' | sort -u | tr '\n' ' ')
+        [[ $got == $want" " ]] && pass "SMALL: $name: its window has room for just that" || fail "SMALL: $name: the window's sizes: $got, not $want"
+        got=$(server_since 'Client requested desktop' | sed 's/.*desktop: \([0-9]*x[0-9]*\)x.*/\1/' | tr '\n' ' ')
+        [[ $got == $want" " ]] && pass "SMALL: $name: the server is asked for it" || fail "SMALL: $name: the server was asked for $got, not $want"
+    else
+        fail "SMALL: $name: no connection"; tail -5 "$LOG"
+    fi
+    swaymsg "[pid=$app] kill" > /dev/null 2>&1
+    for i in $(seq 50); do kill -0 "$app" 2> /dev/null || break; sleep 0.2; done
+    kill -0 "$app" 2> /dev/null && { fail "SMALL: $name: the app still runs"; kill "$app"; }
+    has panicked && fail "SMALL: $name: a panic (see $LOG)"
+}
+if run SMALL; then
+section SMALL
+S=$W/SMALL
+mkdir -p "$S/config" "$S/data"
+smoke_trust_server "$S/config"
+smoke_rdp "$S/small.rdp" "screen mode id:i:1" "desktopwidth:i:1920" "desktopheight:i:1080"
+if smoke_outputs MAIN:720x480@0,0 OUT2:3840x2160@720,0 OUT3:1280x800@4560,0; then
+    # Floating: a tiled window has the size sway gives it.
+    swaymsg "for_window [app_id=\"$APP_ID\"] floating enable" > /dev/null
+    swaymsg "focus output $OUT2" > /dev/null
+    small_go() { :; }
+    small "from a file" 1920x1080 --connect-untrusted "$S/small.rdp"
+    # From the dialog on the third output: 90 % of that one, less the header bar.
+    swaymsg "focus output $OUT3" > /dev/null
+    small_go() {
+        wait_wins 1 "^$OUT3\|" 20 "$APP_ID" || fail "SMALL: the dialog isn't on $OUT3: $(wins_out | tr '\n' ';')"
+        sleep 1
+        alt 49
+    }
+    # (The bar's height is libadwaita's own: 46 in 1.9, 47 in 1.5.)
+    small "from the dialog on a 1280x800 output" "1152x67[34]" --connect-untrusted "$S/small.rdp" /edit
+else
+    fail "SMALL: the outputs"
+fi
+LOG=/dev/null
+smoke_unplug OUT3
 fi
 
 # --- U16: the app's window with two monitors at mixed scales ------------------------------

@@ -574,6 +574,7 @@ impl Launcher {
     /// said it doesn't need windows of its own.
     pub fn host_view(&self, id: u32, name: &str, node: Option<directory::NodeId>, place: Place) {
         let Some(sock) = self.take_host(id) else { return };
+        let monitor = self.started_on(id);
         let v = Viewport::new(sock);
         v.set_name(name);
         if let Some(n) = node {
@@ -581,7 +582,7 @@ impl Launcher {
         }
         {
             // The viewport keeps its callbacks: they hold it weakly, or it would never go.
-            let (me, v2) = (self.me.clone(), v.downgrade());
+            let (me, v2, monitor) = (self.me.clone(), v.downgrade(), monitor.clone());
             v.on_hello(move |own_window, _fullscreen| {
                 let (Some(l), Some(v2)) = (me.upgrade(), v2.upgrade()) else { return };
                 match (place, own_window) {
@@ -592,7 +593,7 @@ impl Launcher {
                         }
                     }
                     (Place::Window(size), false) if v2.widget().parent().is_none() => {
-                        l.show_in_window(&v2, size);
+                        l.show_in_window(&v2, size, monitor.clone());
                     }
                     _ => {}
                 }
@@ -631,7 +632,7 @@ impl Launcher {
                             (None, Place::Window(size)) => size,
                             (None, Place::Tab) => None,
                         };
-                        l.show_in_window(&v2, size);
+                        l.show_in_window(&v2, size, monitor.clone());
                     }
                     // Back to its tab.
                     None => {
@@ -699,15 +700,28 @@ impl Launcher {
             }
             // No manager (its directory wasn't opened): a window, rather than nowhere.
             None => {
-                self.show_in_window(v, None);
+                self.show_in_window(v, None, None);
             }
         }
     }
 
-    /// Show viewport `v` in a window of ours.
-    pub fn show_in_window(&self, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
+    /// The monitor of the window session `id` was started from: its dialog, or the manager
+    /// for a connection of the directory. Asked as it starts: the dialog hides then.
+    fn started_on(&self, id: u32) -> Option<gtk::gdk::Monitor> {
+        let (dialog, from_directory) = {
+            let sessions = self.sessions.borrow();
+            let r = sessions.get(&id)?;
+            (r.dialog.as_ref().and_then(Weak::upgrade), r.node.is_some())
+        };
+        let from = dialog.map(|d| d.window()).or_else(|| from_directory.then(|| self.manager_window()).flatten())?;
+        crate::session_window::monitor_of(&from)
+    }
+
+    /// Show viewport `v` in a window of ours, of a size for `monitor` (see
+    /// [`session_window::open`](crate::session_window::open)).
+    pub fn show_in_window(&self, v: &Viewport, size: Option<(u32, u32)>, monitor: Option<gtk::gdk::Monitor>) -> adw::ApplicationWindow {
         let me = self.me.upgrade().expect("the launcher lives while its windows do");
-        let win = crate::session_window::open(&me, v, size);
+        let win = crate::session_window::open(&me, v, size, monitor);
         self.watch(&win);
         win
     }
