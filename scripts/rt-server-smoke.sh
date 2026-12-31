@@ -27,7 +27,9 @@
 #        name only the SSH computer knows: signed in; the tunnel breaks, and is made again
 #        with the session; the server sends it on to another computer, which the same ssh
 #        leads to. T2: ssh's password asked for; T3: a certificate accepted for good is kept
-#        apart from the ones for computers here; T4: a port nobody listens on, and T5: ssh
+#        apart from the ones for computers here; K: Kerberos goes through it, to the server
+#        that the realm's name leads to, that DNS names there, or that the file does; without
+#        one the sign-in goes on without Kerberos; T4: a port nobody listens on, and T5: ssh
 #        turned down, are said in a sentence, exit 1.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
 # the live cases still run there.
@@ -79,6 +81,7 @@ stop() {
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "tests/smoke/pty-run\.py "
     [ -n "${FRONT:-}" ] && kill "$FRONT" 2> /dev/null
+    [ -n "${FAKE_KDC:-}" ] && kill "$FAKE_KDC" 2> /dev/null
     rt_stop_server
     smoke_stop_sway
 }
@@ -598,6 +601,55 @@ if want T; then
         end_session
     fi
     no_panic
+
+    # Kerberos (tests/smoke/fake-kdc.py stands in for a domain controller, which knows nobody:
+    # the sign-in then goes on by NTLM). KDC and DNS have ports of their own here.
+    KDC_PORT=$(( FRONT_PORT + 200 )) DNS_PORT=$(( FRONT_PORT + 400 ))
+    python3 "$ROOT/tests/smoke/fake-kdc.py" "$KDC_PORT" "$DNS_PORT" > "$W/kdc.log" 2>&1 &
+    FAKE_KDC=$!
+    rt_wait "$W/kdc.log" "^listening$" 5 || fail "K: no stand-in: $(cat "$W/kdc.log")"
+    HOSTS=$FAKE_SSH_HOSTS
+    # k_session ID HOSTS RESOLV [MORE...]: a sign-in as an account of the domain.
+    k_session() {
+        local id=$1
+        export FAKE_SSH_HOSTS="$HOSTS $2" FAKE_SSH_RESOLV="$3"
+        shift 3
+        KDC_MARK=$(mark "$W/kdc.log") SSH_MARK=$(mark "$FAKE_SSH_LOG")
+        local started=$(date +%s)
+        RT_USER=${K_USER:-"corp.smoke.invalid\\rustytsc-test"} session "$id" "$RT_PASSWORD" -- "$@"
+        signed_in || return 1
+        TOOK=$(( $(date +%s) - started ))
+        pass "$id: signed in ($TOOK s)"
+        end_session
+        no_panic
+    }
+    kdc_count() { since "$W/kdc.log" "$KDC_MARK" | grep -c -- "$1"; }
+    if k_session K1 "corp.smoke.invalid:88=127.0.0.1:$KDC_PORT" no; then
+        [ "$(kdc_count "^kdc: asked for CORP.SMOKE.INVALID about rustytsc-test")" -ge 1 ] && pass "K1: the realm's own server was asked, through the tunnel" || fail "K1: it wasn't: $(cat "$W/kdc.log")"
+        expect "K1: which the log says" has "kerberos: CORP.SMOKE.INVALID's server is corp.smoke.invalid:88, through the SSH tunnel"
+        counted "K1: nothing was run on the SSH computer" 0 "$(since "$FAKE_SSH_LOG" "$SSH_MARK" | grep -c '^ran')"
+    fi
+    if k_session K2 "10.9.9.9:53=127.0.0.1:$DNS_PORT dc1.corp.smoke.invalid:750=127.0.0.1:$KDC_PORT" "nameserver 10.9.9.9"; then
+        counted "K2: DNS was asked there, once" 1 "$(kdc_count "^dns: asked for _kerberos._tcp.corp.smoke.invalid type 33$")"
+        [ "$(kdc_count "^kdc: asked for CORP.SMOKE.INVALID about rustytsc-test")" -ge 1 ] && pass "K2: and the server it names" || fail "K2: not the server it names: $(tail -3 "$LOG")"
+    fi
+    if k_session K3 "dc9.smoke.invalid:88=127.0.0.1:$KDC_PORT" no "--set=rustytsc kerberos server:s:dc9.smoke.invalid"; then
+        expect "K3: the server the file names" has "kerberos: CORP.SMOKE.INVALID's server is dc9.smoke.invalid:88, through the SSH tunnel"
+    fi
+    if k_session K4 "" no; then
+        expect "K4: no server: said so" has "kerberos: no server of CORP.SMOKE.INVALID's was found through the SSH tunnel"
+        [ "$TOOK" -le 12 ] && pass "K4: and no long wait for one" || fail "K4: it took $TOOK s"
+        expect "K4: no configuration is left" not ls -d "$XDG_RUNTIME_DIR"/rustytsc-krb5-*
+    fi
+    # An account that names no domain is of this computer's own.
+    printf '[libdefaults]\n default_realm = CORP.SMOKE.INVALID\n[realms]\n CORP.SMOKE.INVALID = {\n  kdc = 127.0.0.1:1\n }\n' > "$W/krb5.conf"
+    export KRB5_CONFIG=$W/krb5.conf
+    if K_USER=rustytsc-test k_session K5 "corp.smoke.invalid:88=127.0.0.1:$KDC_PORT" no; then
+        [ "$(kdc_count "^kdc: asked for CORP.SMOKE.INVALID about rustytsc-test")" -ge 1 ] && pass "K5: this computer's own domain, asked through the tunnel" || fail "K5: not asked: $(grep -a erberos "$LOG" | tail -3)"
+    fi
+    unset KRB5_CONFIG
+    kill "$FAKE_KDC"; wait "$FAKE_KDC" 2> /dev/null; FAKE_KDC=
+    export FAKE_SSH_HOSTS=$HOSTS; unset FAKE_SSH_RESOLV
 
     sed -i "s/^full address.*/full address:s:pc.smoke.invalid:1\r/" "$W/rt.rdp"
     session T4 "$RT_PASSWORD"

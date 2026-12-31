@@ -23,7 +23,7 @@ use rdpfile::{Address, RdpFile};
 use remote::NoTunnel;
 use zeroize::Zeroizing;
 
-use crate::{beside, prompt};
+use crate::{beside, kerberos, prompt};
 
 /// The setting: the computer with SSH, as one would write it after `ssh`.
 pub const KEY: &str = "rustytsc ssh tunnel";
@@ -208,6 +208,7 @@ impl Ssh {
         let questions = UnixListener::bind(&asking).map_err(failed)?;
         let mut ssh = Command::new("ssh");
         bundle::restore(&mut ssh);
+        kerberos::leave(&mut ssh);
         ssh.args(self.arguments(&folder.0)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         ssh.env("SSH_ASKPASS", std::env::current_exe().map_err(failed)?).env("SSH_ASKPASS_REQUIRE", "force").env(ASK, &asking);
         let said = Arc::new(Mutex::new(Said::default()));
@@ -251,6 +252,7 @@ impl Ssh {
             let run = move || {
                 let mut ssh = Command::new("ssh");
                 bundle::restore(&mut ssh);
+                kerberos::leave(&mut ssh);
                 ssh.args(["-T", "-a", "-x", "-S"]).arg(&control);
                 // (By the one that runs, or not at all.)
                 for option in ["ControlMaster=no", "BatchMode=yes", "ProxyCommand=false", "RemoteCommand=none", "ClearAllForwardings=yes", "ForkAfterAuthentication=no", "StdinNull=no", "SessionType=default"] {
@@ -272,6 +274,7 @@ impl Ssh {
     fn lead_on(&self, folder: &Path, ours: &Path, host: &str, port: u16) -> Result<(), String> {
         let mut ssh = Command::new("ssh");
         bundle::restore(&mut ssh);
+        kerberos::leave(&mut ssh);
         // (Not by the user's configuration: that may drop all forwardings, or ask for others.)
         ssh.args(["-F", "none", "-S"]).arg(control(folder)).args(["-O", "forward", "-L"]).arg(way(ours, host, port)).args(["--", &self.jump.host]);
         let done = ssh.stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
@@ -280,6 +283,48 @@ impl Ssh {
         }
         let said = String::from_utf8_lossy(&done.stderr);
         Err(said.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| "ssh doesn't say why".to_string(), |l| prompt::clean(l.trim(), false)))
+    }
+
+    /// A stream to a computer beside the server was given up, with no word of whether it had
+    /// come through: when `ssh` says that it didn't, that isn't of the session's own.
+    pub fn gave_up(&self) {
+        if let Some(now) = self.running().as_ref() {
+            said(&now.said).given_up += 1;
+        }
+    }
+
+    /// The DNS servers that the SSH computer uses, by its /etc/resolv.conf: the one thing it is
+    /// asked to run something for (`cat`). None where it can't or won't, or hasn't by `until`.
+    pub fn resolvers(&self, until: std::time::Instant) -> Vec<String> {
+        let Some(folder) = self.running().as_ref().map(|now| now.folder.0.clone()) else { return Vec::new() };
+        let mut ssh = Command::new("ssh");
+        bundle::restore(&mut ssh);
+        kerberos::leave(&mut ssh);
+        // (By the one that runs, or not at all; and what it may run instead gets no input.)
+        ssh.args(["-F", "none", "-T", "-a", "-x", "-S"]).arg(control(&folder)).args(["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]);
+        ssh.args(["--", &self.jump.host, "cat /etc/resolv.conf"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = ssh.spawn() else { return Vec::new() };
+        let mut out = child.stdout.take().expect("piped");
+        // SAFETY: flags of a descriptor that is open.
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let mut text = Vec::new();
+        // (What is there, never waited for: something else may hold the other end. And no more
+        // than such a file has: what it runs instead may never stop.)
+        let mut take = |text: &mut Vec<u8>| {
+            let mut buf = [0; 4096];
+            while text.len() < 16 << 10 {
+                let Ok(n @ 1..) = out.read(&mut buf) else { break };
+                text.extend_from_slice(&buf[..n]);
+            }
+        };
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until && !crate::signals::cancelled() {
+            take(&mut text);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        take(&mut text);
+        named_resolvers(&String::from_utf8_lossy(&text))
     }
 
     /// The tunnel with its socket for `port` there, made if there is none or it broke.
@@ -365,6 +410,12 @@ impl remote::Tunnel for Ssh {
     }
 }
 
+/// The servers that a resolv.conf names, three at most as DNS has it. Addresses alone.
+fn named_resolvers(text: &str) -> Vec<String> {
+    let addresses = text.lines().filter_map(|l| l.trim().strip_prefix("nameserver")?.split_whitespace().next()?.parse::<std::net::IpAddr>().ok());
+    addresses.take(3).map(|a| a.to_string()).collect()
+}
+
 /// The socket by which further commands go through the `ssh` that runs. (It puts words of its
 /// own in where it finds a "%".)
 fn control(folder: &Path) -> OsString {
@@ -414,6 +465,8 @@ struct Said {
     lines: VecDeque<String>,
     /// Why it couldn't take a stream to the server.
     unopened: Option<String>,
+    /// Streams given up before it had said whether they came through ([`Ssh::gave_up`]).
+    given_up: usize,
     /// Why it couldn't make our sockets: it stays all the same.
     unmade: Option<String>,
 }
@@ -431,6 +484,11 @@ impl Said {
         eprintln!("ssh: {line}");
         // "channel 2: open failed: connect failed: Connection refused"
         if let Some((_, why)) = line.split_once(": open failed: ") {
+            // (It names a channel and no computer. One that was given up fails late.)
+            if self.given_up > 0 {
+                self.given_up -= 1;
+                return;
+            }
             self.unopened = Some(why.strip_prefix("connect failed: ").unwrap_or(why).to_string());
         }
         // "unix_listener: cannot bind to path /run/user/1000/...: No space left on device"
@@ -586,13 +644,18 @@ pub fn answer() -> Option<std::process::ExitCode> {
 
 /// A folder for the tunnel's sockets, which goes with it.
 #[derive(Debug)]
-struct Folder(PathBuf);
+pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Folder {
     fn new() -> std::io::Result<Self> {
+        Self::called(FOLDER)
+    }
+
+    /// One whose name begins with `prefix`. Files and sockets may be in it, no folders.
+    pub(crate) fn called(prefix: &str) -> std::io::Result<Self> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| std::io::Error::other("there is no XDG_RUNTIME_DIR"))?;
         for n in 0..100 {
-            let folder = runtime.join(format!("{FOLDER}{}-{n}", std::process::id()));
+            let folder = runtime.join(format!("{prefix}{}-{n}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 made => return made.map(|()| Self(folder)),
@@ -681,6 +744,13 @@ mod tests {
     }
 
     #[test]
+    fn the_far_ends_dns_servers_are_addresses() {
+        let text = "# made by hand\nsearch corp.example\nnameserver 127.0.0.53\n nameserver\tfd00::5 # x\nnameserver evil;x\nnameserver\nnameserver 10.0.0.1\nnameserver 10.0.0.2\n";
+        assert_eq!(named_resolvers(text), ["127.0.0.53", "fd00::5", "10.0.0.1"]);
+        assert!(named_resolvers("This account is currently not available.\n").is_empty());
+    }
+
+    #[test]
     fn its_last_words_say_why() {
         let why = |lines: &[&str]| {
             let mut s = Said::default();
@@ -695,7 +765,13 @@ mod tests {
         assert!(matches!(why(&[]), NoTunnel::Failed(_)));
         let mut s = Said::default();
         s.line("channel 2: open failed: connect failed: Connection refused");
-        assert_eq!(s.unopened.as_deref(), Some("Connection refused"));
+        assert_eq!(s.unopened.take().as_deref(), Some("Connection refused"));
+        // One that was given up may fail minutes later, and that is no word on the next.
+        s.given_up = 1;
+        s.line("channel 3: open failed: connect failed: Connection timed out");
+        assert_eq!((s.unopened.as_deref(), s.given_up), (None, 0));
+        s.line("channel 4: open failed: connect failed: No route to host");
+        assert_eq!(s.unopened.as_deref(), Some("No route to host"));
         assert!(s.unmade.is_none());
         s.line("bind [127.0.0.1]:8080: Address already in use");
         s.line("unix_listener: cannot bind to path /home/me/x: No such file or directory");

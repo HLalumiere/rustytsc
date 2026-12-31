@@ -72,6 +72,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.14.0" date="2026-12-31" type="stable">
+      <description>
+        <p>Kerberos goes through the SSH tunnel too.</p>
+        <ul>
+          <li>An RDP connection through an SSH tunnel signs in by Kerberos through it as well, and finds the Kerberos server from the SSH computer. Before, it was looked for on your own network.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.13.0" date="2026-12-31" type="stable">
       <description>
         <p>RDP through an SSH tunnel, and rdp:// links.</p>

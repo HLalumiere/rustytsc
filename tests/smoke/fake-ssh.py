@@ -6,7 +6,8 @@ set it makes none, and stays). Told -M, further ones may run a command by its -S
 run it here, with no perl and no awk to be found where FAKE_SSH_FEW is set (a folder that has
 the rest), and not at all where FAKE_SSH_NOSHELL is (an account for tunnels alone). Told
 -O forward, the one that runs leads on to another computer too. FAKE_SSH_HOSTS has the names it
-knows and nobody else does ("NAME=ADDRESS ..."). What it was told goes to FAKE_SSH_LOG."""
+knows and nobody else does ("NAME=ADDRESS ...", or "NAME:PORT=ADDRESS:PORT"). Where
+FAKE_SSH_RESOLV is set, that is its /etc/resolv.conf, but it runs nothing ("no"). What it was told goes to FAKE_SSH_LOG."""
 import os, signal, socket, subprocess, sys, threading
 
 log = open(os.environ["FAKE_SSH_LOG"], "a", buffering=1)
@@ -30,6 +31,11 @@ if command:
         sys.exit(255)
     if "FAKE_SSH_NOSHELL" in os.environ:
         print("This account is currently not available."); sys.exit(1)
+    if "FAKE_SSH_RESOLV" in os.environ and command == ["cat /etc/resolv.conf"]:
+        print("ran", *command, file=log)
+        if os.environ["FAKE_SSH_RESOLV"] == "no":
+            print("This account is currently not available."); sys.exit(1)
+        print(os.environ["FAKE_SSH_RESOLV"]); sys.exit(0)
     env = dict(os.environ)
     if "FAKE_SSH_FEW" in os.environ:
         env["PATH"] = os.environ["FAKE_SSH_FEW"]
@@ -68,6 +74,12 @@ def copy(a, b):
         try: s.shutdown(socket.SHUT_RDWR)
         except OSError: pass
 
+def known(host, port):
+    if f"{host}:{port}" in hosts:
+        to = hosts[f"{host}:{port}"].rsplit(":", 1)
+        return to[0], int(to[1])
+    return hosts.get(host, host), int(port)
+
 hosts = dict(h.split("=") for h in os.environ.get("FAKE_SSH_HOSTS", "").split())
 
 def lead(way):
@@ -76,7 +88,7 @@ def lead(way):
     listener.bind(path)
     listener.listen()
     print("mode", oct(os.stat(os.path.dirname(path)).st_mode & 0o777), file=log)
-    return threading.Thread(target=serve, args=(listener, (hosts.get(host, host), int(port))), daemon=True)
+    return threading.Thread(target=serve, args=(listener, known(host, port)), daemon=True)
 
 def lead_on(master):
     while True:

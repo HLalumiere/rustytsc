@@ -60,6 +60,8 @@ mod signin;
 mod sound;
 mod testdrop;
 mod tunnel;
+mod kerberos;
+mod srv;
 mod ui;
 mod spice;
 mod vnc;
@@ -314,6 +316,11 @@ fn run(mut opts: cli::Options, file: Option<Result<RdpFile, String>>) -> Result<
         }
     }
 
+    // (Before there are threads: it sets environment variables.)
+    let _kerberos = match (&applied, connects) {
+        (Some(f), true) => module::enter(protocol, f)?,
+        _ => None,
+    };
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
