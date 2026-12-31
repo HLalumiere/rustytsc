@@ -296,13 +296,13 @@ fi
 # (no TLS without NLA to fall back to), as it is here.
 if want A7; then
     control_post A7
-    expect "A7 (control): without /restrictedAdmin the Client Info PDU has the password" control_has "^rt-server: connection [0-9]+: post-connect .* password=present$"
+    expect "A7 (control): without /restrictedAdmin the Client Info PDU has the password, to sign in with at once" control_has "^rt-server: connection [0-9]+: post-connect .* autologon=yes password=present$"
     session A7 "$RT_PASSWORD" -- /restrictedAdmin
     if signed_in; then
         expect "A7: the server offers restricted admin" srv_grep "^rt-server: connection [0-9]+: from 127\.0\.0\.1 \(nla=on restricted-admin=on "
         expect "A7: the client requires it" srv_grep "\[INFO\]\[com\.freerdp\.core\.nego\] .*RDP_NEG_REQ::flags RESTRICTED_ADMIN_MODE_REQUIRED$"
         expect "A7: signed in by NLA, no account or password delegated" srv_grep '^rt-server: connection [0-9]+: logon nla=yes user="" domain="" password=none$'
-        expect "A7: no password in the Client Info PDU either" srv_grep "^rt-server: connection [0-9]+: post-connect .* password=none$"
+        expect "A7: no password in the Client Info PDU either" srv_grep "^rt-server: connection [0-9]+: post-connect .* autologon=no password=none$"
         counted "A7: no password anywhere at the server" 0 "$(count 'password=(delegated|present)')"
         end_session
     fi

@@ -2146,6 +2146,20 @@ fn redirection(chose: Option<&str>, now: Option<&str>) -> Option<Redirection> {
     (!from.eq_ignore_ascii_case(to)).then(|| Redirection { from: from.into(), to: to.into() })
 }
 
+/// Say with the password that it is to be signed in with (INFO_AUTOLOGON), as Remmina does.
+/// FreeRDP says so by itself only without NLA. Without it, a Windows 11 24H2 made a new
+/// session for the sign-in first, to go from there to the one the user had open: that new one
+/// failed there, and the connection with it. Not where the computer gets no password.
+fn sign_in_at_once(s: &mut SettingsRef) {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    if [B::FreeRDP_RestrictedAdminModeRequired, B::FreeRDP_RemoteCredentialGuard, B::FreeRDP_SmartcardLogon].into_iter().any(|b| s.get_bool(b)) {
+        return;
+    }
+    if let Err(e) = s.set_bool(B::FreeRDP_AutoLogonEnabled, true) {
+        eprintln!("sign-in: not said to be at once ({e})");
+    }
+}
+
 /// Credentials request (session thread). Replaces FreeRDP's malloc'ed strings with the
 /// handler's answer (the old password is wiped first) and returns 1. Returns 0 to cancel
 /// when the handler says no or panics.
@@ -2198,6 +2212,9 @@ unsafe extern "C" fn authenticate_ex(
                 replace_c_string(username, c.username.as_deref());
                 replace_c_string(domain, c.domain.as_deref());
                 replace_c_string(password, c.password.as_deref());
+                if for_server && c.password.as_deref().is_some_and(|p| !p.is_empty()) {
+                    sign_in_at_once(&mut SettingsRef::from_raw((*(*instance).context).settings));
+                }
                 1
             }
             // Giving up after rejected sign-ins is an authentication failure; any other
@@ -2623,6 +2640,21 @@ pub(crate) mod tests {
         let mut s = usual();
         s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AuthenticationLevel, 0).unwrap();
         assert!(!may_go_without_nla(&s), "its certificate isn't checked");
+    }
+
+    #[test]
+    fn a_password_is_signed_in_with_at_once_unless_the_computer_gets_none() {
+        use sys::FreeRDP_Settings_Keys_Bool as B;
+        let mut s = Settings::new().unwrap();
+        assert!(!s.get_bool(B::FreeRDP_AutoLogonEnabled), "FreeRDP's own default");
+        sign_in_at_once(&mut s);
+        assert!(s.get_bool(B::FreeRDP_AutoLogonEnabled));
+        for key in [B::FreeRDP_RestrictedAdminModeRequired, B::FreeRDP_RemoteCredentialGuard, B::FreeRDP_SmartcardLogon] {
+            let mut s = Settings::new().unwrap();
+            s.set_bool(key, true).unwrap();
+            sign_in_at_once(&mut s);
+            assert!(!s.get_bool(B::FreeRDP_AutoLogonEnabled));
+        }
     }
 
     /// The account wasn't refused: what was given goes along, and nothing is asked again.

@@ -420,12 +420,13 @@ static BOOL rt_post_connect(freerdp_peer* client)
 	rtPeerContext* c = (rtPeerContext*)client->context;
 	rdpSettings* s = client->context->settings;
 	say("connection %u: post-connect console=%s session-id=%" PRIu32 " desktop=%" PRIu32
-	    "x%" PRIu32 " monitors=%" PRIu32 " password=%s",
+	    "x%" PRIu32 " monitors=%" PRIu32 " autologon=%s password=%s",
 	    c->id, freerdp_settings_get_bool(s, FreeRDP_ConsoleSession) ? "yes" : "no",
 	    freerdp_settings_get_uint32(s, FreeRDP_RedirectedSessionId),
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight),
-	    freerdp_settings_get_uint32(s, FreeRDP_MonitorCount), password_state(s));
+	    freerdp_settings_get_uint32(s, FreeRDP_MonitorCount),
+	    freerdp_settings_get_bool(s, FreeRDP_AutoLogonEnabled) ? "yes" : "no", password_state(s));
 	rt_scale(c, freerdp_settings_get_uint32(s, FreeRDP_DesktopScaleFactor),
 	         freerdp_settings_get_uint32(s, FreeRDP_DeviceScaleFactor));
 	for (size_t i = 0; i < MODULE_COUNT; i++)
