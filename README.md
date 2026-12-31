@@ -231,9 +231,15 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.12.1** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.12.1)); the first, 1.0.0, came out 2026-12-21.
+Version **1.13.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.13.0)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.13.0 (2026-12-31)
+
+- **RDP through an SSH tunnel**, as VNC and SPICE connections could already: name the computer with SSH, and the connection goes through it, an RD Gateway's too. Certificates and passwords still go by the remote computer's own name, and so does Kerberos, which asks its own server directly and not through the tunnel. Remmina's RDP profiles bring their tunnel along. Not yet tried with Windows.
+- **`rdp://` addresses and links**, Microsoft's with settings in them too. A link asks before it connects, as a file from someone else does.
+- **`/v:host` takes its protocol from the port** (5900 to 5999 VNC, 5930 SPICE), else it is RDP, and no longer what the dialog last connected with.
 
 ### 1.12.1 (2026-12-30)
 
