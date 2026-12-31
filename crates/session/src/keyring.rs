@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use rdpfile::catalog::Protocol;
 use zeroize::Zeroize;
 
+use crate::tunnel::Jump;
+
 /// What a set of credentials signs in to: mstsc keeps gateway and computer apart too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -69,6 +71,14 @@ impl Target {
         let host = rdpfile::Address::parse(host.trim(), 0).map_or_else(|| host.trim().to_string(), |a| a.host);
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         (!host.is_empty()).then_some(Self { kind, host })
+    }
+
+    /// The same for a computer reached through an SSH tunnel: kept apart, since its name is
+    /// looked up there and may be another's here.
+    pub fn through(kind: Kind, host: &str, jump: Option<&Jump>) -> Option<Self> {
+        let t = Self::new(kind, host)?;
+        let host = jump.map_or_else(|| t.host.clone(), |j| j.kept(&t.host).to_lowercase());
+        Some(Self { host, ..t })
     }
 
     /// What is saved for a service on a port of its own: the host, lower case, and the

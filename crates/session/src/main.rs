@@ -824,7 +824,8 @@ fn forget_targets(opts: &cli::Options, file: Option<&RdpFile>) -> Vec<keyring::T
         Protocol::Rdp => {
             // Saved per computer FreeRDP connects to: the alternate address when there is one.
             let server = given("alternate full address").or_else(|| given("full address"));
-            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h?)).collect()
+            let jump = tunnel::Jump::of(&named).ok().flatten();
+            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, given("gatewayhostname"))].into_iter().filter_map(|(k, h)| keyring::Target::through(k, h?, jump.as_ref())).collect()
         }
         // These servers' passwords are kept for the host and port together.
         protocol @ (Protocol::Vnc | Protocol::Spice) => protocol.target(&named).and_then(|a| {

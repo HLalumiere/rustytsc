@@ -23,6 +23,12 @@
 #        isn't checked (N2), and no use where it insists on NLA (N3): said so, exit 1.
 #        N4: it restarts under a session, which waits for it and signs in again; N6: or is
 #        refused then, once.
+#   T    through an SSH tunnel (tests/smoke/fake-ssh.py stands in for ssh) to a computer whose
+#        name only the SSH computer knows: signed in; the tunnel breaks, and is made again
+#        with the session; the server sends it on to another computer, which the same ssh
+#        leads to. T2: ssh's password asked for; T3: a certificate accepted for good is kept
+#        apart from the ones for computers here; T4: a port nobody listens on, and T5: ssh
+#        turned down, are said in a sentence, exit 1.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
 # the live cases still run there.
 #
@@ -538,6 +544,75 @@ if want N; then
         no_panic
     fi
     rt_command "set nla on" "^rt-server: control: nla is on$" || fail "N: rt-server's NLA stays off"
+fi
+
+# --- T: through an SSH tunnel ------------------------------------------------------------
+if want T; then
+    mkdir -p "$W/bin" && ln -sf "$ROOT/tests/smoke/fake-ssh.py" "$W/bin/ssh"
+    export FAKE_SSH_LOG=$W/ssh.log FAKE_SSH_HOSTS="pc.smoke.invalid=127.0.0.1 127.0.0.77=127.0.0.1"
+    BEFORE=$PATH; PATH=$W/bin:$PATH
+    cp "$W/rt.rdp" "$W/rt.rdp.kept"
+    printf 'full address:s:pc.smoke.invalid:%s\r\nrustytsc ssh tunnel:s:ada@lab\r\n' "$RT_PORT" > "$W/rt.rdp"
+    ssh_pid() { awk '/^pid/ { p = $2 } END { print p }' "$FAKE_SSH_LOG"; }
+    session T "$RT_PASSWORD"
+    if signed_in; then
+        pass "T: signed in to a computer that only the SSH computer knows"
+        expect "T: ssh led there by its name" grep -q -- "-L [^ ]*/$RT_PORT:pc.smoke.invalid:$RT_PORT " "$FAKE_SSH_LOG"
+        counted "T: with a folder that is the user's alone" 0 "$(grep '^mode' "$FAKE_SSH_LOG" | grep -vc 0o700)"
+        counted "T: one ssh for it" 1 "$(grep -c '^args -N' "$FAKE_SSH_LOG")"
+        kill "$(ssh_pid)"
+        rt_wait "$LOG" "^reconnected$" 20 && pass "T: the tunnel broke, and the session is back through a new one" || fail "T: not back: $(tail -3 "$LOG")"
+        counted "T: by the first try" 1 "$(grep -acE '^reconnecting: attempt' "$LOG")"
+        counted "T: which is a second ssh" 2 "$(grep -c '^args -N' "$FAKE_SSH_LOG")"
+        n=$(count ': logon ')
+        rt_command "redirect 127.0.0.77" "redirection to 127.0.0.77 sent" || fail "T: no redirection sent"
+        rt_wait "$LOG" "^ssh: the tunnel leads to 127.0.0.77 too$" 10 && pass "T: sent on to another computer, the tunnel leads there too" || fail "T: no way there: $(tail -3 "$LOG")"
+        for i in $(seq 50); do [ "$(count ': logon ')" -gt "$n" ] && break; sleep 0.2; done
+        [ "$(count ': logon ')" -gt "$n" ] && pass "T: and signed in there" || fail "T: not signed in there: $(tail -3 "$LOG")"
+        counted "T: with no other ssh" 2 "$(grep -c '^args -N' "$FAKE_SSH_LOG")"
+        end_session
+        sleep 0.3
+        expect "T: ssh ended with the session" not kill -0 "$(ssh_pid)"
+        expect "T: and its folder is gone" not ls -d "$XDG_RUNTIME_DIR"/rustytsc-ssh-*
+    fi
+    no_panic
+
+    export FAKE_SSH_PASSWORD=through
+    session T2 "$RT_PASSWORD" --answer "ada@lab's password:" wrong --answer "ada@lab's password:" through
+    if signed_in; then
+        counted "T2: ssh's password asked for again after a wrong one" 2 "$(asked_count "ada@lab's password:")"
+        end_session
+    fi
+    no_panic
+    unset FAKE_SSH_PASSWORD
+
+    # (Not named by --cert-fingerprint, as session does.)
+    CASE=T3 LOG=$W/T3.log SERVER_MARK=$(mark "$W/rt-server.log")
+    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 90 --answer "Connect anyway?" a -- "$BIN/rustytsc-session" "$W/rt.rdp" --trust-file /w:1600 /h:900 \
+        --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null &
+    SPID=$!
+    if signed_in; then
+        store=$XDG_CONFIG_HOME/freerdp
+        expect "T3: the certificate is kept for that tunnel" [ -f "$store/ssh-ada@lab/server/pc.smoke.invalid_$RT_PORT.pem" ]
+        expect "T3: and not for a computer of that name here" [ ! -e "$store/server/pc.smoke.invalid_$RT_PORT.pem" ]
+        end_session
+    fi
+    no_panic
+
+    sed -i "s/^full address.*/full address:s:pc.smoke.invalid:1\r/" "$W/rt.rdp"
+    session T4 "$RT_PASSWORD"
+    gone 1 "a port nobody listens on" 20
+    expect "T4: says why, and who says it" has "Connection failed: ada@lab can't connect to it: Connection refused"
+    counted "T4: found out once" 1 "$(grep -ac 'open failed' "$LOG")"
+    no_panic
+    export FAKE_SSH_PASSWORD=through
+    session T5 "$RT_PASSWORD" --answer "ada@lab's password:" a --answer "ada@lab's password:" b --answer "ada@lab's password:" c
+    gone 1 "ssh's refusal" 20
+    expect "T5: says why" has "Connection failed: no SSH tunnel through ada@lab: ada@lab: Permission denied"
+    no_panic
+    unset FAKE_SSH_PASSWORD FAKE_SSH_HOSTS
+    mv "$W/rt.rdp.kept" "$W/rt.rdp"
+    PATH=$BEFORE
 fi
 
 # rt-server itself: a command it doesn't know is said so, not taken as another; one that

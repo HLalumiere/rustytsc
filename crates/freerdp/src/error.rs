@@ -27,6 +27,9 @@ pub enum Error {
     /// connection, or the settings allow none.
     #[error("the remote computer can't reach its domain to check your account. Try again once it is on its network or VPN, or after signing in on the computer itself")]
     NoLogonServers,
+    /// The tunnel to the remote computer couldn't be made, or leads nowhere: why, in words.
+    #[error("{0}")]
+    NoTunnel(String),
     /// One server sent the connection on to the next too many times.
     #[error("the remote computer kept redirecting the connection to another one")]
     TooManyRedirections,

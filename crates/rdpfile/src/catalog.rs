@@ -548,9 +548,6 @@ const SPICE: &[Protocol] = &[Protocol::Spice];
 /// them.
 const DEVICES: &[Protocol] = &[Protocol::Rdp, Protocol::Spice];
 
-/// A row of those that an SSH tunnel can take: RDP has its gateway.
-const TUNNELLED: &[Protocol] = &[Protocol::Vnc, Protocol::Spice];
-
 const ON: Default = Default::Int(1);
 
 /// The largest `i` value a file can hold ([`crate::Entry::int_value`]): larger ones are
@@ -775,7 +772,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "signature", page: Page::Security, section: "Signature", label: "Signature", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
-    Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: TUNNELLED, ..S },
+    Setting { key: "rustytsc ssh tunnel", page: Page::Network, section: "Proxy", label: "SSH tunnel", help: "Such as me@gateway.example", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc ssh helper", page: Page::Network, section: "Proxy", label: "Speed up through the SSH computer (experimental)", help: "Runs a small script there while you are connected; it needs bash", applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: SPICE, ..BASE },
     Setting { key: "spice proxy", page: Page::Network, section: "Proxy", label: "Proxy", help: "Such as http://proxmox.example:3128", applies: Applies::Rustytsc, advanced: true, protocols: SPICE, ..S },
     Setting { key: "rustytsc tcp only", page: Page::Network, section: "Transport", label: "TCP only", help: "Decline the server's UDP transport", option: Some("--tcp-only"), applies: Applies::Rustytsc, advanced: true, ..BASE },

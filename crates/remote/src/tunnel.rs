@@ -7,6 +7,10 @@ pub trait Tunnel: Send + Sync + std::fmt::Debug {
     /// first where there is none (or none any more), and may ask the user for a password.
     fn socket(&self, port: u16) -> Result<std::path::PathBuf, NoTunnel>;
 
+    /// The same to any computer that the one at the tunnel's end can reach: where a server
+    /// sends the session on to another, or a gateway comes first.
+    fn socket_to(&self, host: &str, port: u16) -> Result<std::path::PathBuf, NoTunnel>;
+
     /// What the other computer said last of a stream it couldn't take to the server; once.
     /// `closed`: the stream closed with nothing on it, so that may be on its way.
     fn trouble(&self, closed: bool) -> Option<String>;

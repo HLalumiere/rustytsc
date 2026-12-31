@@ -828,8 +828,8 @@ mod tests {
             assert!(!theirs.contains(&k), "{k}");
         }
         assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));
-        // The one row of its Network page is an advanced one, and not the first protocol's.
-        assert!(rows(other, true).contains(&"rustytsc ssh tunnel") && !theirs.contains(&"rustytsc ssh tunnel") && !rows(protocol, true).contains(&"rustytsc ssh tunnel"));
+        // The one row of its Network page is an advanced one, which every protocol has.
+        assert!(!theirs.contains(&"rustytsc ssh tunnel") && Protocol::ALL.iter().all(|p| rows(*p, true).contains(&"rustytsc ssh tunnel")));
     }
 
     #[test]

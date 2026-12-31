@@ -9,6 +9,7 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/settings.h>
 #include <freerdp/session.h>
+#include <freerdp/transport_io.h>
 #include <freerdp/client.h>
 #include <freerdp/addin.h>
 #include <freerdp/channels/channels.h>

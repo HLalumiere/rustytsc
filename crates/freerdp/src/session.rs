@@ -312,6 +312,12 @@ impl Session {
     /// Returns at once. Errors only if the wake event or the thread can't be created;
     /// connection failures arrive later through `Handler::disconnected`.
     pub fn start<H: Handler>(settings: Settings, handler: H) -> Result<SessionHandle, Error> {
+        Self::start_through(settings, None, handler)
+    }
+
+    /// The same through `tunnel`, if there is one: every TCP connection of the session's goes
+    /// by it. (UDP can't: [`SettingsRef::decline_udp`].)
+    pub fn start_through<H: Handler>(settings: Settings, tunnel: Option<Arc<dyn remote::Tunnel>>, handler: H) -> Result<SessionHandle, Error> {
         // Manual reset: WinPR doesn't implement auto-reset events (it logs an error and
         // creates a manual-reset one anyway). The loop resets it before draining the queue.
         let wake = unsafe { sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
@@ -323,7 +329,7 @@ impl Session {
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("rdp-session".into())
-            .spawn(move || run(settings, Box::new(handler), rx, thread_shared))
+            .spawn(move || run(settings, tunnel, Box::new(handler), rx, thread_shared))
             .map_err(|e| Error::Thread(e.to_string()))?;
         Ok(SessionHandle { tx, shared, thread: Some(thread) })
     }
@@ -369,6 +375,8 @@ pub(crate) struct State {
     /// server redirection to another ([`AuthRequest::redirected`]).
     chosen_host: Option<String>,
     redirections: Redirections,
+    /// How connections are made: through a tunnel, or by FreeRDP itself.
+    pub(crate) way: crate::way::Way,
     /// NLA was dropped for the computer the settings name ([`drop_nla`]); one that it
     /// redirects to is signed in to by NLA again.
     nla_dropped: AtomicBool,
@@ -434,7 +442,7 @@ impl State {
     }
 
     /// Note that the local side ended the session (so it isn't reported as an error).
-    fn request_disconnect(&self) {
+    pub(crate) fn request_disconnect(&self) {
         self.disconnect_requested.store(true, Ordering::SeqCst);
     }
 
@@ -472,7 +480,7 @@ unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
 const MAX_LOGON_ATTEMPTS: u32 = 3;
 
 /// The state of a session starting with these settings.
-fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared) -> State {
+fn new_state(settings: &SettingsRef, tunnel: Option<Arc<dyn remote::Tunnel>>, handler: Box<dyn Handler>, shared: &Shared) -> State {
     State {
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
@@ -492,6 +500,7 @@ fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared)
         connected_once: AtomicBool::new(false),
         chosen_host: settings.server_hostname(),
         redirections: Default::default(),
+        way: crate::way::Way::new(tunnel),
         nla_dropped: AtomicBool::new(false),
         cert_refused: AtomicBool::new(false),
         sound_close: Default::default(),
@@ -507,8 +516,8 @@ fn new_state(settings: &SettingsRef, handler: Box<dyn Handler>, shared: &Shared)
 
 /// Session thread body: owns the state, runs the connection, then reports the reason to
 /// `Handler::disconnected` exactly once.
-fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
-    let state = Box::into_raw(Box::new(new_state(&settings, handler, &shared)));
+fn run(settings: Settings, tunnel: Option<Arc<dyn remote::Tunnel>>, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
+    let state = Box::into_raw(Box::new(new_state(&settings, tunnel, handler, &shared)));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
     // context, because pre-connect (channels, the audio device) runs once per context.
@@ -521,6 +530,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     crate::nlalog::listen();
     let reason = loop {
         unsafe { &*state }.redirections.begin();
+        unsafe { &*state }.way.begin();
         crate::nlalog::no_logon_servers();
         let mut next = if attempt < MAX_LOGON_ATTEMPTS || !without_nla { settings.try_clone().ok() } else { None };
         let (reason, refused) = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
@@ -591,6 +601,10 @@ unsafe fn run_inner(
     (*(ctx as *mut Ctx)).state = state;
     let instance = (*ctx).instance;
     install_callbacks(ctx, instance);
+    if !crate::way::install(ctx) {
+        sys::freerdp_client_context_free(ctx);
+        return (DisconnectReason::Error(Error::Context), None);
+    }
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
     let reason = settled(caught(|| session_loop(ctx, instance, rx, shared)));
@@ -761,13 +775,19 @@ fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef, refused: Refuse
     Ok(())
 }
 
-/// The context's last FreeRDP error plus the server's ERRINFO code.
+/// The context's last FreeRDP error plus the server's ERRINFO code, or what the tunnel says of
+/// a connection it had no way for.
 ///
 /// # Safety
 /// `ctx` must be a live context.
 unsafe fn last_error(ctx: *mut sys::rdpContext) -> Error {
     let code = sys::freerdp_get_last_error(ctx);
-    Error::from_code(code, sys::freerdp_error_info((*ctx).instance))
+    let error = Error::from_code(code, sys::freerdp_error_info((*ctx).instance));
+    // (One that turned us down was reached.)
+    if error.is_refused_for_good() {
+        return error;
+    }
+    state(ctx).way.why().unwrap_or(error)
 }
 
 /// Connect (blocking), then pump FreeRDP's event handles and our command queue until
@@ -918,8 +938,8 @@ enum Restart {
 }
 
 /// The computer to watch while it restarts, if that can be told by reaching it, and the
-/// settings want a lost connection back. Not behind a gateway or a proxy (which answers
-/// instead of it), nor for a farm's (the next connection may go to another), a virtual
+/// settings want a lost connection back. Not behind a gateway, a proxy or a tunnel (which
+/// answers instead of it), nor for a farm's (the next connection may go to another), a virtual
 /// machine's console, or a RemoteApp, whose programs are gone.
 fn watchable(s: &SettingsRef) -> Option<(String, u16)> {
     use sys::FreeRDP_Settings_Keys_Bool as B;
@@ -947,7 +967,7 @@ unsafe fn after_restart(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks
     if !restarting(info) || ended_here(st).is_some() {
         return Restart::None;
     }
-    let Some((host, port)) = watchable(&SettingsRef::from_raw((*ctx).settings)) else { return Restart::None };
+    let Some((host, port)) = watchable(&SettingsRef::from_raw((*ctx).settings)).filter(|_| !st.way.through()) else { return Restart::None };
     let Ok(tries) = tries(host, port, std::time::Duration::from_secs(1)) else { return Restart::None };
     eprintln!("restarting: waiting for the remote computer to go down and come back");
     let mut watch = Watch::default();
@@ -1051,6 +1071,8 @@ fn ended_here(st: &State) -> Option<DisconnectReason> {
         Some(DisconnectReason::Error(Error::TooManyAttempts))
     } else if st.redirections.too_many() {
         Some(DisconnectReason::Error(Error::TooManyRedirections))
+    } else if let Some(why) = st.way.refused() {
+        Some(DisconnectReason::Error(why))
     } else if let Some((width, height)) = st.refused_picture() {
         Some(DisconnectReason::Error(Error::PictureTooLarge { width, height }))
     } else {
@@ -1130,7 +1152,8 @@ unsafe extern "C" fn redirect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let st = state_of(instance);
         st.rail.left();
-        if nla_again(st, &mut SettingsRef::from_raw((*(*instance).context).settings)).is_err() {
+        let mut settings = SettingsRef::from_raw((*(*instance).context).settings);
+        if nla_again(st, &mut settings).is_err() || st.way.through() && crate::way::take_the_name(&mut settings).is_err() {
             return 0;
         }
         // FreeRDP has just gone back to the settings of the start, the size too.
@@ -1414,6 +1437,10 @@ unsafe extern "C" fn retry_dialog(
             return -1;
         }
         st.redirections.begin();
+        st.way.begin();
+        if current == 0 {
+            st.way.after_a_break();
+        }
         let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
         // The live tests look for this line.
         // One write, so FreeRDP's output can't split the line (stderr writes each piece).
@@ -1744,10 +1771,11 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         carry_over_certificates(&s);
         // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP
         // literal Negotiate goes straight to NTLM. Otherwise every attempt waits out KDC
-        // discovery (around 30 s) before falling back.
+        // discovery (around 30 s) before falling back. ("localhost" at a tunnel's end is no
+        // name of the computer's either.)
         use sys::FreeRDP_Settings_Keys_String as S;
         if s.get_string(S::FreeRDP_AuthenticationPackageList).is_none()
-            && s.server_hostname().is_some_and(|h| is_ip_literal(&h))
+            && s.server_hostname().is_some_and(|h| is_ip_literal(&h) || state(ctx).way.through() && h.eq_ignore_ascii_case("localhost"))
             && s.set_string(S::FreeRDP_AuthenticationPackageList, Some("!kerberos,!u2u")).is_err()
         {
             return 0;
@@ -2340,7 +2368,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    struct Recorder(Sender<DisconnectReason>);
+    pub(crate) struct Recorder(pub(crate) Sender<DisconnectReason>);
     impl Handler for Recorder {
         fn disconnected(&mut self, reason: DisconnectReason) {
             let _ = self.0.send(reason);
@@ -2703,7 +2731,7 @@ pub(crate) mod tests {
         unsafe {
             let wake = Handle(sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()));
             let shared = Shared { wake, stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() };
-            let state = new_state(&settings, Box::new(handler), &shared);
+            let state = new_state(&settings, None, Box::new(handler), &shared);
             let ep = sys::RDP_CLIENT_ENTRY_POINTS {
                 Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
                 Version: 1,

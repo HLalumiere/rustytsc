@@ -20,6 +20,7 @@ use crate::cli;
 use crate::events::{ClipEvent, Event, Shared};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
+use crate::tunnel::{self, Jump};
 
 /// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
 /// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
@@ -57,19 +58,33 @@ pub struct Start {
     native_audio: Option<u32>,
     audio_quality: u16,
     location: Option<freerdp::Position>,
+    /// The SSH tunnel that every connection of the session's goes through.
+    tunnel: Option<tunnel::Ssh>,
 }
 
 /// RDP's connection from `file` (as applied) and the switches, with a desktop of
 /// `width`×`height`.
 pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Start, String> {
+    let mut settings = build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?;
+    let jump = file.map_or(Ok(None), Jump::of)?;
+    let tunnel = match &jump {
+        Some(jump) => {
+            settings.through_a_tunnel(&jump.folder()).map_err(|e| format!("settings: {e}"))?;
+            // (No computer: the shared start says so.)
+            settings.first_stop().map(|(host, port)| tunnel::Ssh::new(jump.clone(), &host, vec![port]).map(tunnel::Ssh::and_further)).transpose()?
+        }
+        None => None,
+    };
     Ok(Start {
-        settings: build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?,
+        settings,
+        tunnel,
         public: opts.public,
         pinned: !opts.cert_fingerprints.is_empty(),
         keyring: KeyringState {
             allowed: !opts.public,
             always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
             from_elsewhere: opts.file_from_elsewhere(),
+            through: jump,
             ..Default::default()
         },
         native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
@@ -111,7 +126,8 @@ impl crate::module::Module for Start {
             location: self.location,
             gateway: Default::default(),
         };
-        let session = freerdp::Session::start(self.settings, bridge).map_err(|e| format!("session: {e}"))?;
+        let tunnel = self.tunnel.map(|t| Arc::new(t) as Arc<dyn remote::Tunnel>);
+        let session = freerdp::Session::start_through(self.settings, tunnel, bridge).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
 }
@@ -253,6 +269,8 @@ pub struct KeyringState {
     /// The file that names the computer isn't the user's own: a saved gateway password
     /// that the computer would get too isn't given unasked ([`credentials_for`]).
     pub from_elsewhere: bool,
+    /// The SSH computer the way goes through: what is saved is kept apart by it.
+    pub through: Option<Jump>,
     /// Hosts whose saved credentials were offered once; a second request for one means
     /// they were rejected, so it prompts.
     pub tried: std::collections::HashSet<Target>,
@@ -320,7 +338,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
         return None;
     }
     let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
-    let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| keyring.allowed);
+    let target = req.host.as_deref().and_then(|h| Target::through(kind, h, keyring.through.as_ref())).filter(|_| keyring.allowed);
     let asked = target.clone().map(|t| (t, req.reason == AuthReason::SmartcardPin));
     // Signed in here before in this session: what the keyring holds for it, unless it was
     // turned down. The gateway is the user's own choice, wherever a server redirects to,
@@ -351,7 +369,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     }
     let mut can_save = false;
     let shared = shared_with(req).filter(|_| keyring.from_elsewhere);
-    let computer = shared.and_then(|h| Target::new(Kind::Server, h));
+    let computer = shared.and_then(|h| Target::through(Kind::Server, h, keyring.through.as_ref()));
     if !keyring.allowed && !keyring.said_unavailable {
         keyring.said_unavailable = true;
         eprintln!("keyring: not used (/public)");

@@ -47,6 +47,7 @@ mod rail;
 mod settings;
 mod sndclose;
 mod stats;
+mod way;
 mod gfx;
 
 pub use audio::AudioOutput;

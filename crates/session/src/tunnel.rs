@@ -3,7 +3,8 @@
 //! they do in a terminal. What it asks, it asks through this program, started once more as
 //! its `SSH_ASKPASS` ([`answer`]), and so in our dialogs. The ports it leads to are sockets
 //! in a folder that only this user can enter: a port on 127.0.0.1 would be everyone's here.
-//! A SPICE server's go by [`crate::beside`], which makes them faster over a distance.
+//! An RDP server may send the session on to another computer: a way there is added to the
+//! `ssh` that runs. A SPICE server's go by [`crate::beside`], which makes them faster over a distance.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -82,6 +83,11 @@ impl Jump {
     pub fn kept(&self, host: &str) -> String {
         format!("{host}/ssh:{self}")
     }
+
+    /// A folder's name for what is kept of the computers behind it.
+    pub fn folder(&self) -> String {
+        format!("ssh-{self}").to_lowercase()
+    }
 }
 
 impl std::fmt::Display for Jump {
@@ -95,6 +101,26 @@ impl std::fmt::Display for Jump {
             None => f.write_str(&self.host),
         }
     }
+}
+
+/// Whether `ssh` can be told to go to `host`: a computer's name or address, or a socket.
+fn can_be_led_to(host: &str) -> Result<(), String> {
+    let good = match host.strip_prefix('/') {
+        Some(path) => plain(path, "./-_"),
+        None => plain(host, ".-_:"),
+    };
+    if good { Ok(()) } else { Err(format!("{} can't be reached through an SSH tunnel: it isn't a computer's name", prompt::clean(host, false))) }
+}
+
+/// A way for `ssh`'s `-L`: from the socket `ours` to `host`'s `port`.
+fn way(ours: &Path, host: &str, port: u16) -> OsString {
+    let mut way = ours.as_os_str().to_owned();
+    way.push(match host {
+        path if path.starts_with('/') => format!(":{path}"),
+        host if host.contains(':') => format!(":[{host}]:{port}"),
+        host => format!(":{host}:{port}"),
+    });
+    way
 }
 
 /// Whether `host` is the computer that `ssh` signs in to, or a socket on it: nothing goes
@@ -111,6 +137,8 @@ pub struct Ssh {
     ports: Vec<u16>,
     /// To a SPICE server; and whether the script is to be run there, and could be so far.
     spice: Option<Arc<AtomicBool>>,
+    /// Ways to other computers may be asked for ([`remote::Tunnel::socket_to`]).
+    further: bool,
     /// The script ended by itself, and a channel with it: nobody was told yet.
     fell: Arc<AtomicBool>,
     running: Mutex<Option<Running>>,
@@ -118,14 +146,13 @@ pub struct Ssh {
 
 impl Ssh {
     pub fn new(jump: Jump, host: &str, ports: Vec<u16>) -> Result<Self, String> {
-        let good = match host.strip_prefix('/') {
-            Some(path) => plain(path, "./-_"),
-            None => plain(host, ".-_:"),
-        };
-        if !good {
-            return Err(format!("{} can't be reached through an SSH tunnel: it isn't a computer's name", prompt::clean(host, false)));
-        }
-        Ok(Self { jump, host: host.to_string(), ports, spice: None, fell: Arc::default(), running: Mutex::default() })
+        can_be_led_to(host)?;
+        Ok(Self { jump, host: host.to_string(), ports, spice: None, further: false, fell: Arc::default(), running: Mutex::default() })
+    }
+
+    /// The same, to a server that may send the session on to other computers.
+    pub fn and_further(self) -> Self {
+        Self { further: true, ..self }
     }
 
     /// The same, to a SPICE server, with the script beside it or not.
@@ -144,12 +171,16 @@ impl Ssh {
     /// What `ssh` is told, for sockets in `folder`.
     fn arguments(&self, folder: &Path) -> Vec<OsString> {
         let mut all: Vec<OsString> = ["-N", "-T", "-a", "-x", "-S"].map(Into::into).into();
-        if self.helped() {
-            // The script is run through this one, with no new sign-in. (And the many small
-            // pieces of a page of text pack well together.)
-            all.extend([control(folder), "-M".into(), "-o".into(), "ControlPersist=no".into(), "-o".into(), "Compression=yes".into()]);
+        if self.helped() || self.further {
+            // The script is run through this one, and further ways are added to it, with no
+            // new sign-in.
+            all.extend([control(folder), "-M".into(), "-o".into(), "ControlPersist=no".into()]);
         } else {
             all.push("none".into());
+        }
+        if self.helped() {
+            // (The many small pieces of a page of text pack well together.)
+            all.extend(["-o".into(), "Compression=yes".into()]);
         }
         // (Its own words are read, so they are to come; a link that died is noticed. And the
         // user's settings for this computer may drop every forwarding, or send ssh off on its
@@ -158,13 +189,7 @@ impl Ssh {
             all.extend(["-o".into(), option.into()]);
         }
         for port in &self.ports {
-            let mut way = folder.join(port.to_string()).into_os_string();
-            way.push(match self.host.as_str() {
-                path if path.starts_with('/') => format!(":{path}"),
-                host if host.contains(':') => format!(":[{host}]:{port}"),
-                host => format!(":{host}:{port}"),
-            });
-            all.extend(["-L".into(), way]);
+            all.extend(["-L".into(), way(&folder.join(port.to_string()), &self.host, *port)]);
         }
         if let Some(port) = self.jump.port {
             all.extend(["-p".into(), port.to_string().into()]);
@@ -209,7 +234,7 @@ impl Ssh {
         match started.recv() {
             Ok(Ok(())) => {
                 eprintln!("ssh: a tunnel through {}", prompt::clean(&self.jump.to_string(), false));
-                Ok(Running { folder, said, served: Vec::new() })
+                Ok(Running { folder, said, served: Vec::new(), further: Vec::new() })
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(NoTunnel::Refused("the SSH tunnel needs the ssh program, which isn't installed (openssh-client)".into())),
             Ok(Err(e)) => Err(failed(e)),
@@ -242,10 +267,22 @@ impl Ssh {
     fn running(&self) -> MutexGuard<'_, Option<Running>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-impl remote::Tunnel for Ssh {
-    fn socket(&self, port: u16) -> Result<PathBuf, NoTunnel> {
+    /// Have the `ssh` of `folder` lead from the socket `ours` to another computer too.
+    fn lead_on(&self, folder: &Path, ours: &Path, host: &str, port: u16) -> Result<(), String> {
+        let mut ssh = Command::new("ssh");
+        bundle::restore(&mut ssh);
+        ssh.arg("-S").arg(control(folder)).args(["-O", "forward", "-L"]).arg(way(ours, host, port)).args(["--", &self.jump.host]);
+        let done = ssh.stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if done.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&done.stderr);
+        Err(said.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| "ssh doesn't say why".to_string(), |l| prompt::clean(l.trim(), false)))
+    }
+
+    /// The tunnel with its socket for `port` there, made if there is none or it broke.
+    fn up(&self, port: u16) -> Result<MutexGuard<'_, Option<Running>>, NoTunnel> {
         // (Held while it is made: the screens of one computer wait for the one tunnel.)
         let mut running = self.running();
         // (What was so of the connection before.)
@@ -254,15 +291,15 @@ impl remote::Tunnel for Ssh {
             *running = None;
             *running = Some(self.start()?);
         }
-        let now = running.as_mut().expect("just made");
+        let now = running.as_ref().expect("just made");
         let socket = now.folder.0.join(port.to_string());
         // (It makes them once it is signed in.)
         while !socket.exists() {
-            let ended = {
+            let ended = running.as_ref().and_then(|now| {
                 let s = said(&now.said);
                 let unmade = s.unmade.as_ref().map(|why| NoTunnel::Failed(format!("no SSH tunnel through {}: {why}", self.jump)));
                 if s.ended { Some(s.why(&self.jump)) } else { unmade }
-            };
+            });
             let why = if crate::signals::cancelled() { Some(NoTunnel::Cancelled) } else { ended };
             if let Some(why) = why {
                 *running = None;
@@ -270,6 +307,15 @@ impl remote::Tunnel for Ssh {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        Ok(running)
+    }
+}
+
+impl remote::Tunnel for Ssh {
+    fn socket(&self, port: u16) -> Result<PathBuf, NoTunnel> {
+        let mut running = self.up(port)?;
+        let now = running.as_mut().expect("it is up");
+        let socket = now.folder.0.join(port.to_string());
         if self.spice.is_none() {
             return Ok(socket);
         }
@@ -278,6 +324,25 @@ impl remote::Tunnel for Ssh {
         }
         let (ours, served) = self.beside(&now.folder.0, port, socket).map_err(|e| NoTunnel::Failed(format!("the SSH tunnel can't be used: {e}")))?;
         now.served.push((port, ours.clone(), served));
+        Ok(ours)
+    }
+
+    fn socket_to(&self, host: &str, port: u16) -> Result<PathBuf, NoTunnel> {
+        if host.eq_ignore_ascii_case(&self.host) && self.ports.contains(&port) {
+            return self.socket(port);
+        }
+        // (A server may have named it.)
+        can_be_led_to(host).map_err(NoTunnel::Failed)?;
+        let mut running = self.up(self.ports[0])?;
+        let now = running.as_mut().expect("it is up");
+        if let Some((.., ours)) = now.further.iter().find(|(h, p, _)| h.eq_ignore_ascii_case(host) && *p == port) {
+            return Ok(ours.clone());
+        }
+        let ours = now.folder.0.join(format!("{port}-{}", now.further.len() + 1));
+        self.lead_on(&now.folder.0, &ours, host, port)
+            .map_err(|why| NoTunnel::Failed(format!("the SSH tunnel through {} can't lead on to {}: {why}", self.jump, prompt::clean(host, false))))?;
+        eprintln!("ssh: the tunnel leads to {} too", prompt::clean(host, false));
+        now.further.push((host.to_string(), port, ours.clone()));
         Ok(ours)
     }
 
@@ -321,6 +386,8 @@ struct Running {
     said: Arc<Mutex<Said>>,
     /// The ports that go by a socket of ours: until this is dropped.
     served: Vec<(u16, PathBuf, beside::Served)>,
+    /// The ways to other computers, added since, with their sockets.
+    further: Vec<(String, u16, PathBuf)>,
 }
 
 impl Drop for Running {
@@ -594,6 +661,19 @@ mod tests {
         assert_eq!(told(None), told(Some(false)));
         assert!(told(Some(true)).starts_with("-N -T -a -x -S /r%%u/control -M -o ControlPersist=no -o Compression=yes -o "));
         assert!(!Ssh::new(Jump::parse("lab").unwrap(), "/run/vm.sock", vec![5900]).unwrap().for_spice(true).helped());
+        // One that may lead on takes them too, and packs nothing: RDP's stream is packed.
+        let further = Ssh::new(Jump::parse("lab").unwrap(), "pc", vec![3389]).unwrap().and_further();
+        let all = further.arguments(Path::new("/r")).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>().join(" ");
+        assert!(all.starts_with("-N -T -a -x -S /r/control -M -o ControlPersist=no -o LogLevel=INFO ") && !all.contains("Compression"), "{all}");
+        assert_eq!(way(Path::new("/r/3389-1"), "fd00::7", 3389), "/r/3389-1:[fd00::7]:3389");
+    }
+
+    #[test]
+    fn what_is_kept_behind_a_jump_has_a_folder_of_its_own() {
+        let folder = |s: &str| Jump::parse(s).unwrap().folder();
+        assert_eq!((folder("Ada@Lab:2222"), folder("lab")), ("ssh-ada@lab:2222".into(), "ssh-lab".into()));
+        // (Whatever the name: never one that leads out of its place.)
+        assert!([folder(".."), folder("ada@..")].iter().all(|f| f.starts_with("ssh-") && !f.contains('/')));
     }
 
     #[test]
