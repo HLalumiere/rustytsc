@@ -23,6 +23,7 @@ use crate::signin::{Lead, SignIn};
 use crate::tunnel::{self, Jump};
 
 mod heads;
+mod proxmox;
 mod video;
 
 /// How long one of the server's addresses may take to answer.
@@ -60,7 +61,11 @@ pub fn notes(opts: &cli::Options, file: &RdpFile) -> Vec<String> {
             "Ignored: \"vnc allow none\" (a server that asks for no sign-in) is for a file of your own to say (--trust-file).".to_string()
         });
     }
-    if file.get_str("vnc heads").is_some_and(|h| !h.trim().is_empty()) {
+    let machine = proxmox::machine(file);
+    if let Some(machine) = &machine {
+        notes.push(format!("Proxmox: the computer is a Proxmox VE server, and the session the console of its machine {}.", prompt::clean(machine, false)));
+    }
+    if machine.is_none() && file.get_str("vnc heads").is_some_and(|h| !h.trim().is_empty()) {
         let first = Protocol::Vnc.target(file).map_or(Protocol::Vnc.default_port(), |a| a.port);
         notes.push(match further_screens(file, first) {
             _ if opts.file.is_some() && !opts.trust_file => "Ignored: \"vnc heads\" (the computer's other screens) is for a file of your own to say (--trust-file).".to_string(),
@@ -134,6 +139,9 @@ pub struct Start {
     /// The ports of the computer's other screens, each a connection of its own, shown
     /// with the first as one desktop ([`heads`]). None: one connection, as it is.
     screens: Vec<u16>,
+    /// The address is a Proxmox server's, and this the way to one of its machines: its
+    /// number or its name, and the sign-in there.
+    console: Option<(String, SignIn)>,
     /// The machine has a pointer device for each screen (`vnc heads tablets`: [`heads`]).
     own_tablets: bool,
 }
@@ -147,13 +155,16 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
     let own = opts.file.is_none() || opts.trust_file;
     let view_only = on("vnc view only", false);
     let jump = Jump::of(&named)?;
+    let machine = proxmox::machine(&named);
     let protected = jump.is_some() && address.as_ref().is_some_and(|a| tunnel::ends_there(&a.host));
     let options = rfb::Options {
         host: address.as_ref().map(|a| a.host.clone()).unwrap_or_default(),
         shared: on("vnc shared", true),
         allow_none: own && on("vnc allow none", false),
         // (An SSH tunnel to the server's own computer is both.)
-        require: if protected { rfb::Require::Any } else { require(&named) },
+        // (Nor does a console of Proxmox's lack either: what it goes through is HTTPS, from a
+        // server whose certificate was checked or accepted.)
+        require: if protected || machine.is_some() { rfb::Require::Any } else { require(&named) },
         // JPEG where the file asks for it, by its quality (0, the least, to 9); with 10
         // (how the dialog writes "exact") every picture is the server's to the bit.
         jpeg: named.get_int("vnc quality").filter(|q| (0..=9).contains(q)).map(|q| q as u8),
@@ -190,7 +201,7 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         clipboard: rdpfile::trust::Redirection::Clipboard.requested_by(&named),
         ..rfb::Options::default()
     };
-    let sign_in = SignIn {
+    let mut sign_in = SignIn {
         host: options.host.clone(),
         port: address.as_ref().map_or(Protocol::Vnc.default_port(), |a| a.port),
         through: jump.clone(),
@@ -203,17 +214,27 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         ..SignIn::new(Protocol::Vnc)
     };
     // (As for no sign-in: a file from elsewhere doesn't say where else to connect.)
-    let screens = if own { further_screens(&named, sign_in.port)? } else { Vec::new() };
+    // (A Proxmox machine has one console, and no ports of its own.)
+    let screens = if own && machine.is_none() { further_screens(&named, sign_in.port)? } else { Vec::new() };
     let tunnel = match (jump, &address) {
         (Some(jump), Some(a)) => Some(Arc::new(tunnel::Ssh::new(jump, &a.host, std::iter::once(a.port).chain(screens.iter().copied()).collect())?)),
         _ => None,
     };
-    Ok(Start { address, tunnel, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), screens, own_tablets: on("vnc heads tablets", false) })
+    // The account is the Proxmox server's; the console behind it has its own password.
+    let console = machine.map(|machine| {
+        let inner = SignIn { host: sign_in.host.clone(), port: sign_in.port, protected: true, public: sign_in.public, ..SignIn::new(Protocol::Vnc) };
+        (machine, std::mem::replace(&mut sign_in, inner))
+    });
+    Ok(Start { address, tunnel, options, sign_in, audio_ms: opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), screens, console, own_tablets: on("vnc heads tablets", false) })
 }
 
 impl Module for Start {
     fn host(&self) -> String {
-        self.address.as_ref().map(|a| a.host.clone()).unwrap_or_default()
+        let host = self.address.as_ref().map(|a| a.host.clone()).unwrap_or_default();
+        match &self.console {
+            Some((machine, _)) if !host.is_empty() => format!("{machine} on {host}"),
+            _ => host,
+        }
     }
 
     fn port(&self) -> u16 {
@@ -264,8 +285,14 @@ impl Module for Start {
         // With a GPU, a JPEG picture comes as its planes, for the GPU to make pixels of.
         let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
         let sound = options.audio.map(|_| Sound { output: crate::sound::Output::new(self.audio_ms, shared.audio.clone()), format: None, playing: false });
+        if let Some((machine, account)) = self.console {
+            let mut way = proxmox::Proxmox::new(account, self.tunnel.clone(), machine);
+            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None, tunnel: self.tunnel, console: Some(way.open()) };
+            let session = rfb::Session::connect_by(move || way.connect(), options, glue).map_err(|e| format!("session: {e}"))?;
+            return Ok(Box::new(session));
+        }
         if self.screens.is_empty() {
-            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None, tunnel: self.tunnel.clone() };
+            let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: None, tunnel: self.tunnel.clone(), console: None };
             let session = connect(self.tunnel, &address.host, address.port, options, glue).map_err(|e| format!("session: {e}"))?;
             return Ok(Box::new(session));
         }
@@ -298,12 +325,12 @@ impl Module for Start {
                 lead: Some(lead.clone()),
                 ..SignIn::new(Protocol::Vnc)
             };
-            let glue = Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i + 1)), tunnel: self.tunnel.clone() };
+            let glue = Glue { shared: shared.clone(), tx: tx.clone(), shapes: Default::default(), sign_in, sound: None, head: Some(joint.head(i + 1)), tunnel: self.tunnel.clone(), console: None };
             let host = address.host.clone();
             let tunnel = self.tunnel.clone();
             joint.then(Box::new(move || connect(tunnel, &host, port, options, glue)));
         }
-        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: Some(joint.head(0)), tunnel: self.tunnel.clone() };
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in, sound, head: Some(joint.head(0)), tunnel: self.tunnel.clone(), console: None };
         let tunnel = self.tunnel;
         joint.first(Box::new(move || connect(tunnel, &address.host, address.port, options, glue))).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(all))
@@ -318,15 +345,20 @@ fn connect(tunnel: Option<Arc<tunnel::Ssh>>, host: &str, port: u16, options: rfb
     }
 }
 
+/// Why there is no tunnel, in the crate's terms.
+fn no_tunnel(e: remote::NoTunnel) -> rfb::Error {
+    match e {
+        remote::NoTunnel::Cancelled => rfb::Error::Cancelled,
+        remote::NoTunnel::Refused(why) => rfb::Error::NoWay { why, passing: false },
+        remote::NoTunnel::Failed(why) => rfb::Error::NoWay { why, passing: true },
+    }
+}
+
 /// A stream to `port` at the end of `tunnel`, which takes it before it knows whether the
 /// server does: so wait for the server, which speaks first in RFB.
 fn through(tunnel: &dyn remote::Tunnel, port: u16) -> rfb::Result<std::net::TcpStream> {
     use std::os::fd::{AsRawFd, OwnedFd};
-    let socket = tunnel.socket(port).map_err(|e| match e {
-        remote::NoTunnel::Cancelled => rfb::Error::Cancelled,
-        remote::NoTunnel::Refused(why) => rfb::Error::NoWay { why, passing: false },
-        remote::NoTunnel::Failed(why) => rfb::Error::NoWay { why, passing: true },
-    })?;
+    let socket = tunnel.socket(port).map_err(no_tunnel)?;
     let stream = std::os::unix::net::UnixStream::connect(socket)?;
     let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: a valid pollfd for the length of the call.
@@ -356,6 +388,8 @@ struct Glue {
     head: Option<heads::Head>,
     /// The tunnel it goes through.
     tunnel: Option<Arc<tunnel::Ssh>>,
+    /// It is a console of Proxmox's: `sign_in` is then asked nothing.
+    console: Option<proxmox::Open>,
 }
 
 impl Glue {
@@ -422,6 +456,10 @@ impl Sound {
 impl rfb::Ask for Glue {
     fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
         trace!("{}the server asks for {} (security type {security})", self.screen(), if name { "a name and a password" } else { "a password" });
+        if let Some(console) = &self.console {
+            trace!("Proxmox gave it");
+            return console.credentials();
+        }
         let _one = self.head.as_ref().map(heads::Head::asking);
         let given = self.sign_in.credentials(name);
         if given.is_none() {
@@ -447,7 +485,7 @@ impl rfb::Ask for Glue {
     fn unencrypted(&mut self, security: u8) -> bool {
         trace!("security type {security} leaves the session unencrypted");
         if self.sign_in.protected {
-            trace!("the SSH tunnel protects it");
+            trace!("{} protects it", if self.console.is_some() { "Proxmox's HTTPS" } else { "the SSH tunnel" });
             return self.sign_in.unprotected(Open::Plain);
         }
         let open = if security == rfb::security::RA2NE { Open::Keyed } else { Open::Plain };
@@ -471,7 +509,8 @@ impl rfb::Ask for Glue {
     }
 
     fn again(&mut self, why: &str) -> bool {
-        let again = self.sign_in.again();
+        // (A console's password is good for one connection: nobody has another.)
+        let again = self.console.is_none() && self.sign_in.again();
         eprintln!("vnc: {}the server didn't accept the sign-in ({}){}", self.screen(), prompt::clean(why, false), if again { "; asking again" } else { "" });
         again
     }
@@ -479,12 +518,13 @@ impl rfb::Ask for Glue {
 
 impl rfb::Handler for Glue {
     fn reached(&mut self, address: Option<std::net::SocketAddr>) {
-        trace!("reached {}", address.map_or("the tunnel's end".to_string(), |a| a.to_string()));
+        let way = if self.console.is_some() { "the console" } else { "the tunnel's end" };
+        trace!("reached {}", address.map_or(way.to_string(), |a| a.to_string()));
         self.sign_in.reached();
     }
 
     fn way_broke(&mut self) -> bool {
-        self.tunnel.as_ref().is_some_and(|t| remote::Tunnel::broke(t.as_ref()))
+        self.console.as_ref().is_some_and(proxmox::Open::broke) || self.tunnel.as_ref().is_some_and(|t| remote::Tunnel::broke(t.as_ref()))
     }
 
     /// Tell the Wayland thread to create the window.
@@ -637,6 +677,9 @@ impl rfb::Handler for Glue {
         }
         // Before the window hears of it: the process may end on that word.
         self.sign_in.ended();
+        if let Some(console) = &self.console {
+            console.ended();
+        }
         let reason = self.sign_in.end(reason);
         match &self.head {
             // (And every other screen's connection with this one.)
@@ -770,6 +813,23 @@ mod tests {
         assert!(s.public && s.always_prompt && s.pinned);
         assert_eq!((s.user.as_deref(), s.only), (Some("bob"), vec!["ab".repeat(32)]));
         assert!(made(&["f.rdp"], "full address:s:vnc://h\nprompt for credentials:i:1\n").sign_in.always_prompt);
+    }
+
+    #[test]
+    fn a_proxmox_machines_account_is_the_servers() {
+        let s = made(&["f.rdp", "--trust-file", "/prompt"], "full address:s:vnc://pve.example\nusername:s:ada@pve\nvnc proxmox machine:s: 100 \nvnc heads:s:5971\nvnc security:i:2\n");
+        assert_eq!((s.host().as_str(), s.port(), s.screens.len()), ("100 on pve.example", 8006, 0));
+        // What is asked and remembered is under the Proxmox server's name, for all its machines.
+        let (machine, account) = s.console.as_ref().unwrap();
+        assert_eq!((machine.as_str(), account.place().as_str(), account.user.as_deref()), ("100", "pve.example:8006", Some("ada@pve")));
+        assert!(account.always_prompt && !account.protected);
+        // The console behind it is asked nothing, and its want of encryption is no want.
+        assert!(s.sign_in.protected && !s.sign_in.always_prompt && s.options.require == rfb::Require::Any);
+        // Another VNC server is as it was, and the key is VNC's alone.
+        let plain = made(&["f.rdp"], "full address:s:vnc://h\nvnc proxmox machine:s: \n");
+        assert!(plain.console.is_none() && plain.port() == 5900 && plain.host() == "h");
+        let o = cli::parse(["f.rdp"].iter().map(|a| a.to_string())).unwrap();
+        assert_eq!(notes(&o, &RdpFile::parse_str("full address:s:vnc://h\nvnc proxmox machine:s:web\nvnc heads:s:x\n")), ["Proxmox: the computer is a Proxmox VE server, and the session the console of its machine web."]);
     }
 
     #[test]

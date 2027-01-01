@@ -453,6 +453,10 @@ pub fn recent_name(f: &RdpFile) -> Option<String> {
     if Protocol::of_file(f).target(f).is_some_and(|a| a.ticket().is_some()) {
         return None;
     }
+    // (A Proxmox server's address alone says nothing of its machine, and is no VNC server.)
+    if catalog::proxmox_machine(f).is_some() {
+        return None;
+    }
     let typed = f.get_str("full address").map(str::trim).filter(|t| !t.is_empty())?;
     Some(Protocol::of_file(f).named(typed))
 }

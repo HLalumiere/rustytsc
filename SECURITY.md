@@ -44,6 +44,11 @@ affects rustytsc.
   and a file that says it is for one connection is deleted after use. A file that names its own
   certificate authority, proxy or certificate name says so in the question before it connects,
   and gets no saved password.
+- **Proxmox's consoles:** they go through Proxmox's HTTPS, and a certificate nothing vouches for
+  is asked about before a password is typed or sent. The session keeps the sign-in's ticket,
+  which Proxmox ends after two hours, to bring a broken connection back; not the password, nor
+  an API token's secret. A connection file from someone else says which machine it is to in the
+  question before it connects.
 - **Saved passwords:**
   - they go in the desktop keyring (the Flatpak's, where the desktop has the Secret portal,
     as GNOME and KDE do, in an encrypted file of its own whose key is in the keyring);

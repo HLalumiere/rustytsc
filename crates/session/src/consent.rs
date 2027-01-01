@@ -90,7 +90,7 @@ fn shown(a: &Assessment) -> (Assessment, bool) {
     for address in [&mut a.target, &mut a.full_address].into_iter().flatten() {
         address.host = shorten(&address.host, &mut cut);
     }
-    for value in [&mut a.gateway, &mut a.kdc_proxy, &mut a.remote_app, &mut a.proxy, &mut a.tunnel, &mut a.subject].into_iter().flatten() {
+    for value in [&mut a.gateway, &mut a.kdc_proxy, &mut a.remote_app, &mut a.machine, &mut a.proxy, &mut a.tunnel, &mut a.subject].into_iter().flatten() {
         *value = shorten(value, &mut cut);
     }
     match &mut a.signature {

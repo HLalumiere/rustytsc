@@ -250,6 +250,8 @@ pub struct Assessment {
     pub gateway: Option<String>,
     pub kdc_proxy: Option<String>,
     pub remote_app: Option<String>,
+    /// The machine of a Proxmox server it is to ([`crate::catalog::PROXMOX_MACHINE`]).
+    pub machine: Option<String>,
     /// The proxy the connection goes through (`spice proxy`).
     pub proxy: Option<String>,
     /// The SSH computer it names, which only the user's own files may have used.
@@ -340,6 +342,7 @@ pub fn assess_signed(file: &RdpFile, signature: Signature) -> Assessment {
         gateway: c.gateway.hostname.clone().filter(|_| rdp),
         kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
         remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
+        machine: crate::catalog::proxmox_machine(file).map(str::to_string),
         proxy: spice("spice proxy"),
         tunnel: file.get_str("rustytsc ssh tunnel").map(str::to_string).filter(|v| !v.trim().is_empty()),
         brings_authority: spice("spice ca").is_some(),
@@ -431,6 +434,7 @@ impl std::fmt::Display for Assessment {
         lines.extend(self.gateway.as_ref().map(|g| format!("Gateway: {g}")));
         lines.extend(self.kdc_proxy.as_ref().map(|k| format!("KDC proxy: {k}")));
         lines.extend(self.remote_app.as_ref().map(|a| format!("RemoteApp: {a}")));
+        lines.extend(self.machine.as_ref().map(|m| format!("Proxmox machine: {m}")));
         lines.extend(self.proxy.as_ref().map(|p| format!("Through the proxy: {p}")));
         lines.extend(self.tunnel.as_ref().map(|t| format!("SSH tunnel, not used from this file: {t}")));
         if self.brings_authority {
@@ -468,6 +472,13 @@ mod tests {
 
     const ROGUE: &str = "full address:s:attacker.example\nauthentication level:i:0\n\
 drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate shell:s:x\n";
+
+    #[test]
+    fn a_proxmox_machine_is_said() {
+        let said = |protocol: &str| assess(&RdpFile::parse_str(&format!("full address:s:{protocol}://pve.example\nvnc proxmox machine:s:100\n"))).to_string();
+        assert!(said("vnc").starts_with("Remote computer: pve.example:8006 (VNC)\nProxmox machine: 100\n"), "{}", said("vnc"));
+        assert!(!said("spice").contains("Proxmox"));
+    }
 
     #[test]
     fn a_files_proxy_and_authority_are_said() {

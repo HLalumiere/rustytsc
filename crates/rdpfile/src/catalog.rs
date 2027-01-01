@@ -42,6 +42,18 @@ pub const PROTOCOL_KEY: &str = "rustytsc protocol";
 /// mstsc couldn't use (another protocol's).
 pub const EXTENSION: &str = "rustytsc";
 
+/// The key that says the address is a Proxmox VE server's, and which of its virtual machines
+/// or containers the connection is to: its number or its name.
+pub const PROXMOX_MACHINE: &str = "vnc proxmox machine";
+
+/// The port of Proxmox VE's web page, which its consoles go through.
+const PROXMOX_PORT: u16 = 8006;
+
+/// The machine `f`'s [`PROXMOX_MACHINE`] names, if it does and `f` is VNC's.
+pub fn proxmox_machine(f: &crate::RdpFile) -> Option<&str> {
+    f.get_str(PROXMOX_MACHINE).map(str::trim).filter(|m| !m.is_empty() && Protocol::of_file(f) == Protocol::Vnc)
+}
+
 /// The protocol of a connection that names none: every `.rdp` file's.
 impl std::default::Default for Protocol {
     fn default() -> Self {
@@ -152,7 +164,8 @@ impl Protocol {
     /// read: `host`, `host:port` or `[v6]:port`, with or without `vnc://` before it. The
     /// number after the colon is a port, not a display number as some viewers take it.
     /// `server port` replaces it, as for RDP. SPICE's may be a socket's path
-    /// ([`crate::Address::socket`]).
+    /// ([`crate::Address::socket`]). Where the address is a Proxmox server's
+    /// ([`PROXMOX_MACHINE`]), the usual port is its web page's.
     pub fn target(self, f: &crate::RdpFile) -> Option<crate::Address> {
         match self {
             // An address that begins with another protocol's name isn't RDP's.
@@ -170,7 +183,8 @@ impl Protocol {
                     let is = rest.len() > 1 && !rest.ends_with('/') && !rest.chars().any(char::is_control);
                     return is.then(|| crate::Address { host: rest.to_string(), port: self.default_port() });
                 }
-                let a = crate::Address::parse(only_a_computer(rest)?, self.default_port()).filter(|a| !a.host.is_empty())?;
+                let usual = if self == Protocol::Vnc && proxmox_machine(f).is_some() { PROXMOX_PORT } else { self.default_port() };
+                let a = crate::Address::parse(only_a_computer(rest)?, usual).filter(|a| !a.host.is_empty())?;
                 match f.get_int("server port") {
                     Some(p) => Some(crate::Address { port: u16::try_from(p).ok().filter(|p| *p != 0)?, ..a }),
                     None => Some(a),
@@ -620,6 +634,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },
     Setting { key: "connect to console", page: Page::General, section: "Connection", label: "Connect to the console (old key)", help: "Older files' name for the console session", advanced: true, ..BASE },
+    Setting { key: PROXMOX_MACHINE, page: Page::General, section: "Connection", label: "Proxmox machine", help: "Its number or name, on a Proxmox VE server", inherit: false, protocols: VNC, ..S },
     Setting { key: "vnc view only", page: Page::General, section: "Connection", label: "View only", help: "Look at the remote desktop without touching it", protocols: VNC, ..BASE },
     Setting { key: "vnc shared", page: Page::General, section: "Connection", label: "Leave other viewers connected", help: "Others may be looking at the same desktop", default: ON, protocols: VNC, ..BASE },
     Setting { key: "alternate shell", page: Page::General, section: "Start a program", label: "Program", help: "Started instead of the desktop", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
@@ -827,6 +842,7 @@ const STEERS: &[&str] = &[
     "alternate shell",
     "shell working directory",
     "kdcproxyname",
+    PROXMOX_MACHINE,
     "spice proxy",
     "spice ca",
     "spice host subject",
@@ -1111,6 +1127,10 @@ mod tests {
         }
         assert_eq!(vnc(""), None);
         // SPICE's reads as VNC's does; an address of the other's isn't its own.
+        // A Proxmox server's port is its web page's, unless the address says another.
+        let port = |text: &str| vnc(&format!("{text}vnc proxmox machine:s:100\n")).map(|a| a.port);
+        assert_eq!((port("full address:s:vnc://h\n"), port("full address:s:vnc://h:443\n"), port("full address:s:vnc://h\nserver port:i:444\n")), (Some(8006), Some(443), Some(444)));
+        assert_eq!(vnc("full address:s:vnc://h\nvnc proxmox machine:s: \n").map(|a| a.port), Some(5900));
         let spice = |text: &str| Protocol::Spice.target(&RdpFile::parse_str(text));
         assert_eq!(spice("full address:s:spice://host\n"), a("host", 5900));
         assert_eq!(spice("full address:s:spice://[fe80::1]:5930\n"), a("fe80::1", 5930));
