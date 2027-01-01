@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 use openssl::ssl::SslStream;
 use zeroize::Zeroizing;
 
-/// The most an answer's head, and its body, may take. (A cluster of ten thousand machines
-/// lists them in some 5 MB.)
+/// The most an answer's head, and its body, may take; and the body of a list. (A cluster of ten
+/// thousand machines lists them in some 5 MB. Read as JSON it may take many times as much.)
 const MAX_HEAD: usize = 32 * 1024;
-const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+pub const MAX_LIST: usize = 16 * 1024 * 1024;
+
+/// How many answers that only say "wait" (HTTP's 1xx) may come before the one.
+const INTERIM: usize = 8;
 
 /// How long the server may take for one answer. (A console takes up to ten seconds to start.)
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -52,6 +56,8 @@ pub struct Request<'a> {
     pub headers: Vec<(&'static str, Zeroizing<String>)>,
     /// A form's fields: with them it is a POST, without a GET.
     pub form: Option<Zeroizing<String>>,
+    /// The answer may be a list: as long as [`MAX_LIST`].
+    pub list: bool,
 }
 
 /// `s` as it may stand in a path, a query, a form or a cookie: all but letters, digits and
@@ -94,8 +100,9 @@ fn words(e: &std::io::Error) -> String {
 }
 
 impl Line {
-    pub fn new(tls: SslStream<TcpStream>) -> Self {
-        Self { tls, rest: Vec::new(), used: Instant::now() }
+    /// Over `tls`, which the server has been waiting on since `since`.
+    pub fn new(tls: SslStream<TcpStream>, since: Instant) -> Self {
+        Self { tls, rest: Vec::new(), used: since }
     }
 
     /// Whether another request may go over it.
@@ -121,15 +128,26 @@ impl Line {
             out.extend_from_slice(b"\r\n");
         }
         self.tls.write_all(&out).and_then(|()| self.tls.flush()).map_err(|e| words(&e))?;
-        let answer = read(&mut self.tls, &mut self.rest);
+        let answer = read(&mut self.tls, &mut self.rest, if request.list { MAX_LIST } else { MAX_BODY });
         self.used = Instant::now();
         answer
     }
 }
 
 /// An answer from `from`, where `rest` has what came before and is left with what came after.
-/// Whether the stream stays open is the second.
-pub fn read(from: &mut impl Read, rest: &mut Vec<u8>) -> Result<(Answer, bool), String> {
+/// Its body is `most` bytes long at the most. Whether the stream stays open is the second.
+pub fn read(from: &mut impl Read, rest: &mut Vec<u8>, most: usize) -> Result<(Answer, bool), String> {
+    for _ in 0..INTERIM {
+        let (answer, open) = one(from, rest, most)?;
+        if answer.status == 101 || answer.status >= 200 {
+            return Ok((answer, open));
+        }
+    }
+    Err("it doesn't come to an answer".into())
+}
+
+/// The next answer, one that says "wait" too.
+fn one(from: &mut impl Read, rest: &mut Vec<u8>, most: usize) -> Result<(Answer, bool), String> {
     let begun = Instant::now();
     let mut more = |rest: &mut Vec<u8>| -> Result<bool, String> {
         // (Each read has the socket's patience; an answer a byte at a time has no more.)
@@ -158,7 +176,8 @@ pub fn read(from: &mut impl Read, rest: &mut Vec<u8>) -> Result<(Answer, bool), 
     let (status, reason) = lines.next().and_then(status).ok_or("it doesn't answer as a web server does")?;
     let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.trim().to_string(), v.trim().to_string())).collect();
     let mut answer = Answer { status, reason, headers, body: Zeroizing::default() };
-    if status == 101 {
+    // (None of these has a body.)
+    if status < 200 {
         return Ok((answer, true));
     }
     let mut open = !answer.says("Connection", "close");
@@ -175,7 +194,7 @@ pub fn read(from: &mut impl Read, rest: &mut Vec<u8>) -> Result<(Answer, bool), 
                     return Err("its answer can't be read".into());
                 }
             };
-            if size > MAX_BODY - answer.body.len() {
+            if size > most - answer.body.len() {
                 return Err("its answer is too long".into());
             }
             while rest.len() < size + 2 {
@@ -192,7 +211,7 @@ pub fn read(from: &mut impl Read, rest: &mut Vec<u8>) -> Result<(Answer, bool), 
         }
     }
     match answer.header("Content-Length").map(|n| n.parse::<usize>()) {
-        Some(Ok(size)) if size <= MAX_BODY => {
+        Some(Ok(size)) if size <= most => {
             while rest.len() < size {
                 if !more(rest)? {
                     return Err("its answer ended early".into());
@@ -207,7 +226,7 @@ pub fn read(from: &mut impl Read, rest: &mut Vec<u8>) -> Result<(Answer, bool), 
         None => {
             open = false;
             loop {
-                if rest.len() > MAX_BODY {
+                if rest.len() > most {
                     return Err("its answer is too long".into());
                 }
                 if !more(rest)? {
@@ -246,14 +265,14 @@ mod tests {
         let mut all = Vec::new();
         for at_a_time in [1, 7, 100_000] {
             let mut rest = Vec::new();
-            all.push(read(&mut Slow(at_a_time, text.as_bytes()), &mut rest).map(|(a, open)| {
+            all.push(read(&mut Slow(at_a_time, text.as_bytes()), &mut rest, 100).map(|(a, open)| {
                 let body = String::from_utf8(a.body.to_vec()).unwrap();
                 (a.status, a.reason, body, open)
             }));
         }
         assert!(all.windows(2).all(|w| w[0] == w[1]), "however it is cut: {all:?}");
         let mut rest = Vec::new();
-        let _ = read(&mut text.as_bytes(), &mut rest);
+        let _ = read(&mut text.as_bytes(), &mut rest, 100);
         all.remove(0).map(|(status, reason, body, open)| (status, reason, body, open, String::from_utf8(rest).unwrap()))
     }
 
@@ -265,6 +284,8 @@ mod tests {
         // No length: as long as the stream. In pieces, as a server in front may send it.
         assert_eq!(of("HTTP/1.0 500 x y\r\n\r\nall of it").unwrap(), (500, s("x y"), s("all of it"), false, s("")));
         assert_eq!(of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n").unwrap(), (200, s("OK"), s("abc0123456789"), true, s("")));
+        // One that says "wait" goes ahead of the answer.
+        assert_eq!(of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap(), (200, s("OK"), s("ok"), true, s("")));
         // Another protocol from here: the head alone, and nothing after it is lost.
         assert_eq!(of("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\u{1}RFB").unwrap(), (101, s("Switching Protocols"), s(""), true, s("\u{1}RFB")));
     }
@@ -278,14 +299,16 @@ mod tests {
             ("HTTP/1.1 200 OK\r\nConte", "it doesn't answer as a web server does"),
             ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", "its answer ended early"),
             ("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "its answer can't be read"),
-            ("HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", "its answer is too long"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 101\r\n\r\n", "its answer is too long"),
             ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n", "its answer is too long"),
             ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "its answer can't be read"),
         ] {
             assert_eq!(of(text).unwrap_err(), why, "{text:?}");
         }
         // A head without an end is given up.
-        assert!(read(&mut std::io::repeat(b'x'), &mut Vec::new()).is_err());
+        assert!(read(&mut std::io::repeat(b'x'), &mut Vec::new(), 100).is_err());
+        // Nor is one waited for that never comes to be.
+        assert_eq!(of(&"HTTP/1.1 102 Processing\r\n\r\n".repeat(20)).unwrap_err(), "it doesn't come to an answer");
     }
 
     #[test]

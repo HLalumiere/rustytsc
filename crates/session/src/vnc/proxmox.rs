@@ -65,6 +65,8 @@ pub struct Open {
     broke: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The account's password in the keyring, for as long as the session lasts.
     held: Arc<Mutex<Option<keyring::Held>>>,
+    /// The session has ended.
+    over: Arc<AtomicBool>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,6 +87,9 @@ impl Open {
 
     /// The session has ended: the keyring holds nothing for it any more.
     pub fn ended(&self) {
+        // (A sign-in may be under way on its own thread, which looks at this once it has
+        // held its password: one of the two lets go of it.)
+        self.over.store(true, Ordering::SeqCst);
         *locked(&self.held) = None;
     }
 }
@@ -118,7 +123,7 @@ fn never(why: String) -> rfb::Error {
 impl Proxmox {
     /// To `machine` of the Proxmox server that `sign_in` is for.
     pub fn new(sign_in: SignIn, tunnel: Option<Arc<tunnel::Ssh>>, machine: String) -> Self {
-        let open = Open { password: Arc::default(), broke: Arc::default(), held: sign_in.held.clone() };
+        let open = Open { password: Arc::default(), broke: Arc::default(), held: sign_in.held.clone(), over: Arc::default() };
         let (host, port) = (sign_in.host.clone(), sign_in.port);
         Self { client: Client::new(&host, port, There { host: host.clone(), port, tunnel, sign_in }), machine, open, back: false }
     }
@@ -177,6 +182,10 @@ impl Proxmox {
                 SignedIn::Yes => {
                     eprintln!("proxmox: signed in to {place} as {}", prompt::clean(&proxmox::with_realm(&user), false));
                     self.client.way().sign_in.signed_in();
+                    if self.open.over.load(Ordering::SeqCst) {
+                        self.open.ended();
+                        return Err(rfb::Error::Cancelled);
+                    }
                     return Ok(());
                 }
                 SignedIn::GivenUp => return Err(rfb::Error::Cancelled),
@@ -221,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_consoles_password_is_given_once() {
-        let open = Open { password: Arc::new(Mutex::new(Some(Zeroizing::new("G!VE".into())))), broke: Arc::default(), held: Arc::default() };
+        let open = Open { password: Arc::new(Mutex::new(Some(Zeroizing::new("G!VE".into())))), broke: Arc::default(), held: Arc::default(), over: Arc::default() };
         assert_eq!(open.credentials().and_then(|c| c.password.clone()).as_deref(), Some("G!VE"));
         assert!(open.credentials().is_none() && !open.broke());
         *locked(&open.broke) = Some(Arc::new(AtomicBool::new(true)));

@@ -54,6 +54,14 @@ pub fn proxmox_machine(f: &crate::RdpFile) -> Option<&str> {
     f.get_str(PROXMOX_MACHINE).map(str::trim).filter(|m| !m.is_empty() && Protocol::of_file(f) == Protocol::Vnc)
 }
 
+/// `f` is to go to another computer than it did: a machine it names is the old one's, unless
+/// one of `set` (lines such as `--set=` takes) names it for the new one.
+pub fn leave_machine(f: &mut crate::RdpFile, set: &[String]) {
+    if !set.iter().any(|line| crate::RdpFile::parse_str(line).get(PROXMOX_MACHINE).is_some()) {
+        f.remove(PROXMOX_MACHINE);
+    }
+}
+
 /// The protocol of a connection that names none: every `.rdp` file's.
 impl std::default::Default for Protocol {
     fn default() -> Self {

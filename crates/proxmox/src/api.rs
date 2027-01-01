@@ -3,6 +3,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -173,7 +174,8 @@ fn find(all: &Value, named: &str) -> Result<Machine, String> {
         .filter_map(|m| {
             Some(Machine {
                 id: m["vmid"].as_u64().or_else(|| m["vmid"].as_str()?.parse().ok())?.try_into().ok()?,
-                name: m["name"].as_str().unwrap_or_default().to_string(),
+                // (A name of a computer's is 63 letters long at the most; and this is shown.)
+                name: m["name"].as_str().unwrap_or_default().chars().take(128).collect(),
                 node: m["node"].as_str()?.to_string(),
                 kind: match m["type"].as_str()? {
                     "qemu" => "qemu",
@@ -225,11 +227,17 @@ impl<W: Way> Client<W> {
 
     /// Reach the server, with its certificate judged, if there is no stream that can be used.
     pub fn reach(&mut self) -> Result<&mut Line, Error<W::Lost>> {
-        if !self.line.as_ref().is_some_and(Line::fresh) {
+        // (Twice where the question about its certificate took so long that the server has closed
+        // the stream: asked again, the caller has its answer.)
+        for _ in 0..2 {
+            if self.line.as_ref().is_some_and(Line::fresh) {
+                break;
+            }
             self.line = None;
             let tcp: TcpStream = self.way.dial().map_err(Error::Way)?;
             let limit = |tcp: &TcpStream| tcp.set_read_timeout(Some(PATIENCE)).and_then(|()| tcp.set_write_timeout(Some(PATIENCE)));
             limit(&tcp).map_err(|e| Error::Failed(e.to_string()))?;
+            let since = Instant::now();
             let connected = tls::connect(tcp, &self.name, &[]).map_err(|e| match e {
                 tls::Error::Silent => Error::Failed("the server didn't answer".into()),
                 tls::Error::Failed(why) => Error::Failed(format!("no encrypted connection: {why}")),
@@ -237,7 +245,7 @@ impl<W: Way> Client<W> {
             if connected.doubtful.is_some_and(|c| !self.way.certificate(&c)) {
                 return Err(Error::Certificate);
             }
-            self.line = Some(Line::new(connected.stream));
+            self.line = Some(Line::new(connected.stream, since));
         }
         Ok(self.line.as_mut().expect("made above"))
     }
@@ -277,7 +285,7 @@ impl<W: Way> Client<W> {
     /// A signed request for `path` (below the API's root), and the `data` of its answer.
     fn data(&mut self, path: &str, fields: Option<&[(&str, &str)]>) -> Result<Value, Error<W::Lost>> {
         let path = format!("/api2/json{path}");
-        let request = Request { path: &path, headers: self.signed(fields.is_some()), form: fields.map(form) };
+        let request = Request { path: &path, headers: self.signed(fields.is_some()), form: fields.map(form), list: path.contains("/cluster/resources") };
         let answer = self.ask(&request)?;
         if answer.status != 200 {
             if answer.status == 401 {
@@ -337,7 +345,7 @@ impl<W: Way> Client<W> {
 
     /// Ask for a ticket: that, or the server's words for why not.
     fn ticket(&mut self, fields: &[(&str, &str)]) -> Result<Given, Error<W::Lost>> {
-        let answer = self.ask(&Request { path: "/api2/json/access/ticket", headers: Vec::new(), form: Some(form(fields)) })?;
+        let answer = self.ask(&Request { path: "/api2/json/access/ticket", headers: Vec::new(), form: Some(form(fields)), list: false })?;
         match answer.status {
             200 => {}
             401 => return Ok(Err(said(&answer))),
@@ -377,7 +385,7 @@ impl<W: Way> Client<W> {
         let path = Zeroizing::new(format!("/api2/json{base}/vncwebsocket?port={port}&vncticket={}", escaped(ticket).as_str()));
         let mut headers = self.signed(false);
         headers.extend([("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", key.as_str()), ("Sec-WebSocket-Protocol", "binary")].map(|(n, v)| (n, Zeroizing::new(v.to_string()))));
-        let answer = self.ask(&Request { path: &path, headers, form: None })?;
+        let answer = self.ask(&Request { path: &path, headers, form: None, list: false })?;
         if answer.status != 101 {
             return Err(match answer.status {
                 // (A server in front of it that doesn't pass them on.)

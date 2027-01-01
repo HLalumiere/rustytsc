@@ -15,6 +15,8 @@ struct Local {
     accepts: bool,
     dialled: u32,
     judged: Vec<String>,
+    /// How long the certificate is thought about, the first time.
+    thinks: Duration,
 }
 
 impl Way for Local {
@@ -24,6 +26,7 @@ impl Way for Local {
         TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())
     }
     fn certificate(&mut self, c: &tls::Certificate) -> bool {
+        std::thread::sleep(std::mem::take(&mut self.thinks));
         self.judged.push(c.fingerprint.clone());
         self.accepts
     }
@@ -64,7 +67,7 @@ fn standin(change: impl FnOnce(&mut Standin)) -> (Arc<Standin>, Client<Local>) {
     let port = listener.local_addr().unwrap().port();
     let serving = s.clone();
     std::thread::spawn(move || serving.serve(listener));
-    (s, Client::new("pve.test", port, Local { port, accepts: true, dialled: 0, judged: Vec::new() }))
+    (s, Client::new("pve.test", port, Local { port, accepts: true, dialled: 0, judged: Vec::new(), thinks: Duration::ZERO }))
 }
 
 fn no_code(_: &[Factor], _: bool) -> Option<Zeroizing<String>> {
@@ -192,6 +195,52 @@ fn a_stream_the_server_closed_meanwhile_is_made_anew() {
     assert_eq!(c.way().dialled, 2);
 }
 
+/// The question about the certificate may take longer than the server waits.
+#[test]
+fn a_certificate_may_be_thought_about() {
+    let (_, mut c) = standin(|s| s.quiet = Duration::from_millis(100));
+    c.way().thinks = Duration::from_millis(3100);
+    assert_eq!(c.sign_in("root", PASSWORD, &mut no_code).unwrap(), SignedIn::Yes);
+    assert_eq!((c.way().dialled, c.way().judged.len()), (2, 2));
+}
+
+/// The relay to a server that does `what` with its end.
+fn relayed(what: impl FnOnce(openssl::ssl::SslStream<TcpStream>) + Send + 'static) -> (std::os::unix::net::UnixStream, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    std::thread::spawn(move || what(tls::testing::Identity::self_signed("pve.test").acceptor().accept(listener.accept().unwrap().0).unwrap()));
+    let broke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (crate::relay::start(tls::connect(ours, "pve.test", &[]).unwrap().stream, Vec::new(), broke.clone()).unwrap(), broke)
+}
+
+#[test]
+fn a_server_that_pings_and_never_reads_is_given_up() {
+    let (mut ours, broke) = relayed(|mut server| {
+        let pings = [&[0x89, 125][..], &[7; 125]].concat().repeat(500);
+        while server.write_all(&pings).is_ok() {}
+    });
+    ours.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(ours.read(&mut [0; 16]).unwrap(), 0);
+    assert!(broke.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_relay_ends_with_its_session_though_the_server_reads_nothing() {
+    let (mut ours, broke) = relayed(|server| {
+        std::thread::sleep(Duration::from_secs(30));
+        drop(server);
+    });
+    // As much as it takes, and then no more.
+    ours.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+    while ours.write_all(&[1; 64 * 1024]).is_ok() {}
+    drop(ours);
+    let begun = std::time::Instant::now();
+    while Arc::strong_count(&broke) > 1 {
+        assert!(begun.elapsed() < Duration::from_secs(10), "its thread still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Bytes no server would send, in the shape of what one does: each is an answer or an error,
 /// and never a panic or memory without end. (The same bytes in every run.)
 #[test]
@@ -213,7 +262,7 @@ fn noise_ends_in_an_error_and_no_more() {
             }
         }
         let mut rest = Vec::new();
-        let _ = crate::http::read(&mut &noise[..], &mut rest);
+        let _ = crate::http::read(&mut &noise[..], &mut rest, 1000);
         let (mut frames, mut data, mut answers) = (crate::websocket::Frames::default(), Vec::new(), Vec::new());
         for piece in noise.chunks(1 + (next() % 9) as usize) {
             if frames.take(piece, &mut data, &mut answers).is_err() {

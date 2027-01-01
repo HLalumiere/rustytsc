@@ -16,6 +16,11 @@ use crate::websocket::{self, Frames};
 /// is taken.
 const PIECE: usize = 64 * 1024;
 
+/// The most that waits for the server before it is given up. Of ours no more than some two
+/// [`PIECE`]s ever wait; past that it is answers to pings, of which a server could ask for any
+/// number without reading one.
+const MOST: usize = 16 * PIECE;
+
 /// How long the last words may take, once one end is gone.
 const LAST: Duration = Duration::from_secs(2);
 
@@ -128,6 +133,9 @@ fn carry(mut server: SslStream<TcpStream>, rest: &[u8], mut local: &UnixStream) 
                     did = true;
                     frames.take(&piece[..n], &mut inward.bytes, &mut outward.bytes).map_err(broke)?;
                     gone = frames.closed;
+                    if outward.waiting().len() > MOST {
+                        return Err(Broke);
+                    }
                 }
                 Ok(Step::Wait(writes)) => (read, write) = (!writes, writes),
                 Ok(Step::End) => (gone, unsaid) = (true, true),
@@ -174,12 +182,23 @@ fn carry(mut server: SslStream<TcpStream>, rest: &[u8], mut local: &UnixStream) 
         }
         let events = |r: bool, w: bool| if r { libc::POLLIN } else { 0 } | if w { libc::POLLOUT } else { 0 };
         let ends = [(server.get_ref().as_raw_fd(), events(read, write)), (local.as_raw_fd(), events(room && !left, !inward.is_empty() && !left))];
-        // (One nothing is asked of is left out: its end alone would wake us without rest.)
-        let mut fds = ends.map(|(fd, events)| libc::pollfd { fd: if events == 0 { -1 } else { fd }, events, revents: 0 });
+        let mut fds = ends.map(|(fd, events)| libc::pollfd { fd, events, revents: 0 });
+        // (An end alone wakes us too, and without rest: the server's is left out where nothing is
+        // asked of it, and ours once it has ended.)
+        if fds[0].events == 0 {
+            fds[0].fd = -1;
+        }
+        if left {
+            fds[1].fd = -1;
+        }
         let limit = last.map_or(-1, |l| l.saturating_duration_since(Instant::now()).as_millis() as i32 + 1);
         // SAFETY: two valid entries for the length of the call, their sockets open.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, limit) } < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
             return Err(Broke);
+        }
+        // The session's end, while nothing was wanted of it.
+        if fds[1].events == 0 && fds[1].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            left = true;
         }
     }
 }

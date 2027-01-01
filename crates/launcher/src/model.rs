@@ -442,6 +442,7 @@ pub fn set_computer(f: &mut RdpFile, text: &str) -> bool {
 /// A computer picked from the recent ones: as typed, and the protocol too. An address
 /// that names none is of the protocol a new connection has.
 pub fn pick_computer(f: &mut RdpFile, text: &str) {
+    catalog::leave_machine(f, &[]);
     set_computer(f, text);
     Protocol::of_address(text).0.unwrap_or_else(|| Protocol::of_file(&RdpFile::new())).set_in(f);
 }
@@ -527,6 +528,8 @@ pub fn with_switches(f: &RdpFile, switches: &[String]) -> RdpFile {
     if let Some(v) = value("/v") {
         // The switch gives the port too.
         out.remove("server port");
+        let set: Vec<String> = switches.iter().filter_map(|a| a.strip_prefix("--set=")).map(str::to_string).collect();
+        catalog::leave_machine(&mut out, &set);
         set_computer(&mut out, v);
     }
     if let Some(g) = value("/g") {
@@ -864,6 +867,23 @@ mod tests {
         assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (first, Some("pc:3390")));
         pick_computer(&mut f, &format!("{scheme}host"));
         assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host")));
+    }
+
+    /// The machine of a server that has many goes with it, and no list keeps the server alone.
+    #[test]
+    fn a_machine_stays_with_its_server() {
+        let console = "rustytsc protocol:s:vnc\nfull address:s:pve\nvnc proxmox machine:s:100\n";
+        let mut f = RdpFile::parse_str(console);
+        assert_eq!(recent_name(&f), None);
+        // (A computer typed a key at a time is still the server, on its way to be another.)
+        set_computer(&mut f, "pve.example");
+        assert_eq!(catalog::proxmox_machine(&f), Some("100"));
+        let (wall, machine) = ("/v:vnc://wall".to_string(), "--set=vnc proxmox machine:s:web".to_string());
+        assert_eq!(catalog::proxmox_machine(&with_switches(&f, std::slice::from_ref(&machine))), Some("web"));
+        assert_eq!(catalog::proxmox_machine(&with_switches(&f, std::slice::from_ref(&wall))), None);
+        assert_eq!(catalog::proxmox_machine(&with_switches(&f, &[machine, wall])), Some("web"));
+        pick_computer(&mut f, "vnc://wall");
+        assert_eq!((f.get("vnc proxmox machine").is_none(), computer(&f).as_deref()), (true, Some("wall")));
     }
 
     #[test]
