@@ -233,9 +233,15 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.14.2** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.14.2)); the first, 1.0.0, came out 2026-12-21.
+Version **1.15.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.15.0)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.15.0 (2027-01-01)
+
+- **The consoles of Proxmox VE's virtual machines and containers, over VNC**, those without SPICE too: choose VNC, give the Proxmox server as the computer, and the machine's number or name under "Proxmox machine". Sign in with your Proxmox account, its second factor included, or with an API token. Tried with Proxmox VE 9.3.1, on one server.
+- **HEVC video (H.265)** from a remote computer that sends it, where your graphics card decodes it: a clearer picture at the same bandwidth, and full colour. Hardly any server does yet: this is rustytsc's side, ready.
+- **Fixed:** a VNC server's H.264 video whose pictures are cut off on the left could be read past its end.
 
 ### 1.14.2 (2026-12-31)
 

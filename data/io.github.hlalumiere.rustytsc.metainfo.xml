@@ -72,6 +72,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.15.0" date="2027-01-01" type="stable">
+      <description>
+        <p>Proxmox VE's consoles over VNC, and HEVC video.</p>
+        <ul>
+          <li>The consoles of Proxmox VE's virtual machines and containers over VNC, those without SPICE too: give the server and the machine, and sign in with your Proxmox account or an API token.</li>
+          <li>HEVC video (H.265) from a remote computer that sends it, where the graphics card decodes it.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.14.2" date="2026-12-31" type="stable">
       <description>
         <p>A fix for Alt keys in tabs.</p>

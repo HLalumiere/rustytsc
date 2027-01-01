@@ -2411,7 +2411,7 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
 ### V7. Later, each on its own
 
 - Connecting through SSH: done 2026-12-30 with SPICE's (see S3's progress there).
-- Proxmox's consoles, VNC inside a WebSocket: built 2027-01-01, not merged or released.
+- Proxmox's consoles, VNC inside a WebSocket: done 2027-01-01, 1.15.0.
   - **For:** machines with the standard display, which Proxmox opens in noVNC and has no
     SPICE for; containers and serial consoles too, which it gives as VNC as well.
   - **How:** the crate `proxmox` signs in to the API (a password, a second factor's code, or
