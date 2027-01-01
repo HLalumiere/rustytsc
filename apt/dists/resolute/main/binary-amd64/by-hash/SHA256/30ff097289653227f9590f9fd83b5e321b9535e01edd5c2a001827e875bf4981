@@ -1,0 +1,22 @@
+Package: rustytsc
+Version: 1.15.0+ubuntu26.04
+Architecture: amd64
+Maintainer: HLalumiere <https://github.com/HLalumiere>
+Installed-Size: 16912
+Depends: libadwaita-1-0 (>= 1.5~beta), libavcodec62 (>= 7:8.0.1), libavformat62 (>= 7:8.0.1), libavutil60 (>= 7:8.0.1), libc6 (>= 2.43), libcairo2 (>= 1.4.10), libcbor0.10 (>= 0.10.2), libcups2t64 (>= 1.7.0), libfido2-1 (>= 1.14.0), libfuse3-4 (>= 3.17.2), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.64.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.13.8), libicu78 (>= 78.1-1~), libjson-c5 (>= 0.15), libk5crypto3 (>= 1.8+dfsg), libkrb5-3 (>= 1.15~beta1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpulse0 (>= 0.99.1), libssl3t64 (>= 3.0.0), libswresample6 (>= 7:8.0.1), libswscale9 (>= 7:8.0.1), liburiparser1 (>= 0.9.0), libusb-1.0-0 (>= 2:1.0.19), libwayland-client0 (>= 1.11.0), libwayland-egl1 (>= 1.15.0), libxkbcommon0 (>= 0.5.0), zlib1g (>= 1:1.1.4), libsecret-1-0
+Recommends: gnome-keyring | kwalletmanager, libpipewire-0.3-0t64 | libpipewire-0.3-0, libspice-client-glib-2.0-8, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav, openssh-client
+Suggests: gstreamer1.0-plugins-bad
+Filename: pool/resolute/rustytsc_1.15.0_amd64.deb
+Size: 5248452
+MD5sum: aedf5f5785a3932d3cbcdd73a684ff24
+SHA1: 421425c01fd3b1020ad8b0b8f490e856d98f6db3
+SHA256: 99c4c4542ea3da2d3f98a70dfb1e75346ee38d61f052ab41539544557844afc3
+Section: net
+Priority: optional
+Homepage: https://github.com/HLalumiere/rustytsc
+Description: Remote Desktop (RDP), VNC and SPICE client for Wayland, like Windows' mstsc
+ A connection dialog and .rdp files as mstsc has them, a connection manager
+ with sessions in tabs, full screen across monitors, RemoteApp windows, GPU-drawn H.264,
+ and redirection of sound, clipboard, drives, printers, cameras and USB devices.
+ VNC servers and virtual machines (SPICE) too, in the same dialog, manager and windows.
+

@@ -1,0 +1,22 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: rustytsc
+Label: rustytsc
+Suite: noble
+Codename: noble
+Date: Fri, 01 Jan 2027 06:45:21 +0000
+Architectures: amd64
+Components: main
+Description: rustytsc, a Remote Desktop (RDP) and VNC client for Wayland
+Acquire-By-Hash: yes
+SHA256:
+ 5b192f7b179b4d7972738878323e5fea2cd874cdffbcf8080d8948e63ce80353 1895 main/binary-amd64/Packages
+ 57059134410e95eac6fbba5abe0c9d7addd263b668aa2cde561f3a71f83fd595 1008 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQSIWbU95uc4pjDlt3BFfmykDitWOwUCazdLgQAKCRBFfmykDitW
+O083AQCUJCLD8YmO0d9me4/FTOoFXdavnfSf/RujOmv4B6EEjgD/QbaaxA7dReOw
+CQt1VUIOmLhyZ8YX2mt4jJwAZBKacA8=
+=p/zQ
+-----END PGP SIGNATURE-----

@@ -1,0 +1,22 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: rustytsc
+Label: rustytsc
+Suite: trixie
+Codename: trixie
+Date: Fri, 01 Jan 2027 06:45:21 +0000
+Architectures: amd64
+Components: main
+Description: rustytsc, a Remote Desktop (RDP) and VNC client for Wayland
+Acquire-By-Hash: yes
+SHA256:
+ ed6a40cccf0898bbc80f6306d13c82c7ebac4adbbc787795d20e0cf032fc7a88 1904 main/binary-amd64/Packages
+ d1ab90f48debcdf8506097462cbc79da2822b460991fdf52b8f53887a1b77354 1012 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQSIWbU95uc4pjDlt3BFfmykDitWOwUCazdLgQAKCRBFfmykDitW
+O/DBAQCiJwmoR6AYH3FNloM5Sr7PzEPNqMYqWHioqYz2cgZXIAEAhVm3s0gHdS+d
+jBmafuhQnx+l+Syn391l7Dm8UbAc1Qk=
+=yAHI
+-----END PGP SIGNATURE-----

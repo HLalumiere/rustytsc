@@ -1,0 +1,22 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: rustytsc
+Label: rustytsc
+Suite: resolute
+Codename: resolute
+Date: Fri, 01 Jan 2027 06:45:21 +0000
+Architectures: amd64
+Components: main
+Description: rustytsc, a Remote Desktop (RDP) and VNC client for Wayland
+Acquire-By-Hash: yes
+SHA256:
+ 30ff097289653227f9590f9fd83b5e321b9535e01edd5c2a001827e875bf4981 1909 main/binary-amd64/Packages
+ cced59fd827f0027da07fba388a61dc58abe4723776e218076ce8e6ad17278aa 1015 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQSIWbU95uc4pjDlt3BFfmykDitWOwUCazdLgQAKCRBFfmykDitW
+O3evAPwMlQQfL9Uk6uOrzN815oHihHJPYPukP2M4E5kMB5iFVAEA2G3vVHrOcINA
+7TXKqW9tvADDHQeecoHbF2hPaKpilQY=
+=gp7b
+-----END PGP SIGNATURE-----

@@ -1,0 +1,8 @@
+[rustytsc]
+name=rustytsc
+baseurl=https://hlalumiere.github.io/rustytsc/rpm/fedora/$releasever/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://hlalumiere.github.io/rustytsc/rpm/key.asc
+skip_if_unavailable=1

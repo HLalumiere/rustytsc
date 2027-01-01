@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>rustytsc package repositories</title>
+<style>body { font: 16px/1.5 sans-serif; max-width: 52em; margin: 3em auto; padding: 0 1em; } code, pre { background: #eee; padding: .2em .4em; border-radius: 4px; } pre { padding: .8em; overflow-x: auto; }</style>
+</head>
+<body>
+<h1>rustytsc package repositories</h1>
+<p><a href="https://github.com/HLalumiere/rustytsc">rustytsc</a> is a Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers too. Installed from here, it is updated with the rest of your system. Everything is signed with the key <code>8859B53DE6E738A630E5B770457E6CA40E2B563B</code>.</p>
+<h2>Ubuntu 24.04 and 26.04, Debian 13</h2>
+<pre>sudo wget -O /etc/apt/sources.list.d/rustytsc.sources "https://hlalumiere.github.io/rustytsc/apt/$(. /etc/os-release; echo $VERSION_CODENAME).sources"
+sudo apt update
+sudo apt install rustytsc</pre>
+<p>After an upgrade to another release of Ubuntu or Debian, run them again: each release has packages of its own.</p>
+<h2>Fedora 45</h2>
+<pre>sudo dnf config-manager addrepo --from-repofile=https://hlalumiere.github.io/rustytsc/rpm/rustytsc.repo
+sudo dnf install rustytsc</pre>
+<h2>Any other, with Flatpak</h2>
+<pre>flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref</pre>
+<p>The GNOME runtime it needs comes from Flathub, which this adds if you don't have it. To add only the repository: <code>flatpak remote-add --user rustytsc https://hlalumiere.github.io/rustytsc/rustytsc.flatpakrepo</code></p>
+</body>
+</html>
