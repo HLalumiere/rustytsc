@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::{error, sys, Backend, H264Decoder, P};
+use super::{error, sys, Backend, VideoDecoder, P};
 
 /// Pictures a hardware decoder has room for beyond those its stream needs, so that this
 /// many can be handed out: it has a fixed number, and with none free it fails. An AVC444
@@ -69,13 +69,14 @@ impl Drop for Frame {
     }
 }
 
-/// A decoded picture (4:2:0), held until this is dropped.
+/// A decoded picture, held until this is dropped.
 pub struct Kept {
     /// The descriptors of `frame`'s memory (VA-API); goes before it.
     shared: Option<Frame>,
     frame: Frame,
     /// Where `frame` is, if not in our memory.
     on: Option<Backend>,
+    colours: Colours,
     /// What shows of it, and all that was decoded (whole macroblocks).
     size: (u32, u32),
     coded: (u32, u32),
@@ -93,14 +94,48 @@ pub struct Layer {
     pub parts: Vec<(RawFd, u32, u32)>,
 }
 
-/// Where a picture's planes are: the brightness, then the two colours at half size, as
-/// pairs in one plane (NV12) unless said otherwise.
+/// How a picture has its colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colours {
+    /// At half size, as pairs in one plane (NV12).
+    Paired,
+    /// At half size, in two planes.
+    Halved,
+    /// One for every pixel, in two planes (4:4:4).
+    Full,
+}
+
+impl Colours {
+    /// By the pixels' format, if it is one that is known here.
+    fn of(format: i32) -> Result<Self, String> {
+        let is = |one: P| one.0 == format;
+        match () {
+            () if is(P::AV_PIX_FMT_NV12) => Ok(Self::Paired),
+            () if is(P::AV_PIX_FMT_YUV420P) || is(P::AV_PIX_FMT_YUVJ420P) => Ok(Self::Halved),
+            () if is(P::AV_PIX_FMT_YUV444P) || is(P::AV_PIX_FMT_YUVJ444P) => Ok(Self::Full),
+            () => Err(format!("unexpected pixel format {format}")),
+        }
+    }
+
+    /// The bytes a row and the rows of each plane of a picture of `size`.
+    fn planes(self, size: (usize, usize)) -> [(usize, usize); 3] {
+        let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+        match self {
+            Self::Paired => [size, (2 * half.0, half.1), (0, 0)],
+            Self::Halved => [size, half, half],
+            Self::Full => [size; 3],
+        }
+    }
+}
+
+/// Where a picture's planes are: the brightness, then the colours as [`Kept::colours`] says.
 pub enum Memory<'a> {
-    /// Ours: each plane with its bytes a row; three planes, or two with `paired` colours.
-    System { planes: [(&'a [u8], usize); 3], paired: bool },
-    /// CUDA's: its context and stream, the two planes' addresses and their bytes a row.
-    Cuda { context: *mut std::ffi::c_void, stream: *mut std::ffi::c_void, planes: [(u64, usize); 2] },
-    /// The GPU's, as descriptors to import: the two planes.
+    /// Ours: each plane with its bytes a row (the last is empty if there are two).
+    System { planes: [(&'a [u8], usize); 3] },
+    /// CUDA's: its context and stream, the planes' addresses and their bytes a row (the last
+    /// is 0 if there are two).
+    Cuda { context: *mut std::ffi::c_void, stream: *mut std::ffi::c_void, planes: [(u64, usize); 3] },
+    /// The GPU's, as descriptors to import: the brightness, and the colours paired.
     DmaBuf { layers: [Layer; 2] },
 }
 
@@ -114,7 +149,7 @@ struct CudaDevice {
     stream: *mut std::ffi::c_void,
 }
 
-impl H264Decoder {
+impl VideoDecoder {
     /// Decode one access unit, and hand its picture out where it is: in the GPU's memory
     /// if the hardware decoded it, whoever draws can use it there ([`keep`]) and not too
     /// many are out already, else in ours. Errors and falling back are as
@@ -133,11 +168,16 @@ impl H264Decoder {
         if self.backend != Backend::Vaapi {
             return self.hold(self.frame, None).map(Some);
         }
+        if unsafe { colours(self.frame) }? != Colours::Paired {
+            // Only those can be shared as they are drawn from. It is no reason to think that none can.
+            self.copy_back()?;
+            return self.hold(self.sw, None).map(Some);
+        }
         // (Shared, but in a way that can't be drawn from, is no better than not shared.)
         match unsafe { share(self.frame) }.and_then(|shared| self.hold(self.frame, Some(shared))) {
             Ok(kept) => Ok(Some(kept)),
             Err(e) => {
-                eprintln!("H.264: {e}; pictures are copied through memory");
+                eprintln!("{}: {e}; pictures are copied through memory", self.codec().name());
                 keep(self.backend, false);
                 self.copy_back()?;
                 self.hold(self.sw, None).map(Some)
@@ -174,6 +214,7 @@ impl H264Decoder {
             let size = (side(f.width), side(f.height));
             let kept = Kept {
                 shared,
+                colours: colours(frame)?,
                 frame: Frame::of(frame)?,
                 on: (!copied && !self.in_software).then_some(self.backend).filter(|b| *b != Backend::Software),
                 size,
@@ -186,6 +227,21 @@ impl H264Decoder {
     }
 }
 
+/// Whether the GPU decodes HEVC, with pictures that have all their colour if `full`, and
+/// hands them out as they can be drawn here. Found out with a small picture, once: a driver
+/// that has a decoder doesn't say what streams it takes until it is given one.
+pub fn hevc_on_gpu(full: bool) -> bool {
+    static ANSWERS: [std::sync::OnceLock<bool>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    *ANSWERS[usize::from(full)].get_or_init(|| {
+        let stream: &[u8] = if full { include_bytes!("../testdata/full.hevc") } else { include_bytes!("../testdata/halved.hevc") };
+        // The one that a stream's decoder would get (`first`).
+        let Some(mut d) = crate::preference().into_iter().find_map(|b| VideoDecoder::open_limited(crate::Codec::Hevc, b, 0, 0).ok()) else { return false };
+        // (Not `decode`, which records what decodes the session's pictures.)
+        let came = d.receive(crate::first_picture(stream)) == Ok(true) && d.decoded_by() != Backend::Software;
+        came && d.copy_back().is_ok() && d.hold(d.sw, None).is_ok_and(|p| (p.colours() == Colours::Full) == full)
+    })
+}
+
 /// All that was decoded of a picture that shows `size`, where the stream's latest header
 /// says `shows` and `coded`. A picture may come out after the header that follows it (a
 /// stream that reorders its pictures): the header isn't its own then, and it was decoded
@@ -193,6 +249,15 @@ impl H264Decoder {
 fn coded_of(size: (u32, u32), shows: (u32, u32), coded: (u32, u32)) -> (u32, u32) {
     let whole = (size.0.next_multiple_of(16), size.1.next_multiple_of(16));
     if size == shows { (coded.0.max(size.0), coded.1.max(size.1)) } else { whole }
+}
+
+/// How `f`, ours or the hardware's, has its colours.
+unsafe fn colours(f: *const sys::AVFrame) -> Result<Colours, String> {
+    match at!(frame, f, hw_frames_ctx).as_ref() {
+        // SAFETY (the caller's): a hardware frame's context is an `AVHWFramesContext`.
+        Some(b) => Colours::of(at!(frames, b.data.cast::<sys::AVHWFramesContext>(), sw_format).0),
+        None => Colours::of((*f).format),
+    }
 }
 
 /// The memory of VA-API's picture `f` as descriptors, once it is decoded (this waits).
@@ -216,9 +281,14 @@ impl Kept {
         self.coded
     }
 
+    pub fn colours(&self) -> Colours {
+        self.colours
+    }
+
     /// The bytes it holds, wherever they are.
     pub fn bytes(&self) -> usize {
-        self.coded.0 as usize * self.coded.1 as usize * 3 / 2
+        let pixels = self.coded.0 as usize * self.coded.1 as usize;
+        if self.colours == Colours::Full { pixels * 3 } else { pixels * 3 / 2 }
     }
 
     /// Whether it is in the GPU's memory, and which decoder's.
@@ -232,7 +302,9 @@ impl Kept {
         match unsafe { sys::av_hwframe_transfer_data(to.0, self.frame.0, 0) } {
             rc if rc < 0 => Err(format!("av_hwframe_transfer_data: {}", error(rc))),
             _ => {
-                let copy = Kept { shared: None, frame: to, on: None, size: self.size, coded: self.coded, _out: self._out.clone() };
+                // SAFETY: our own frame.
+                let colours = unsafe { colours(to.0) }?;
+                let copy = Kept { shared: None, colours, frame: to, on: None, size: self.size, coded: self.coded, _out: self._out.clone() };
                 copy.check()?;
                 Ok(copy)
             }
@@ -247,7 +319,7 @@ impl Kept {
     /// Where its planes are.
     pub fn memory(&self) -> Memory<'_> {
         // (Checked when it was made.)
-        self.read().unwrap_or(Memory::System { planes: [(&[], 0); 3], paired: false })
+        self.read().unwrap_or(Memory::System { planes: [(&[], 0); 3] })
     }
 
     fn read(&self) -> Result<Memory<'_>, String> {
@@ -261,7 +333,13 @@ impl Kept {
             Some(_) => {
                 // SAFETY: our own frame.
                 let room = unsafe { at!(frame, self.frame.0, hw_frames_ctx) };
-                if f.data[0].is_null() || f.data[1].is_null() || f.linesize[0] < f.width || f.linesize[1] < f.width || room.is_null() {
+                // (NVDEC's decoder gives no others.)
+                let planes = match self.colours {
+                    Colours::Paired => 2,
+                    Colours::Full => 3,
+                    Colours::Halved => 0,
+                };
+                if planes == 0 || (0..planes).any(|i| f.data[i].is_null() || f.linesize[i] < f.width) || room.is_null() {
                     return Err("bad picture layout".into());
                 }
                 // SAFETY: a CUDA frame's context is `AVHWFramesContext`, its device's
@@ -270,29 +348,34 @@ impl Kept {
                     let frames = (*room).data.cast::<sys::AVHWFramesContext>();
                     &*at!(device, at!(frames, frames, device_ctx), hwctx).cast::<CudaDevice>()
                 };
-                let plane = |i: usize| (f.data[i] as u64, f.linesize[i] as usize);
-                Ok(Memory::Cuda { context: device.context, stream: device.stream, planes: [plane(0), plane(1)] })
+                let plane = |i: usize| if i < planes { (f.data[i] as u64, f.linesize[i] as usize) } else { (0, 0) };
+                Ok(Memory::Cuda { context: device.context, stream: device.stream, planes: [plane(0), plane(1), plane(2)] })
             }
         }
     }
 
     fn in_memory(&self, f: &sys::AVFrame) -> Result<Memory<'_>, String> {
-        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let paired = f.format == P::AV_PIX_FMT_NV12.0;
-        if !paired && f.format != P::AV_PIX_FMT_YUV420P.0 && f.format != P::AV_PIX_FMT_YUVJ420P.0 {
-            return Err(format!("unexpected pixel format {}", f.format));
-        }
-        let plane = |i: usize, across: usize, rows: usize| {
+        let plane = |i: usize, (across, rows): (usize, usize)| {
+            if rows == 0 {
+                return Ok((&[][..], 0));
+            }
             let stride = usize::try_from(f.linesize[i]).unwrap_or(0);
             if f.data[i].is_null() || stride < across {
                 return Err("bad picture layout".to_string());
             }
-            // SAFETY: libavutil's plane of at least `rows` rows of `stride` bytes.
-            Ok((unsafe { std::slice::from_raw_parts(f.data[i], stride * rows) }, stride))
+            // Of a picture that is cut off on the left the last row ends that much sooner: no further
+            // than the memory goes. Who reads it looks at how long it is.
+            // SAFETY: our own frame, whose plane points into its buffer.
+            let length = unsafe {
+                let buffer = sys::av_frame_get_plane_buffer(self.frame.0, i as i32).as_ref().ok_or("a plane without memory")?;
+                let from = (f.data[i] as usize).checked_sub(buffer.data as usize).ok_or("bad picture layout")?;
+                (stride * rows).min(buffer.size.saturating_sub(from))
+            };
+            // SAFETY: libavutil's plane, which has so many bytes.
+            Ok((unsafe { std::slice::from_raw_parts(f.data[i], length) }, stride))
         };
-        let planes = if paired { [plane(0, w, h)?, plane(1, 2 * cw, ch)?, (&[][..], 0)] } else { [plane(0, w, h)?, plane(1, cw, ch)?, plane(2, cw, ch)?] };
-        Ok(Memory::System { planes, paired })
+        let [y, u, v] = self.colours.planes((self.size.0 as usize, self.size.1 as usize));
+        Ok(Memory::System { planes: [plane(0, y)?, plane(1, u)?, plane(2, v)?] })
     }
 
     fn descriptors(&self) -> Result<Memory<'_>, String> {
@@ -331,8 +414,10 @@ mod tests {
     /// The planes of `m` (in our memory) without their padding, the colours apart.
     fn packed(k: &Kept) -> Vec<u8> {
         let (w, h) = (k.size().0 as usize, k.size().1 as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let Memory::System { planes, paired } = k.memory() else { panic!("not in our memory") };
+        let full = k.colours() == Colours::Full;
+        let (cw, ch) = if full { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+        let Memory::System { planes } = k.memory() else { panic!("not in our memory") };
+        let paired = k.colours() == Colours::Paired;
         let mut out: Vec<u8> = (0..h).flat_map(|y| planes[0].0[y * planes[0].1..][..w].to_vec()).collect();
         for c in 0..2 {
             let (plane, step, at) = if paired { (planes[1], 2, c) } else { (planes[1 + c], 1, 0) };
@@ -348,8 +433,8 @@ mod tests {
         let units = crate::tests::units();
         for b in [Backend::Software, Backend::Cuda, Backend::Vaapi] {
             keep(b, true);
-            let Ok(mut d) = H264Decoder::open_limited(b, 0, SPARE) else { continue };
-            let mut plain = H264Decoder::open(b).unwrap();
+            let Ok(mut d) = VideoDecoder::open_limited(crate::Codec::H264, b, 0, SPARE) else { continue };
+            let mut plain = VideoDecoder::open(b).unwrap();
             let mut held = Vec::new();
             // (The stream again and again, to hold more than there is room for.)
             for u in units.iter().cycle().take(3 * SPARE.max(units.len())) {
@@ -375,6 +460,76 @@ mod tests {
         }
     }
 
+    /// HEVC with halved colours and with all of them: what the GPU gives is what software
+    /// does, and a stream may go over from one to the other.
+    #[test]
+    fn hevc_pictures_are_the_same_on_every_backend() {
+        use crate::Codec;
+        let streams: [&[u8]; 2] = [include_bytes!("../testdata/halved.hevc"), include_bytes!("../testdata/full.hevc")];
+        let all: Vec<_> = [0, 1, 0].into_iter().flat_map(|which| crate::hevc_pictures(streams[which]).into_iter().map(move |unit| (which, unit))).collect();
+        assert_eq!(all.len(), 15);
+        let mut wanted: Vec<Vec<u8>> = Vec::new();
+        for b in [Backend::Software, Backend::Cuda, Backend::Vaapi] {
+            keep(b, true);
+            let Ok(mut d) = VideoDecoder::open_limited(Codec::Hevc, b, 0, SPARE) else { continue };
+            let mut on_gpu = [0; 2];
+            for (i, (which, unit)) in all.iter().enumerate() {
+                // One out for each that goes in.
+                let k = d.decode_kept(unit).unwrap().expect("a picture");
+                assert_eq!((k.size(), k.colours() == Colours::Full), ((256, 192), *which == 1), "{}, picture {i}", b.name());
+                assert_eq!(k.bytes(), 256 * 192 * 3 / if *which == 1 { 1 } else { 2 });
+                let got = if k.on().is_some() { packed(&k.copied().unwrap()) } else { packed(&k) };
+                match wanted.get(i) {
+                    // HEVC's arithmetic is exact: every decoder has to give the same.
+                    Some(want) => assert!(got == *want, "{}: picture {i} differs", b.name()),
+                    None => wanted.push(got),
+                }
+                on_gpu[*which] += usize::from(k.on().is_some());
+            }
+            println!("{}: halved {} of 10, full {} of 5 on the GPU", b.name(), on_gpu[0], on_gpu[1]);
+        }
+        // They are pictures, and change.
+        assert!(wanted.windows(2).all(|two| two[0] != two[1]) && wanted[0].iter().any(|v| *v != wanted[0][0]));
+        println!("the GPU decodes HEVC: halved {}, full {}", crate::hevc_on_gpu(false), crate::hevc_on_gpu(true));
+    }
+
+    /// A stream may reorder its pictures (x265, three out of order, a keyframe in every eight): one
+    /// unit then brings out several. The decoder goes on, where it was.
+    #[test]
+    fn a_reordered_stream_leaves_no_decoder_stuck() {
+        let stream = include_bytes!("../testdata/reordered.hevc");
+        for b in [Backend::Software, Backend::Cuda, Backend::Vaapi] {
+            let Ok(mut d) = VideoDecoder::open_limited(crate::Codec::Hevc, b, 0, SPARE) else { continue };
+            // (Twice: the second time everything has come before.)
+            let units = [crate::hevc_pictures(stream), crate::hevc_pictures(stream)].concat();
+            let came = units.iter().filter(|u| d.decode_kept(u).expect("no unit fails").is_some()).count();
+            println!("{}: {came} pictures of {}", b.name(), units.len());
+            assert!(came > units.len() / 2 && d.backend() == b && !d.lost(), "{}", b.name());
+        }
+    }
+
+    /// Where a picture is cut off on the left its planes begin further on, and end where they did.
+    #[test]
+    fn a_picture_cut_off_on_the_left_is_read_no_further_than_it_goes() {
+        let decode = |stream: &[u8]| {
+            let mut d = VideoDecoder::open_limited(crate::Codec::Hevc, Backend::Software, 0, SPARE).unwrap();
+            d.decode_kept(crate::hevc_pictures(stream)[0]).unwrap().expect("a picture")
+        };
+        let (whole, cut) = (decode(include_bytes!("../testdata/halved.hevc")), decode(include_bytes!("../testdata/cropped.hevc")));
+        assert_eq!((whole.size(), cut.size()), ((256, 192), (128, 192)));
+        let Memory::System { planes } = cut.memory() else { panic!("not in our memory") };
+        for (i, (bytes, _)) in planes.iter().enumerate() {
+            // SAFETY: a frame of our own.
+            let buffer = unsafe { &*sys::av_frame_get_plane_buffer(cut.frame.0, i as i32) };
+            assert!(bytes.as_ptr() as usize + bytes.len() <= buffer.data as usize + buffer.size, "plane {i}");
+        }
+        // And it is that part of the picture.
+        let (whole, cut) = (packed(&whole), packed(&cut));
+        let right = |from: usize, across: usize, rows: usize, skip: usize| whole[from..][..across * rows].chunks(across).flat_map(move |row| row[skip..].to_vec()).collect::<Vec<_>>();
+        let wanted = [right(0, 256, 192, 128), right(256 * 192, 128, 96, 64), right(256 * 192 + 128 * 96, 128, 96, 64)].concat();
+        assert!(cut == wanted);
+    }
+
     /// A 320×180 stream that reorders its pictures and goes on at 640×360, made with
     /// x264: its last small pictures come out after the header of the large ones.
     const REORDERED: &[u8] = include_bytes!("../testdata/reordered-size-change.h264");
@@ -386,7 +541,7 @@ mod tests {
         for b in [Backend::Software, Backend::Cuda, Backend::Vaapi] {
             keep(b, true);
             for spare in [0, SPARE] {
-                let Ok(mut d) = H264Decoder::open_limited(b, 0, spare) else { continue };
+                let Ok(mut d) = VideoDecoder::open_limited(crate::Codec::H264, b, 0, spare) else { continue };
                 let (mut late, mut in_place, mut large) = (0, 0, 0);
                 for u in crate::access_units(REORDERED) {
                     let Some(k) = d.decode_kept(u).unwrap() else { continue };

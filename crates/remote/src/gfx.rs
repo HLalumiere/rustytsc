@@ -220,7 +220,8 @@ impl PartialEq for Held {
     }
 }
 
-/// What a video picture (4:2:0) holds of its surface's 4:4:4 one (MS-RDPEGFX 3.3.8.3).
+/// What a video picture holds of its surface's 4:4:4 one (MS-RDPEGFX 3.3.8.3, for those
+/// that are 4:2:0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     /// The brightness, and one colour for each two by two pixels.
@@ -230,6 +231,8 @@ pub enum Part {
     /// AVC444v2: the same, laid out the second way, for a surface `wide` pixels wide (a
     /// multiple of 32).
     ChromaV2 { wide: u32 },
+    /// HEVC's with everything: the brightness and the colours of every pixel.
+    Full,
 }
 
 /// One picture of a [`GfxOp::Video`]: what it holds, for which rectangles.
@@ -264,7 +267,7 @@ pub enum GfxOp {
     /// the GPU keeps for the surface (all 0 at first; a part may leave out what an earlier
     /// step brought), as FreeRDP combines them, and then `rects` of those are converted to
     /// pixels (FreeRDP's YUV to RGB formula). `rects` don't overlap. `filter`: undo
-    /// AVC444's chroma averaging as FreeRDP does (not for AVC420).
+    /// AVC444's chroma averaging as FreeRDP does (not for AVC420 or HEVC).
     Video { id: u16, parts: Vec<VideoPart>, rects: Vec<Rect>, filter: bool },
     /// New pixels as a picture's own planes: `yuv` holds the brightness of every pixel
     /// of `rect`, then the two colour planes at the size `planes` gives them

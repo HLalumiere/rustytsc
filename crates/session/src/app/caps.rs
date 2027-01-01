@@ -45,7 +45,7 @@ impl App {
             Err(e) => ("h264", false, crate::prompt::clean(&e, false)),
         });
         for (name, b) in [("decode-cuda", media::Backend::Cuda), ("decode-vaapi", media::Backend::Vaapi)] {
-            out.push(match media::H264Decoder::open(b) {
+            out.push(match media::VideoDecoder::open(b) {
                 Ok(_) => (name, true, b.name().into()),
                 Err(e) => (name, false, crate::prompt::clean(&e, false)),
             });

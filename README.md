@@ -25,7 +25,7 @@ everything around them is rustytsc as it runs.</sub>
     files and Remmina profiles, and exported with a password.
 - **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
-  - H.264 video is decoded by NVDEC or VA-API and drawn straight from the decoder's
+  - H.264 and HEVC video is decoded by NVDEC or VA-API and drawn straight from the decoder's
     memory, with a software fallback;
   - a tab shares its picture with the app on the GPU, so it costs little more than a
     window (where the driver can; otherwise it is copied);

@@ -1,6 +1,6 @@
-//! Decoded video on the GPU ([`remote::GfxOp::Video`]): its pictures (4:2:0) are combined
-//! into the YUV 4:4:4 planes kept for their surface, as FreeRDP combines AVC420's and
-//! AVC444's (`prim_YUV.c`), then converted to pixels.
+//! Decoded video on the GPU ([`remote::GfxOp::Video`]): its pictures are combined into the
+//! YUV 4:4:4 planes kept for their surface, as FreeRDP combines AVC420's and AVC444's
+//! (`prim_YUV.c`; HEVC's 4:4:4 are those planes already), then converted to pixels.
 //!
 //! A picture is drawn from where its decoder left it where that can be done, so that no
 //! pixel passes through the processor: NVDEC's from CUDA's memory (copied within the GPU
@@ -12,7 +12,7 @@ use std::ffi::c_void;
 
 use glow::HasContext;
 use khronos_egl as egl;
-use media::{Backend, Kept, Layer, Memory};
+use media::{Backend, Colours, Kept, Layer, Memory};
 use remote::{Held, Part, Rect, VideoPart};
 
 use super::{clear_errors, compositor::YUV_VERTEX, gl_error, texture_fits, Egl};
@@ -20,7 +20,8 @@ use super::{clear_errors, compositor::YUV_VERTEX, gl_error, texture_fits, Egl};
 /// A picture into the planes of its surface: MS-RDPEGFX 3.3.8.3's B1 to B9, as
 /// `general_YUV420CombineToYUV444` lays them out for the rectangle at `origin` of `size`.
 /// `how`: the brightness and first colours (0), AVC444's other colours, U (1) or V (2), or
-/// AVC444v2's (3), for a surface `wide` pixels wide. What a picture doesn't hold stays.
+/// AVC444v2's (3), for a surface `wide` pixels wide; or everything (4), of a picture whose
+/// colours are as large as its brightness. What a picture doesn't hold stays.
 /// `most`: the picture's last pixel (nothing is read past it).
 const COMBINE: &str = "#version 300 es
 precision highp float;
@@ -49,6 +50,10 @@ void main() {
     luma = vec4(0.0);
     if (how == 0) {
         colours = vec4(pair(origin / 2 + p / 2), 0.0, 1.0);
+        luma = vec4(bright(at), 0.0, 0.0, 1.0);
+    } else if (how == 4) {
+        ivec2 q = min(at, most);
+        colours = vec4(texelFetch(utex, q, 0).r, texelFetch(vtex, q, 0).r, 0.0, 1.0);
         luma = vec4(bright(at), 0.0, 0.0, 1.0);
     } else if (how == 3) {
         if ((p.x & 1) == 1) {
@@ -211,9 +216,15 @@ struct Store {
     /// Pairs of U and V, or each alone (made when a picture comes that way).
     pairs: Option<glow::Texture>,
     apart: Option<[glow::Texture; 2]>,
-    /// The brightness and the pairs as CUDA knows them, and the context they are for.
-    registered: Option<(*mut c_void, [*mut c_void; 2])>,
+    /// U and V for every pixel.
+    full: Option<[glow::Texture; 2]>,
+    /// The brightness and the pairs as CUDA knows them, and the context they are for; and
+    /// the brightness with the full U and V.
+    registered: [Option<Registered>; 2],
 }
+
+/// Textures known to CUDA, for a context of its.
+type Registered = (*mut c_void, Vec<Resource>);
 
 /// What draws video.
 pub(super) struct Video {
@@ -277,9 +288,13 @@ impl Video {
         self.release(gl);
         for p in parts {
             let Some(kept) = p.held.picture.downcast_ref::<Kept>() else { continue };
+            // (Its maker sees to it. Read as the other kind it would be nonsense.)
+            if (kept.colours() == Colours::Full) != (p.part == Part::Full) {
+                continue;
+            }
             let found = match kept.on() {
                 Some(_) => self.in_place(gl, import, kept),
-                None => self.upload(gl, &kept.memory(), kept.coded().0, kept.size().1, p.part, &p.rects),
+                None => self.upload(gl, &kept.memory(), kept.colours(), kept.coded().0, kept.size().1, p.part, &p.rects),
             };
             let source = match (found, kept.on()) {
                 (Ok(source), on) => {
@@ -288,13 +303,13 @@ impl Video {
                 }
                 (Err(e), None) => return Err(e),
                 (Err(e), Some(backend)) => {
-                    eprintln!("H.264: the {}'s pictures can't be drawn from its memory ({e}); they are copied from now on", backend.name());
+                    eprintln!("video: the {}'s pictures can't be drawn from its memory ({e}); they are copied from now on", backend.name());
                     media::keep(backend, false);
                     self.in_place = Some(false);
                     match kept.copied() {
-                        Ok(copy) => self.upload(gl, &copy.memory(), copy.coded().0, copy.size().1, p.part, &p.rects)?,
+                        Ok(copy) => self.upload(gl, &copy.memory(), copy.colours(), copy.coded().0, copy.size().1, p.part, &p.rects)?,
                         Err(e) => {
-                            eprintln!("H.264: a picture is lost ({e})");
+                            eprintln!("video: a picture is lost ({e})");
                             continue;
                         }
                     }
@@ -315,7 +330,7 @@ impl Video {
     /// Draw `rects` of `source` into `planes`, as what `part` says it holds.
     unsafe fn put(&self, gl: &glow::Context, vao: glow::VertexArray, planes: &Planes, source: Source, part: Part, rects: &[Rect]) {
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
-        self.attach(gl, planes.colours, (part == Part::Luma).then_some(planes.luma));
+        self.attach(gl, planes.colours, matches!(part, Part::Luma | Part::Full).then_some(planes.luma));
         for (i, t) in [source.luma, source.colours[0], source.colours[1]].into_iter().enumerate() {
             gl.active_texture(glow::TEXTURE0 + i as u32);
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -329,6 +344,7 @@ impl Video {
         // without the other: one at a time.
         let passes: &[(i32, bool, bool)] = match part {
             Part::Luma => &[(0, true, true)],
+            Part::Full => &[(4, true, true)],
             Part::ChromaV1 => &[(1, true, false), (2, false, true)],
             Part::ChromaV2 { wide } => {
                 gl.uniform_1_i32(c.wide.as_ref(), wide as i32);
@@ -413,53 +429,51 @@ impl Video {
 
     unsafe fn forget_store(&mut self, gl: &glow::Context) {
         let s = std::mem::take(&mut self.store);
-        if let (Some((context, r)), Some(Ok(cuda))) = (s.registered, &self.cuda) {
-            cuda.unregister(context, r);
+        if let Some(Ok(cuda)) = &self.cuda {
+            s.registered.into_iter().flatten().for_each(|(context, r)| cuda.unregister(context, &r));
         }
-        for t in s.luma.into_iter().chain(s.pairs).chain(s.apart.into_iter().flatten()) {
+        for t in s.luma.into_iter().chain(s.pairs).chain(s.apart.into_iter().flatten()).chain(s.full.into_iter().flatten()) {
             gl.delete_texture(t);
         }
     }
 
-    /// The store's brightness and pairs, made if they aren't yet.
-    unsafe fn store_pairs(&mut self, gl: &glow::Context) -> Result<[glow::Texture; 2], String> {
+    /// The store's brightness and its U and V as `colours` are (the same one twice if they
+    /// are pairs), made if they aren't yet.
+    unsafe fn stored(&mut self, gl: &glow::Context, colours: Colours) -> Result<[glow::Texture; 3], String> {
         let size = self.store.size;
+        let half = (size.0 / 2, size.1 / 2);
         let luma = match self.store.luma {
             Some(t) => t,
             None => *self.store.luma.insert(plane(gl, glow::R8, size)?),
         };
-        let pairs = match self.store.pairs {
+        if colours == Colours::Paired {
+            let pairs = match self.store.pairs {
+                Some(t) => t,
+                None => *self.store.pairs.insert(plane(gl, glow::RG8, half)?),
+            };
+            return Ok([luma, pairs, pairs]);
+        }
+        let (two, size) = if colours == Colours::Full { (&mut self.store.full, size) } else { (&mut self.store.apart, half) };
+        let [u, v] = match *two {
             Some(t) => t,
-            None => *self.store.pairs.insert(plane(gl, glow::RG8, (size.0 / 2, size.1 / 2))?),
+            None => {
+                let u = plane(gl, glow::R8, size)?;
+                let v = plane(gl, glow::R8, size).inspect_err(|_| gl.delete_texture(u))?;
+                *two.insert([u, v])
+            }
         };
-        Ok([luma, pairs])
+        Ok([luma, u, v])
     }
 
-    /// Upload what `rects` need of a picture in our memory, `wide` pixels wide in all, with
-    /// `rows` rows.
-    unsafe fn upload(&mut self, gl: &glow::Context, memory: &Memory<'_>, wide: u32, rows: u32, part: Part, rects: &[Rect]) -> Result<Source, String> {
-        let Memory::System { planes, paired } = memory else { return Err("it isn't in memory".into()) };
+    /// Upload what `rects` need of a picture in our memory, with colours as `kind` says,
+    /// `wide` pixels wide in all, with `rows` rows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn upload(&mut self, gl: &glow::Context, memory: &Memory<'_>, kind: Colours, wide: u32, rows: u32, part: Part, rects: &[Rect]) -> Result<Source, String> {
+        let Memory::System { planes } = memory else { return Err("it isn't in memory".into()) };
         let size = ((planes[0].1 as u32).min(wide), rows);
         self.grow(gl, size);
-        let (luma, colours) = if *paired {
-            let [luma, pairs] = self.store_pairs(gl)?;
-            (luma, [pairs, pairs])
-        } else {
-            let half = (self.store.size.0 / 2, self.store.size.1 / 2);
-            let luma = match self.store.luma {
-                Some(t) => t,
-                None => *self.store.luma.insert(plane(gl, glow::R8, self.store.size)?),
-            };
-            let apart = match self.store.apart {
-                Some(t) => t,
-                None => {
-                    let u = plane(gl, glow::R8, half)?;
-                    let v = plane(gl, glow::R8, half).inspect_err(|_| gl.delete_texture(u))?;
-                    *self.store.apart.insert([u, v])
-                }
-            };
-            (luma, apart)
-        };
+        let [luma, u, v] = self.stored(gl, kind)?;
+        let colours = [u, v];
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         let mut short = false;
         for r in needed(part, rects, size) {
@@ -478,11 +492,16 @@ impl Video {
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, r.x, r.y, r.width, r.height, layout, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
             };
             put(luma, planes[0], 1, r);
-            if *paired {
-                put(colours[0], planes[1], 2, half);
-            } else {
-                put(colours[0], planes[1], 1, half);
-                put(colours[1], planes[2], 1, half);
+            match kind {
+                Colours::Paired => put(u, planes[1], 2, half),
+                Colours::Halved => {
+                    put(u, planes[1], 1, half);
+                    put(v, planes[2], 1, half);
+                }
+                Colours::Full => {
+                    put(u, planes[1], 1, r);
+                    put(v, planes[2], 1, r);
+                }
             }
         }
         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
@@ -490,7 +509,7 @@ impl Video {
         if short {
             return Err("a picture's planes are too small for it".into());
         }
-        Ok(Source { luma, colours, paired: *paired, size })
+        Ok(Source { luma, colours, paired: kind == Colours::Paired, size })
     }
 
     /// A picture in the GPU's memory as textures.
@@ -514,22 +533,23 @@ impl Video {
             }
             Memory::Cuda { context, stream, planes } => {
                 self.grow(gl, size);
-                let textures = self.store_pairs(gl)?;
+                let paired = kept.colours() == Colours::Paired;
+                let [luma, u, v] = self.stored(gl, kept.colours())?;
+                let half = (size.0, size.1 / 2);
+                // (Texture, where its pixels are, how many bytes a row and rows.)
+                let parts = if paired { vec![(luma, planes[0], size), (u, planes[1], half)] } else { vec![(luma, planes[0], size), (u, planes[1], size), (v, planes[2], size)] };
                 let cuda = self.cuda.get_or_insert_with(Cuda::load).as_ref().map_err(|e| e.clone())?;
-                let registered = match self.store.registered {
-                    Some((c, r)) if c == context => r,
-                    other => {
-                        if let Some((c, r)) = other {
-                            cuda.unregister(c, r);
-                        }
-                        self.store.registered = None;
-                        let r = cuda.register(context, textures)?;
-                        self.store.registered = Some((context, r));
-                        r
-                    }
+                // The brightness is registered with both kinds: either is mapped alone.
+                let place = &mut self.store.registered[usize::from(!paired)];
+                if let Some((c, r)) = place.take_if(|(c, _)| *c != context) {
+                    cuda.unregister(c, &r);
+                }
+                let registered = match place {
+                    Some((_, r)) => r,
+                    None => &mut place.insert((context, cuda.register(context, &parts.iter().map(|p| p.0).collect::<Vec<_>>())?)).1,
                 };
-                cuda.copy(context, stream, planes, registered, size)?;
-                Ok(Source { luma: textures[0], colours: [textures[1]; 2], paired: true, size })
+                cuda.copy(context, stream, &parts.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(), registered)?;
+                Ok(Source { luma, colours: [u, v], paired, size })
             }
         }
     }
@@ -545,7 +565,7 @@ fn needed(part: Part, rects: &[Rect], size: (u32, u32)) -> Vec<Rect> {
     for r in rects {
         let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
         match part {
-            Part::Luma => all.push([left, top, right, bottom]),
+            Part::Luma | Part::Full => all.push([left, top, right, bottom]),
             Part::ChromaV1 => all.push([left, top & !15, right, (bottom + 15) & !15]),
             Part::ChromaV2 { wide } => {
                 let (left, right) = (left / 2, (right + 1) / 2 + 2);
@@ -642,6 +662,8 @@ impl Import {
 }
 
 type Resource = *mut c_void;
+/// Where a plane is in CUDA's memory, and its bytes a row.
+type Plane = (u64, usize);
 
 /// `CUDA_MEMCPY2D`.
 #[repr(C)]
@@ -720,46 +742,50 @@ impl Cuda {
         result
     }
 
-    unsafe fn register(&self, context: *mut c_void, textures: [glow::Texture; 2]) -> Result<[Resource; 2], String> {
+    unsafe fn register(&self, context: *mut c_void, textures: &[glow::Texture]) -> Result<Vec<Resource>, String> {
         self.within(context, || {
-            let mut r = [std::ptr::null_mut(); 2];
-            for i in 0..2 {
-                if let Err(e) = done("cuGraphicsGLRegisterImage", (self.register)(&mut r[i], textures[i].0.get(), glow::TEXTURE_2D, REGISTER_WRITE_DISCARD)) {
-                    if i > 0 {
-                        (self.unregister)(r[0]);
-                    }
+            let mut all = Vec::new();
+            for t in textures {
+                let mut r = std::ptr::null_mut();
+                if let Err(e) = done("cuGraphicsGLRegisterImage", (self.register)(&mut r, t.0.get(), glow::TEXTURE_2D, REGISTER_WRITE_DISCARD)) {
+                    all.into_iter().for_each(|r| {
+                        (self.unregister)(r);
+                    });
                     return Err(e);
                 }
+                all.push(r);
             }
-            Ok(r)
+            Ok(all)
         })
     }
 
-    unsafe fn unregister(&self, context: *mut c_void, resources: [Resource; 2]) {
+    unsafe fn unregister(&self, context: *mut c_void, resources: &[Resource]) {
         let _ = self.within(context, || {
-            resources.into_iter().for_each(|r| {
-                (self.unregister)(r);
+            resources.iter().for_each(|r| {
+                (self.unregister)(*r);
             });
             Ok(())
         });
     }
 
-    /// Copy a picture's `planes` (addresses, bytes a row) of `size` into the textures
-    /// registered as `into`. What GL does from then on waits for it, on the GPU.
-    unsafe fn copy(&self, context: *mut c_void, stream: *mut c_void, planes: [(u64, usize); 2], mut into: [Resource; 2], size: (u32, u32)) -> Result<(), String> {
+    /// Copy a picture's `planes` (address and bytes a row; its bytes a row and rows that
+    /// count) into the textures registered as `into`, one for each. What GL does from then
+    /// on waits for it, on the GPU.
+    unsafe fn copy(&self, context: *mut c_void, stream: *mut c_void, planes: &[(Plane, (u32, u32))], into: &mut [Resource]) -> Result<(), String> {
+        let count = into.len() as u32;
         self.within(context, || {
-            done("cuGraphicsMapResources", (self.map)(2, into.as_mut_ptr(), stream))?;
-            let copied = (0..2).try_for_each(|i| {
+            done("cuGraphicsMapResources", (self.map)(count, into.as_mut_ptr(), stream))?;
+            let copied = planes.iter().zip(into.iter()).try_for_each(|(((from, pitch), (wide, rows)), into)| {
                 let mut array = std::ptr::null_mut();
-                done("cuGraphicsSubResourceGetMappedArray", (self.array)(&mut array, into[i], 0, 0))?;
+                done("cuGraphicsSubResourceGetMappedArray", (self.array)(&mut array, *into, 0, 0))?;
                 let c = Copy2d {
                     src_x: 0,
                     src_y: 0,
                     src_type: MEMORY_DEVICE,
                     src_host: std::ptr::null(),
-                    src_device: planes[i].0,
+                    src_device: *from,
                     src_array: std::ptr::null_mut(),
-                    src_pitch: planes[i].1,
+                    src_pitch: *pitch,
                     dst_x: 0,
                     dst_y: 0,
                     dst_type: MEMORY_ARRAY,
@@ -767,12 +793,12 @@ impl Cuda {
                     dst_device: 0,
                     dst_array: array,
                     dst_pitch: 0,
-                    width: (size.0 as usize).min(planes[i].1),
-                    height: size.1 as usize / (i + 1),
+                    width: (*wide as usize).min(*pitch),
+                    height: *rows as usize,
                 };
                 done("cuMemcpy2DAsync", (self.copy)(&c, stream))
             });
-            let unmapped = done("cuGraphicsUnmapResources", (self.unmap)(2, into.as_mut_ptr(), stream));
+            let unmapped = done("cuGraphicsUnmapResources", (self.unmap)(count, into.as_mut_ptr(), stream));
             copied.and(unmapped)
         })
     }
@@ -792,6 +818,7 @@ pub(super) fn offer(gl: &glow::Context, import: bool) {
 mod tests {
     use super::*;
     use freerdp::sys;
+    use media::Codec;
 
     /// GL without a window, on whatever EGL gives there, or why not.
     fn gl() -> Result<(Egl, egl::Display, glow::Context), String> {
@@ -884,14 +911,16 @@ mod tests {
                     let (y, u, c) = (noise(smooth, ls * h, ls), noise(smooth, cs * h / 2, cs), noise(smooth, cs * h / 2, cs));
                     let pairs: Vec<u8> = u.iter().zip(&c).flat_map(|(a, b)| [*a, *b]).collect();
                     let paired = n % 3 != 1;
-                    let memory = if paired { Memory::System { planes: [(&y, ls), (&pairs, 2 * cs), (&[], 0)], paired } } else { Memory::System { planes: [(&y, ls), (&u, cs), (&c, cs)], paired } };
-                    let source = v.upload(gl, &memory, wide as u32, h as u32, *part, rects).unwrap();
+                    let memory = Memory::System { planes: if paired { [(&y, ls), (&pairs, 2 * cs), (&[], 0)] } else { [(&y, ls), (&u, cs), (&c, cs)] } };
+                    let kind = if paired { Colours::Paired } else { Colours::Halved };
+                    let source = v.upload(gl, &memory, kind, wide as u32, h as u32, *part, rects).unwrap();
                     v.put(gl, vao, &planes, source, *part, rects);
                     assert_eq!(gl.get_error(), glow::NO_ERROR);
                     let ty = match part {
                         Part::Luma => sys::avc444_frame_type::AVC444_LUMA,
                         Part::ChromaV1 => sys::avc444_frame_type::AVC444_CHROMAv1,
                         Part::ChromaV2 { .. } => sys::avc444_frame_type::AVC444_CHROMAv2,
+                        Part::Full => unreachable!("FreeRDP combines none"),
                     };
                     let before = theirs.clone();
                     let base = theirs.as_mut_ptr();
@@ -954,64 +983,76 @@ mod tests {
 
     /// A picture drawn from its decoder's memory gives the planes its copy gives. Skipped
     /// where this machine's GL and decoders aren't one GPU's (what the session does then is
-    /// copy). `H264` names a stream to use in place of the small one.
+    /// copy). `H264` names a stream to use in place of the small one of that kind.
     #[test]
     fn pictures_in_the_decoders_memory_are_the_ones_copied() {
         let Ok((egl, d, gl)) = gl() else { return eprintln!("skipped: no GL here") };
         let gl = &gl;
         let exts = egl.query_string(Some(d), egl::EXTENSIONS).unwrap().to_string_lossy().into_owned();
         let import = Import::load(&egl, d, &exts, gl);
-        let own = include_bytes!("../../../media/testdata/idr-then-p.h264");
         let given = std::env::var_os("H264").map(|f| std::fs::read(f).unwrap());
-        let units = media::access_units(given.as_deref().unwrap_or(own));
+        let h264 = media::access_units(given.as_deref().unwrap_or(include_bytes!("../../../media/testdata/idr-then-p.h264")));
+        // (As they come from a file: the decoder takes the first picture's unit whole.)
+        let halved = media::hevc_pictures(include_bytes!("../../../media/testdata/halved.hevc"));
+        let full = media::hevc_pictures(include_bytes!("../../../media/testdata/full.hevc"));
+        let mut counted = Vec::new();
         for backend in [Backend::Cuda, Backend::Vaapi] {
-            media::keep(backend, true);
-            let Ok(mut decoder) = media::H264Decoder::open_keeping(backend) else { continue };
-            let mut same = 0;
-            for unit in units.iter().take(40) {
-                let Some(kept) = decoder.decode_kept(unit).unwrap() else { continue };
-                if kept.on().is_none() {
-                    continue;
-                }
-                let (w, h) = kept.size();
-                let all = [Rect { x: 0, y: 0, width: w as i32, height: h as i32 }];
-                unsafe {
-                    let vao = gl.create_vertex_array().unwrap();
-                    let mut v = Video::new(gl).unwrap();
-                    let fbo = v.fbo;
-                    let mut seen = Vec::new();
-                    for copied in [false, true] {
-                        let planes = Planes::new(gl, (w, h), 16384).unwrap();
-                        let source = if copied {
-                            let copy = kept.copied().unwrap();
-                            let source = v.upload(gl, &copy.memory(), copy.coded().0, h, Part::Luma, &all);
-                            source
-                        } else {
-                            v.in_place(gl, import.as_ref(), &kept)
-                        };
-                        match source {
-                            Ok(source) => v.put(gl, vao, &planes, source, Part::Luma, &all),
-                            Err(e) => {
-                                eprintln!("skipped: {} here: {e}", backend.name());
-                                planes.delete(gl);
-                                break;
+            unsafe {
+                // One for all of them, as in a session: what it keeps has to do for each kind.
+                let vao = gl.create_vertex_array().unwrap();
+                let mut v = Video::new(gl).unwrap();
+                for (codec, units) in [(Codec::H264, &h264), (Codec::Hevc, &halved), (Codec::Hevc, &full), (Codec::Hevc, &halved)] {
+                    media::keep(backend, true);
+                    let Ok(mut decoder) = media::VideoDecoder::open_keeping(codec, backend) else { continue };
+                    let mut same = 0;
+                    for unit in units.iter().take(40) {
+                        let Some(kept) = decoder.decode_kept(unit).unwrap() else { continue };
+                        if kept.on().is_none() {
+                            continue;
+                        }
+                        let (w, h) = kept.size();
+                        let all = [Rect { x: 0, y: 0, width: w as i32, height: h as i32 }];
+                        let part = if kept.colours() == Colours::Full { Part::Full } else { Part::Luma };
+                        let fbo = v.fbo;
+                        let mut seen = Vec::new();
+                        for copied in [false, true] {
+                            let planes = Planes::new(gl, (w, h), 16384).unwrap();
+                            let source = if copied {
+                                let copy = kept.copied().unwrap();
+                                let source = v.upload(gl, &copy.memory(), copy.colours(), copy.coded().0, h, part, &all);
+                                source
+                            } else {
+                                v.in_place(gl, import.as_ref(), &kept)
+                            };
+                            match source {
+                                Ok(source) => v.put(gl, vao, &planes, source, part, &all),
+                                Err(e) => {
+                                    eprintln!("skipped: {} here: {e}", backend.name());
+                                    planes.delete(gl);
+                                    break;
+                                }
+                            }
+                            seen.push((read(gl, fbo, planes.luma, (w, h)), read(gl, fbo, planes.colours, (w, h))));
+                            planes.delete(gl);
+                        }
+                        let [a, b] = &seen[..] else { break };
+                        assert!(a == b, "{}: {} picture {same} differs from its copy", backend.name(), codec.name());
+                        assert!(a.0.iter().any(|p| p[0] != a.0[0][0]) || given.is_none(), "all one colour");
+                        if let (Part::Full, Memory::System { planes: [y, u, c] }) = (part, kept.copied().unwrap().memory()) {
+                            // And those are the decoder's own, each in its place.
+                            for (i, (luma, colours)) in a.0.iter().zip(&a.1).enumerate() {
+                                let at = |(bytes, stride): (&[u8], usize)| bytes[i / w as usize * stride + i % w as usize];
+                                assert_eq!([luma[0], colours[0], colours[1]], [at(y), at(u), at(c)]);
                             }
                         }
-                        seen.push((read(gl, fbo, planes.luma, (w, h)), read(gl, fbo, planes.colours, (w, h))));
-                        planes.delete(gl);
-                    }
-                    v.destroy(gl);
-                    if let [a, b] = &seen[..] {
-                        assert!(a == b, "{}: picture {same} differs from its copy", backend.name());
-                        assert!(a.0.iter().any(|p| p[0] != a.0[0][0]) || given.is_none(), "all one colour");
                         same += 1;
-                    } else {
-                        break;
                     }
+                    counted.push(format!("{} {}: {same}", backend.name(), codec.name()));
                 }
+                v.destroy(gl);
             }
-            eprintln!("{} on {}: {same} pictures the same", backend.name(), unsafe { gl.get_parameter_string(glow::RENDERER) });
         }
+        eprintln!("the same on {}: {}", unsafe { gl.get_parameter_string(glow::RENDERER) }, counted.join(", "));
     }
 
     /// Only what the combine reads is uploaded, and all of it.

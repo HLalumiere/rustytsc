@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use crate::hevc;
 use crate::sys;
 
 pub use remote::Timing;
@@ -107,6 +108,8 @@ pub fn codec_name(id: u32) -> &'static str {
         C::RDPGFX_CODECID_AVC420 => "H.264 AVC420",
         C::RDPGFX_CODECID_AVC444 => "H.264 AVC444",
         C::RDPGFX_CODECID_AVC444v2 => "H.264 AVC444v2",
+        hevc::HEVC420 => "HEVC 4:2:0",
+        hevc::HEVC444 => "HEVC 4:4:4",
         C::RDPGFX_CODECID_ALPHA => "Alpha",
         _ => "other",
     }
@@ -126,6 +129,8 @@ fn codec_line(id: u32) -> &'static str {
         C::RDPGFX_CODECID_AVC420 => "H.264 AVC420 (graphics pipeline)",
         C::RDPGFX_CODECID_AVC444 => "H.264 AVC444 (graphics pipeline)",
         C::RDPGFX_CODECID_AVC444v2 => "H.264 AVC444v2 (graphics pipeline)",
+        hevc::HEVC420 => "HEVC 4:2:0 (graphics pipeline)",
+        hevc::HEVC444 => "HEVC 4:4:4 (graphics pipeline)",
         C::RDPGFX_CODECID_ALPHA => "Alpha (graphics pipeline)",
         _ => "other (graphics pipeline)",
     }
@@ -227,6 +232,14 @@ pub(crate) unsafe fn hook_gfx(counters: &Counters, gfx: *mut sys::RdpgfxClientCo
     (*gfx).SurfaceCommand = Some(surface_command);
 }
 
+impl Counters {
+    /// The latest command carried something else than its codec says ([`crate::gfx`]'s two pictures
+    /// of HEVC).
+    pub(crate) fn came_as(&self, codec: u32) {
+        self.last_codec.store(codec, Relaxed);
+    }
+}
+
 /// Count one graphics command (codec and size), then let GDI decode it. Runs on the
 /// dynamic-channel thread; never fails on its own.
 unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *const sys::RDPGFX_SURFACE_COMMAND) -> u32 {
@@ -275,6 +288,8 @@ mod tests {
             C::RDPGFX_CODECID_AVC420,
             C::RDPGFX_CODECID_AVC444,
             C::RDPGFX_CODECID_AVC444v2,
+            hevc::HEVC420,
+            hevc::HEVC444,
             C::RDPGFX_CODECID_ALPHA,
             0x7777,
         ] {
