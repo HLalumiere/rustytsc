@@ -25,7 +25,7 @@ everything around them is rustytsc as it runs.</sub>
     files and Remmina profiles, and exported with a password.
 - **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
-  - H.264 and HEVC video is decoded by NVDEC or VA-API and drawn straight from the decoder's
+  - H.264 video (and HEVC, where you turn it on) is decoded by NVDEC or VA-API and drawn straight from the decoder's
     memory, with a software fallback;
   - a tab shares its picture with the app on the GPU, so it costs little more than a
     window (where the driver can; otherwise it is copied);
@@ -240,7 +240,7 @@ What is new, by the version it came in:
 ### 1.15.0 (2027-01-01)
 
 - **The consoles of Proxmox VE's virtual machines and containers, over VNC**, those without SPICE too: choose VNC, give the Proxmox server as the computer, and the machine's number or name under "Proxmox machine". Sign in with your Proxmox account, its second factor included, or with an API token. Tried with Proxmox VE 9.3.1, on one server.
-- **HEVC video (H.265)** from a remote computer that sends it, where your graphics card decodes it: a clearer picture at the same bandwidth, and full colour. Hardly any server does yet: this is rustytsc's side, ready.
+- **HEVC video (H.265)**, off until you turn it on ("HEVC (H.265)" under Graphics, with the advanced settings shown): a clearer picture at the same bandwidth, with full colour, from a remote computer that sends it, where your graphics card decodes it. Hardly any does yet, and it hasn't been tried with Windows.
 - **Fixed:** a VNC server's H.264 video whose pictures are cut off on the left could be read past its end.
 
 ### 1.14.2 (2026-12-31)

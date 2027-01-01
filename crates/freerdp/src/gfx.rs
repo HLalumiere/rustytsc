@@ -894,7 +894,7 @@ pub(crate) unsafe fn watch(gfx: *mut sys::RdpgfxClientContext) {
     (*gfx).OnOpen = Some(on_open_watched);
     // FreeRDP would decode HEVC on the processor here, slower than what comes without.
     if let Some(ctx) = context(gfx) {
-        hevc::want((*ctx).settings, false);
+        hevc::want((*ctx).settings, false, false);
         hevc::refuse((*ctx).settings);
     }
 }
@@ -2305,6 +2305,7 @@ mod tests {
             offer_hevc(&mut sets, hevc);
             sets.iter().map(|s| (s.version, s.flags)).collect::<Vec<_>>()
         };
+        // (As before there was HEVC here: what a server gets where it is off, as it is at first.)
         let old = [(0x0008_0105, 0x10), (0x000A_0701, 2)];
         assert_eq!(offered(None), old, "none of its versions either");
         let halved = [(0x000B_0101, 2), (0x000B_0200, 0x402), (0x000B_0300, 0x402), (0x000B_0500, 0x402)];

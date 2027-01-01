@@ -77,7 +77,7 @@
         <p>Proxmox VE's consoles over VNC, and HEVC video.</p>
         <ul>
           <li>The consoles of Proxmox VE's virtual machines and containers over VNC, those without SPICE too: give the server and the machine, and sign in with your Proxmox account or an API token.</li>
-          <li>HEVC video (H.265) from a remote computer that sends it, where the graphics card decodes it.</li>
+          <li>HEVC video (H.265) from a remote computer that sends it, where the graphics card decodes it. Off until you turn it on.</li>
         </ul>
       </description>
     </release>

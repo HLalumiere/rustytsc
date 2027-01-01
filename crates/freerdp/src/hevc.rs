@@ -54,19 +54,19 @@ pub unsafe fn wanted(settings: *const sys::rdpSettings) -> (bool, bool) {
     }
 }
 
-/// Have the settings want it, or not. False if FreeRDP refused.
+/// Have the settings want it, or not, and full colour where it is wanted. False if FreeRDP refused.
 ///
 /// # Safety
 /// `settings` is valid.
-pub unsafe fn want(settings: *mut sys::rdpSettings, on: bool) -> bool {
+pub unsafe fn want(settings: *mut sys::rdpSettings, on: bool, full: bool) -> bool {
     #[cfg(freerdp_hevc)]
     {
         use sys::FreeRDP_Settings_Keys_Bool as B;
-        [B::FreeRDP_GfxCodecHEVC, B::FreeRDP_GfxCodecHEVC444].into_iter().all(|key| sys::freerdp_settings_set_bool(settings, key, on.into()) != 0)
+        [(B::FreeRDP_GfxCodecHEVC, on), (B::FreeRDP_GfxCodecHEVC444, full)].into_iter().all(|(key, on)| sys::freerdp_settings_set_bool(settings, key, on.into()) != 0)
     }
     #[cfg(not(freerdp_hevc))]
     {
-        let _ = (settings, on);
+        let _ = (settings, on, full);
         true
     }
 }
@@ -104,13 +104,13 @@ mod tests {
         // SAFETY: our own settings.
         unsafe {
             use sys::FreeRDP_Settings_Keys_UInt32 as U;
-            assert_eq!(wanted(p), (true, true));
+            assert_eq!(wanted(p), (false, true), "off unless it is asked for, and then with full colour");
             sys::freerdp_settings_set_uint32(p, U::FreeRDP_GfxCapsFilter, 0b100);
             refuse(p);
             // (rdpgfx counts 8.0, 8.1, 10.0, 10.1 to 10.7 with 10.6's two, and then these four.)
             assert_eq!(sys::freerdp_settings_get_uint32(p, U::FreeRDP_GfxCapsFilter), 0b0111_1000_0000_0100);
-            assert!(want(p, false));
-            assert_eq!(wanted(p), (false, false));
+            assert!(want(p, true, false));
+            assert_eq!(wanted(p), (true, false));
         }
     }
 

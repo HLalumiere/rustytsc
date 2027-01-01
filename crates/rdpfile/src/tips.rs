@@ -174,7 +174,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc h264", "On: the remote computer may send the screen as video, which is smooth and light on bandwidth.\nOff: it sends pictures instead."),
     ("rustytsc avc444", "On: video keeps full colour detail, so small and coloured text stays crisp.\nOff: lighter video, with slightly softer colour edges."),
     ("rustytsc avc444v2", "On: the newer, more efficient form of full-colour video may be used."),
-    ("rustytsc hevc", "On: a remote computer that can may send HEVC video, which needs about a third less bandwidth than H.264 for the same picture. Only used where the graphics card decodes it.\nOff: video comes as H.264."),
+    ("rustytsc hevc", "On: a remote computer that can may send HEVC video, which needs about a third less bandwidth than H.264 for the same picture. Only used where the graphics card decodes it. Hardly any computer sends it yet, and it was never tried with Windows: if the picture is wrong, turn it off.\nOff: video comes as H.264."),
     ("rustytsc hevc444", "On: HEVC video keeps full colour detail, so small and coloured text stays crisp, also on slower connections."),
     ("rustytsc progressive", "On: pictures come blurry first and sharpen as more arrives, so slow connections feel quicker.\nOff: pictures come complete."),
     ("rustytsc progressive v2", "On: the newer form of progressive pictures may be used."),
