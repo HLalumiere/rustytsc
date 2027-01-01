@@ -50,6 +50,7 @@ mod sndclose;
 mod stats;
 mod way;
 mod gfx;
+mod hevc;
 
 pub use audio::AudioOutput;
 pub use error::Error;

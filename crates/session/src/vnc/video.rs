@@ -7,12 +7,12 @@ use rfb::video::{Decoder, Frame, Video};
 pub const VIDEO: Video = Video(open);
 
 fn open(width: u32, height: u32) -> Result<Box<dyn Decoder>, String> {
-    Ok(Box::new(Stream { decoder: media::H264Decoder::new(width, height)? }))
+    Ok(Box::new(Stream { decoder: media::VideoDecoder::new(width, height)? }))
 }
 
 /// One context's stream.
 struct Stream {
-    decoder: media::H264Decoder,
+    decoder: media::VideoDecoder,
 }
 
 impl Decoder for Stream {
@@ -70,7 +70,7 @@ mod tests {
     const STREAM: &[u8] = include_bytes!("../../../media/testdata/idr-then-p.h264");
 
     fn opened(width: u32, height: u32) -> Stream {
-        Stream { decoder: media::H264Decoder::open_for(media::Backend::Software, width, height).unwrap() }
+        Stream { decoder: media::VideoDecoder::open_for(media::Backend::Software, width, height).unwrap() }
     }
 
     #[test]

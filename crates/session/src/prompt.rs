@@ -475,6 +475,26 @@ pub fn ssh(jump: &str, text: &str, choice: bool, retry: bool) -> Option<Zeroizin
     line(&format!("{text} "), false).map(Zeroizing::new)
 }
 
+/// The code of the account's second factor at `host`: `text` says which are taken, and
+/// `retry` that the last one wasn't. `None` if the user gives none.
+pub fn code(host: &str, text: &str, retry: bool) -> Option<Zeroizing<String>> {
+    if crate::signals::cancelled() {
+        return None;
+    }
+    let host = clean(host, false);
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Code { id, host, text: text.to_string(), retry });
+        let Some(promptproto::ToSession::Code { answer: Some(mut a), .. }) = answer else { return None };
+        return Some(Zeroizing::new(std::mem::take(&mut *a.0))).filter(|a| !a.is_empty());
+    }
+    tell(&format!("Second factor for {host}:"));
+    if retry {
+        tell("That was not accepted. Try again.");
+    }
+    tell(text);
+    line("Code: ", false).map(Zeroizing::new)
+}
+
 /// `host` can't reach its domain to check the account by NLA: ask whether to try its own
 /// sign-in, which gives it the password without NLA. Anything but a clear yes is no.
 pub fn without_nla(host: &str) -> bool {

@@ -813,6 +813,7 @@ fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
         // The switch gives the port too (see `build_settings`).
         f.remove("alternate full address");
         f.remove("server port");
+        rdpfile::catalog::leave_machine(&mut f, &opts.set);
         f.set_str("full address", v.as_str());
         // One that names a protocol makes it that one's, whatever the file is for.
         if let Some(protocol) = Protocol::of_address(v).0 {
@@ -987,6 +988,19 @@ mod tests {
         let bad = "rustytsc audio latency:i:7";
         assert!(options(&["f.rdp", "--set", bad], file).unwrap_err().starts_with("--set: "));
         assert!(options(&["f.rdp"], Some(&format!("full address:s:h\n{bad}\n"))).unwrap_err().starts_with("f.rdp: "));
+    }
+
+    #[test]
+    fn a_proxmox_machine_goes_with_its_computer() {
+        let file = RdpFile::parse_str("full address:s:vnc://pve\nvnc proxmox machine:s:100\n");
+        let to = |args: &[&str]| {
+            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            let named = with_switches(&o, &applied_file(Some(&file), None, &o.set).unwrap_or_default());
+            (Protocol::Vnc.target(&named).unwrap().to_string(), rdpfile::catalog::proxmox_machine(&named).map(str::to_string))
+        };
+        assert_eq!(to(&["f.rdp"]), ("pve:8006".into(), Some("100".into())));
+        assert_eq!(to(&["f.rdp", "/v:vnc://wall"]), ("wall:5900".into(), None));
+        assert_eq!(to(&["/v:vnc://other", "--set", "vnc proxmox machine:s:web"]), ("other:8006".into(), Some("web".into())));
     }
 
     #[test]

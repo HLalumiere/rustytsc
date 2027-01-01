@@ -2411,7 +2411,20 @@ whether it is worth keeping. The branch starts from `vnc-repair`.
 ### V7. Later, each on its own
 
 - Connecting through SSH: done 2026-12-30 with SPICE's (see S3's progress there).
-- noVNC-style WebSocket transport, for Proxmox's console tickets.
+- Proxmox's consoles, VNC inside a WebSocket: done 2027-01-01, 1.15.0.
+  - **For:** machines with the standard display, which Proxmox opens in noVNC and has no
+    SPICE for; containers and serial consoles too, which it gives as VNC as well.
+  - **How:** the crate `proxmox` signs in to the API (a password, a second factor's code, or
+    an API token), finds the machine anywhere in the cluster, asks for its console
+    (`vncproxy`) and opens the WebSocket. A thread carries that to a socket of this
+    computer's, which the RFB crate takes as it takes an SSH tunnel's: nothing of RFB changed.
+  - **Setting:** `vnc proxmox machine` (a number or a name); the address is then the Proxmox
+    server's, port 8006 unless it says another.
+  - **An end Proxmox doesn't explain:** a machine shut down and its web service started anew
+    close the connection alike, without a WebSocket's Close (seen with 9.3.1). So the console
+    is asked for again, and "isn't running" ends the session.
+  - **Left out:** a second factor by security key, which a browser alone can do (an API
+    token signs in without it); a list of machines to pick from; starting one that is off.
 
 ### What VNC won't have
 
@@ -3066,6 +3079,19 @@ folders and sound, which VNC lacks: in the same rows RDP uses.
 | X2Go, NX | Linux desktops | Proprietary or poorly documented stacks | large | No |
 | Moonlight / Sunshine, RustDesk, Parsec | Games, remote support | Their own clients exist and are better at it | large | No |
 | Waypipe | One Wayland app over SSH | Runs outside us; nothing to draw | small | No |
+| X11 through SSH | One X11 program of another computer | `ssh -X` shows it through the desktop's Xwayland, without us; in our windows it would take an X server of our own | large | No (looked at again 2027-01-01, below) |
+| xpra | Single X11 programs, kept running | Documented, GPL server; a second RemoteApp of its own | large | No: the server project's RemoteApp would do it with the windows we have |
+
+**X11 through SSH, measured** (2027-01-01, a headless X server behind a simulated delay; no
+bandwidth limit, no graphics card): until a program's window is there, at a round trip of 0,
+20 and 50 ms: xterm 0.07, 5.3 and 13.0 s; Kate 0.13, 1.4 and 3.4 s; a GTK 4 dialog 0.3, 3.2
+and 7.8 s; GNOME Text Editor 0.3, 5.4 and 12.8 s. GNOME 50 has no X11 session any more, and
+Debian's and Ubuntu's `ssh -X` gives the other computer's programs the whole X display.
+
+**Worth more, and no new protocol:** Azure Virtual Desktop and Windows 365 (RDP through
+Microsoft's broker; FreeRDP has the gateway, and what is left is the sign-in's page and the
+list of desktops; needs an account to test with), and the Hyper-V console (port 2179, FreeRDP's
+`/vmconnect`; `pcb` is left out of files today; needs a Hyper-V host).
 
 ## Order and size
 

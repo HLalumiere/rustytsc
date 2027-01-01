@@ -42,6 +42,26 @@ pub const PROTOCOL_KEY: &str = "rustytsc protocol";
 /// mstsc couldn't use (another protocol's).
 pub const EXTENSION: &str = "rustytsc";
 
+/// The key that says the address is a Proxmox VE server's, and which of its virtual machines
+/// or containers the connection is to: its number or its name.
+pub const PROXMOX_MACHINE: &str = "vnc proxmox machine";
+
+/// The port of Proxmox VE's web page, which its consoles go through.
+const PROXMOX_PORT: u16 = 8006;
+
+/// The machine `f`'s [`PROXMOX_MACHINE`] names, if it does and `f` is VNC's.
+pub fn proxmox_machine(f: &crate::RdpFile) -> Option<&str> {
+    f.get_str(PROXMOX_MACHINE).map(str::trim).filter(|m| !m.is_empty() && Protocol::of_file(f) == Protocol::Vnc)
+}
+
+/// `f` is to go to another computer than it did: a machine it names is the old one's, unless
+/// one of `set` (lines such as `--set=` takes) names it for the new one.
+pub fn leave_machine(f: &mut crate::RdpFile, set: &[String]) {
+    if !set.iter().any(|line| crate::RdpFile::parse_str(line).get(PROXMOX_MACHINE).is_some()) {
+        f.remove(PROXMOX_MACHINE);
+    }
+}
+
 /// The protocol of a connection that names none: every `.rdp` file's.
 impl std::default::Default for Protocol {
     fn default() -> Self {
@@ -152,7 +172,8 @@ impl Protocol {
     /// read: `host`, `host:port` or `[v6]:port`, with or without `vnc://` before it. The
     /// number after the colon is a port, not a display number as some viewers take it.
     /// `server port` replaces it, as for RDP. SPICE's may be a socket's path
-    /// ([`crate::Address::socket`]).
+    /// ([`crate::Address::socket`]). Where the address is a Proxmox server's
+    /// ([`PROXMOX_MACHINE`]), the usual port is its web page's.
     pub fn target(self, f: &crate::RdpFile) -> Option<crate::Address> {
         match self {
             // An address that begins with another protocol's name isn't RDP's.
@@ -170,7 +191,8 @@ impl Protocol {
                     let is = rest.len() > 1 && !rest.ends_with('/') && !rest.chars().any(char::is_control);
                     return is.then(|| crate::Address { host: rest.to_string(), port: self.default_port() });
                 }
-                let a = crate::Address::parse(only_a_computer(rest)?, self.default_port()).filter(|a| !a.host.is_empty())?;
+                let usual = if self == Protocol::Vnc && proxmox_machine(f).is_some() { PROXMOX_PORT } else { self.default_port() };
+                let a = crate::Address::parse(only_a_computer(rest)?, usual).filter(|a| !a.host.is_empty())?;
                 match f.get_int("server port") {
                     Some(p) => Some(crate::Address { port: u16::try_from(p).ok().filter(|p| *p != 0)?, ..a }),
                     None => Some(a),
@@ -620,6 +642,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },
     Setting { key: "connect to console", page: Page::General, section: "Connection", label: "Connect to the console (old key)", help: "Older files' name for the console session", advanced: true, ..BASE },
+    Setting { key: PROXMOX_MACHINE, page: Page::General, section: "Connection", label: "Proxmox machine", help: "Its number or name, on a Proxmox VE server", inherit: false, protocols: VNC, ..S },
     Setting { key: "vnc view only", page: Page::General, section: "Connection", label: "View only", help: "Look at the remote desktop without touching it", protocols: VNC, ..BASE },
     Setting { key: "vnc shared", page: Page::General, section: "Connection", label: "Leave other viewers connected", help: "Others may be looking at the same desktop", default: ON, protocols: VNC, ..BASE },
     Setting { key: "alternate shell", page: Page::General, section: "Start a program", label: "Program", help: "Started instead of the desktop", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
@@ -794,12 +817,14 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc client name", page: Page::Network, section: "Identity", label: "Client name", help: "How the server names this computer (15 characters at most); empty for its host name", applies: Applies::FreeRdp("ClientHostname"), advanced: true, ..S },
     // Graphics.
     Setting { key: "rustytsc renderer", page: Page::Codecs, section: "Drawing", label: "Renderer", help: "Draw with the GPU, or on the CPU", default: Default::Str("gpu"), widget: Widget::Words(RENDERER), option: Some("--renderer"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..S },
-    Setting { key: "rustytsc decoder", page: Page::Codecs, section: "Drawing", label: "H.264 decoder", help: "Decode H.264 video on the GPU or the CPU", default: Default::Str("auto"), widget: Widget::Words(DECODER), option: Some("--decoder"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..S },
+    Setting { key: "rustytsc decoder", page: Page::Codecs, section: "Drawing", label: "Video decoder", help: "Decode video on the GPU or the CPU", default: Default::Str("auto"), widget: Widget::Words(DECODER), option: Some("--decoder"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..S },
     Setting { key: "rustytsc guided colour", page: Page::Codecs, section: "Drawing", label: "Sharper colour in H.264 video", help: "Less of a fringe on coloured text where the video carries half the colour", applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     Setting { key: "rustytsc graphics pipeline", page: Page::Codecs, section: "Codecs", label: "Graphics pipeline (GFX)", help: "Needed for H.264 and the other modern codecs", default: ON, applies: Applies::FreeRdp("SupportGraphicsPipeline"), advanced: true, ..BASE },
     Setting { key: "rustytsc h264", page: Page::Codecs, section: "Codecs", label: "H.264 (AVC420)", help: "Accept H.264 video from the graphics pipeline", default: ON, applies: Applies::FreeRdp("GfxH264"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc avc444", page: Page::Codecs, section: "Codecs", label: "Full colour H.264 (AVC444)", help: "H.264 with full colour detail, sharper text", default: ON, applies: Applies::FreeRdp("GfxAVC444"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..BASE },
     Setting { key: "rustytsc avc444v2", page: Page::Codecs, section: "Codecs", label: "AVC444 version 2", help: "The newer form of full-colour H.264", default: ON, applies: Applies::FreeRdp("GfxAVC444v2"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264"), Need::On("rustytsc avc444")], ..BASE },
+    Setting { key: "rustytsc hevc", page: Page::Codecs, section: "Codecs", label: "HEVC (H.265)", help: "Accept HEVC video where the graphics card decodes it: a clearer picture on a slow connection", applies: Applies::FreeRdp("GfxCodecHEVC"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264"), Need::On("rustytsc avc444")], ..BASE },
+    Setting { key: "rustytsc hevc444", page: Page::Codecs, section: "Codecs", label: "Full colour HEVC", help: "HEVC with full colour detail, where the graphics card decodes that", default: ON, applies: Applies::FreeRdp("GfxCodecHEVC444"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264"), Need::On("rustytsc avc444"), Need::On("rustytsc hevc")], ..BASE },
     Setting { key: "rustytsc progressive", page: Page::Codecs, section: "Codecs", label: "Progressive (RemoteFX)", help: "Pictures that sharpen as they arrive", default: ON, applies: Applies::FreeRdp("GfxProgressive"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc progressive v2", page: Page::Codecs, section: "Codecs", label: "Progressive version 2", help: "The newer form of progressive pictures", default: ON, applies: Applies::FreeRdp("GfxProgressiveV2"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc progressive")], ..BASE },
     Setting { key: "rustytsc remotefx", page: Page::Codecs, section: "Codecs", label: "RemoteFX", help: "The RemoteFX codec", default: ON, applies: Applies::FreeRdp("RemoteFxCodec"), advanced: true, ..BASE },
@@ -827,6 +852,7 @@ const STEERS: &[&str] = &[
     "alternate shell",
     "shell working directory",
     "kdcproxyname",
+    PROXMOX_MACHINE,
     "spice proxy",
     "spice ca",
     "spice host subject",
@@ -1111,6 +1137,10 @@ mod tests {
         }
         assert_eq!(vnc(""), None);
         // SPICE's reads as VNC's does; an address of the other's isn't its own.
+        // A Proxmox server's port is its web page's, unless the address says another.
+        let port = |text: &str| vnc(&format!("{text}vnc proxmox machine:s:100\n")).map(|a| a.port);
+        assert_eq!((port("full address:s:vnc://h\n"), port("full address:s:vnc://h:443\n"), port("full address:s:vnc://h\nserver port:i:444\n")), (Some(8006), Some(443), Some(444)));
+        assert_eq!(vnc("full address:s:vnc://h\nvnc proxmox machine:s: \n").map(|a| a.port), Some(5900));
         let spice = |text: &str| Protocol::Spice.target(&RdpFile::parse_str(text));
         assert_eq!(spice("full address:s:spice://host\n"), a("host", 5900));
         assert_eq!(spice("full address:s:spice://[fe80::1]:5930\n"), a("fe80::1", 5930));

@@ -349,9 +349,9 @@ impl Compositor {
             if done.is_err() {
                 break;
             }
-            // H.264 with halved colours, for the brightness to guide them. (A rectangle
+            // Video with halved colours, for the brightness to guide them. (A rectangle
             // from an odd pixel on doesn't begin with a whole square.)
-            if self.guided && !filter && r.x % 2 == 0 && r.y % 2 == 0 {
+            if self.guided && !filter && parts.iter().all(|p| p.part == remote::Part::Luma) && r.x % 2 == 0 && r.y % 2 == 0 {
                 done = self.planes_for(gl, (r.width as u32, r.height as u32), SCREEN).and_then(|(luma, chroma)| v.halve(gl, vao, &planes, *r, luma, chroma));
                 if done.is_ok() {
                     self.run_planes(gl, vao, dst, *r, SCREEN);

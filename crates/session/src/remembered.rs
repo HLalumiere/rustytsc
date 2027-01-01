@@ -64,6 +64,8 @@ impl Place {
             other if t.host.contains(':') => format!("{}://[{}]:{}", other.name(), t.host.to_lowercase(), t.port),
             other => format!("{}://{}:{}", other.name(), t.host.to_lowercase(), t.port),
         };
+        // (The machines of a Proxmox server are computers of their own, at one address.)
+        let host = a.machine.as_ref().map_or(host.clone(), |m| format!("{host}#{}", m.to_lowercase()));
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -297,6 +299,8 @@ mod tests {
             assert!(of("spice").is_none() && of("vnc").is_some(), "{says}");
         }
         assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
+        // Each machine of a Proxmox server is one of its own.
+        assert_eq!(place("full address:s:vnc://PVE\nvnc proxmox machine:s:Web\n").host, "vnc://pve:8006#web");
         assert_eq!(place("full address:s:vnc://[FD00::5]:5901\n").host, "vnc://[fd00::5]:5901");
         assert_eq!(place("full address:s:h:5900\n").host, "h:5900");
         // RDP's gateway in a VNC file is nothing of the place.

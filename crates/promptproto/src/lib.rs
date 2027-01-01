@@ -29,7 +29,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// The exit status of a session that ended because it couldn't ask its question: the
 /// launcher was gone, or had closed the socket as it speaks another version. (Not part of
@@ -385,6 +385,9 @@ pub enum ToLauncher {
     /// cleaned): a password, a passphrase or a code, or `choice`, whether to go on (a
     /// computer it doesn't know). `retry`: it asks the same again.
     Ssh { id: u32, jump: String, text: String, choice: bool, retry: bool },
+    /// The account at `host` has a second factor: a code to type (`text` says which).
+    /// `retry`: the last one wasn't accepted.
+    Code { id: u32, host: String, text: String, retry: bool },
     Status(Status),
 }
 
@@ -403,6 +406,8 @@ pub enum ToSession {
     Join { id: u32, answer: JoinAnswer },
     /// `None`: cancelled. (`yes` for a choice.)
     Ssh { id: u32, answer: Option<Secret> },
+    /// `None`: cancelled.
+    Code { id: u32, answer: Option<Secret> },
     /// Whether to wait on for a computer that restarts.
     StillRestarting { id: u32, wait: bool },
     WithoutNla { id: u32, go: bool },
@@ -419,7 +424,7 @@ impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::StillRestarting { id, .. } | Self::WithoutNla { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } | Self::Screens { id, .. } | Self::Join { id, .. } | Self::Ssh { id, .. } | Self::Code { id, .. } | Self::StillRestarting { id, .. } | Self::WithoutNla { id, .. } => *id,
         }
     }
 }
@@ -606,6 +611,7 @@ impl ToLauncher {
                 line_within(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
             }
             Self::Ssh { id, jump, text, choice, retry } => line_within(&["ssh", &id.to_string(), jump, text, b(*choice), b(*retry)]),
+            Self::Code { id, host, text, retry } => line_within(&["code", &id.to_string(), host, text, b(*retry)]),
             Self::Gateway { id, consent, text, ask } => line_within(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
             Self::Screens { id, places, choose, remember, primary, screens } => {
                 let head = ["screens".into(), id.to_string(), b(*places).into(), b(*choose).into(), b(*remember).into(), primary.to_string()];
@@ -702,6 +708,7 @@ impl ToLauncher {
                 summary: f.take(3),
                 host: f.take(4),
             },
+            ("code", 5) => Self::Code { id: f.num(1)?, retry: f.flag(4)?, host: f.take(2), text: f.take(3) },
             ("ssh", 6) => Self::Ssh { id: f.num(1)?, choice: f.flag(4)?, retry: f.flag(5)?, jump: f.take(2), text: f.take(3) },
             ("gateway", 5) => Self::Gateway { id: f.num(1)?, consent: f.flag(2)?, ask: f.flag(4)?, text: f.take(3) },
             ("screens", n) if n > 6 && n % 3 == 0 => Self::Screens {
@@ -766,6 +773,8 @@ impl ToSession {
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
             Self::Ssh { id, answer: None } => line(&["ssh", &id.to_string(), "0"]),
             Self::Ssh { id, answer: Some(a) } => line(&["ssh", &id.to_string(), "1", a.as_str()]),
+            Self::Code { id, answer: None } => line(&["code", &id.to_string(), "0"]),
+            Self::Code { id, answer: Some(a) } => line(&["code", &id.to_string(), "1", a.as_str()]),
             Self::StillRestarting { id, wait } => line(&["still-restarting", &id.to_string(), b(*wait)]),
             Self::WithoutNla { id, go } => line(&["without-nla", &id.to_string(), b(*go)]),
             Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
@@ -797,6 +806,8 @@ impl ToSession {
             },
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
+            ("code", 3) if !f.flag(2)? => Self::Code { id: f.num(1)?, answer: None },
+            ("code", 4) if f.flag(2)? => Self::Code { id: f.num(1)?, answer: Some(Secret::new(f.take(3))) },
             ("ssh", 3) if !f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: None },
             ("ssh", 4) if f.flag(2)? => Self::Ssh { id: f.num(1)?, answer: Some(Secret::new(f.take(3))) },
             ("still-restarting", 3) => Self::StillRestarting { id: f.num(1)?, wait: f.flag(2)? },
@@ -1014,6 +1025,7 @@ mod tests {
                 remember: true,
             },
             ToLauncher::Ssh { id: 11, jump: "ada@lab".into(), text: "Are you sure\n(yes/no)? ".into(), choice: true, retry: false },
+            ToLauncher::Code { id: 12, host: "pve.example:8006".into(), text: "Type the\tcode.".into(), retry: true },
             ToLauncher::Gateway { id: 5, consent: true, text: "Terms:\n\tbe nice \\o/".into(), ask: true },
             ToLauncher::Gateway { id: 0, consent: false, text: "Maintenance at 6".into(), ask: false },
             ToLauncher::Status(Status::Connecting { host: "h".into() }),
@@ -1097,6 +1109,8 @@ mod tests {
             ToSession::Gateway { id: 7, accepted: true },
             ToSession::Gateway { id: 8, accepted: false },
             ToSession::StillRestarting { id: 9, wait: true },
+            ToSession::Code { id: 14, answer: None },
+            ToSession::Code { id: 15, answer: Some(Secret::new("123 456".into())) },
             ToSession::WithoutNla { id: 12, go: true },
             ToSession::WithoutNla { id: 13, go: false },
             ToSession::Join { id: 10, answer: JoinAnswer::Connect },

@@ -2756,6 +2756,7 @@ fn describe_frame(frame: &remote::GfxFrame) -> String {
                     remote::Part::Luma => "luma",
                     remote::Part::ChromaV1 => "chroma",
                     remote::Part::ChromaV2 { .. } => "chroma v2",
+                    remote::Part::Full => "full colour",
                 }).collect();
                 format!("video #{id} {} {}", names.join(" and "), if rects.is_empty() { "nowhere".into() } else { rects.iter().map(r).collect::<Vec<_>>().join(",") })
             }

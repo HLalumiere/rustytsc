@@ -92,7 +92,9 @@ pub struct AVPixelFormat(pub c_int);
 impl AVPixelFormat {
     pub const AV_PIX_FMT_NONE: Self = Self(-1);
     pub const AV_PIX_FMT_YUV420P: Self = Self(0);
+    pub const AV_PIX_FMT_YUV444P: Self = Self(5);
     pub const AV_PIX_FMT_YUVJ420P: Self = Self(12);
+    pub const AV_PIX_FMT_YUVJ444P: Self = Self(14);
     pub const AV_PIX_FMT_NV12: Self = Self(23);
     pub const AV_PIX_FMT_VAAPI: Self = Self(44);
     pub const AV_PIX_FMT_CUDA: Self = Self(117);
@@ -113,6 +115,7 @@ pub struct AVCodecID(pub u32);
 
 impl AVCodecID {
     pub const AV_CODEC_ID_H264: Self = Self(27);
+    pub const AV_CODEC_ID_HEVC: Self = Self(173);
 }
 
 pub const AVColorSpace_AVCOL_SPC_BT709: u32 = 1;
@@ -162,6 +165,7 @@ fields!(frame, AVFrame:
 );
 fields!(frames, AVHWFramesContext:
     device_ctx: *mut AVHWDeviceContext = frames_device_ctx,
+    sw_format: AVPixelFormat = frames_sw_format,
     width: c_int = frames_width,
     height: c_int = frames_height,
 );
@@ -203,6 +207,7 @@ calls! {
     fn av_frame_clone(frame: *const AVFrame) -> *mut AVFrame;
     fn av_frame_free(frame: *mut *mut AVFrame);
     fn av_frame_unref(frame: *mut AVFrame);
+    fn av_frame_get_plane_buffer(frame: *const AVFrame, plane: c_int) -> *mut AVBufferRef;
     fn av_strerror(error: c_int, text: *mut c_char, size: usize) -> c_int;
     fn av_buffer_ref(buffer: *const AVBufferRef) -> *mut AVBufferRef;
     fn av_buffer_unref(buffer: *mut *mut AVBufferRef);

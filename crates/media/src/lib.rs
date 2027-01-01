@@ -1,11 +1,11 @@
-//! Video decoding for rustytsc: H.264 to YUV 4:2:0 planes through libavcodec, for the
+//! Video decoding for rustytsc: H.264 and HEVC to YUV planes through libavcodec, for the
 //! GPU graphics pipeline (which converts YUV to RGB in a shader).
 //!
 //! Decoding uses the GPU when it can: NVDEC through CUDA (NVIDIA, including WSLg), then
 //! VA-API (Intel, AMD), then software. A hardware picture is copied back as NV12 and its
 //! interleaved chroma split, so every backend hands out the same three planes
-//! ([`H264Decoder::decode`]); or it is handed out where it is, for a caller that draws with
-//! the same GPU ([`H264Decoder::decode_kept`], [`Kept`]).
+//! ([`VideoDecoder::decode`]); or it is handed out where it is, for a caller that draws with
+//! the same GPU ([`VideoDecoder::decode_kept`], [`Kept`]).
 //! `--decoder=software|cuda|vaapi` ([`prefer`]) picks one (default: the first that works). A
 //! decoder whose hardware fails mid-stream switches to software for good, and replays the
 //! stream since its last keyframe so the software decoder has its reference pictures; when
@@ -74,9 +74,58 @@ macro_rules! at {
 }
 
 mod kept;
-pub use kept::{copy_always, keep, Kept, Layer, Memory};
+pub use kept::{copy_always, hevc_on_gpu, keep, Colours, Kept, Layer, Memory};
 
 use sys::AVPixelFormat as P;
+
+/// What a stream is coded with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    /// H.265, whose pictures may have all their colour (4:4:4).
+    Hevc,
+}
+
+/// What a NAL unit is, as far as it matters here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nal {
+    /// A slice of a picture that needs none before it.
+    Key,
+    Slice,
+    /// A parameter set, and its place among them: a set refers to those before it.
+    Set(u8),
+    Other,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+        }
+    }
+
+    fn id(self) -> sys::AVCodecID {
+        match self {
+            Codec::H264 => sys::AVCodecID::AV_CODEC_ID_H264,
+            Codec::Hevc => sys::AVCodecID::AV_CODEC_ID_HEVC,
+        }
+    }
+
+    /// What the NAL unit whose first byte is `header` is.
+    fn nal(self, header: u8) -> Nal {
+        match (self, header & 0x1F, header >> 1 & 0x3F) {
+            (Codec::H264, 5, _) => Nal::Key,
+            (Codec::H264, 1..=4, _) => Nal::Slice,
+            (Codec::H264, 7, _) => Nal::Set(0),
+            (Codec::H264, 8, _) => Nal::Set(1),
+            (Codec::Hevc, _, 16..=23) => Nal::Key,
+            (Codec::Hevc, _, 0..=31) => Nal::Slice,
+            (Codec::Hevc, _, set @ 32..=34) => Nal::Set(set - 32),
+            _ => Nal::Other,
+        }
+    }
+}
 
 /// libavcodec reads up to this many bytes past a packet's end (AV_INPUT_BUFFER_PADDING_SIZE).
 const PADDING: usize = 64;
@@ -188,7 +237,7 @@ pub fn available() -> Result<(), String> {
     ANSWER
         .get_or_init(|| {
             let picture = include_bytes!("../testdata/idr-then-p.h264");
-            let mut d = H264Decoder::open_for(Backend::Software, 64, 64)?;
+            let mut d = VideoDecoder::open_for(Backend::Software, 64, 64)?;
             for unit in access_units(picture) {
                 // (Not `decode`, which records what decodes the session's pictures.)
                 if d.receive(unit)? {
@@ -216,7 +265,8 @@ pub fn active_backend() -> Option<Backend> {
 }
 
 /// One decoded picture: 4:2:0 planes Y, U, V. U and V are half size, rounded up. Valid
-/// until the next [`H264Decoder::decode`].
+/// until the next [`VideoDecoder::decode`]. (One with all its colour comes only from
+/// [`VideoDecoder::decode_kept`].)
 pub struct Picture<'a> {
     pub width: u32,
     pub height: u32,
@@ -229,8 +279,9 @@ pub struct Picture<'a> {
     pub full_range: bool,
 }
 
-/// An H.264 decoder. One per stream (per GFX surface).
-pub struct H264Decoder {
+/// A decoder. One per stream (per GFX surface).
+pub struct VideoDecoder {
+    codec: Codec,
     /// Largest picture libavcodec may allocate, in pixels (0: no limit).
     max_pixels: i64,
     /// What a hardware decoder has decoded since the stream's last keyframe, to replay into
@@ -269,7 +320,7 @@ pub struct H264Decoder {
 }
 
 // The decoder is used from one thread at a time (the graphics channel's).
-unsafe impl Send for H264Decoder {}
+unsafe impl Send for VideoDecoder {}
 
 /// See [`fail_hardware_once`].
 static FAIL_ONCE: AtomicBool = AtomicBool::new(false);
@@ -328,31 +379,28 @@ pub fn max_pixels(width: u32, height: u32) -> u64 {
     u64::from(width).div_ceil(64) * 64 * (u64::from(height).div_ceil(16) * 16)
 }
 
-impl H264Decoder {
-    /// A decoder on the first backend that opens (see the module docs), for the pictures
+impl VideoDecoder {
+    /// A decoder for H.264 on the first backend that opens (see the module docs), for the pictures
     /// of a `width`×`height` surface: libavcodec refuses a stream that declares larger
     /// ones (see [`max_pixels`]), so a server can't make it allocate more than the
     /// surface's size for each picture it keeps.
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        Self::first(width, height, 0)
+        Self::first(Codec::H264, width, height, 0)
     }
 
-    /// [`new`](Self::new) for a caller that takes the pictures where they are
-    /// ([`decode_kept`](Self::decode_kept)): a hardware decoder then has room for
+    /// [`new`](Self::new) for a stream in `codec` and a caller that takes the pictures where
+    /// they are ([`decode_kept`](Self::decode_kept)): a hardware decoder then has room for
     /// [`kept::SPARE`] more of them.
-    pub fn keeping(width: u32, height: u32) -> Result<Self, String> {
-        Self::first(width, height, kept::SPARE)
+    pub fn keeping(codec: Codec, width: u32, height: u32) -> Result<Self, String> {
+        Self::first(codec, width, height, kept::SPARE)
     }
 
-    fn first(width: u32, height: u32, spare: usize) -> Result<Self, String> {
+    fn first(codec: Codec, width: u32, height: u32, spare: usize) -> Result<Self, String> {
         sys::ready()?;
-        static QUIET: Once = Once::new();
-        // Probing a missing backend (no libcuda, no VA driver) is expected, not an error.
-        QUIET.call_once(|| unsafe { sys::av_log_set_level(sys::AV_LOG_FATAL as i32) });
         let limit = i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1);
         let mut why = String::new();
         for b in preference() {
-            match Self::open_limited(b, limit, spare) {
+            match Self::open_limited(codec, b, limit, spare) {
                 Ok(d) => return Ok(d),
                 Err(e) => why = e,
             }
@@ -360,39 +408,43 @@ impl H264Decoder {
         Err(why)
     }
 
-    /// A decoder on `backend`, with no limit on the picture size (to probe a backend).
-    /// Errors say which step failed.
+    /// A decoder for H.264 on `backend`, with no limit on the picture size (to probe a
+    /// backend). Errors say which step failed.
     pub fn open(backend: Backend) -> Result<Self, String> {
-        Self::open_limited(backend, 0, 0)
+        Self::open_limited(Codec::H264, backend, 0, 0)
     }
 
     /// [`open`](Self::open) with [`keeping`](Self::keeping)'s room, for a test.
-    pub fn open_keeping(backend: Backend) -> Result<Self, String> {
-        Self::open_limited(backend, 0, kept::SPARE)
+    pub fn open_keeping(codec: Codec, backend: Backend) -> Result<Self, String> {
+        Self::open_limited(codec, backend, 0, kept::SPARE)
     }
 
     /// A decoder on `backend` for the pictures of a `width`×`height` surface, as
     /// [`new`](Self::new) limits them: for a test that needs one backend.
     pub fn open_for(backend: Backend, width: u32, height: u32) -> Result<Self, String> {
-        Self::open_limited(backend, i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1), 0)
+        Self::open_limited(Codec::H264, backend, i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1), 0)
     }
 
     /// A decoder on `backend` for pictures of at most `max_pixels` (0: no limit), with
     /// room for `spare` handed out.
-    fn open_limited(backend: Backend, max_pixels: i64, spare: usize) -> Result<Self, String> {
+    fn open_limited(codec: Codec, backend: Backend, max_pixels: i64, spare: usize) -> Result<Self, String> {
         sys::ready()?;
+        static QUIET: Once = Once::new();
+        // Probing a missing backend (no libcuda, no VA driver) is expected, not an error.
+        QUIET.call_once(|| unsafe { sys::av_log_set_level(sys::AV_LOG_FATAL as i32) });
         unsafe {
-            let codec = sys::avcodec_find_decoder(sys::AVCodecID::AV_CODEC_ID_H264);
-            if codec.is_null() {
-                return Err("libavcodec has no H.264 decoder".into());
+            let decoder = sys::avcodec_find_decoder(codec.id());
+            if decoder.is_null() {
+                return Err(format!("libavcodec has no {} decoder", codec.name()));
             }
-            let ctx = sys::avcodec_alloc_context3(codec);
+            let ctx = sys::avcodec_alloc_context3(decoder);
             if ctx.is_null() {
                 return Err("avcodec_alloc_context3 failed".into());
             }
             let mut d = Self {
+                codec,
                 max_pixels,
-                history: History::new(backend != Backend::Software),
+                history: History::new(codec, backend != Backend::Software),
                 keyframe_wanted: false,
                 lost: false,
                 ctx,
@@ -426,12 +478,17 @@ impl H264Decoder {
                 at!(ctx, ctx, get_format) = Some(get_format);
                 at!(ctx, ctx, extra_hw_frames) = spare as i32;
             }
-            let rc = sys::avcodec_open2(d.ctx, codec, std::ptr::null_mut());
+            let rc = sys::avcodec_open2(d.ctx, decoder, std::ptr::null_mut());
             if rc < 0 {
                 return Err(format!("avcodec_open2: {}", error(rc)));
             }
             Ok(d)
         }
+    }
+
+    /// What its stream is coded with.
+    pub fn codec(&self) -> Codec {
+        self.codec
     }
 
     /// Where this decoder works.
@@ -461,7 +518,7 @@ impl H264Decoder {
     /// hardware, the decoder becomes a software one and tries the unit again.
     fn advance(&mut self, data: &[u8], take: fn(&mut Self) -> Result<(), String>) -> Result<bool, String> {
         if data.is_empty() || data.len() > i32::MAX as usize - PADDING {
-            return Err("bad H.264 packet size".into());
+            return Err("bad packet size".into());
         }
         let received = if std::mem::take(&mut self.fail_next) { Err("made to, for a test".into()) } else { self.receive(data) };
         let received = received.and_then(|got| {
@@ -473,16 +530,16 @@ impl H264Decoder {
         let got = match received {
             // libavcodec takes in parameter sets sent alone, and then says that a picture
             // is missing: nothing failed.
-            Err(_) if only_parameter_sets(data) => false,
+            Err(_) if only_parameter_sets(self.codec, data) => false,
             Err(e) if self.backend != Backend::Software => {
-                eprintln!("H.264 on the {} failed ({e}); decoding in software", self.backend.name());
+                eprintln!("{} on the {} failed ({e}); decoding in software", self.codec.name(), self.backend.name());
                 self.fall_back(REPLAY_BUDGET)?;
                 self.receive(data).inspect_err(|_| self.want_keyframe())?
             }
             r => r?,
         };
-        if self.lost && has_idr(data) {
-            eprintln!("H.264: a keyframe came; the pictures are right again");
+        if self.lost && has_keyframe(self.codec, data) {
+            eprintln!("{}: a keyframe came; the pictures are right again", self.codec.name());
             self.lost = false;
         }
         let (w, h) = unsafe { (at!(ctx, self.ctx, coded_width), at!(ctx, self.ctx, coded_height)) };
@@ -536,11 +593,12 @@ impl H264Decoder {
     /// Without them the software decoder could show nothing until the server's next
     /// keyframe, which may never come: then a keyframe is wanted.
     fn fall_back(&mut self, budget: std::time::Duration) -> Result<(), String> {
-        let history = std::mem::replace(&mut self.history, History::new(false));
-        *self = Self::open_limited(Backend::Software, self.max_pixels, self.spare)?;
+        let name = self.codec.name();
+        let history = std::mem::replace(&mut self.history, History::new(self.codec, false));
+        *self = Self::open_limited(self.codec, Backend::Software, self.max_pixels, self.spare)?;
         ACTIVE.store(1, Ordering::Relaxed);
         if !history.complete() {
-            eprintln!("H.264: the stream since its last keyframe wasn't kept; asking for a fresh picture");
+            eprintln!("{name}: the stream since its last keyframe wasn't kept; asking for a fresh picture");
             // The next keyframe may come without parameter sets, if the server sent them
             // once. (Sent alone they give no picture, which `receive` calls an error.)
             let sets = history.missing_from(&[]);
@@ -556,13 +614,13 @@ impl H264Decoder {
             // replay holds the graphics channel's thread. The keyframe goes in whatever
             // the budget, so a refresh that isn't a keyframe has a picture to start from.
             if i > 0 && started.elapsed() > budget {
-                eprintln!("H.264: replaying the stream in software took too long; asking for a fresh picture");
+                eprintln!("{name}: replaying the stream in software took too long; asking for a fresh picture");
                 self.want_keyframe();
                 break;
             }
             // Pictures that come out are dropped: they were shown when hardware decoded them.
             if let Err(e) = self.receive(unit) {
-                eprintln!("H.264: replaying the stream in software failed ({e}); asking for a fresh picture");
+                eprintln!("{name}: replaying the stream in software failed ({e}); asking for a fresh picture");
                 self.want_keyframe();
                 break;
             }
@@ -577,6 +635,9 @@ impl H264Decoder {
         self.input.extend_from_slice(data);
         self.input.resize(data.len() + PADDING, 0);
         unsafe {
+            // A unit may bring out more pictures than one, where a stream reorders them. What is left
+            // has been waited for in vain, and libavcodec takes nothing more before it is gone.
+            while sys::avcodec_receive_frame(self.ctx, self.frame) >= 0 {}
             (*self.packet).data = self.input.as_mut_ptr();
             (*self.packet).size = data.len() as i32;
             let rc = sys::avcodec_send_packet(self.ctx, self.packet);
@@ -621,7 +682,7 @@ impl H264Decoder {
         }
         let (w, h) = (f.width as usize, f.height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let plane = |i: usize, rows: usize| std::slice::from_raw_parts(f.data[i], f.linesize[i] as usize * rows);
+        let plane = |i: usize, rows: usize| kept::plane(f, i, f.linesize[i].max(0) as usize * rows);
         let fmt = f.format;
         // What the stream said of its colours is on the decoder's own frame (a picture
         // copied from the GPU doesn't carry it).
@@ -639,7 +700,7 @@ impl H264Decoder {
             return Ok(Picture {
                 width: w as u32,
                 height: h as u32,
-                planes: [plane(0, h), plane(1, ch), plane(2, ch)],
+                planes: [plane(0, h)?, plane(1, ch)?, plane(2, ch)?],
                 strides: [f.linesize[0] as u32, f.linesize[1] as u32, f.linesize[2] as u32],
                 bt709,
                 full_range,
@@ -651,7 +712,7 @@ impl H264Decoder {
         // NV12: split the interleaved chroma. The planes get half the luma stride (as
         // libavcodec's own 4:2:0 planes do), not just half the width: AVC444v2's combine
         // reads chroma at an offset of a quarter of the (stride-capped) aligned width.
-        let uv = plane(1, ch);
+        let uv = plane(1, ch)?;
         let stride = f.linesize[1] as usize;
         let cs = cw.max((f.linesize[0] as usize).div_ceil(2)) + 16;
         // Plus a little: the combine may read a byte past the last row.
@@ -661,7 +722,7 @@ impl H264Decoder {
         Ok(Picture {
             width: w as u32,
             height: h as u32,
-            planes: [plane(0, h), &self.u, &self.v],
+            planes: [plane(0, h)?, &self.u, &self.v],
             strides: [f.linesize[0] as u32, cs as u32, cs as u32],
             bt709,
             full_range,
@@ -689,7 +750,7 @@ const HISTORY_TOTAL: usize = 64 << 20;
 /// goes with the pixels decoded, so they are capped (about 250 pictures at 4K, 1000 at
 /// 1080p: under a second when they are mostly unchanged), and [`REPLAY_BUDGET`] stops a
 /// replay of busy pictures. Past either, the server is asked for a fresh picture instead
-/// ([`H264Decoder::take_keyframe_request`]).
+/// ([`VideoDecoder::take_keyframe_request`]).
 const HISTORY_BYTES: usize = 32 << 20;
 const HISTORY_UNITS: usize = 1800;
 const HISTORY_PIXELS: u64 = 2 << 30;
@@ -708,6 +769,7 @@ static HISTORY_KEPT: AtomicUsize = AtomicUsize::new(0);
 /// The access units a hardware decoder has decoded since the stream's last keyframe (IDR),
 /// that one included, in order.
 struct History {
+    codec: Codec,
     /// Off for a software decoder, which has nothing to fall back from.
     on: bool,
     /// True from a keyframe until the history outgrows its limits.
@@ -727,8 +789,8 @@ struct History {
 }
 
 impl History {
-    fn new(on: bool) -> Self {
-        Self { on, complete: false, bytes: Vec::new(), ends: Vec::new(), pixels: 0, parameters: Vec::new(), counted: 0 }
+    fn new(codec: Codec, on: bool) -> Self {
+        Self { codec, on, complete: false, bytes: Vec::new(), ends: Vec::new(), pixels: 0, parameters: Vec::new(), counted: 0 }
     }
 
     /// Keep access unit `unit`, just decoded into a picture of `pixels`. A keyframe starts
@@ -740,7 +802,7 @@ impl History {
             return;
         }
         let mut before = Vec::new();
-        if has_idr(unit) {
+        if has_keyframe(self.codec, unit) {
             self.clear();
             self.complete = hardware;
             before = self.missing_from(unit);
@@ -764,13 +826,13 @@ impl History {
         self.pixels = pixels;
     }
 
-    /// The parameter sets known and not in `unit`, as a byte stream: sequence parameter
-    /// sets first, which the picture parameter sets refer to.
+    /// The parameter sets known and not in `unit`, as a byte stream: those first that others
+    /// refer to.
     fn missing_from(&self, unit: &[u8]) -> Vec<u8> {
-        let own: Vec<&[u8]> = parameter_sets(unit).take(PARAMETER_SETS).collect();
+        let own: Vec<&[u8]> = parameter_sets(self.codec, unit).take(PARAMETER_SETS).collect();
         let mut out = Vec::new();
-        for kind in [7, 8] {
-            for set in self.parameters.iter().filter(|s| s[0] & 0x1F == kind && !own.contains(&s.as_slice())) {
+        for place in 0..3 {
+            for set in self.parameters.iter().filter(|s| self.codec.nal(s[0]) == Nal::Set(place) && !own.contains(&s.as_slice())) {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 out.extend_from_slice(set);
             }
@@ -781,7 +843,7 @@ impl History {
     /// Remember `unit`'s parameter sets, each once and the latest last, the oldest
     /// forgotten past [`PARAMETER_SETS`] or [`PARAMETER_BYTES`].
     fn learn(&mut self, unit: &[u8]) {
-        for set in parameter_sets(unit) {
+        for set in parameter_sets(self.codec, unit) {
             if let Some(i) = self.parameters.iter().position(|s| s == set) {
                 self.parameters[i..].rotate_left(1);
                 continue;
@@ -843,9 +905,28 @@ impl Drop for History {
     }
 }
 
-/// The access units (frames) of an Annex B byte stream, in order: each from the start
+/// The beginning of HEVC stream `stream`, up to the end of its first picture, of one slice.
+fn first_picture(stream: &[u8]) -> &[u8] {
+    let mut starts = stream.windows(4).enumerate().filter(|(_, w)| w[..3] == [0, 0, 1]);
+    let sliced = starts.find(|(_, w)| matches!(Codec::Hevc.nal(w[3]), Nal::Key | Nal::Slice));
+    &stream[..sliced.and(starts.next()).map_or(stream.len(), |(at, _)| at)]
+}
+
+/// The pictures of an HEVC stream of one slice each, in order, each with what comes ahead of
+/// it: for tests, which have such streams in a file.
+pub fn hevc_pictures(mut stream: &[u8]) -> Vec<&[u8]> {
+    let mut all = Vec::new();
+    while !stream.is_empty() {
+        let (one, more) = stream.split_at(first_picture(stream).len());
+        all.push(one);
+        stream = more;
+    }
+    all
+}
+
+/// The access units (frames) of an Annex B byte stream of H.264, in order: each from the start
 /// code of its first NAL unit to the next one's. For a caller that is given several
-/// frames in a row ([`H264Decoder::decode`] takes one). A unit begins, once the one
+/// frames in a row ([`VideoDecoder::decode`] takes one). A unit begins, once the one
 /// before has a slice, at a delimiter, a parameter set, supplemental information, or a
 /// slice that starts a picture (its `first_mb_in_slice` is 0: the first bit after the
 /// NAL unit's header is set). Bytes with no start code at all are one unit.
@@ -875,19 +956,19 @@ pub fn access_units(data: &[u8]) -> Vec<&[u8]> {
     units
 }
 
-/// The parameter sets (NAL unit types 7 and 8) of Annex B access unit `unit`, with no start
+/// The parameter sets of Annex B access unit `unit` of a stream in `codec`, with no start
 /// codes: those before its first slice, where they belong, so a picture isn't searched.
-fn parameter_sets(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
+fn parameter_sets(codec: Codec, unit: &[u8]) -> impl Iterator<Item = &[u8]> {
     let start = |from: usize| unit[from..].windows(3).position(|w| w == [0, 0, 1]).map(|i| from + i);
     let mut next = start(0);
     std::iter::from_fn(move || loop {
         let begin = next? + 3;
-        let kind = unit.get(begin)? & 0x1F;
-        if matches!(kind, 1..=5) {
+        let kind = codec.nal(*unit.get(begin)?);
+        if matches!(kind, Nal::Key | Nal::Slice) {
             return None;
         }
         next = start(begin);
-        if matches!(kind, 7 | 8) {
+        if matches!(kind, Nal::Set(_)) {
             let nal = &unit[begin..next.unwrap_or(unit.len())];
             // The zeros before the next start code aren't its own (a NAL unit ends in a 1 bit).
             let end = nal.iter().rposition(|&b| b != 0)? + 1;
@@ -897,17 +978,22 @@ fn parameter_sets(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// True if Annex B access unit `unit` has parameter sets and no slice.
-fn only_parameter_sets(unit: &[u8]) -> bool {
-    parameter_sets(unit).next().is_some() && !unit.windows(4).any(|w| w[..3] == [0, 0, 1] && matches!(w[3] & 0x1F, 1..=5))
+fn only_parameter_sets(codec: Codec, unit: &[u8]) -> bool {
+    parameter_sets(codec, unit).next().is_some() && !unit.windows(4).any(|w| w[..3] == [0, 0, 1] && matches!(codec.nal(w[3]), Nal::Key | Nal::Slice))
 }
 
-/// True if Annex B access unit `unit` holds an IDR slice (NAL unit type 5): a picture
-/// that needs none before it.
+/// True if Annex B access unit `unit` of H.264 holds an IDR slice: a picture that needs none
+/// before it.
 pub fn has_idr(unit: &[u8]) -> bool {
-    unit.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5)
+    has_keyframe(Codec::H264, unit)
 }
 
-impl Drop for H264Decoder {
+/// True if `unit`, coded with `codec`, holds a picture that needs none before it.
+fn has_keyframe(codec: Codec, unit: &[u8]) -> bool {
+    unit.windows(4).any(|w| w[..3] == [0, 0, 1] && codec.nal(w[3]) == Nal::Key)
+}
+
+impl Drop for VideoDecoder {
     fn drop(&mut self) {
         unsafe {
             sys::av_packet_free(&mut self.packet);
@@ -977,7 +1063,7 @@ mod tests {
 
     #[test]
     fn decoder_opens_and_rejects_garbage() {
-        let mut d = H264Decoder::open(Backend::Software).expect("H.264 decoder");
+        let mut d = VideoDecoder::open(Backend::Software).expect("H.264 decoder");
         assert!(d.decode(&[]).is_err());
         // Not a valid stream: either an error or no picture, never a panic.
         let r = d.decode(&[0, 0, 0, 1, 0x65, 0xFF, 0x00, 0x12]);
@@ -1088,6 +1174,7 @@ mod tests {
             frame_colorspace: offset_of!(sys::AVFrame, colorspace),
             frame_hw_frames_ctx: offset_of!(sys::AVFrame, hw_frames_ctx),
             frames_device_ctx: offset_of!(sys::AVHWFramesContext, device_ctx),
+            frames_sw_format: offset_of!(sys::AVHWFramesContext, sw_format),
             frames_width: offset_of!(sys::AVHWFramesContext, width),
             frames_height: offset_of!(sys::AVHWFramesContext, height),
             device_hwctx: offset_of!(sys::AVHWDeviceContext, hwctx),
@@ -1123,7 +1210,7 @@ mod tests {
         let units = access_units(&stream);
         let run = |b: Backend| -> Result<(Vec<u64>, usize), String> {
             use std::hash::{Hash, Hasher};
-            let mut d = H264Decoder::open(b)?;
+            let mut d = VideoDecoder::open(b)?;
             let (mut sums, mut own, mut spent) = (Vec::new(), 0, std::time::Duration::ZERO);
             for u in &units {
                 let t = std::time::Instant::now();
@@ -1155,7 +1242,7 @@ mod tests {
     #[test]
     fn automatic_choice_always_opens() {
         // Some backend always works: software at worst.
-        assert!(H264Decoder::new(1920, 1080).is_ok());
+        assert!(VideoDecoder::new(1920, 1080).is_ok());
     }
 
     /// A 64×64 Annex B stream from x264: an IDR (with its SPS and PPS) and five P-frames,
@@ -1196,7 +1283,7 @@ mod tests {
         let units = units();
         assert_eq!(units.len(), 6);
         assert!(has_idr(units[0]) && !units[1..].iter().any(|u| has_idr(u)));
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
         for u in &units {
             let p = d.decode(u).unwrap().expect("a picture per unit");
             assert_eq!((p.width, p.height), (64, 64));
@@ -1212,11 +1299,11 @@ mod tests {
         assert_eq!(max_pixels(1366, 768), 1408 * 768);
         assert_eq!(max_pixels(16, 16), 64 * 16);
         let idr = units()[0];
-        let mut small = H264Decoder::new(16, 16).unwrap();
+        let mut small = VideoDecoder::new(16, 16).unwrap();
         assert!(!matches!(small.decode(idr), Ok(Some(_))));
-        let mut fits = H264Decoder::new(64, 64).unwrap();
+        let mut fits = VideoDecoder::new(64, 64).unwrap();
         assert!(matches!(fits.decode(idr), Ok(Some(_))));
-        let mut wide = H264Decoder::new(40, 64).unwrap();
+        let mut wide = VideoDecoder::new(40, 64).unwrap();
         assert!(matches!(wide.decode(idr), Ok(Some(_))), "64 wide fits a 40-wide surface's aligned limit");
     }
 
@@ -1226,18 +1313,18 @@ mod tests {
     #[test]
     fn falling_back_mid_stream_replays_since_the_keyframe() {
         let units = units();
-        let mut whole = H264Decoder::open(Backend::Software).unwrap();
+        let mut whole = VideoDecoder::open(Backend::Software).unwrap();
         for u in &units[..4] {
             whole.decode(u).unwrap();
         }
         let expected = luma(&whole.decode(units[4]).unwrap().unwrap());
 
-        let mut fresh = H264Decoder::open(Backend::Software).unwrap();
+        let mut fresh = VideoDecoder::open(Backend::Software).unwrap();
         assert!(!matches!(fresh.decode(units[4]), Ok(Some(p)) if luma(&p) == expected));
 
         // A decoder that keeps its history, as a hardware one does.
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        d.history = History::new(true);
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        d.history = History::new(Codec::H264, true);
         for u in &units[..4] {
             d.decode(u).unwrap();
         }
@@ -1253,14 +1340,14 @@ mod tests {
     #[test]
     fn falling_back_without_the_stream_wants_a_keyframe() {
         let units = units();
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        d.history = History::new(true);
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        d.history = History::new(Codec::H264, true);
         d.fall_back(REPLAY_BUDGET).unwrap();
         assert!(d.take_keyframe_request());
         assert!(!d.take_keyframe_request(), "asked once");
 
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        d.history = History::new(true);
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        d.history = History::new(Codec::H264, true);
         for u in &units[..4] {
             d.decode(u).unwrap();
         }
@@ -1276,11 +1363,11 @@ mod tests {
     fn a_keyframe_after_an_incomplete_fall_back_needs_no_parameter_sets() {
         let units = units();
         let (_, bare) = split_keyframe();
-        let mut fresh = H264Decoder::open(Backend::Software).unwrap();
+        let mut fresh = VideoDecoder::open(Backend::Software).unwrap();
         assert!(!matches!(fresh.decode(&bare), Ok(Some(_))), "a decoder that never had the sets can't");
 
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        d.history = History::new(true);
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        d.history = History::new(Codec::H264, true);
         for u in &units[..3] {
             d.decode(u).unwrap();
         }
@@ -1296,7 +1383,7 @@ mod tests {
     /// The test stream's keyframe unit in two: its parameter sets, and the rest.
     fn split_keyframe() -> (Vec<u8>, Vec<u8>) {
         let idr = units()[0];
-        let sets: Vec<u8> = parameter_sets(idr).flat_map(|s| [&[0, 0, 0, 1], s].concat()).collect();
+        let sets: Vec<u8> = parameter_sets(Codec::H264, idr).flat_map(|s| [&[0, 0, 0, 1], s].concat()).collect();
         let slice = idr.windows(4).position(|w| w[..3] == [0, 0, 1] && w[3] & 0x1F == 5).unwrap();
         (sets, idr[slice - 1..].to_vec())
     }
@@ -1304,12 +1391,12 @@ mod tests {
     #[test]
     fn parameter_sets_are_found_before_the_first_slice() {
         let unit = [0, 0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 1, 0, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 6, 5, 0, 0, 1, 0x65, 8, 0, 0, 1, 0x68, 9];
-        assert_eq!(parameter_sets(&unit).collect::<Vec<_>>(), [&[0x67, 1, 0, 2][..], &[0x68, 3]]);
-        assert_eq!(parameter_sets(&[0, 0, 1, 0x67, 5]).collect::<Vec<_>>(), [[0x67, 5]]);
-        assert_eq!(parameter_sets(&[0, 0, 1]).count() + parameter_sets(&[]).count() + parameter_sets(&[0, 0, 1, 0x65]).count(), 0);
-        let kinds: Vec<u8> = parameter_sets(units()[0]).map(|s| s[0] & 0x1F).collect();
+        assert_eq!(parameter_sets(Codec::H264, &unit).collect::<Vec<_>>(), [&[0x67, 1, 0, 2][..], &[0x68, 3]]);
+        assert_eq!(parameter_sets(Codec::H264, &[0, 0, 1, 0x67, 5]).collect::<Vec<_>>(), [[0x67, 5]]);
+        assert_eq!(parameter_sets(Codec::H264, &[0, 0, 1]).count() + parameter_sets(Codec::H264, &[]).count() + parameter_sets(Codec::H264, &[0, 0, 1, 0x65]).count(), 0);
+        let kinds: Vec<u8> = parameter_sets(Codec::H264, units()[0]).map(|s| s[0] & 0x1F).collect();
         assert_eq!(kinds, [7, 8]);
-        assert!(only_parameter_sets(&split_keyframe().0) && !only_parameter_sets(units()[0]) && !only_parameter_sets(&[1, 2, 3]));
+        assert!(only_parameter_sets(Codec::H264, &split_keyframe().0) && !only_parameter_sets(Codec::H264, units()[0]) && !only_parameter_sets(Codec::H264, &[1, 2, 3]));
     }
 
     /// Parameter sets sent once, in a unit of their own, are replayed with every keyframe
@@ -1318,14 +1405,14 @@ mod tests {
     fn keyframes_without_parameter_sets_are_replayed_with_the_earlier_ones() {
         let units = units();
         let (sets, bare) = split_keyframe();
-        let mut whole = H264Decoder::open(Backend::Software).unwrap();
+        let mut whole = VideoDecoder::open(Backend::Software).unwrap();
         for u in &units[..2] {
             whole.decode(u).unwrap();
         }
         let expected = luma(&whole.decode(units[2]).unwrap().unwrap());
 
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        d.history = History::new(true);
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        d.history = History::new(Codec::H264, true);
         assert!(d.decode(&sets).unwrap().is_none(), "no picture yet, and no error");
         for u in [&bare, units[1], &bare, units[1]] {
             assert!(d.decode(u).unwrap().is_some());
@@ -1339,7 +1426,7 @@ mod tests {
     #[test]
     fn parameter_sets_kept_have_limits() {
         let set = |kind: u8, len: usize, n: u8| [&[0, 0, 1, kind][..], &vec![n; len]].concat();
-        let mut h = History::new(true);
+        let mut h = History::new(Codec::H264, true);
         for n in 1..=200 {
             h.record(&set(8, 10, n), 1, true);
         }
@@ -1363,8 +1450,8 @@ mod tests {
     #[test]
     fn a_stream_the_hardware_does_not_take_counts_as_software() {
         let units = units();
-        let mut d = H264Decoder::open(Backend::Software).unwrap();
-        (d.backend, d.history) = (Backend::Cuda, History::new(true));
+        let mut d = VideoDecoder::open(Backend::Software).unwrap();
+        (d.backend, d.history) = (Backend::Cuda, History::new(Codec::H264, true));
         assert_eq!(d.decoded_by(), Backend::Cuda);
         for u in &units[..3] {
             assert!(d.decode(u).unwrap().is_some());
@@ -1385,7 +1472,7 @@ mod tests {
     #[test]
     fn history_starts_at_a_keyframe_and_has_limits() {
         let units = units();
-        let mut h = History::new(true);
+        let mut h = History::new(Codec::H264, true);
         h.record(units[1], 1, true);
         assert!(!h.complete(), "no keyframe yet");
         h.record(units[0], 1, true);
@@ -1399,7 +1486,7 @@ mod tests {
         assert!(h.complete() && h.units().count() == 1);
         h.record(units[1], HISTORY_PIXELS, true);
         assert!(!h.complete() && h.units().count() == 0, "past the pixels' limit it is dropped");
-        let mut off = History::new(false);
+        let mut off = History::new(Codec::H264, false);
         off.record(units[0], 1, true);
         assert!(!off.complete());
     }
@@ -1409,7 +1496,7 @@ mod tests {
     #[test]
     fn history_counts_its_allocation() {
         let units = units();
-        let mut h = History::new(true);
+        let mut h = History::new(Codec::H264, true);
         h.record(units[0], 1, true);
         for i in 0..200 {
             h.record(units[1 + i % 5], 1, true);

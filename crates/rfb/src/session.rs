@@ -433,8 +433,15 @@ where
     Ok(SessionHandle { tx, shared, thread: Some(thread) })
 }
 
+/// Have the kernel watch `stream` for a link that died without a word, as it does a session's
+/// own connection: for a caller whose way there ends in a socket of its own
+/// ([`Session::connect_by`]).
+pub fn watch(stream: &TcpStream, k: Keepalive) -> io::Result<()> {
+    crate::transport::keep_alive(stream.as_fd(), k.quiet, k.dead())
+}
+
 /// A TCP connection to `host`: the first of its addresses that takes one.
-fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+pub fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     // The name is the user's or a file's, and is shown in the error.
     let name = crate::wire::shown(host.as_bytes());
     let addresses: Vec<SocketAddr> = match (host, port).to_socket_addrs() {

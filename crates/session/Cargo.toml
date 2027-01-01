@@ -24,6 +24,8 @@ remote = { path = "../remote" }
 freerdp = { path = "../freerdp" }
 # Our own RFB client: VNC's module.
 rfb = { path = "../rfb" }
+# The way to the consoles of Proxmox VE's machines, which speak VNC.
+proxmox = { path = "../proxmox" }
 # A server's certificate, for the sign-in's questions.
 tls = { path = "../tls" }
 # SPICE's module: spice-client-glib, loaded when a SPICE connection is made.
@@ -70,6 +72,8 @@ sctk-adwaita = "0.12"
 [dev-dependencies]
 # Certificates for the tests.
 tls = { path = "../tls", features = ["testing"] }
+# The stand-in for Proxmox, which the smoke scripts run (an example of that crate's).
+proxmox = { path = "../proxmox", features = ["testing"] }
 # The streams recorded from real VNC servers, and the crate's own drawing of them, to
 # hold the picture without the GPU against (desktop.rs).
 rfb = { path = "../rfb", features = ["testserver"] }

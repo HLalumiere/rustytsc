@@ -188,6 +188,10 @@ impl SettingsRef {
         use rdpfile::catalog::{Applies, SETTINGS};
         for s in SETTINGS {
             let Applies::FreeRdp(name) = s.applies else { continue };
+            // A system's FreeRDP may not know these.
+            if cfg!(not(freerdp_hevc)) && name.starts_with("GfxCodecHEVC") {
+                continue;
+            }
             let text = match s.ty {
                 rdpfile::ValueType::Int => {
                     let Some(v) = file.get_int(s.key) else { continue };
@@ -216,8 +220,11 @@ impl SettingsRef {
     ///
     /// The other way round, H.264 on with AVC444 off: a 10.x capability set can't say
     /// "AVC420 only", so none is offered and the server stays at 8.1, which can. FreeRDP
-    /// left them out by itself until 3.34.
+    /// left them out by itself until 3.34. HEVC's sets come after those, so it goes too.
     pub fn no_avc444_without_h264(&mut self) -> Result<(), Error> {
+        if !(self.get_bool(B::FreeRDP_GfxH264) && self.get_bool(B::FreeRDP_GfxAVC444)) {
+            self.want_hevc(false, false)?;
+        }
         if !self.get_bool(B::FreeRDP_GfxH264) {
             self.set_bool(B::FreeRDP_GfxAVC444, false)?;
             self.set_bool(B::FreeRDP_GfxAVC444v2, false)?;
@@ -226,6 +233,11 @@ impl SettingsRef {
             self.set_u32(U::FreeRDP_GfxCapsFilter, filter | GFX_CAPS_FROM_10)?;
         }
         Ok(())
+    }
+
+    fn want_hevc(&mut self, on: bool, full: bool) -> Result<(), Error> {
+        // SAFETY: our own settings.
+        if unsafe { crate::hevc::want(self.ptr, on, full) } { Ok(()) } else { Err(Error::Setting("HEVC")) }
     }
 
     /// Read a string setting as an owned copy; `None` if unset. Invalid UTF-8 is replaced.
@@ -423,6 +435,10 @@ impl SettingsRef {
         self.set_bool(B::FreeRDP_GfxH264, true)?;
         self.set_bool(B::FreeRDP_GfxAVC444, true)?;
         self.set_bool(B::FreeRDP_GfxAVC444v2, true)?;
+        // HEVC only where it is asked for: a server is then offered versions of the graphics
+        // pipeline that Microsoft hasn't written down, which was never tried with Windows. (And
+        // as far as the GPU decodes it: `gfx::hevc_taken`.)
+        self.want_hevc(false, true)?;
         self.set_bool(B::FreeRDP_GfxProgressive, true)?;
         self.set_bool(B::FreeRDP_GfxProgressiveV2, true)?;
         self.set_bool(B::FreeRDP_RemoteFxCodec, true)?;
@@ -907,6 +923,10 @@ x(/) (the whole file system), /(x) (the whole file system), /data/.. (the whole 
         s.apply_client_defaults().unwrap();
         for c in SETTINGS {
             let Applies::FreeRdp(name) = c.applies else { continue };
+            // (Skipped as `apply_rdp_file` does.)
+            if cfg!(not(freerdp_hevc)) && name.starts_with("GfxCodecHEVC") {
+                continue;
+            }
             let now = s.get_by_name(name).unwrap_or_else(|| panic!("{}: FreeRDP has no {name}", c.key));
             let boolean = SettingsRef::is_bool_setting(name).unwrap();
             let want = match (c.ty, c.default) {
@@ -987,6 +1007,22 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         assert_eq!(with("full address:s:h\nrustytsc h264:i:0\n"), (false, false, false));
         // `--set` without a file: only the key, so FreeRDP's parser has nothing to read.
         assert_eq!(with("rustytsc h264:i:0\n"), (false, false, false));
+        // HEVC is for where AVC444 is: off by itself, on where asked for, and off with either.
+        #[cfg(freerdp_hevc)]
+        {
+            let hevc = |text: &str| {
+                let mut s = Settings::new().unwrap();
+                s.apply_client_defaults().unwrap();
+                s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+                (s.get_bool(B::FreeRDP_GfxCodecHEVC), s.get_bool(B::FreeRDP_GfxCodecHEVC444))
+            };
+            assert!(!hevc("full address:s:h\n").0);
+            assert_eq!(hevc("full address:s:h\nrustytsc hevc:i:1\n"), (true, true));
+            assert_eq!(hevc("full address:s:h\nrustytsc hevc:i:1\nrustytsc hevc444:i:0\n"), (true, false));
+            for off in ["avc444", "h264"] {
+                assert_eq!(hevc(&format!("full address:s:h\nrustytsc {off}:i:0\nrustytsc hevc:i:1\n")), (false, false));
+            }
+        }
         // Asked for in the file, AVC444 still needs H.264.
         assert_eq!(with("full address:s:h\nrustytsc h264:i:0\nrustytsc avc444:i:1\nrustytsc avc444v2:i:1\n"), (false, false, false));
         // Auto-detect makes FreeRDP's file parser turn all three on; the catalog comes after.

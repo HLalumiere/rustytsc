@@ -1738,9 +1738,11 @@ Only when {}", why.join(" and "));
         {
             // What the Computer field holds, as typed (with its protocol's name, where the
             // address alone doesn't say it): choosing it fills that field again.
-            let typed = model::recent_name(&file);
-            let r = Recent::add(typed.as_deref().unwrap_or(&host), Some(&self.user.text()));
-            *self.recent.borrow_mut() = r;
+            // (Nothing for an address that would be of no use without the rest.)
+            let only_another = file.get_str("full address").is_none_or(|a| a.trim().is_empty());
+            if let Some(typed) = model::recent_name(&file).or_else(|| only_another.then(|| host.clone())) {
+                *self.recent.borrow_mut() = Recent::add(&typed, Some(&self.user.text()));
+            }
         }
         let temp = match store::SessionFile::new("connect", &bytes) {
             Ok(t) => t,

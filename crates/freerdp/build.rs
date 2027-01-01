@@ -11,6 +11,11 @@ fn main() {
     // `freerdp_3_12`: freerdp_persist_credentials, which reaches the settings FreeRDP
     // goes back to for a reconnect (`forget_passwords`).
     println!("cargo::rustc-check-cfg=cfg(freerdp_3_12)");
+    // `freerdp_hevc`: FreeRDP is ours, built with HEVC in the graphics pipeline (src/hevc.rs).
+    println!("cargo::rustc-check-cfg=cfg(freerdp_hevc)");
+    if std::env::var_os("DEP_FREERDP3_HEVC").is_some() {
+        println!("cargo:rustc-cfg=freerdp_hevc");
+    }
     if let Ok(dir) = std::env::var("DEP_FREERDP3_LIBDIR") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }
