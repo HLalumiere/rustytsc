@@ -1435,6 +1435,9 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 );
                 if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(vec![rect]) }
             }
+            // (Offered by our own FreeRDP alone. A system's may hand it on unasked, in a message
+            // laid out as its version has it: not read.)
+            hevc::HEVC420 | hevc::HEVC444 if !cfg!(freerdp_hevc) => return OK,
             C::RDPGFX_CODECID_CAVIDEO => remotefx(s, (*codecs).rfx, cmd),
             C::RDPGFX_CODECID_CAPROGRESSIVE => progressive(s, (*codecs).progressive, cmd, p.frame_id),
             C::RDPGFX_CODECID_AVC420 | C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 | hevc::HEVC420 | hevc::HEVC444 => {

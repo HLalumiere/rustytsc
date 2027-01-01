@@ -682,7 +682,7 @@ impl VideoDecoder {
         }
         let (w, h) = (f.width as usize, f.height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let plane = |i: usize, rows: usize| std::slice::from_raw_parts(f.data[i], f.linesize[i] as usize * rows);
+        let plane = |i: usize, rows: usize| kept::plane(f, i, f.linesize[i].max(0) as usize * rows);
         let fmt = f.format;
         // What the stream said of its colours is on the decoder's own frame (a picture
         // copied from the GPU doesn't carry it).
@@ -700,7 +700,7 @@ impl VideoDecoder {
             return Ok(Picture {
                 width: w as u32,
                 height: h as u32,
-                planes: [plane(0, h), plane(1, ch), plane(2, ch)],
+                planes: [plane(0, h)?, plane(1, ch)?, plane(2, ch)?],
                 strides: [f.linesize[0] as u32, f.linesize[1] as u32, f.linesize[2] as u32],
                 bt709,
                 full_range,
@@ -712,7 +712,7 @@ impl VideoDecoder {
         // NV12: split the interleaved chroma. The planes get half the luma stride (as
         // libavcodec's own 4:2:0 planes do), not just half the width: AVC444v2's combine
         // reads chroma at an offset of a quarter of the (stride-capped) aligned width.
-        let uv = plane(1, ch);
+        let uv = plane(1, ch)?;
         let stride = f.linesize[1] as usize;
         let cs = cw.max((f.linesize[0] as usize).div_ceil(2)) + 16;
         // Plus a little: the combine may read a byte past the last row.
@@ -722,7 +722,7 @@ impl VideoDecoder {
         Ok(Picture {
             width: w as u32,
             height: h as u32,
-            planes: [plane(0, h), &self.u, &self.v],
+            planes: [plane(0, h)?, &self.u, &self.v],
             strides: [f.linesize[0] as u32, cs as u32, cs as u32],
             bt709,
             full_range,

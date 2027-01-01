@@ -251,6 +251,18 @@ fn coded_of(size: (u32, u32), shows: (u32, u32), coded: (u32, u32)) -> (u32, u32
     if size == shows { (coded.0.max(size.0), coded.1.max(size.1)) } else { whole }
 }
 
+/// Plane `i` of `f`, a picture in our memory: `length` bytes, or as many as there are. Of a
+/// picture that is cut off on the left the last row ends that much sooner. Who reads it looks at
+/// how long it is.
+///
+/// # Safety
+/// `f` is a picture of libavcodec's or libavutil's, which stays as it is for as long as this is used.
+pub(super) unsafe fn plane<'a>(f: *const sys::AVFrame, i: usize, length: usize) -> Result<&'a [u8], String> {
+    let buffer = sys::av_frame_get_plane_buffer(f, i as i32).as_ref().ok_or("a plane without memory")?;
+    let from = ((*f).data[i] as usize).checked_sub(buffer.data as usize).ok_or("bad picture layout")?;
+    Ok(std::slice::from_raw_parts((*f).data[i], length.min(buffer.size.saturating_sub(from))))
+}
+
 /// How `f`, ours or the hardware's, has its colours.
 unsafe fn colours(f: *const sys::AVFrame) -> Result<Colours, String> {
     match at!(frame, f, hw_frames_ctx).as_ref() {
@@ -355,7 +367,7 @@ impl Kept {
     }
 
     fn in_memory(&self, f: &sys::AVFrame) -> Result<Memory<'_>, String> {
-        let plane = |i: usize, (across, rows): (usize, usize)| {
+        let of = |i: usize, (across, rows): (usize, usize)| {
             if rows == 0 {
                 return Ok((&[][..], 0));
             }
@@ -363,19 +375,11 @@ impl Kept {
             if f.data[i].is_null() || stride < across {
                 return Err("bad picture layout".to_string());
             }
-            // Of a picture that is cut off on the left the last row ends that much sooner: no further
-            // than the memory goes. Who reads it looks at how long it is.
-            // SAFETY: our own frame, whose plane points into its buffer.
-            let length = unsafe {
-                let buffer = sys::av_frame_get_plane_buffer(self.frame.0, i as i32).as_ref().ok_or("a plane without memory")?;
-                let from = (f.data[i] as usize).checked_sub(buffer.data as usize).ok_or("bad picture layout")?;
-                (stride * rows).min(buffer.size.saturating_sub(from))
-            };
-            // SAFETY: libavutil's plane, which has so many bytes.
-            Ok((unsafe { std::slice::from_raw_parts(f.data[i], length) }, stride))
+            // SAFETY: our own frame.
+            Ok((unsafe { plane(self.frame.0, i, stride * rows) }?, stride))
         };
         let [y, u, v] = self.colours.planes((self.size.0 as usize, self.size.1 as usize));
-        Ok(Memory::System { planes: [plane(0, y)?, plane(1, u)?, plane(2, v)?] })
+        Ok(Memory::System { planes: [of(0, y)?, of(1, u)?, of(2, v)?] })
     }
 
     fn descriptors(&self) -> Result<Memory<'_>, String> {
@@ -523,6 +527,14 @@ mod tests {
             let buffer = unsafe { &*sys::av_frame_get_plane_buffer(cut.frame.0, i as i32) };
             assert!(bytes.as_ptr() as usize + bytes.len() <= buffer.data as usize + buffer.size, "plane {i}");
         }
+        // (The same for a caller that takes them by `decode`, as VNC's does.)
+        let mut d = VideoDecoder::open_limited(crate::Codec::Hevc, Backend::Software, 0, 0).unwrap();
+        d.decode(crate::hevc_pictures(include_bytes!("../testdata/cropped.hevc"))[0]).unwrap().expect("a picture");
+        let frame = d.frame;
+        // SAFETY: the decoder's own frame, which stays until the next picture.
+        let ends = (0..3).map(|i| unsafe { (*sys::av_frame_get_plane_buffer(frame, i)).data as usize + (*sys::av_frame_get_plane_buffer(frame, i)).size }).collect::<Vec<_>>();
+        let all = unsafe { d.picture(0..192) }.unwrap();
+        assert!(all.width == 128 && all.planes.iter().zip(ends).all(|(p, end)| p.as_ptr() as usize + p.len() <= end));
         // And it is that part of the picture.
         let (whole, cut) = (packed(&whole), packed(&cut));
         let right = |from: usize, across: usize, rows: usize, skip: usize| whole[from..][..across * rows].chunks(across).flat_map(move |row| row[skip..].to_vec()).collect::<Vec<_>>();
