@@ -1344,7 +1344,7 @@ unsafe fn desktop_area(ctx: *mut sys::rdpContext) -> sys::RECTANGLE_16 {
 
 /// Ask the server to draw the whole desktop afresh, for a graphics decoder that lost its
 /// reference pictures (an H.264 stream whose hardware decoder failed, see
-/// `media::H264Decoder::take_keyframe_request`): display updates off and on again, as
+/// `media::VideoDecoder::take_keyframe_request`): display updates off and on again, as
 /// when the picture comes back on screen, or a Refresh Rect where the server or the
 /// settings leave Suppress Output out.
 ///

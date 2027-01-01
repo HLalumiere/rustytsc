@@ -133,6 +133,9 @@ fn vendored() -> Vec<PathBuf> {
             // it; /tcp-only (SupportMultitransportUdp off) declines it. Lossy UDP isn't in
             // FreeRDP.
             "WITH_RDPEUDP",
+            // HEVC through the graphics pipeline, as Azure has it: agreeing on
+            // it and taking its messages apart. We decode it ourselves (crates/media).
+            "WITH_GFX_AZURE",
             "CHANNEL_URBDRC",
             "CHANNEL_URBDRC_CLIENT",
             "CHANNEL_RDPECAM",
@@ -169,7 +172,6 @@ fn vendored() -> Vec<PathBuf> {
             // FreeRDP-only extensions with unstable ABI; not used by Windows servers.
             "WITH_GFX_AV1",
             "WITH_GFX_AV2",
-            "WITH_GFX_AZURE",
             // Channels new in 3.35 whose clients FreeRDP loads by itself with UDP or a plugin:
             // the mouse cursor's (MS-RDPEMSC), which would answer the server beside ours
             // (crates/freerdp/src/mousecursor.rs); the core input's (MS-RDPECI), which would
@@ -217,6 +219,8 @@ fn vendored() -> Vec<PathBuf> {
     // Exposed to dependents as DEP_FREERDP3_LIBDIR / DEP_FREERDP3_ROOT.
     println!("cargo:libdir={}", libdir.display());
     println!("cargo:root={}", dst.display());
+    // It has HEVC (`WITH_GFX_AZURE`, above), as DEP_FREERDP3_HEVC.
+    println!("cargo:hevc=1");
 
     let inc = dst.join("include");
     vec![inc.join("freerdp3"), inc.join("winpr3")]

@@ -18,6 +18,7 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+use crate::hevc;
 use crate::session::{guard, state, PIXEL_FORMAT_BGRA32 as BGRA32};
 use crate::sys;
 use crate::Rect;
@@ -36,19 +37,19 @@ const MAX_DESKTOP_SIDE: u32 = 32766;
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
-/// Most pixels one fill, copy, cache blit or H.264 update may cover, in surfaces of its
+/// Most pixels one fill, copy, cache blit or video update may cover, in surfaces of its
 /// size: rdpgfx takes up to 65535 rectangles or points a PDU, each up to the whole
 /// surface, which would keep the channel's thread (and the GPU) busy for many minutes.
 /// Real updates cover a surface at most once or twice.
 const MAX_COVER: u64 = 16;
-/// Largest total of pixels in surfaces with an H.264 decoder: one 8K desktop, or eight
+/// Largest total of pixels in surfaces with a video decoder: one 8K desktop, or eight
 /// 4K monitors. Each decoder keeps up to 23 pictures of its surface's size (16 references,
-/// the one being decoded and those handed out to be drawn, 1.5 bytes a pixel) plus the
-/// GPU's 4:4:4 planes (3 bytes a pixel), so this bounds what a server's streams can make us
-/// hold to about 2.5 GB, where the
-/// surface budget alone would allow several times that.
-const MAX_H264_PIXELS: u64 = 8192 * 8192;
-/// Most H.264 decoders at once, however small their surfaces: each is a codec context
+/// the one being decoded and those handed out to be drawn, 1.5 bytes a pixel, or 3 in
+/// HEVC with full colour) plus the GPU's 4:4:4 planes (3 bytes a pixel), so this bounds what
+/// a server's streams can make us hold to about 2.5 GB, or twice that, where the surface
+/// budget alone would allow several times as much.
+const MAX_VIDEO_PIXELS: u64 = 8192 * 8192;
+/// Most video decoders at once, however small their surfaces: each is a codec context
 /// with buffers of its own, and a session of the GPU's decoder. Servers stream a desktop
 /// as one surface a monitor (at most 16), or one a RemoteApp window.
 const MAX_DECODERS: usize = 64;
@@ -79,12 +80,12 @@ pub(crate) struct Pipeline {
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
     cache_pixels: u64,
-    /// Pixels in all surfaces with an H.264 decoder (for [`MAX_H264_PIXELS`]).
-    h264_pixels: u64,
+    /// Pixels in all surfaces with a video decoder (for [`MAX_VIDEO_PIXELS`]).
+    video_pixels: u64,
     /// Those surfaces (for [`MAX_DECODERS`]).
     decoders: usize,
-    /// A decoder was refused for [`MAX_H264_PIXELS`] or [`MAX_DECODERS`] (said once).
-    h264_refused: bool,
+    /// A decoder was refused for [`MAX_VIDEO_PIXELS`] or [`MAX_DECODERS`] (said once).
+    video_refused: bool,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
     /// When the frame being batched began to arrive.
@@ -99,6 +100,9 @@ pub(crate) struct Pipeline {
     caps: Vec<u8>,
     /// The capability version the server confirmed.
     version: u32,
+    /// The server knows [`OURS`], which was offered, and sends HEVC in two pictures.
+    split: bool,
+    split_offered: bool,
     restarting: Restarting,
     recovery: Recovery,
 }
@@ -132,8 +136,8 @@ impl Restarting {
     }
 }
 
-/// What to do about an H.264 decoder that lost its reference pictures
-/// (`media::H264Decoder::lost`): nothing it is sent shows until a keyframe, and a server
+/// What to do about a video decoder that lost its reference pictures
+/// (`media::VideoDecoder::lost`): nothing it is sent shows until a keyframe, and a server
 /// sends one only when a stream starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
@@ -239,8 +243,8 @@ impl Pipeline {
         let px = u64::from(s.width) * u64::from(s.height);
         self.pixels -= px;
         self.shown -= s.shown;
-        if s.h264.is_some() {
-            self.h264_pixels -= px;
+        if s.video.is_some() {
+            self.video_pixels -= px;
             self.decoders -= 1;
         }
     }
@@ -264,28 +268,32 @@ impl Pipeline {
         }
     }
 
-    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`] and
-    /// [`MAX_DECODERS`]. False if it has none after all.
-    fn decoder(&mut self, s: &mut Surface) -> bool {
-        if s.h264.is_some() {
+    /// Give surface `s` a decoder for `codec` if it has none, or one for the other codec,
+    /// within [`MAX_VIDEO_PIXELS`] and [`MAX_DECODERS`]. False if it has none after all.
+    fn decoder(&mut self, s: &mut Surface, codec: media::Codec) -> bool {
+        if s.video.as_ref().is_some_and(|d| d.codec() == codec) {
             return true;
         }
+        if s.video.take().is_some() {
+            self.video_pixels -= u64::from(s.width) * u64::from(s.height);
+            self.decoders -= 1;
+        }
         let px = u64::from(s.width) * u64::from(s.height);
-        if self.h264_pixels + px > MAX_H264_PIXELS || self.decoders >= MAX_DECODERS {
-            if !std::mem::replace(&mut self.h264_refused, true) {
-                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would be more than {MAX_DECODERS}, or hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
+        if self.video_pixels + px > MAX_VIDEO_PIXELS || self.decoders >= MAX_DECODERS {
+            if !std::mem::replace(&mut self.video_refused, true) {
+                eprintln!("video: surface {} ({}×{}) gets no decoder: the surfaces decoding video would be more than {MAX_DECODERS}, or hold more than {MAX_VIDEO_PIXELS} pixels", s.id, s.width, s.height);
             }
             return false;
         }
-        match media::H264Decoder::keeping(s.width, s.height) {
+        match media::VideoDecoder::keeping(codec, s.width, s.height) {
             Ok(d) => {
-                s.h264 = Some(d);
-                self.h264_pixels += px;
+                s.video = Some(d);
+                self.video_pixels += px;
                 self.decoders += 1;
                 true
             }
             Err(e) => {
-                eprintln!("H.264: {e}");
+                eprintln!("{}: {e}", codec.name());
                 false
             }
         }
@@ -328,9 +336,9 @@ struct Surface {
     /// BGRA, GDI's layout: `stride` = width·4 rounded to 16, plus 16 for SIMD over-reads.
     staging: Vec<u8>,
     stride: u32,
-    /// H.264 decoder, made on first use. (What it decodes is combined on the GPU, which
+    /// Video decoder, made on first use. (What it decodes is combined on the GPU, which
     /// keeps the surface's YUV 4:4:4 planes: [`GfxOp::Video`].)
-    h264: Option<media::H264Decoder>,
+    video: Option<media::VideoDecoder>,
     progressive: bool,
     /// ARGB: the alpha channel counts.
     alpha: bool,
@@ -381,7 +389,7 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     g.ImportCacheEntry = None;
     g.ExportCacheEntry = None;
     // FreeRDP's H.264 decoder, opened by GDI, is never used: each surface decodes with
-    // its own (media::H264Decoder). It goes, and with it a reset's reopening it.
+    // its own (media::VideoDecoder). It goes, and with it a reset's reopening it.
     if !g.codecs.is_null() && !(*g.codecs).h264.is_null() {
         sys::h264_context_free((*g.codecs).h264);
         (*g.codecs).h264 = std::ptr::null_mut();
@@ -395,11 +403,11 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
 
 /// Of the codecs `flags` names, the ones a graphics reset sizes anew: those our surface
 /// commands take from `gfx->codecs`, but planar, which keeps the size of its pictures
-/// (see crate::planar). H.264 is decoded by each surface's own decoder, so FreeRDP's
+/// (see crate::planar). H.264 and HEVC are decoded by each surface's own decoder, so FreeRDP's
 /// isn't reopened at every reset; NSCodec and interleaved aren't graphics pipeline codecs.
 fn reset_flags(flags: u32) -> u32 {
     use sys::FreeRDP_CodecFlags as F;
-    flags & !(F::FREERDP_CODEC_PLANAR | F::FREERDP_CODEC_AVC420 | F::FREERDP_CODEC_AVC444 | F::FREERDP_CODEC_NSCODEC | F::FREERDP_CODEC_INTERLEAVED)
+    flags & !(F::FREERDP_CODEC_PLANAR | F::FREERDP_CODEC_AVC420 | F::FREERDP_CODEC_AVC444 | hevc::DECODERS | F::FREERDP_CODEC_NSCODEC | F::FREERDP_CODEC_INTERLEAVED)
 }
 
 /// The session context behind an rdpgfx context (GDI's, which we keep as `custom`).
@@ -539,7 +547,7 @@ impl Surface {
     // Fills and copies run on the GPU, and in the staging buffer too: a codec that
     // writes only part of its rectangle (ClearCodec without its residual layer) uploads
     // the rest from there, which must be what the surface shows. Not mirrored: cache
-    // blits, H.264 and alpha updates (the GPU's alone; ClearCodec rarely shares a surface
+    // blits, video and alpha updates (the GPU's alone; ClearCodec rarely shares a surface
     // with them).
 
     /// `rects` (inside the surface) filled with `bgra` in the staging buffer.
@@ -715,24 +723,76 @@ fn offer_h264(sets: &mut [sys::RDPGFX_CAPSET]) {
     }
 }
 
+/// Say in `sets` what is taken of HEVC: none, or with halved colours, or with `full` ones too.
+/// Its versions, 11.1 and on, aren't written down by Microsoft and offer nothing else that is
+/// used here, so without it a server isn't told of them.
+fn offer_hevc(sets: &mut Vec<sys::RDPGFX_CAPSET>, taken: Option<bool>) {
+    let Some(full) = taken else { return sets.retain(|s| s.version < hevc::VERSION_111) };
+    for s in sets.iter_mut().filter(|s| s.version >= hevc::VERSION_112) {
+        s.flags &= !hevc::FULL_COLOUR;
+        s.flags |= hevc::ENABLE;
+        if full && s.version >= hevc::VERSION_115 {
+            s.flags |= hevc::FULL_COLOUR;
+        }
+    }
+}
+
+/// A capability set of our own, for a server that knows it: that HEVC is taken in two 4:2:0 pictures which
+/// together have all the colour, from a graphics card that has no 4:4:4 in HEVC (AMD's). Others
+/// leave out what they don't know, as they do with FreeRDP's own sets, which have such small
+/// numbers too. The server's answer says with [`SPLIT_COMES`] that it does so. Then the messages of
+/// AVC444v2 carry them, with the same layout but for one thing: the main picture has the colour
+/// of the first of each four pixels and not their mean, so there is nothing to undo.
+const OURS: u32 = 0x0000_5254;
+const SPLIT: u32 = 1;
+const SPLIT_COMES: u32 = 0x8000_0000;
+
+/// Say that, if it is `wanted` and HEVC is offered at all.
+fn offer_split(sets: &mut Vec<sys::RDPGFX_CAPSET>, wanted: bool) {
+    if wanted && sets.iter().any(|s| s.version >= hevc::VERSION_112) {
+        sets.insert(0, sys::RDPGFX_CAPSET { version: OURS, length: 4, flags: SPLIT });
+    }
+}
+
+/// Whether the set a server confirmed says that it does so. Only where HEVC was agreed on.
+fn split_comes(confirmed: &sys::RDPGFX_CAPSET) -> bool {
+    let both = hevc::ENABLE | SPLIT_COMES;
+    confirmed.version >= hevc::VERSION_112 && confirmed.flags & both == both
+}
+
+/// What of HEVC the settings want and the GPU decodes ([`offer_hevc`]). Left to the
+/// processor it would be slower than H.264 on the GPU, which every server has too.
+unsafe fn hevc_taken(ctx: *mut sys::rdpContext) -> Option<bool> {
+    let (wanted, full) = hevc::wanted((*ctx).settings);
+    (wanted && media::hevc_on_gpu(false)).then(|| full && media::hevc_on_gpu(true))
+}
+
 /// Our capabilities go out: keep them for a [`restart`].
 unsafe extern "C" fn caps_advertise(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CAPS_ADVERTISE_PDU) -> u32 {
     let mut ours = None;
     if let (Some(p), Some(ctx)) = (pdu.as_ref().filter(|p| !p.capsSets.is_null()), context(gfx)) {
+        let mut sets = std::slice::from_raw_parts(p.capsSets, p.capsSetCount as usize).to_vec();
         let wanted = sys::freerdp_settings_get_bool((*ctx).settings, sys::FreeRDP_Settings_Keys_Bool::FreeRDP_GfxH264) != 0;
         if wanted && sys::freerdp_codec_supported(ctx, sys::FreeRDP_CodecFlags::FREERDP_CODEC_AVC420, 0) == 0 {
-            let mut sets = std::slice::from_raw_parts(p.capsSets, p.capsSetCount as usize).to_vec();
             offer_h264(&mut sets);
-            ours = Some(sets);
         }
+        let taken = hevc_taken(ctx);
+        if taken.is_none() {
+            hevc::refuse((*ctx).settings);
+        }
+        offer_hevc(&mut sets, taken);
+        // Full colour is what it is about.
+        offer_split(&mut sets, hevc::wanted((*ctx).settings).1);
+        ours = Some(sets);
     }
     // (rdpgfx only reads them.)
     let with = ours.as_mut().map(|sets| sys::RDPGFX_CAPS_ADVERTISE_PDU { capsSetCount: sets.len() as u16, capsSets: sets.as_mut_ptr() });
     let pdu = with.as_ref().map_or(pdu, |p| p);
     if !pdu.is_null() && !(*pdu).capsSets.is_null() {
-        let bytes = caps_pdu(std::slice::from_raw_parts((*pdu).capsSets, (*pdu).capsSetCount as usize));
+        let sets = std::slice::from_raw_parts((*pdu).capsSets, (*pdu).capsSetCount as usize);
+        let (bytes, offered) = (caps_pdu(sets), sets.iter().any(|s| s.version == OURS));
         with_pipeline(gfx, |p| {
-            p.caps = bytes;
+            (p.caps, p.split_offered) = (bytes, offered);
             OK
         });
     }
@@ -764,7 +824,9 @@ fn caps_pdu(sets: &[sys::RDPGFX_CAPSET]) -> Vec<u8> {
 unsafe extern "C" fn caps_confirm(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CAPS_CONFIRM_PDU) -> u32 {
     with_pipeline(gfx, |p| {
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
-        p.version = pdu.as_ref().and_then(|c| c.capsSet.as_ref()).map_or(0, |s| s.version);
+        let set = pdu.as_ref().and_then(|c| c.capsSet.as_ref());
+        p.version = set.map_or(0, |s| s.version);
+        p.split = p.split_offered && set.is_some_and(split_comes);
         p.restarting.confirmed();
         state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acked = 0;
         OK
@@ -830,6 +892,11 @@ static DATA: Mutex<Option<DataFn>> = Mutex::new(None);
 /// As for [`install`].
 pub(crate) unsafe fn watch(gfx: *mut sys::RdpgfxClientContext) {
     (*gfx).OnOpen = Some(on_open_watched);
+    // FreeRDP would decode HEVC on the processor here, slower than what comes without.
+    if let Some(ctx) = context(gfx) {
+        hevc::want((*ctx).settings, false);
+        hevc::refuse((*ctx).settings);
+    }
 }
 
 /// The channel opened, on the way without the GPU: capabilities and acknowledgements stay
@@ -1006,7 +1073,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
         let alpha = pdu.pixelFormat == GFX_PIXEL_FORMAT_ARGB_8888;
-        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), shown: 0, staging: Vec::new(), stride, h264: None, progressive: false, alpha });
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), shown: 0, staging: Vec::new(), stride, video: None, progressive: false, alpha });
         let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
         let raw = Box::into_raw(s);
         let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
@@ -1370,17 +1437,22 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
             }
             C::RDPGFX_CODECID_CAVIDEO => remotefx(s, (*codecs).rfx, cmd),
             C::RDPGFX_CODECID_CAPROGRESSIVE => progressive(s, (*codecs).progressive, cmd, p.frame_id),
-            C::RDPGFX_CODECID_AVC420 | C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 => {
+            C::RDPGFX_CODECID_AVC420 | C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 | hevc::HEVC420 | hevc::HEVC444 => {
                 // YUV goes to the GPU as is; a failed update is skipped (see below).
-                // FreeRDP converts AVC444 with its reverse chroma filter, AVC420 without.
-                let filter = cmd.codecId != C::RDPGFX_CODECID_AVC420;
-                if !p.decoder(s) {
+                // FreeRDP converts AVC444 with its reverse chroma filter, the others without.
+                let split = p.split && cmd.codecId == C::RDPGFX_CODECID_AVC444v2;
+                if let (true, Some(ctx)) = (split, context(gfx)) {
+                    state(ctx).stats.came_as(hevc::HEVC444);
+                }
+                let filter = matches!(cmd.codecId, C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2) && !split;
+                let is_hevc = split || matches!(cmd.codecId, hevc::HEVC420 | hevc::HEVC444);
+                if !p.decoder(s, if is_hevc { media::Codec::Hevc } else { media::Codec::H264 }) {
                     return OK;
                 }
-                let (parts, updated) = avc(s, cmd);
+                let (parts, updated) = video(s, cmd);
                 // A decoder that fell back to software without its reference pictures
                 // shows nothing right until a keyframe: get one (see `Step`).
-                if s.h264.as_ref().is_some_and(|d| d.lost()) {
+                if s.video.as_ref().is_some_and(|d| d.lost()) {
                     let restarts = !p.caps.is_empty() && p.version >= sys::RDPGFX_CAPVERSION::RDPGFX_CAPVERSION_103;
                     step = p.recovery.next(std::time::Instant::now(), restarts);
                 }
@@ -1418,7 +1490,7 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 }
                 OK
             }
-            // A bitmap that fails to decode is skipped, as GDI does for H.264; the
+            // A bitmap that fails to decode is skipped, as GDI does for video; the
             // session goes on.
             Err(_) => OK,
         }
@@ -1501,13 +1573,13 @@ unsafe fn progressive(s: &mut Surface, prog: *mut sys::PROGRESSIVE_CONTEXT, cmd:
     if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(rects) }
 }
 
-/// H.264 (AVC420, AVC444, AVC444v2): our own decoder's pictures, each with what it holds
+/// H.264 (AVC420, AVC444, AVC444v2) and HEVC: our own decoder's pictures, each with what it holds
 /// and its stream's region rectangles, for the GPU to combine (as FreeRDP's
 /// `avc444_decompress` does) and convert. And the rectangles to show: all of theirs, or
 /// none after a stream that failed (what came before it still counts for the next update).
-unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> (Vec<VideoPart>, Vec<Rect>) {
+unsafe fn video(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> (Vec<VideoPart>, Vec<Rect>) {
     let mut parts = Vec::with_capacity(2);
-    match avc_parts(s, cmd, &mut parts) {
+    match video_parts(s, cmd, &mut parts) {
         Some(()) => {
             let shown = parts.iter().flat_map(|p| p.rects.iter().copied()).collect();
             (parts, shown)
@@ -1516,20 +1588,24 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> (Vec<VideoP
     }
 }
 
-/// [`avc`]'s pictures, one a stream. `None` if one is malformed or doesn't decode: it is
+/// [`video`]'s pictures, one a stream. `None` if one is malformed or doesn't decode: it is
 /// skipped, as GDI skips an undecodable update.
-unsafe fn avc_parts(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, parts: &mut Vec<VideoPart>) -> Option<()> {
+unsafe fn video_parts(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, parts: &mut Vec<VideoPart>) -> Option<()> {
     use sys::RDPGFX_CODECID as C;
     let (w, h) = (s.width, s.height);
-    // (The stream, what it holds), as FreeRDP orders them.
+    // (Its rectangles, the stream, what it holds), as FreeRDP orders them.
     let mut streams = Vec::with_capacity(2);
+    let of = |b: &sys::RDPGFX_AVC420_BITMAP_STREAM| (b.meta, b.data, b.length);
     if cmd.codecId == C::RDPGFX_CODECID_AVC420 {
-        streams.push(((cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM).as_ref()?, Part::Luma));
+        streams.push((of((cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM).as_ref()?), Part::Luma));
+    } else if matches!(cmd.codecId, hevc::HEVC420 | hevc::HEVC444) {
+        let b = (cmd.extra as *const hevc::Stream).as_ref()?;
+        streams.push(((b.meta, b.data, b.length), Part::Luma));
     } else {
         let bs = (cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM).as_ref()?;
         // FreeRDP's alignment for the combine: width to 32.
         let chroma = if cmd.codecId == C::RDPGFX_CODECID_AVC444 { Part::ChromaV1 } else { Part::ChromaV2 { wide: w.div_ceil(32).saturating_mul(32) } };
-        let (a, b) = (&bs.bitstream[0], &bs.bitstream[1]);
+        let (a, b) = (of(&bs.bitstream[0]), of(&bs.bitstream[1]));
         match bs.LC {
             0 => streams.extend([(a, Part::Luma), (b, chroma)]),
             1 => streams.push((a, Part::Luma)),
@@ -1538,11 +1614,11 @@ unsafe fn avc_parts(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, parts: &
         }
     }
     let mut cover = Cover::new(w, h);
-    for (stream, part) in streams {
-        if stream.data.is_null() || stream.length == 0 {
+    for ((meta, data, length), part) in streams {
+        if data.is_null() || length == 0 {
             continue;
         }
-        let mut rects = rects16(stream.meta.regionRects, stream.meta.numRegionRects, w, h);
+        let mut rects = rects16(meta.regionRects, meta.numRegionRects, w, h);
         // Each rectangle is combined in turn: their count comes from the server.
         if !rects.iter().all(|r| cover.add(r.width as u32, r.height as u32, 1)) {
             return None;
@@ -1552,7 +1628,13 @@ unsafe fn avc_parts(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, parts: &
         // was replaced by a software one, given the stream since its keyframe when it was
         // kept and replays quickly enough; otherwise the caller asks the server for a
         // fresh picture (see `surface_command`).
-        let Some(picture) = s.h264.as_mut()?.decode_kept(std::slice::from_raw_parts(stream.data, stream.length as usize)).ok()? else { continue };
+        let Some(picture) = s.video.as_mut()?.decode_kept(std::slice::from_raw_parts(data, length as usize)).ok()? else { continue };
+        // What a picture has of colours it says itself, whatever the server called it.
+        let part = match (part, picture.colours() == media::Colours::Full) {
+            (Part::Luma, true) => Part::Full,
+            (_, true) => continue,
+            (part, false) => part,
+        };
         // Only what the decoded picture covers (a server may send a smaller one).
         let (pw, ph) = picture.size();
         rects.retain(|r| (r.x + r.width) as u32 <= pw && (r.y + r.height) as u32 <= ph);
@@ -2135,7 +2217,7 @@ mod tests {
 
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
-        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, progressive: false, alpha: false };
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, video: None, progressive: false, alpha: false };
         let stride = s.stride as usize;
         let buf = s.staging();
         buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue
@@ -2147,7 +2229,7 @@ mod tests {
 
     #[test]
     fn fills_and_copies_reach_the_staging_buffer_too() {
-        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, h264: None, progressive: false, alpha: false };
+        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), shown: 0, staging: Vec::new(), stride: 16 * 4 + 16, video: None, progressive: false, alpha: false };
         let px = |s: &mut Surface, x, y| s.read_staging(Rect { x, y, width: 1, height: 1 });
         let red = [0, 0, 0xFF, 0xFF];
         s.fill_staging(&[Rect { x: 2, y: 3, width: 4, height: 2 }], red);
@@ -2165,7 +2247,7 @@ mod tests {
 
     fn surface16(id: u16, width: u32, height: u32) -> Surface {
         let stride = (width * 4).div_ceil(16) * 16 + 16;
-        Surface { id, width, height, mapped: (width, height), shown: 0, staging: Vec::new(), stride, h264: None, progressive: false, alpha: false }
+        Surface { id, width, height, mapped: (width, height), shown: 0, staging: Vec::new(), stride, video: None, progressive: false, alpha: false }
     }
 
     /// A lost decoder: the pipeline restarted where the server takes that, then the desktop
@@ -2211,24 +2293,68 @@ mod tests {
         assert_eq!(sets.map(|s| s.flags), [small, small | sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC420_ENABLED, small, 0, 0]);
     }
 
-    /// H.264 decoders count against their own budget, given back with their surface.
+    #[test]
+    fn hevc_is_offered_as_far_as_it_is_taken() {
+        let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
+        let offered = |hevc| {
+            // (As rdpgfx leaves them, with what its own decoder can.)
+            let mut sets = vec![set(0x0008_0105, 0x10), set(0x000A_0701, 2), set(0x000B_0101, 2), set(0x000B_0200, 2), set(0x000B_0300, 0x402), set(0x000B_0500, 0x2402)];
+            offer_hevc(&mut sets, hevc);
+            sets.iter().map(|s| (s.version, s.flags)).collect::<Vec<_>>()
+        };
+        let old = [(0x0008_0105, 0x10), (0x000A_0701, 2)];
+        assert_eq!(offered(None), old, "none of its versions either");
+        let halved = [(0x000B_0101, 2), (0x000B_0200, 0x402), (0x000B_0300, 0x402), (0x000B_0500, 0x402)];
+        assert_eq!(offered(Some(false)), [&old[..], &halved].concat());
+        let full = [&halved[..3], &[(0x000B_0500, 0x2402)]].concat();
+        assert_eq!(offered(Some(true)), [&old[..], &full].concat());
+    }
+
+    #[test]
+    fn two_pictures_of_hevc_are_offered_with_it_and_come_only_when_the_server_says_so() {
+        let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
+        for (wanted, newest, offered) in [(true, 0x000B_0500, true), (false, 0x000B_0500, false), (true, 0x000A_0701, false)] {
+            let mut sets = vec![set(0x000A_0301, 0), set(newest, 0x400)];
+            offer_split(&mut sets, wanted);
+            assert_eq!((sets.len(), sets[0].version == OURS), (if offered { 3 } else { 2 }, offered));
+        }
+        for (version, flags, comes) in [(0x000B_0500, 0x8000_0400, true), (0x000B_0200, 0x8000_0400, true), (0x000B_0500, 0x2402, false), (0x000B_0500, 0x8000_0000, false), (0x000A_0701, 0x8000_0400, false)] {
+            assert_eq!(split_comes(&set(version, flags)), comes, "{version:x} {flags:x}");
+        }
+    }
+
+    /// A surface's stream may go over from one codec to the other: it has one decoder.
+    #[test]
+    fn a_surface_has_one_decoder() {
+        use media::Codec::{Hevc, H264};
+        let mut p = Pipeline { pixels: 64 * 64, ..Default::default() };
+        let mut a = surface16(1, 64, 64);
+        for codec in [H264, Hevc, Hevc, H264] {
+            assert!(p.decoder(&mut a, codec) && a.video.as_ref().is_some_and(|d| d.codec() == codec));
+            assert_eq!((p.video_pixels, p.decoders), (64 * 64, 1));
+        }
+        p.release(&a);
+        assert_eq!((p.video_pixels, p.decoders, p.pixels), (0, 0, 0));
+    }
+
+    /// Video decoders count against their own budget, given back with their surface.
     #[test]
     fn decoders_are_bounded_by_their_surfaces_pixels() {
         let mut p = Pipeline { pixels: 2 * 64 * 64, ..Default::default() };
         let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
-        p.h264_pixels = MAX_H264_PIXELS - 64 * 64;
-        assert!(p.decoder(&mut a), "fits");
-        assert!(p.decoder(&mut a), "already has one");
-        assert_eq!(p.h264_pixels, MAX_H264_PIXELS);
-        assert!(!p.decoder(&mut b) && b.h264.is_none(), "past the budget");
+        p.video_pixels = MAX_VIDEO_PIXELS - 64 * 64;
+        assert!(p.decoder(&mut a, media::Codec::H264), "fits");
+        assert!(p.decoder(&mut a, media::Codec::H264), "already has one");
+        assert_eq!(p.video_pixels, MAX_VIDEO_PIXELS);
+        assert!(!p.decoder(&mut b, media::Codec::Hevc) && b.video.is_none(), "past the budget");
         p.release(&a);
-        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 64 * 64));
-        assert!(p.decoder(&mut b));
+        assert_eq!((p.video_pixels, p.pixels), (MAX_VIDEO_PIXELS - 64 * 64, 64 * 64));
+        assert!(p.decoder(&mut b, media::Codec::Hevc));
         p.release(&b);
         let c = surface16(3, 32, 32);
         p.pixels += 32 * 32;
         p.release(&c);
-        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+        assert_eq!((p.video_pixels, p.pixels), (MAX_VIDEO_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
     }
 
     /// A RemoteApp desktop over four monitors (9040x2160) is one surface.
@@ -2243,12 +2369,12 @@ mod tests {
     fn decoders_are_bounded_by_their_number() {
         let mut p = Pipeline { pixels: 2 * 64 * 64, decoders: MAX_DECODERS - 1, ..Default::default() };
         let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
-        p.h264_pixels = 63 * 256;
-        assert!(p.decoder(&mut a) && p.decoder(&mut a));
+        p.video_pixels = 63 * 256;
+        assert!(p.decoder(&mut a, media::Codec::H264) && p.decoder(&mut a, media::Codec::H264));
         assert_eq!(p.decoders, MAX_DECODERS);
-        assert!(!p.decoder(&mut b) && b.h264.is_none(), "one too many");
+        assert!(!p.decoder(&mut b, media::Codec::Hevc) && b.video.is_none(), "one too many");
         p.release(&a);
-        assert!(p.decoder(&mut b), "one was given back");
+        assert!(p.decoder(&mut b, media::Codec::Hevc), "one was given back");
     }
 
     /// Copies in place and between surfaces give what copying the source out first gives,

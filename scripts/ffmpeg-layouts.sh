@@ -34,10 +34,10 @@ _Static_assert(offsetof(AVPacket, data) == 24 && offsetof(AVPacket, size) == 32,
 _Static_assert(offsetof(AVBufferRef, data) == 8, "AVBufferRef");
 _Static_assert(sizeof(AVDRMFrameDescriptor) == 528 && offsetof(AVDRMFrameDescriptor, nb_layers) == 104 && offsetof(AVDRMFrameDescriptor, layers) == 112, "AVDRMFrameDescriptor");
 _Static_assert(sizeof(AVDRMLayerDescriptor) == 104 && sizeof(AVDRMObjectDescriptor) == 24 && sizeof(AVDRMPlaneDescriptor) == 24, "AVDRMFrameDescriptor's parts");
-_Static_assert(AV_CODEC_ID_H264 == 27 && AV_CODEC_FLAG_LOW_DELAY == 1 << 19 && AV_LOG_FATAL == 8 && AV_HWFRAME_MAP_READ == 1, "constants");
+_Static_assert(AV_CODEC_ID_H264 == 27 && AV_CODEC_ID_HEVC == 173 && AV_CODEC_FLAG_LOW_DELAY == 1 << 19 && AV_LOG_FATAL == 8 && AV_HWFRAME_MAP_READ == 1, "constants");
 _Static_assert(AV_HWDEVICE_TYPE_CUDA == 2 && AV_HWDEVICE_TYPE_VAAPI == 3, "devices");
 _Static_assert(AVCOL_SPC_BT709 == 1 && AVCOL_SPC_BT470BG == 5 && AVCOL_SPC_SMPTE170M == 6 && AVCOL_RANGE_JPEG == 2, "colours");
-_Static_assert(AV_PIX_FMT_NONE == -1 && AV_PIX_FMT_YUV420P == 0 && AV_PIX_FMT_YUVJ420P == 12 && AV_PIX_FMT_NV12 == 23 && AV_PIX_FMT_VAAPI == 44 && AV_PIX_FMT_CUDA == 117, "pixels");
+_Static_assert(AV_PIX_FMT_NONE == -1 && AV_PIX_FMT_YUV420P == 0 && AV_PIX_FMT_YUV444P == 5 && AV_PIX_FMT_YUVJ420P == 12 && AV_PIX_FMT_YUVJ444P == 14 && AV_PIX_FMT_NV12 == 23 && AV_PIX_FMT_VAAPI == 44 && AV_PIX_FMT_CUDA == 117, "pixels");
 int main(void) {
     AT("ctx_opaque", AVCodecContext, opaque);
     AT("ctx_flags", AVCodecContext, flags);
@@ -54,6 +54,7 @@ int main(void) {
     AT("frame_colorspace", AVFrame, colorspace);
     AT("frame_hw_frames_ctx", AVFrame, hw_frames_ctx);
     AT("frames_device_ctx", AVHWFramesContext, device_ctx);
+    AT("frames_sw_format", AVHWFramesContext, sw_format);
     AT("frames_width", AVHWFramesContext, width);
     AT("frames_height", AVHWFramesContext, height);
     AT("device_hwctx", AVHWDeviceContext, hwctx);
