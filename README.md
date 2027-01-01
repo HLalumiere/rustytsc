@@ -57,6 +57,8 @@ everything around them is rustytsc as it runs.</sub>
     a picture that stands still made exact again;
   - a virtual machine's sound from a QEMU or Proxmox display, and a QEMU machine's
     several screens as one desktop (both written, and tried only in part);
+  - the consoles of Proxmox VE's virtual machines and containers, those without SPICE too:
+    name the server and the machine, and sign in with your Proxmox account or an API token;
   - tested on every change against TigerVNC and x11vnc. The
     [VNC page](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections) has the rest.
 - **Virtual machines, over SPICE** (QEMU, Proxmox VE, libvirt):

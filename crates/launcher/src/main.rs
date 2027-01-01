@@ -347,6 +347,7 @@ fn named(settings: Option<rdpfile::RdpFile>, server: Option<&str>) -> (String, O
     let mut f = settings.unwrap_or_default();
     if let Some(s) = server {
         f.remove("server port");
+        rdpfile::catalog::leave_machine(&mut f, &[]);
         model::set_computer(&mut f, s);
     }
     (model::computer(&f).unwrap_or_default(), model::recent_name(&f))

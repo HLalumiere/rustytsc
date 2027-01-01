@@ -61,6 +61,7 @@ devices       app       -               devices-smoke.sh          25
 gateway       app       -               gateway-smoke.sh          6
 vnc           vnc       XVNC,GI,FFMPEG  vnc-smoke.sh              209
 display       vnc       GPU             display-smoke.sh          116
+proxmox       vnc       XVNC            proxmox-smoke.sh          25
 prefs         vnc       -               prefs-smoke.sh            33
 consent       vnc       PROMPTER        consent-smoke.sh          29
 rfb-servers   servers   XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     255

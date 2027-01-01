@@ -222,11 +222,28 @@ pub fn ssh(id: u32, jump: &str, text: &str, choice: bool, retry: bool, reply: im
         d.connect_response(None, move |_, resp| reply(ToSession::Ssh { id, answer: (resp == "ok").then(|| Secret::new("yes".into())) }));
         return d;
     }
+    one_answer(d, "Answer", move |answer| reply(ToSession::Ssh { id, answer }))
+}
+
+/// The code of the account's second factor at `host`; `text` says which codes are taken.
+pub fn code(id: u32, host: &str, text: &str, retry: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let body = if retry { format!("That was not accepted. Try again.\n\n{text}") } else { text.to_string() };
+    let d = adw::AlertDialog::new(Some(&format!("Second factor for {host}")), Some(&body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_OK")]);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    one_answer(d, "Code", move |answer| reply(ToSession::Code { id, answer }))
+}
+
+/// `d` with a row named `title` for its one answer, which is hidden as a password is.
+/// `None`: cancelled.
+fn one_answer(d: adw::AlertDialog, title: &str, reply: impl Fn(Option<Secret>) + 'static) -> adw::AlertDialog {
     d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
-    let row = adw::PasswordEntryRow::builder().title("Answer").activates_default(true).build();
+    let row = adw::PasswordEntryRow::builder().title(title).activates_default(true).build();
     list.append(&row);
     d.set_extra_child(Some(&list));
     d.set_focus(Some(&row));
@@ -241,7 +258,7 @@ pub fn ssh(id: u32, jump: &str, text: &str, choice: bool, retry: bool, reply: im
     d.connect_response(None, move |_, resp| {
         let answer = (resp == "ok").then(|| Secret(secret_text(&row)));
         row.set_text("");
-        reply(ToSession::Ssh { id, answer });
+        reply(answer);
     });
     d
 }

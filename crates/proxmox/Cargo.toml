@@ -1,0 +1,33 @@
+[package]
+name = "proxmox"
+description = "The consoles of Proxmox VE's virtual machines and containers: its API's sign-in, and VNC inside a WebSocket as a socket of this computer's"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# A stand-in for Proxmox (`proxmox::testing`), for other crates' tests and the smoke
+# scripts; this crate's own tests always have it.
+testing = ["tls/testing"]
+
+[[example]]
+name = "standin"
+required-features = ["testing"]
+
+[dependencies]
+# A server whose certificate the user may judge: most of Proxmox's sign their own.
+tls = { path = "../tls" }
+# TLS's stream, and the hash and base64 of a WebSocket's greeting.
+openssl = "0.10"
+# What the API answers.
+serde_json = "1"
+# poll: the relay waits for both of its ends together.
+libc = "0.2"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tls = { path = "../tls", features = ["testing"] }

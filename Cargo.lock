@@ -1276,6 +1276,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxmox"
+version = "1.14.2"
+dependencies = [
+ "libc",
+ "openssl",
+ "serde_json",
+ "thiserror",
+ "tls",
+ "zeroize",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1445,6 +1457,7 @@ dependencies = [
  "pangocairo",
  "png",
  "promptproto",
+ "proxmox",
  "quick-xml 0.43.0",
  "rdpfile",
  "remote",
