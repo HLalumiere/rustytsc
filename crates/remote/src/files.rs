@@ -14,7 +14,8 @@ pub enum Copying {
     Progress { done: u64 },
     /// All there; the paste goes ahead.
     Done,
-    /// Stopped: the remote clipboard changed (or the session ended) first.
+    /// Stopped: the remote clipboard changed (or the session ended) first, or nobody waits
+    /// for the files any more.
     Stopped,
     /// It failed: why.
     Failed(String),
@@ -30,16 +31,20 @@ pub trait FileCopy: Send {
 
     /// The server's file list (its [`FILE_LIST_FORMAT`] data) as a local
     /// `text/uri-list` of files that can be read here; where they must be fetched first,
-    /// this waits for them, telling `progress` how it goes. `None` if it isn't a valid
-    /// list or the files can't be had. The module checks every name the server gave
+    /// this waits for them, telling `progress` how it goes, which says whether they are
+    /// still wanted (asked of each [`Copying::Progress`]). `None` if it isn't a valid list
+    /// or the files can't be had. The module checks every name the server gave
     /// before it becomes a local path.
     ///
     /// `of` is the server's format list the data belongs to, as
     /// [`ClipboardEvent::RemoteData`](crate::ClipboardEvent::RemoteData) gave it: once the
-    /// remote clipboard has moved on, nothing is asked of it.
-    fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>>;
+    /// remote clipboard has moved on, nothing is begun. What was begun before goes on if
+    /// the connection can keep an earlier copy's files, and ends if it can't.
+    fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying) -> bool) -> Option<Vec<u8>>;
 
     /// A local `text/uri-list` as the file list the server asks for; the module keeps
-    /// the files to answer the server's reads. `None` if no local file converts.
+    /// the files to answer the server's reads. `None` if no local file converts, or the
+    /// server doesn't wait for it any more. It is for the request being served as
+    /// [`Backend::file_copy`](crate::Backend::file_copy) gave this.
     fn files_for_server(&self, uri_list: &[u8]) -> Option<Vec<u8>>;
 }

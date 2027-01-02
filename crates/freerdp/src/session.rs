@@ -107,13 +107,15 @@ impl SessionHandle {
         self.clip(ClipCommand::Request(format))
     }
 
-    /// Clipboard file copy, for converting file lists on any thread.
+    /// Clipboard file copy, for converting file lists on any thread. A list for the server
+    /// is for its oldest [`ClipboardEvent::DataRequest`] not answered as this is called.
     pub fn clipboard_files(&self) -> crate::ClipFiles {
-        crate::ClipFiles(self.shared.files.clone())
+        crate::ClipFiles::new(&self.shared.files)
     }
 
     /// Answer the server's [`ClipboardEvent::DataRequest`] (`None` reports failure).
     pub fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
+        self.shared.files.server_answered();
         self.clip(ClipCommand::Respond(data))
     }
 

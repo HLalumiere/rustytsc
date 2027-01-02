@@ -13,7 +13,9 @@
 //!   server doesn't answer in time fails its pastes; until its data comes (and is
 //!   cached), nothing else is asked and pastes of what isn't cached fail at once. The
 //!   same holds for a reply still owed when the remote clipboard changes, which is
-//!   dropped when it comes. Either way for at most [`OWED_LIMIT`]. A channel that starts
+//!   dropped when it comes. Either way for at most [`OWED_LIMIT`]. Files being copied for
+//!   a paste ([`Fetching`]) are the exception: the paste waits on across a change, where
+//!   the server keeps them for it. A channel that starts
 //!   again (a reconnection) starts with nothing remote: what was asked on the old one is
 //!   dropped, and so is our selection.
 //!
@@ -29,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,8 +60,29 @@ use crate::pipe;
 enum Target {
     /// A Wayland client's pipe (it pastes our own selection).
     Pipe(WritePipe),
-    /// The app (something pastes its clipboard, which stands for ours).
-    App,
+    /// The app (something pastes its clipboard, which stands for ours): its number for
+    /// the paste.
+    App(u32),
+}
+
+impl Target {
+    /// Whether the paste still waits: a program that gave up has closed its pipe. (The app
+    /// doesn't say.)
+    fn waits(&self) -> bool {
+        match self {
+            Target::Pipe(fd) => pipe::has_reader(fd),
+            Target::App(_) => true,
+        }
+    }
+}
+
+/// The server's files on their way to a paste, on a helper thread: where they have to be
+/// copied first, that can take long.
+struct Fetching {
+    /// The request they answer.
+    request: u64,
+    /// A paste wants them still; the copying asks.
+    wanted: Arc<AtomicBool>,
 }
 
 /// Where the local clipboard is read from.
@@ -111,6 +134,11 @@ pub struct Clip {
     gave_up: bool,
     /// Local pastes waiting for the server's data.
     waiting: Vec<(Kind, String, Target)>,
+    /// The files being fetched, until they are here.
+    files: Option<Fetching>,
+    /// Pastes waiting for files of an earlier remote clipboard, by the request the files
+    /// answer.
+    late: Vec<(u64, Vec<(String, Target)>)>,
     /// The local selection and the MIME type to read each kind it holds as.
     local: Option<(Local, Vec<(Kind, &'static str)>)>,
     /// What the app's clipboard offers, as it last said.
@@ -200,6 +228,30 @@ impl Clip {
             debug(|| "dropped a late reply for an older remote clipboard".to_string());
         }
         self.fetching
+    }
+
+    /// The remote clipboard changes while files are fetched: the pastes that wait for them
+    /// do so still. With none, nobody wants the files. (Where the server doesn't keep them,
+    /// the fetch fails now, and these pastes with it.)
+    fn keep_late(&mut self) {
+        let Some(f) = self.files.take() else { return };
+        let (files, others) = std::mem::take(&mut self.waiting).into_iter().partition::<Vec<_>, _>(|(k, _, _)| *k == Kind::Files);
+        self.waiting = others;
+        let (waits, left): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, _, t)| t.waits());
+        // (A program that has closed its pipe is answered by dropping ours.)
+        drop(left);
+        if waits.is_empty() {
+            f.wanted.store(false, Ordering::Release);
+        } else {
+            self.late.push((f.request, waits.into_iter().map(|(_, mime, t)| (mime, t)).collect()));
+        }
+    }
+
+    /// Files are here for request `request`, or failed: the pastes of an earlier remote
+    /// clipboard that waited for them, if it is one's.
+    fn take_late(&mut self, request: u64) -> Option<Vec<(String, Target)>> {
+        let i = self.late.iter().position(|(r, _)| *r == request)?;
+        Some(self.late.remove(i).1)
     }
 
     /// The remote clipboard changed: the request in flight is no longer wanted, but a
@@ -385,8 +437,9 @@ impl App {
 
     /// The remote clipboard's content is gone: forget what was fetched of it (a request
     /// in flight, or a conversion, is dropped when it ends), and the pastes waiting for
-    /// it get nothing.
+    /// it get nothing, but for those whose files are on their way.
     fn forget_remote(&mut self) {
+        self.clip.keep_late();
         self.clip.drop_request();
         self.clip.cache.clear();
         self.clip.failed.clear();
@@ -424,13 +477,21 @@ impl App {
         match (data, &self.tx) {
             (Some(d), Some(tx)) if remote.converts_on_helper(d.len()) => {
                 let tx = tx.clone();
+                let wanted = Arc::new(AtomicBool::new(true));
+                if kind == Kind::Files {
+                    self.clip.files = Some(Fetching { request, wanted: wanted.clone() });
+                }
                 std::thread::spawn(move || {
                     // An answer always goes back, None if the conversion panicked: the
                     // fetch would otherwise wait for it forever.
                     let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match remote {
                         Remote::Files(_) => files.and_then(|f| {
                             let mut notice = crate::notify::Paste::default();
-                            f.uris_from_server(&d, list, &mut |c| notice.update(c))
+                            let mut tell = |c| {
+                                notice.update(c);
+                                wanted.load(Ordering::Acquire)
+                            };
+                            f.uris_from_server(&d, list, &mut tell)
                         }),
                         _ => remote.to_local(d),
                     }))
@@ -448,6 +509,17 @@ impl App {
     /// Remote data of `kind`, fetched by request number `request`, is ready: cache it,
     /// serve the pastes waiting for it, and fetch the next kind someone waits for.
     fn serve_remote(&mut self, kind: Kind, request: u64, data: Option<Vec<u8>>) {
+        if let Some(pastes) = self.clip.take_late(request) {
+            debug(|| format!("files of an earlier remote clipboard: {}", if data.is_some() { "here" } else { "failed" }));
+            let data = data.map(Arc::new);
+            for (mime, target) in pastes {
+                self.answer_shared(target, &mime, data.clone());
+            }
+            return;
+        }
+        if self.clip.files.as_ref().is_some_and(|f| f.request == request) {
+            self.clip.files = None;
+        }
         if self.clip.fetching != Some(kind) || self.clip.request != request {
             return; // the remote clipboard changed meanwhile
         }
@@ -545,7 +617,7 @@ impl App {
                     write_async(fd, Arc::new(for_mime(mime, d).into_owned()));
                 }
             }
-            Target::App => {
+            Target::App(paste) => {
                 let d = data.filter(|d| {
                     let room = queue_takes(self.host_queued(), d.len());
                     if !room {
@@ -554,16 +626,16 @@ impl App {
                     room
                 });
                 let Some(d) = d else {
-                    self.host_send(ToApp::ClipFailed { mime: mime.to_string() });
+                    self.host_send(ToApp::ClipFailed { paste });
                     return;
                 };
                 let d = for_mime(mime, d);
                 let mut chunks = d.chunks(CLIP_CHUNK).peekable();
                 if chunks.peek().is_none() {
-                    self.host_send(ToApp::ClipData { mime: mime.to_string(), data: Vec::new(), more: false });
+                    self.host_send(ToApp::ClipData { paste, data: Vec::new(), more: false });
                 }
                 while let Some(c) = chunks.next() {
-                    self.host_send_any(&ToApp::clip_chunk(mime, c, chunks.peek().is_some()));
+                    self.host_send_any(&ToApp::clip_chunk(paste, c, chunks.peek().is_some()));
                 }
             }
         }
@@ -605,7 +677,7 @@ impl App {
                     self.offer_local();
                 }
             }
-            ToSession::ClipRequest { mime } => self.on_send_request(&mime, Target::App),
+            ToSession::ClipRequest { paste, mime } => self.on_send_request(&mime, Target::App(paste)),
             ToSession::ClipData { mime, data, more } => {
                 let Some(r) = self.clip.app_read.as_mut().filter(|r| r.mime == mime) else { return };
                 if r.data.len() + data.len() > MAX_DATA {
@@ -887,6 +959,49 @@ mod tests {
         assert!(!c.sees(&files, false), "the focus came back");
         assert!(c.sees(&text, false));
         assert!(c.sees(&text, true), "the app tells of copies alone");
+    }
+
+    /// A paste that waits for files being copied waits on when something else is copied;
+    /// one that gave up doesn't, and the files aren't wanted once nobody waits.
+    #[test]
+    fn pastes_of_files_on_their_way_outlive_a_new_remote_clipboard() {
+        let t0 = Instant::now();
+        let fetch = |c: &mut Clip| {
+            c.sent(Kind::Files, t0);
+            assert_eq!(c.reply(), Some(Kind::Files));
+            let wanted = Arc::new(AtomicBool::new(true));
+            c.files = Some(Fetching { request: c.request, wanted: wanted.clone() });
+            (c.request, wanted)
+        };
+        let wait = |c: &mut Clip, kind, paste| c.waiting.push((kind, "x".into(), Target::App(paste)));
+        let mut c = Clip::default();
+        c.keep_late();
+        assert!(c.late.is_empty(), "nothing on its way");
+        let (first, wanted) = fetch(&mut c);
+        wait(&mut c, Kind::Files, 1);
+        wait(&mut c, Kind::Text, 2);
+        c.keep_late();
+        c.drop_request();
+        assert!(wanted.load(Ordering::Acquire));
+        assert!(matches!(c.waiting[..], [(Kind::Text, _, Target::App(2))]), "another kind's paste gets nothing, as before");
+        c.waiting.clear();
+        // The next clipboard's files, and nobody who waits for them.
+        let (second, wanted) = fetch(&mut c);
+        assert_ne!(first, second);
+        c.keep_late();
+        c.drop_request();
+        assert!(!wanted.load(Ordering::Acquire));
+        // The first ones come.
+        assert!(c.take_late(second).is_none());
+        assert!(matches!(c.take_late(first).as_deref(), Some([(_, Target::App(1))])));
+        assert!(c.take_late(first).is_none() && c.late.is_empty());
+        // A program that stopped reading.
+        let (_, wanted) = fetch(&mut c);
+        let (reader, writer) = std::io::pipe().unwrap();
+        c.waiting.push((Kind::Files, "x".into(), Target::Pipe(std::os::fd::OwnedFd::from(writer).into())));
+        drop(reader);
+        c.keep_late();
+        assert!(!wanted.load(Ordering::Acquire) && c.late.is_empty() && c.waiting.is_empty());
     }
 
     /// Review 2026-12-20 #63: a failed fetch fails the pastes of its kind only briefly,

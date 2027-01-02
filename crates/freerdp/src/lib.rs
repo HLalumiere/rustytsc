@@ -32,6 +32,8 @@ pub mod devices;
 mod clipboard;
 mod clipcopy;
 mod clipfiles;
+mod clipheld;
+mod cliphelper;
 mod display;
 mod error;
 mod ffi_util;

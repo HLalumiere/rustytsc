@@ -151,7 +151,8 @@ enum Data {
 
 /// A paste of the remote clipboard waiting for the session's data.
 struct ClipWait {
-    mime: String,
+    /// Its number, which the answer names.
+    paste: u32,
     /// What came so far; `None`: too much, and the rest is dropped.
     data: Option<Vec<u8>>,
     done: async_channel::Sender<Option<Vec<u8>>>,
@@ -163,8 +164,7 @@ impl ClipWait {
     const MAX: usize = 2 * crate::clipboard::MAX_DATA;
 
     /// The next part of the answer (`None`: it failed), with `more` to come. True once
-    /// it is whole. One that is too large still waits for its last part: the parts carry
-    /// no name but the type, and the rest would go to the next paste of the same type.
+    /// it is whole. One that is too large still waits for its last part.
     fn part(&mut self, data: Option<Vec<u8>>, more: bool, max: usize) -> bool {
         let Some(part) = data else {
             self.data = None;
@@ -251,8 +251,10 @@ struct Inner {
     /// What the connection can do, as the session last said (everything until it says).
     capabilities: Cell<Capabilities>,
     on_capabilities: RefCell<Option<CapabilitiesFn>>,
-    /// Pastes of the remote clipboard waiting for the session's data, oldest first.
+    /// Pastes of the remote clipboard waiting for the session's data.
     clip_waits: RefCell<Vec<ClipWait>>,
+    /// The number of the last of them.
+    last_paste: Cell<u32>,
     /// The compositor's shortcuts go to the session while we have focus (`keyboardhook:i:1`).
     capture: Cell<bool>,
     /// The area has keyboard focus.
@@ -425,6 +427,7 @@ impl Viewport {
             capabilities: Cell::new(Capabilities::ALL),
             on_capabilities: RefCell::new(None),
             clip_waits: RefCell::new(Vec::new()),
+            last_paste: Cell::new(0),
             capture: Cell::new(false),
             focused: Cell::new(false),
             inhibited: RefCell::new(None),
@@ -691,16 +694,18 @@ impl Viewport {
     pub fn request_clip(&self, mime: &str) -> async_channel::Receiver<Option<Vec<u8>>> {
         let (done, rx) = async_channel::bounded(1);
         if !self.is_closed() {
-            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Some(Vec::new()), done });
-            self.send(&ToSession::ClipRequest { mime: mime.to_string() });
+            let paste = self.inner.last_paste.get().wrapping_add(1);
+            self.inner.last_paste.set(paste);
+            self.inner.clip_waits.borrow_mut().push(ClipWait { paste, data: Some(Vec::new()), done });
+            self.send(&ToSession::ClipRequest { paste, mime: mime.to_string() });
         }
         rx
     }
 
-    /// Remote clipboard data for the oldest paste waiting for `mime` (`None`: failed).
-    fn clip_data(&self, mime: &str, data: Option<Vec<u8>>, more: bool) {
+    /// Remote clipboard data for the paste of that number (`None`: failed).
+    fn clip_data(&self, paste: u32, data: Option<Vec<u8>>, more: bool) {
         let mut waits = self.inner.clip_waits.borrow_mut();
-        let Some(i) = waits.iter().position(|w| w.mime == mime) else { return };
+        let Some(i) = waits.iter().position(|w| w.paste == paste) else { return };
         if waits[i].part(data, more, ClipWait::MAX) {
             let w = waits.remove(i);
             let _ = w.done.try_send(w.data);
@@ -997,8 +1002,8 @@ impl Viewport {
             }
             ToApp::ClipOffer { mimes } => crate::clipboard::remote_offer(self, mimes),
             ToApp::ClipRequest { mime } => crate::clipboard::read_for(self, mime),
-            ToApp::ClipData { mime, data, more } => self.clip_data(&mime, Some(data), more),
-            ToApp::ClipFailed { mime } => self.clip_data(&mime, None, false),
+            ToApp::ClipData { paste, data, more } => self.clip_data(paste, Some(data), more),
+            ToApp::ClipFailed { paste } => self.clip_data(paste, None, false),
         }
     }
 
@@ -1978,10 +1983,10 @@ mod tests {
     #[test]
     fn a_paste_that_is_too_large_leaves_nothing_for_the_next() {
         // Review 2026-12-24 R35: the paste went at the part that was one too many, and the
-        // parts after it were taken for the next paste of the same type.
+        // parts after it were taken for the next paste.
         let wait = || {
             let (done, _) = async_channel::bounded(1);
-            ClipWait { mime: "text/plain".into(), data: Some(Vec::new()), done }
+            ClipWait { paste: 1, data: Some(Vec::new()), done }
         };
         let mut w = wait();
         assert!(!w.part(Some(vec![1; 6]), true, 10));

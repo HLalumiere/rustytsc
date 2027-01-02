@@ -4,8 +4,10 @@
 //! when a local app pastes, and the app gets their paths. A large file makes the paste
 //! wait until it has arrived. File managers read the clipboard as soon as it changes (to
 //! know if they can paste), the same way as when pasting, so in practice the copy starts
-//! when something is copied on the remote: a copy under way stops when the remote
-//! clipboard changes, and a session's copy goes when it ends. Each copy's folder holds a
+//! when something is copied on the remote. When the remote clipboard changes, a copy under
+//! way goes on for a paste that waits for it if the server has the clipboard's locks
+//! ([`crate::clipheld`]), one beside the newest at the most, and else stops. A session's
+//! copies go when it ends. Each copy's folder holds a
 //! lock file its session keeps locked, so the copies of a session that is gone (crashed)
 //! are removed by the next. As a copy starts without a paste, it never takes the disk
 //! below [`RESERVE`] free: it fails first.

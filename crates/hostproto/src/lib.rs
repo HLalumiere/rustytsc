@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 
 pub use remote::Capabilities;
 
@@ -167,10 +167,12 @@ pub enum ToApp {
     TestPanel { x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> },
     /// The remote clipboard changed: what it offers, as MIME types.
     ClipOffer { mimes: Vec<String> },
-    /// Data the app asked for with [`ToSession::ClipRequest`], in chunks (`more` until the last).
-    ClipData { mime: String, data: Vec<u8>, more: bool },
+    /// Data the app asked for with the [`ToSession::ClipRequest`] numbered `paste`, in
+    /// chunks (`more` until the last). One paste's answer may come after a later one's: a
+    /// file copy under way outlives the remote clipboard it is of.
+    ClipData { paste: u32, data: Vec<u8>, more: bool },
     /// The app asked for a format the remote doesn't give (or it failed).
-    ClipFailed { mime: String },
+    ClipFailed { paste: u32 },
     /// The remote pastes what was copied locally: send it as `mime`
     /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]). A [`ToSession::ClipOffer`]
     /// ends the request: no answer to it follows.
@@ -341,8 +343,9 @@ pub enum ToSession {
     Release { pool: u32, buffer: u8 },
     /// The local clipboard changed: what it offers.
     ClipOffer { mimes: Vec<String> },
-    /// Ask for the remote clipboard as `mime`.
-    ClipRequest { mime: String },
+    /// Ask for the remote clipboard as `mime`; `paste` is the app's number for it, which
+    /// the answer names.
+    ClipRequest { paste: u32, mime: String },
     /// Local clipboard data the session asked for with [`ToApp::ClipRequest`], in chunks
     /// (`more` until the last).
     ClipData { mime: String, data: Vec<u8>, more: bool },
@@ -455,9 +458,12 @@ impl Writer {
             self.u32(v);
         }
     }
-    /// A clipboard chunk's payload, the same in both directions.
-    fn clip_data(&mut self, mime: &str, data: &[u8], more: bool) {
-        self.str(mime);
+    /// A clipboard chunk's payload, after what it is of.
+    fn clip_data(&mut self, of: ClipOf, data: &[u8], more: bool) {
+        match of {
+            ClipOf::Mime(mime) => self.str(mime),
+            ClipOf::Paste(paste) => self.u32(paste),
+        }
         self.bytes(data);
         self.bool(more);
     }
@@ -564,13 +570,21 @@ pub trait Message: Encode + Sized {
     fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error>;
 }
 
+/// What a clipboard chunk is of: the type the session asked the app for, or the number of
+/// the app's paste.
+#[derive(Debug, Clone, Copy)]
+enum ClipOf<'a> {
+    Mime(&'a str),
+    Paste(u32),
+}
+
 /// A clipboard chunk sent from data the caller keeps: on the wire the same as
 /// [`ToApp::ClipData`] or [`ToSession::ClipData`], without copying the data into one
 /// first. Made by [`ToApp::clip_chunk`] or [`ToSession::clip_chunk`].
 #[derive(Debug, Clone, Copy)]
 pub struct ClipChunk<'a> {
     tag: u8,
-    mime: &'a str,
+    of: ClipOf<'a>,
     data: &'a [u8],
     more: bool,
 }
@@ -578,7 +592,7 @@ pub struct ClipChunk<'a> {
 impl Encode for ClipChunk<'_> {
     fn encode_to(&self, out: &mut Vec<u8>) -> (u8, Vec<RawFd>) {
         let mut w = Writer { buf: std::mem::take(out) };
-        w.clip_data(self.mime, self.data, self.more);
+        w.clip_data(self.of, self.data, self.more);
         *out = w.buf;
         (self.tag, Vec::new())
     }
@@ -586,15 +600,15 @@ impl Encode for ClipChunk<'_> {
 
 impl ToApp {
     /// [`ToApp::ClipData`] of `data`, borrowed.
-    pub fn clip_chunk<'a>(mime: &'a str, data: &'a [u8], more: bool) -> ClipChunk<'a> {
-        ClipChunk { tag: APP_CLIP_DATA, mime, data, more }
+    pub fn clip_chunk(paste: u32, data: &[u8], more: bool) -> ClipChunk<'_> {
+        ClipChunk { tag: APP_CLIP_DATA, of: ClipOf::Paste(paste), data, more }
     }
 }
 
 impl ToSession {
     /// [`ToSession::ClipData`] of `data`, borrowed.
     pub fn clip_chunk<'a>(mime: &'a str, data: &'a [u8], more: bool) -> ClipChunk<'a> {
-        ClipChunk { tag: SESSION_CLIP_DATA, mime, data, more }
+        ClipChunk { tag: SESSION_CLIP_DATA, of: ClipOf::Mime(mime), data, more }
     }
 }
 
@@ -697,12 +711,12 @@ impl Encode for ToApp {
                 w.strs(mimes);
                 8
             }
-            ToApp::ClipData { mime, data, more } => {
-                w.clip_data(mime, data, *more);
+            ToApp::ClipData { paste, data, more } => {
+                w.clip_data(ClipOf::Paste(*paste), data, *more);
                 APP_CLIP_DATA
             }
-            ToApp::ClipFailed { mime } => {
-                w.str(mime);
+            ToApp::ClipFailed { paste } => {
+                w.u32(*paste);
                 10
             }
             ToApp::Title(t) => {
@@ -848,13 +862,13 @@ impl Message for ToApp {
                 ToApp::ClipOffer { mimes }
             }
             APP_CLIP_DATA => {
-                let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
+                let (paste, data, more) = (r.u32()?, r.bytes()?, r.bool()?);
                 if data.len() > CLIP_CHUNK {
                     return bad("clipboard chunk too large");
                 }
-                ToApp::ClipData { mime, data, more }
+                ToApp::ClipData { paste, data, more }
             }
-            10 => ToApp::ClipFailed { mime: r.str()? },
+            10 => ToApp::ClipFailed { paste: r.u32()? },
             11 => ToApp::Title(r.str()?),
             12 => ToApp::HoldPointer(Hold::from_byte(r.u8()?)?),
             13 => ToApp::Detached,
@@ -965,12 +979,13 @@ impl Encode for ToSession {
                 w.strs(mimes);
                 11
             }
-            ToSession::ClipRequest { mime } => {
+            ToSession::ClipRequest { paste, mime } => {
+                w.u32(*paste);
                 w.str(mime);
                 12
             }
             ToSession::ClipData { mime, data, more } => {
-                w.clip_data(mime, data, *more);
+                w.clip_data(ClipOf::Mime(mime), data, *more);
                 SESSION_CLIP_DATA
             }
             ToSession::Detach(d) => {
@@ -1083,7 +1098,7 @@ impl Message for ToSession {
             9 => ToSession::Tablet { x: r.f64()?, y: r.f64()?, pressure: r.f64()?.clamp(0.0, 1.0), tilt_x: r.f64()?, tilt_y: r.f64()?, down: r.bool()? },
             10 => ToSession::Release { pool: r.u32()?, buffer: r.u8()? },
             11 => ToSession::ClipOffer { mimes: r.strs()? },
-            12 => ToSession::ClipRequest { mime: r.str()? },
+            12 => ToSession::ClipRequest { paste: r.u32()?, mime: r.str()? },
             SESSION_CLIP_DATA => {
                 let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
                 if data.len() > CLIP_CHUNK {
@@ -1546,7 +1561,7 @@ mod tests {
             ToSession::Tablet { x: 1.0, y: 2.0, pressure: 0.5, tilt_x: -10.0, tilt_y: 5.0, down: true },
             ToSession::Release { pool: 7, buffer: 2 },
             ToSession::ClipOffer { mimes: vec!["text/plain;charset=utf-8".into(), "image/png".into()] },
-            ToSession::ClipRequest { mime: "text/html".into() },
+            ToSession::ClipRequest { paste: 5, mime: "text/html".into() },
             ToSession::ClipData { mime: "text/plain".into(), data: b"hello".to_vec(), more: true },
             ToSession::ClipFailed { mime: "image/png".into() },
             ToSession::Detach(Detach::Window),
@@ -1604,8 +1619,8 @@ mod tests {
         assert!(matches!(round_app(ToApp::Unused(true)), ToApp::Unused(true)));
         assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));
         assert!(matches!(round_app(ToApp::ClipOffer { mimes: vec!["a".into()] }), ToApp::ClipOffer { mimes } if mimes == ["a"]));
-        assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
-        assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
+        assert!(matches!(round_app(ToApp::ClipData { paste: 3, data: vec![1, 2], more: false }), ToApp::ClipData { paste: 3, data, more: false } if data == [1, 2]));
+        assert!(matches!(round_app(ToApp::ClipFailed { paste: 4 }), ToApp::ClipFailed { paste: 4 }));
         assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
         assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
         let fixed = Capabilities { resize: false, ..Capabilities::ALL };
@@ -1800,7 +1815,7 @@ mod tests {
         let data: Vec<u8> = (0..CLIP_CHUNK).map(|i| i as u8).collect();
         let sender = std::thread::spawn(move || {
             let sess = Channel::new(sess);
-            sess.send(&ToApp::ClipData { mime: "application/octet-stream".into(), data, more: false }).unwrap();
+            sess.send(&ToApp::ClipData { paste: 1, data, more: false }).unwrap();
         });
         match app.recv::<ToApp>().unwrap() {
             ToApp::ClipData { data, .. } => assert!(data.len() == CLIP_CHUNK && data.iter().enumerate().all(|(i, b)| *b == i as u8)),
@@ -1818,16 +1833,17 @@ mod tests {
         assert_eq!(b, [11, 0, 0, 0, 3, 0, 30, 0, 0, 0, 1, 0x51, 0xfe, 0, 0]);
         let (b, _) = frame(&ToApp::CursorHidden).unwrap();
         assert_eq!(b, [2, 0, 0, 0, 6, 0]);
-        // ClipData: the MIME type, the data and the flag, each direction with its tag.
-        let want = |tag| vec![14, 0, 0, 0, tag, 0, 1, 0, 0, 0, b'a', 2, 0, 0, 0, 1, 2, 1];
-        assert_eq!(frame(&ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: true }).unwrap().0, want(9));
-        assert_eq!(frame(&ToApp::clip_chunk("a", &[1, 2], true)).unwrap().0, want(9));
-        assert_eq!(frame(&ToSession::ClipData { mime: "a".into(), data: vec![1, 2], more: true }).unwrap().0, want(13));
-        assert_eq!(frame(&ToSession::clip_chunk("a", &[1, 2], true)).unwrap().0, want(13));
+        // ClipData: the paste's number or the MIME type, the data and the flag.
+        let want = [13, 0, 0, 0, 9, 0, 7, 0, 0, 0, 2, 0, 0, 0, 1, 2, 1];
+        assert_eq!(frame(&ToApp::ClipData { paste: 7, data: vec![1, 2], more: true }).unwrap().0, want);
+        assert_eq!(frame(&ToApp::clip_chunk(7, &[1, 2], true)).unwrap().0, want);
+        let want = [14, 0, 0, 0, 13, 0, 1, 0, 0, 0, b'a', 2, 0, 0, 0, 1, 2, 1];
+        assert_eq!(frame(&ToSession::ClipData { mime: "a".into(), data: vec![1, 2], more: true }).unwrap().0, want);
+        assert_eq!(frame(&ToSession::clip_chunk("a", &[1, 2], true)).unwrap().0, want);
         // A full chunk as well, and the payload alone from encode().
         let data: Vec<u8> = (0..CLIP_CHUNK).map(|i| (i * 7) as u8).collect();
-        let owned = frame(&ToApp::ClipData { mime: "image/png".into(), data: data.clone(), more: false }).unwrap().0;
-        assert_eq!(owned, frame(&ToApp::clip_chunk("image/png", &data, false)).unwrap().0);
+        let owned = frame(&ToApp::ClipData { paste: 9, data: data.clone(), more: false }).unwrap().0;
+        assert_eq!(owned, frame(&ToApp::clip_chunk(9, &data, false)).unwrap().0);
         let (tag, payload, _) = ToApp::Title("x".into()).encode();
         assert_eq!((tag, payload), (11, vec![1, 0, 0, 0, b'x']));
         // Too large through the borrowed chunk too.
@@ -1914,9 +1930,9 @@ mod tests {
             let sess = Channel::new(sess);
             let mut chunks = sent.chunks(CLIP_CHUNK).peekable();
             while let Some(c) = chunks.next() {
-                sess.send(&ToApp::clip_chunk("image/png", c, chunks.peek().is_some())).unwrap();
+                sess.send(&ToApp::clip_chunk(1, c, chunks.peek().is_some())).unwrap();
             }
-            sess.send(&ToApp::clip_chunk("text/plain", &[], false)).unwrap();
+            sess.send(&ToApp::clip_chunk(2, &[], false)).unwrap();
             let mut sess = sess;
             let mut back = Vec::new();
             loop {
@@ -1936,8 +1952,8 @@ mod tests {
         let mut got = Vec::new();
         loop {
             match app.recv::<ToApp>().unwrap() {
-                ToApp::ClipData { mime, data, more } => {
-                    assert_eq!(mime, "image/png");
+                ToApp::ClipData { paste, data, more } => {
+                    assert_eq!(paste, 1);
                     assert!(data.len() <= CLIP_CHUNK);
                     got.extend_from_slice(&data);
                     if !more {
@@ -1948,7 +1964,7 @@ mod tests {
             }
         }
         assert!(got == data, "the clipboard came out the same");
-        assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::ClipData { mime, data, more: false } if mime == "text/plain" && data.is_empty()));
+        assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::ClipData { paste: 2, data, more: false } if data.is_empty()));
         // The other way through the queue, as the app sends.
         let mut chunks = data.chunks(CLIP_CHUNK).peekable();
         while let Some(c) = chunks.next() {

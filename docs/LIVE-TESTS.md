@@ -77,7 +77,7 @@ Cases with `protocol = "vnc"` (a session's setup, or a lone case) connect to a V
 | `scripts/input-smoke.sh` | E1, E2, E3, E6 (in a window, and in the app: U14), G6 (in part), B5, R5 |
 | `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, U29 (which monitor is primary, and where they are, asked for), R6; B11; a window of the app beside a small first monitor (`SMALL`) |
 | `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14; an SSH tunnel, with a stand-in for ssh (no live case) |
-| `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
+| `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, a paste that goes on while something else is copied (F7, no live case of its own), A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30); V31 against our own RFB test server, playing a tone as QEMU's display sends sound |
 | `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer; the picture shared on the GPU, and falling back to copies); the scale the server is told (B9); the picture and the server's pointer in a tab at 200 % and 125 %, to the pixel (the review of 2026-12-26's #42: CI has GTK 4.14) |
 | `scripts/gfx-smoke.sh` | A1, D1, D3, D6, D12 and H4 (the graphics pipeline on our own test server: EGL, drawing compared with the server's picture, software H.264, frame pacing, a graphics message that can't be followed, the system build) |
@@ -247,7 +247,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 ### F. Clipboard
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| F1 the clipboard and files | session `windowed-desktop`, music playing on the remote | Text, a picture, a Word table and files each way; a file onto the home drive | All arrive whole, with Windows' own programs; the music never skips | `remote Image data:`, `remote Rtf data:`, `remote Files data:`, `server pastes format 0xc0f0`, `0xc0f1` and `0xc0f3`, `registered [    drive] device #1:  home` | |
+| F1 the clipboard and files | session `windowed-desktop`, music playing on the remote | Text, a picture, a Word table and files each way, a large one while something else is copied; a file onto the home drive | All arrive whole, with Windows' own programs; the music never skips | `remote Image data:`, `remote Rtf data:`, `remote Files data:`, `server pastes format 0xc0f0`, `0xc0f1` and `0xc0f3`, `registered [    drive] device #1:  home` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |
