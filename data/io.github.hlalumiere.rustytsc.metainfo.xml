@@ -75,6 +75,16 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.16.0" date="2027-01-02" type="stable">
+      <description>
+        <p>Pastes of files that go on, and clearer settings.</p>
+        <ul>
+          <li>A paste of files goes on when you copy something else meanwhile, on either computer, as with Windows' own client.</li>
+          <li>The clipboard works with servers that ended it because of locks they hadn't been told of.</li>
+          <li>Five settings that do nothing here say so in the dialog, and some tooltips are corrected.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.15.0" date="2027-01-01" type="stable">
       <description>
         <p>Proxmox VE's consoles over VNC, and HEVC video.</p>

@@ -237,6 +237,12 @@ Version **1.15.0** is the latest release ([release notes](https://github.com/HLa
 
 What is new, by the version it came in:
 
+### 1.16.0 (2027-01-02, not released yet)
+
+- **A paste of files goes on when you copy something else meanwhile**, on either computer, as with Windows' own client. The remote computer has to offer the clipboard's locks for that; it hasn't been tried with Windows yet.
+- **Fixed:** the clipboard stopped working with a server that ends it over locks it wasn't told of, as FreeRDP's own does.
+- **Settings that do nothing here say so** in the dialog: persistent bitmap caching, the gateway's logon method, the two for camera video, and Plug and Play devices.
+
 ### 1.15.0 (2027-01-01)
 
 - **The consoles of Proxmox VE's virtual machines and containers, over VNC**, those without SPICE too: choose VNC, give the Proxmox server as the computer, and the machine's number or name under "Proxmox machine". Sign in with your Proxmox account, its second factor included, or with an API token. Tried with Proxmox VE 9.3.1, on one server.

@@ -3,15 +3,15 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md); by version, [0.82.0 to 1.5.1](archive/STATUS-0.82-1.5.md) and [1.6.0 to 1.14.2](archive/STATUS-1.6-1.14.md). Finished plans are there too ([packages](archive/PACKAGES-PLAN.md), RemoteApp's [scales](archive/REMOTEAPP-SCALE-PLAN.md) and [sharing](archive/REMOTEAPP-SHARING-PLAN.md), the [smoke tests](archive/SMOKE-PLAN.md)), and the three full code reviews ([2026-12-19](archive/REVIEW-2026-12-19.md), [20](archive/REVIEW-2026-12-20.md), [26](archive/REVIEW-2026-12-26.md)).
 
 ## Where it stands
-The latest release is 1.15.0 (2027-01-01), the twenty-fifth: the consoles of Proxmox VE's machines over VNC, and HEVC (both below). Main has more since, not released: pastes of files that go on, fewer dependencies, and the checks run here (below). What each earlier release brought is in the README's "What's new", and how, in the [archive](archive/STATUS-1.6-1.14.md).
+The latest release is 1.15.0 (2027-01-01), the twenty-fifth: the consoles of Proxmox VE's machines over VNC, and HEVC (both below). Main is at 1.16.0, not released: pastes of files that go on, fewer dependencies, and the checks run here (below). What each earlier release brought is in the README's "What's new", and how, in the [archive](archive/STATUS-1.6-1.14.md).
 
 M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app is done (P1 to P7), and so are VNC and SPICE. Versions are semantic: PLAN.md, "Versions".
 
-## The docs in step with the code (2027-01-02, after 1.15.0)
+## The docs in step with the code (2027-01-02, 1.16.0)
 - **Every page of the wiki and the documents here** were read against the code; what was outdated or wrong is corrected, and finished work moved to the [archive](archive).
 - **Found on the way:** five settings that do nothing were shown as if they did. The dialog says "no effect here" now, with why: persistent bitmap caching, the gateway's logon method, "Encode camera video", "Camera video quality", and Plug and Play devices. Two RemoteApp programs that differ in those alone share a session. Some tooltips said what isn't so (`rdpfile/src/tips.rs`).
 
-## Fewer dependencies (2027-01-02, after 1.15.0)
+## Fewer dependencies (2027-01-02, 1.16.0)
 - **Dropped:** `async-channel` and the five crates it brought (`futures-channel`, which GTK's crates use already, does the same), and the four that drew the title bar's text, one unmaintained and one withdrawn; `skrifa` does that, with three more crates. 188 are compiled instead of 194.
 - **Looked at, and they stay:**
   - `argon2`: OpenSSL has Argon2 from 3.2, and Ubuntu 24.04 has 3.0.
@@ -21,7 +21,7 @@ M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers
   - `zune-jpeg` and `png` beside FFmpeg and cairo: they read what a server sends, in safe Rust.
   - `wayland-backend` is named nowhere in our code, but what `wayland-scanner` generates uses it.
 
-## The clipboard's locks (2027-01-01, after 1.15.0)
+## The clipboard's locks (2027-01-01, 1.16.0)
 - **What it is:** a paste of files that is under way goes on when something else is copied, either way, as with Windows' own client. Before, a remote file being read here ended with an error at the next copy, on either side; a local one being read by the server, once the server asked for the list of other files.
 - **How RDP does it:** each side can lock what the other's clipboard holds (MS-RDPECLIP, `CB_CAN_LOCK_CLIPDATA`); requests for files then name the lock. The session announces it only to a server that has it.
 - **With a server without locks** nothing changes: the next copy ends the reading of a remote file, and the server reads a local one on whatever is offered here, until it asks for the list of other files. (The first version of this branch ended that at the next offer, even at the same one again as the focus came back: found in its review.)
