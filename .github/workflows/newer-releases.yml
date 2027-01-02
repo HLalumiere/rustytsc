@@ -1,14 +1,11 @@
-# Once a day: whether FreeRDP, which the packages bundle and which reads what a server
-# sends, has a newer release than main's. Then this fails, and GitHub writes to the owner,
-# each day until main has it. The Flatpak's other libraries and FFmpeg only give a warning.
-# In a workflow of its own, as ci.yml's schedule starts its long weekly checks too.
+# Whether FreeRDP, which the packages bundle and which reads what a server sends, has a newer
+# release than main's: then this fails. The Flatpak's other libraries and FFmpeg only give a
+# warning. Started by hand; scripts/check.sh has it too, before each merge.
 #
 # Pinned as in ci.yml; Dependabot proposes the newer commits.
 name: Newer releases
 
 on:
-  schedule:
-    - cron: "37 6 * * *"
   workflow_dispatch:
 
 permissions:

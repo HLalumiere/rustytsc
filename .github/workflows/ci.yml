@@ -1,11 +1,12 @@
-# Build, unit tests, clippy, the smoke tests and the packages, for a branch about to be
-# merged: started by hand (workflow_dispatch), as pushes to other branches and pull requests
-# run nothing here. When main changes (a merge), the same, unless a run passed on exactly
-# these files already, as the branch's did when main hadn't moved: then only `cargo audit`
-# ("Tested already?", below). A release tag builds and tests nothing again: it publishes
-# that run's packages, once main's run and CodeQL (codeql.yml) passed on the same commit.
-# Once a week: `cargo audit` for advisories published since, and the checks that are too
-# slow, or too much the outside world's, for each merge.
+# The packages, when main changes (a merge), and the releases. A release tag builds nothing
+# again: it publishes that run's packages, once main's run and CodeQL (codeql.yml) passed on
+# the same commit.
+#
+# **No test runs here by itself,** nor anything for branches and pull requests: the
+# maintainer runs the tests on a computer of their own before each merge (scripts/check.sh),
+# and this trusts that. Started by hand (workflow_dispatch) with `tests`, it runs them too:
+# build, unit tests, clippy, the smoke tests, `cargo audit`, the oldest Rust, and each
+# package and the package repositories installed in clean containers.
 #
 # Every action is pinned to a commit and every container image to a digest, the tag or
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
@@ -20,29 +21,31 @@ on:
     branches: [main]
     # The release jobs run for these.
     tags: ["v*"]
-  schedule:
-    - cron: "17 5 * * 1"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Only publish this tag's release (vX.Y.Z, pushed already), as its push would; empty: build and test"
+        description: "Only publish this tag's release (vX.Y.Z, pushed already), as its push would; empty: the packages"
         type: string
         default: ""
+      tests:
+        description: "The tests too, which otherwise only run on the maintainer's computer"
+        type: boolean
+        default: false
       long_sound:
-        description: "Play remote sound for ten minutes instead of 90 seconds (once a week it does)"
+        description: "With the tests: play remote sound for ten minutes instead of 90 seconds"
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-# A newer push to main stops the run of the one before it. A release being published and
-# the weekly checks run on main too (github.ref), so each has a group of its own: stopped
+# A newer push to main stops the run of the one before it. A release being published runs
+# on main too (github.ref), so it has a group of its own: stopped
 # halfway, a release would be up with last version's package repositories, and a stopped run
 # of main has no packages to release.
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.release_tag && 'release' || github.event_name }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' && !inputs.release_tag && !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !inputs.release_tag && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -99,7 +102,7 @@ jobs:
   # a full run.
   tested-already:
     name: Tested already?
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -131,8 +134,7 @@ jobs:
 
   test:
     name: Build, test, clippy
-    needs: tested-already
-    if: needs.tested-already.outputs.run == ''
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -195,8 +197,7 @@ jobs:
   # the launcher's script starts an Xvnc of its own too.
   smoke:
     name: Smoke tests (${{ matrix.shard }})
-    needs: tested-already
-    if: needs.tested-already.outputs.run == ''
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -259,7 +260,7 @@ jobs:
       # sink, recorded there.
       - name: The smoke tests
         env:
-          SMOKE_SOUND_SOAK: ${{ (github.event_name == 'schedule' || inputs.long_sound) && '600' || '90' }}
+          SMOKE_SOUND_SOAK: ${{ inputs.long_sound && '600' || '90' }}
         run: bash scripts/smoke.sh --ci --shard ${{ matrix.shard }} --logs "$RUNNER_TEMP/smoke"
       - name: Logs and pictures
         if: failure()
@@ -321,22 +322,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Once a week, remote sound for ten minutes: longer than all the other smoke tests take
-  # side by side, so not at each run (long_sound, by hand, has it there too).
-  long-sound:
-    name: Remote sound for ten minutes
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      matrix:
-        shard:
-          - sound
-    steps: *smoke-steps
-
   audit:
     name: Dependency advisories
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -351,11 +339,11 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
-  # Once a week: the oldest Rust that Cargo.toml says is enough (rust-version) still is.
-  # What a standard library call needs is clippy's to say, at each merge.
+  # The oldest Rust that Cargo.toml says is enough (rust-version) still is. What a standard
+  # library call needs is clippy's to say.
   oldest-rust:
     name: The oldest Rust
-    if: github.event_name == 'schedule'
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -407,7 +395,7 @@ jobs:
   deb:
     name: Package (.deb, ${{ matrix.name }})
     needs: notices
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     timeout-minutes: 60
@@ -456,6 +444,7 @@ jobs:
   deb-install:
     name: Install the .deb (clean ${{ matrix.name }})
     needs: deb
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     timeout-minutes: 15
@@ -488,7 +477,7 @@ jobs:
   rpm:
     name: Package (.rpm, Fedora)
     needs: notices
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     timeout-minutes: 60
@@ -537,6 +526,7 @@ jobs:
             echo "== $f"; grep -n -A14 "^pub struct rdpsnd_device_plugin" "$f" || true
           done
       - name: Install
+        if: inputs.tests
         run: |
           dnf install -y -q dist/*.rpm
           rustytsc-session --version
@@ -557,7 +547,7 @@ jobs:
   appimage:
     name: Package (AppImage)
     needs: notices
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     timeout-minutes: 60
@@ -596,6 +586,7 @@ jobs:
   appimage-run:
     name: Run the AppImage (clean ${{ matrix.name }})
     needs: appimage
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}
@@ -629,16 +620,14 @@ jobs:
           bash scripts/appimage-test.sh ./*.AppImage
 
   # Arch's recipe (scripts/aur.sh), built and tried as its users do, with the day's Arch
-  # (scripts/aur-test.sh): this commit's, which holds up nothing, and once a week the
-  # newest release's, the one in the AUR. Then a failure says that Arch moved on, and that
-  # the recipe or rustytsc has to follow.
+  # (scripts/aur-test.sh). It holds up nothing: the release makes the recipe itself.
   aur:
     name: Package (Arch's recipe)
     needs: notices
-    if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag && (needs.notices.result == 'success' || github.event_name == 'schedule') }}
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
-    continue-on-error: ${{ github.event_name != 'schedule' }}
+    continue-on-error: true
     timeout-minutes: 40
     steps:
       - name: git, and diff (scripts/aur.sh)
@@ -648,7 +637,6 @@ jobs:
           submodules: true
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: github.event_name != 'schedule'
         with:
           name: notices
           path: dist
@@ -656,7 +644,7 @@ jobs:
         run: |
           git config --global --add safe.directory "$PWD"
           git config --global --add safe.directory "$PWD/vendor/FreeRDP"
-          scripts/aur.sh --archive ${{ github.event_name != 'schedule' && '--here' || '' }}
+          scripts/aur.sh --archive --here
       - name: Build it, install it, run it
         run: scripts/aur-test.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -672,7 +660,7 @@ jobs:
   flatpak:
     name: Package (Flatpak)
     needs: notices
-    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
@@ -704,6 +692,7 @@ jobs:
       # that runtime, and the display is the image's Xvfb (which flatpak-builder's
       # xvfb-run uses too).
       - name: The Flatpak's notification-area icon
+        if: inputs.tests
         env:
           SMOKE_REQUIRE_FLATPAK: 1
         run: |
@@ -746,6 +735,7 @@ jobs:
   repos:
     name: Package repositories (test key)
     needs: [deb, rpm, flatpak]
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: &repos-image ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     timeout-minutes: 15
@@ -780,6 +770,7 @@ jobs:
   repos-apt:
     name: The apt repository (${{ matrix.name }})
     needs: repos
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     timeout-minutes: 15
@@ -804,6 +795,7 @@ jobs:
   repos-dnf:
     name: The dnf repository (Fedora)
     needs: repos
+    if: ${{ inputs.tests && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     timeout-minutes: 15
@@ -821,7 +813,7 @@ jobs:
           bash scripts/repos-test.sh dnf site
 
   # A v* tag (or release_tag, by hand: a release whose publishing failed, say): main's run
-  # on the tag's commit, passed whole, the smoke tests included, and its packages still
+  # on the tag's commit, passed whole, and its packages still
   # kept; and CodeQL passed on it, with no open high or critical alert on main
   # (scripts/release-run.sh). Otherwise nothing is released.
   tested:

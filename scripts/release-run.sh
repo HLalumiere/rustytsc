@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The CI run whose packages a release publishes: one where every job passed (the smoke
-# tests too) on exactly the tag's files, and whose packages are still kept. That is main's
+# The CI run whose packages a release publishes: one where every job passed on exactly the
+# tag's files, and whose packages are still kept. (The tests aren't among its jobs: they ran
+# on the maintainer's computer before the merge, scripts/check.sh.) That is main's
 # run on the tag's commit, or, when main's found those files tested already, the branch's
 # run before the merge (scripts/tested-run.sh). Main's own run must have passed on the
 # commit either way, CodeQL too, and main have no open alert of high or critical severity.
-# So a release is what was tested, not a second build, and a commit that never passed
-# can't be released.
+# So a release is what main's run built, not a second build.
 #
 #   scripts/release-run.sh TAG      prints the run's id; exits 1, saying why, without one
 #

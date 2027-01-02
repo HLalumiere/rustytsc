@@ -5,7 +5,7 @@
 #
 #   scripts/newer-releases.sh       exits 1 if FreeRDP has one, 2 if a repository can't be read
 #
-# GitHub runs it once a day (.github/workflows/newer-releases.yml). A newer library is only a warning.
+# scripts/check.sh runs it before each merge. A newer library is only a warning.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 say() { if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::$1::$2"; else echo "$1: $2"; fi; }
