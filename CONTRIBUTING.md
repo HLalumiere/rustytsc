@@ -46,7 +46,8 @@ bash scripts/check.sh
 ```
 
 It runs the unit tests, clippy and the smoke tests on headless desktops, and says what
-couldn't run on your computer. `bash scripts/check.sh test clippy` is the least. **GitHub runs
+couldn't run on your computer. `bash scripts/check.sh test clippy` is the least, and where no
+code changed, as in a change of the docs, the smoke tests aren't needed. **GitHub runs
 none of it for a pull request:** it does CodeQL, which looks for security flaws, and the
 packages, once the change is merged into main.
 
