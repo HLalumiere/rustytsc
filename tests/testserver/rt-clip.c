@@ -4,7 +4,9 @@
  *
  * Opened when the client joins the channel (else "clip not joined"): capabilities with
  * long format names and file copy (streams, no file paths, huge files), then Monitor
- * Ready. Logged, one line each: the client's capabilities, every format list it sends,
+ * Ready. With --clip-locks also the clipboard's locks, used as Windows does: what the
+ * client locks of ours is kept for it, and each list of files it offers is locked as it
+ * comes, until another has come and nothing of the old one is read. Logged, one line each: the client's capabilities, every format list it sends,
  * every data response (format, size, sha256, and what it holds: short text decoded, a
  * small picture's pixels, a file list's names and sizes), every data and file contents
  * request it makes of ours and what was sent back. Commands (FIFO, "clip ..."):
@@ -18,14 +20,17 @@
  *                        Format"), files (two files), huge (a file of 1 PiB
  *                        declared; huge=BYTES, of that size, over 16 MiB), unsized (a
  *                        file with no size listed, 1 PiB when asked; unsized=BYTES,
- *                        that when asked), none (empty).
- *                        Past their first 16 MiB, files' ranges are refused: a client
- *                        that copies a huge one anyway stops there
+ *                        that when asked), file=N:BYTES (one file, "file-N.bin", of
+ *                        that size, N from 2 on, 64 MiB at most), none (empty).
+ *                        Past the first 16 MiB of the others, ranges are refused: a
+ *                        client that copies a huge one anyway stops there
  *   clip get FORMAT      ask the client for its data in FORMAT: a number (0x.. or
  *                        decimal), a name from its last list, or text (13) or dib (8)
  *   clip read INDEX      read the client's file INDEX (of the last file list it sent us)
  *                        whole: its size, then ranges; logged with its sha256
- *   clip read cancel     give up the read under way (a new file list does too)
+ *   clip read cancel     give up the read under way (so does a new file list, where
+ *                        there are no locks)
+ *   clip pause on|off    the read under way asks for no more (off: it goes on)
  *   clip withhold on|off the client's data requests go unanswered
  *   clip corrupt on|off  one byte of what is sent or received is changed (a control: the
  *                        checks on it must fail)
@@ -63,6 +68,8 @@
 
 #define MAX_FORMATS 32
 #define MAX_FILES 8
+/* The locks a client may have on our clipboard at once (rustytsc has 5 at most). */
+#define MAX_LOCKS 16
 /* What the server asks of a client's file at once. */
 #define READ_CHUNK (256 * 1024)
 /* The largest client file it reads. */
@@ -72,6 +79,8 @@
 /* Past this, a file's ranges are refused: a client that copies a huge file anyway stops
  * there, and never fills a disk. */
 #define SERVE_MAX (16ULL * 1024 * 1024)
+/* The largest "file=N:BYTES", which is served whole. */
+#define FILE_MAX (64ULL * 1024 * 1024)
 /* Lines of the "big" text: about 1 MB (68 bytes a line with LF). */
 #define BIG_LINES 15420
 /* The "toobig" text: as many UTF-16 characters, and a NUL: 2 bytes past the client's
@@ -88,14 +97,26 @@ typedef struct
 	size_t corrupt_at; /* the byte "corrupt" changes */
 } rtFormat;
 
-/* One file we offer: its name, size (its bytes are content_byte's), whether the list
- * gives the size. */
+/* One file we offer: its name, size, whether the list gives the size, and which of
+ * content_byte's files it holds. */
 typedef struct
 {
-	const char* name;
+	char name[32];
 	UINT64 size;
 	BOOL sized;
+	UINT32 content;
 } rtFile;
+
+/* What the client locked: our files as they were then. */
+typedef struct
+{
+	UINT32 id;
+	rtFile files[MAX_FILES];
+	size_t nfiles;
+} rtLock;
+
+/* --clip-locks: whether we do locks. */
+static BOOL g_locks = FALSE;
 
 typedef struct
 {
@@ -107,6 +128,8 @@ typedef struct
 	size_t nours;
 	rtFile files[MAX_FILES];
 	size_t nfiles;
+	rtLock locked[MAX_LOCKS];
+	size_t nlocked;
 	/* The client's last format list. */
 	UINT32 theirs[MAX_FORMATS];
 	char their_names[MAX_FORMATS][64];
@@ -115,8 +138,13 @@ typedef struct
 	/* The client's last file list (its FileGroupDescriptorW). */
 	FILEDESCRIPTORW* their_files;
 	UINT32 ntheir_files;
+	UINT32 their_lock; /* our lock on them, 0 for none */
+	UINT32 next_lock;
 	/* A read of one of the client's files. */
 	BOOL reading;
+	BOOL paused, waits; /* "clip pause", and that the read has a request to send after it */
+	char read_name[300];
+	UINT32 read_lock;
 	UINT32 read_index, read_stream;
 	UINT64 read_size, read_at;
 	BOOL read_sized;
@@ -137,7 +165,8 @@ static rtClip* clip_of(rtPeerContext* c)
 /* The "text" offer. */
 static const char OFFER_TEXT[] = "Grüße, déjà vu — naïve café 你好 🦀";
 
-/* Byte i of the offered file `index`. */
+/* Byte i of the offered file with content `index` (its place in the list, unless it is a
+ * "file=N"). */
 static BYTE content_byte(UINT32 index, UINT64 i)
 {
 	return (BYTE)((i * 31u + index * 17u + (i >> 8)) & 0xFF);
@@ -603,15 +632,32 @@ static BOOL offer_kind(rtClip* k, const char* kind)
 	}
 	const BOOL huge = strcmp(kind, "huge") == 0 || strncmp(kind, "huge=", 5) == 0;
 	const BOOL unsized = strcmp(kind, "unsized") == 0 || strncmp(kind, "unsized=", 8) == 0;
-	if (strcmp(kind, "files") == 0 || huge || unsized)
+	const BOOL one = strncmp(kind, "file=", 5) == 0;
+	if (strcmp(kind, "files") == 0 || one || huge || unsized)
 	{
 		if (k->nfiles)
 			return FALSE; /* one list at a time */
 		if (strcmp(kind, "files") == 0)
 		{
-			k->files[0] = (rtFile){ "alpha.txt", 70000, TRUE };
-			k->files[1] = (rtFile){ "beta é.bin", 1500000, TRUE };
+			k->files[0] = (rtFile){ "alpha.txt", 70000, TRUE, 0 };
+			k->files[1] = (rtFile){ "beta é.bin", 1500000, TRUE, 1 };
 			k->nfiles = 2;
+		}
+		else if (one)
+		{
+			/* file=N:BYTES */
+			char* end = NULL;
+			errno = 0;
+			const unsigned long n = strtoul(kind + 5, &end, 10);
+			if (!end || *end != ':' || end == kind + 5 || n < 2 || n > 9999)
+				return FALSE;
+			const char* bytes = end + 1;
+			const UINT64 size = strtoull(bytes, &end, 10);
+			if (!end || *end || end == bytes || errno || size > FILE_MAX)
+				return FALSE;
+			k->files[0] = (rtFile){ "", size, TRUE, (UINT32)n };
+			(void)snprintf(k->files[0].name, sizeof(k->files[0].name), "file-%lu.bin", n);
+			k->nfiles = 1;
 		}
 		else
 		{
@@ -626,7 +672,9 @@ static BOOL offer_kind(rtClip* k, const char* kind)
 				if (!end || *end || end == eq + 1 || errno || size <= SERVE_MAX)
 					return FALSE;
 			}
-			k->files[0] = (rtFile){ huge ? "huge.bin" : "unsized.bin", size, huge };
+			k->files[0] = (rtFile){ "", size, huge, 0 };
+			(void)snprintf(k->files[0].name, sizeof(k->files[0].name), "%s",
+			               huge ? "huge.bin" : "unsized.bin");
 			k->nfiles = 1;
 		}
 		BYTE* d = file_list(k, &len);
@@ -698,17 +746,53 @@ static UINT on_temp_dir(CliprdrServerContext* ctx, const CLIPRDR_TEMP_DIRECTORY*
 	return CHANNEL_RC_OK;
 }
 
+/* Give back our lock on a list of the client's files (not under the lock: it sends). */
+static UINT unlock_theirs(rtClip* k, UINT32 id)
+{
+	if (!id)
+		return CHANNEL_RC_OK;
+	CLIPRDR_UNLOCK_CLIPBOARD_DATA u = { 0 };
+	u.common.msgType = CB_UNLOCK_CLIPDATA;
+	u.clipDataId = id;
+	rt_say("connection %u: clip we unlock clip data %" PRIu32, k->c->id, id);
+	return k->ctx->ServerUnlockClipboardData(k->ctx, &u);
+}
+
+/* The client offers something else, with files or not: the lock on its last files goes
+ * once nothing of them is read, and the new ones are locked. */
+static UINT lock_theirs(rtClip* k, BOOL files)
+{
+	if (!k->ctx->canLockClipData)
+		return CHANNEL_RC_OK;
+	EnterCriticalSection(&k->lock);
+	const UINT32 last = k->their_lock;
+	const BOOL used = k->reading && k->read_lock == last;
+	const UINT32 id = k->their_lock = files ? ++k->next_lock : 0;
+	LeaveCriticalSection(&k->lock);
+	const UINT rc = used ? CHANNEL_RC_OK : unlock_theirs(k, last);
+	if (rc != CHANNEL_RC_OK || !id)
+		return rc;
+	CLIPRDR_LOCK_CLIPBOARD_DATA l = { 0 };
+	l.common.msgType = CB_LOCK_CLIPDATA;
+	l.clipDataId = id;
+	rt_say("connection %u: clip we lock clip data %" PRIu32, k->c->id, id);
+	return k->ctx->ServerLockClipboardData(k->ctx, &l);
+}
+
 static UINT on_client_list(CliprdrServerContext* ctx, const CLIPRDR_FORMAT_LIST* list)
 {
 	rtClip* k = ctx->custom;
 	char line[900] = { 0 };
 	size_t at = 0;
+	BOOL files = FALSE;
 	EnterCriticalSection(&k->lock);
 	k->ntheirs = 0;
 	for (UINT32 i = 0; i < list->numFormats; i++)
 	{
 		const CLIPRDR_FORMAT* f = &list->formats[i];
 		const char* name = (f->formatName && f->formatName[0]) ? f->formatName : NULL;
+		if (name && strcmp(name, "FileGroupDescriptorW") == 0)
+			files = TRUE;
 		if (k->ntheirs < MAX_FORMATS)
 		{
 			k->theirs[k->ntheirs] = f->formatId;
@@ -729,7 +813,8 @@ static UINT on_client_list(CliprdrServerContext* ctx, const CLIPRDR_FORMAT_LIST*
 	CLIPRDR_FORMAT_LIST_RESPONSE r = { 0 };
 	r.common.msgType = CB_FORMAT_LIST_RESPONSE;
 	r.common.msgFlags = CB_RESPONSE_OK;
-	return ctx->ServerFormatListResponse(ctx, &r);
+	const UINT rc = ctx->ServerFormatListResponse(ctx, &r);
+	return rc == CHANNEL_RC_OK ? lock_theirs(k, files) : rc;
 }
 
 static UINT on_client_list_response(CliprdrServerContext* ctx,
@@ -741,17 +826,48 @@ static UINT on_client_list_response(CliprdrServerContext* ctx,
 	return CHANNEL_RC_OK;
 }
 
+/* The client's lock `id` on our clipboard, taken out (under the lock). */
+static BOOL take_lock(rtClip* k, UINT32 id)
+{
+	for (size_t i = 0; i < k->nlocked; i++)
+	{
+		if (k->locked[i].id != id)
+			continue;
+		k->locked[i] = k->locked[--k->nlocked];
+		return TRUE;
+	}
+	return FALSE;
+}
+
 static UINT on_lock(CliprdrServerContext* ctx, const CLIPRDR_LOCK_CLIPBOARD_DATA* l)
 {
 	rtClip* k = ctx->custom;
-	rt_say("connection %u: clip client locks clip data %" PRIu32, k->c->id, l->clipDataId);
+	EnterCriticalSection(&k->lock);
+	(void)take_lock(k, l->clipDataId);
+	const BOOL room = k->nlocked < MAX_LOCKS;
+	if (room)
+	{
+		rtLock* to = &k->locked[k->nlocked++];
+		to->id = l->clipDataId;
+		memcpy(to->files, k->files, sizeof(to->files));
+		to->nfiles = k->nfiles;
+	}
+	const size_t n = k->nlocked;
+	LeaveCriticalSection(&k->lock);
+	rt_say("connection %u: clip client locks clip data %" PRIu32 "%s (%zu locked)", k->c->id,
+	       l->clipDataId, room ? "" : ": too many", n);
 	return CHANNEL_RC_OK;
 }
 
 static UINT on_unlock(CliprdrServerContext* ctx, const CLIPRDR_UNLOCK_CLIPBOARD_DATA* l)
 {
 	rtClip* k = ctx->custom;
-	rt_say("connection %u: clip client unlocks clip data %" PRIu32, k->c->id, l->clipDataId);
+	EnterCriticalSection(&k->lock);
+	const BOOL known = take_lock(k, l->clipDataId);
+	const size_t n = k->nlocked;
+	LeaveCriticalSection(&k->lock);
+	rt_say("connection %u: clip client unlocks clip data %" PRIu32 "%s (%zu locked)", k->c->id,
+	       l->clipDataId, known ? "" : ": not locked", n);
 	return CHANNEL_RC_OK;
 }
 
@@ -865,7 +981,7 @@ static void take_file_list(rtClip* k, const BYTE* d, size_t len, char* out, size
 			                       i ? "," : "", i, name);
 	}
 	EnterCriticalSection(&k->lock);
-	if (k->reading)
+	if (k->reading && !k->read_lock)
 		end_read(k, "given up (a new file list)");
 	free(k->their_files);
 	k->their_files = fd;
@@ -989,8 +1105,23 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 	r.streamId = q->streamId;
 	BYTE size8[8] = { 0 };
 	EnterCriticalSection(&k->lock);
-	const BOOL ok = q->listIndex < k->nfiles;
-	const rtFile f = ok ? k->files[q->listIndex] : (rtFile){ 0 };
+	/* Our files as they are, or as the client locked them: those it names, and no others. */
+	const rtFile* files = k->files;
+	size_t nfiles = k->nfiles;
+	char lock[32] = { 0 };
+	if (q->haveClipDataId)
+	{
+		(void)snprintf(lock, sizeof(lock), " of lock %" PRIu32, q->clipDataId);
+		nfiles = 0;
+		for (size_t i = 0; i < k->nlocked; i++)
+			if (k->locked[i].id == q->clipDataId)
+			{
+				files = k->locked[i].files;
+				nfiles = k->locked[i].nfiles;
+			}
+	}
+	const BOOL ok = q->listIndex < nfiles;
+	const rtFile f = ok ? files[q->listIndex] : (rtFile){ 0 };
 	const BOOL corrupt = k->corrupt;
 	const UINT32 delay = k->delay_ms;
 	LeaveCriticalSection(&k->lock);
@@ -998,8 +1129,8 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 	if (!ok)
 	{
 		r.common.msgFlags = CB_RESPONSE_FAIL;
-		rt_say("connection %u: clip client reads file %" PRIu32 ": no such file", k->c->id,
-		       q->listIndex);
+		rt_say("connection %u: clip client reads file %" PRIu32 "%s: no such file", k->c->id,
+		       q->listIndex, lock);
 		return ctx->ServerFileContentsResponse(ctx, &r);
 	}
 	if (q->dwFlags & FILECONTENTS_SIZE)
@@ -1009,14 +1140,14 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 		r.common.msgFlags = CB_RESPONSE_OK;
 		r.cbRequested = 8;
 		r.requestedData = size8;
-		rt_say("connection %u: clip client reads file %" PRIu32 " size: %" PRIu64, k->c->id,
-		       q->listIndex, f.size);
+		rt_say("connection %u: clip client reads file %" PRIu32 " size%s: %" PRIu64, k->c->id,
+		       q->listIndex, lock, f.size);
 		return ctx->ServerFileContentsResponse(ctx, &r);
 	}
 	UINT64 n = at < f.size ? f.size - at : 0;
 	if (n > q->cbRequested)
 		n = q->cbRequested;
-	if (at + n > SERVE_MAX)
+	if (at + n > (f.content < 2 ? SERVE_MAX : FILE_MAX))
 	{
 		r.common.msgFlags = CB_RESPONSE_FAIL;
 		rt_say("connection %u: clip client reads file %" PRIu32 " range at=%" PRIu64
@@ -1039,7 +1170,7 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 	if (!range)
 		return CHANNEL_RC_NO_MEMORY;
 	for (UINT64 i = 0; i < n; i++)
-		range[i] = content_byte(q->listIndex, at + i);
+		range[i] = content_byte(f.content, at + i);
 	if (corrupt && n && at == 0)
 		range[0] ^= 0x01;
 	r.common.msgFlags = CB_RESPONSE_OK;
@@ -1047,8 +1178,8 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 	r.requestedData = range;
 	const UINT rc = ctx->ServerFileContentsResponse(ctx, &r);
 	rt_say("connection %u: clip client reads file %" PRIu32 " range at=%" PRIu64 " len=%" PRIu32
-	       ": sent %" PRIu64,
-	       k->c->id, q->listIndex, at, q->cbRequested, n);
+	       "%s: sent %" PRIu64,
+	       k->c->id, q->listIndex, at, q->cbRequested, lock, n);
 	free(range);
 	return rc;
 }
@@ -1060,6 +1191,8 @@ static CLIPRDR_FILE_CONTENTS_REQUEST next_read(rtClip* k)
 	q.common.msgType = CB_FILECONTENTS_REQUEST;
 	q.streamId = k->read_stream = ++k->next_stream;
 	q.listIndex = k->read_index;
+	q.haveClipDataId = k->read_lock != 0;
+	q.clipDataId = k->read_lock;
 	if (!k->read_sized)
 	{
 		q.dwFlags = FILECONTENTS_SIZE;
@@ -1078,9 +1211,8 @@ static CLIPRDR_FILE_CONTENTS_REQUEST next_read(rtClip* k)
 static void end_read(rtClip* k, const char* how)
 {
 	BYTE d[WINPR_SHA256_DIGEST_LENGTH] = { 0 };
-	char sha[65] = { 0 }, name[300] = { 0 };
-	if (k->read_index < k->ntheir_files)
-		name_of(k->their_files[k->read_index].cFileName, name, sizeof(name));
+	char sha[65] = { 0 };
+	const char* name = k->read_name;
 	if (!how && winpr_Digest_Final(k->read_digest, d, sizeof(d)))
 		for (size_t i = 0; i < sizeof(d); i++)
 			(void)snprintf(sha + 2 * i, 3, "%02x", d[i]);
@@ -1092,7 +1224,7 @@ static void end_read(rtClip* k, const char* how)
 		       k->c->id, k->read_index, name, k->read_at, sha);
 	winpr_Digest_Free(k->read_digest);
 	k->read_digest = NULL;
-	k->reading = FALSE;
+	k->reading = k->waits = FALSE;
 }
 
 /* The client's answer to our read. */
@@ -1152,10 +1284,19 @@ static UINT on_client_contents(CliprdrServerContext* ctx, const CLIPRDR_FILE_CON
 		}
 		free(d);
 	}
+	if (more && k->paused)
+	{
+		k->waits = TRUE;
+		rt_say("connection %u: clip file %" PRIu32 " waits at %" PRIu64, k->c->id, k->read_index,
+		       k->read_at);
+		more = FALSE;
+	}
 	if (more)
 		q = next_read(k);
+	/* The last read of files that aren't on the client's clipboard any more. */
+	const UINT32 done = !k->reading && k->read_lock != k->their_lock ? k->read_lock : 0;
 	LeaveCriticalSection(&k->lock);
-	return more ? ctx->ServerFileContentsRequest(ctx, &q) : CHANNEL_RC_OK;
+	return more ? ctx->ServerFileContentsRequest(ctx, &q) : unlock_theirs(k, done);
 }
 
 /* ---- The module ---------------------------------------------------------------------- */
@@ -1198,7 +1339,7 @@ static BOOL clip_post_connect(rtPeerContext* c)
 	ctx->streamFileClipEnabled = TRUE;
 	ctx->fileClipNoFilePaths = TRUE;
 	ctx->hasHugeFileSupport = TRUE;
-	ctx->canLockClipData = FALSE;
+	ctx->canLockClipData = g_locks;
 	ctx->ClientCapabilities = on_client_caps;
 	ctx->TempDirectory = on_temp_dir;
 	ctx->ClientFormatList = on_client_list;
@@ -1359,6 +1500,8 @@ static BOOL clip_command(rtPeerContext* c, const char* line)
 			k->read_digest = digest;
 			k->reading = TRUE;
 			k->read_index = (UINT32)i;
+			k->read_lock = k->their_lock;
+			name_of(k->their_files[i].cFileName, k->read_name, sizeof(k->read_name));
 			k->read_size = k->read_at = 0;
 			k->read_sized = FALSE;
 			q = next_read(k);
@@ -1386,6 +1529,29 @@ static BOOL clip_command(rtPeerContext* c, const char* line)
 			rt_say("connection %u: clip %s %s", c->id, word, v ? "on" : "off");
 		else
 			rt_say("connection %u: clip: \"%s\" wants on or off", c->id, word);
+		return TRUE;
+	}
+	if (strcmp(word, "pause") == 0)
+	{
+		BOOL v = FALSE;
+		CLIPRDR_FILE_CONTENTS_REQUEST q = { 0 };
+		if (!on_off(rest, &v))
+		{
+			rt_say("connection %u: clip: \"pause\" wants on or off", c->id);
+			return TRUE;
+		}
+		EnterCriticalSection(&k->lock);
+		k->paused = v;
+		const BOOL go = !v && k->waits;
+		if (go)
+		{
+			k->waits = FALSE;
+			q = next_read(k);
+		}
+		LeaveCriticalSection(&k->lock);
+		rt_say("connection %u: clip pause %s", c->id, v ? "on" : "off");
+		if (go && k->ctx->ServerFileContentsRequest(k->ctx, &q) != CHANNEL_RC_OK)
+			rt_say("connection %u: clip: the read's request wasn't sent", c->id);
 		return TRUE;
 	}
 	if (strcmp(word, "delay") == 0)
@@ -1428,9 +1594,18 @@ static void clip_free(rtPeerContext* c)
 	c->m[RT_CLIP] = NULL;
 }
 
+static BOOL clip_option(const char* a)
+{
+	if (strcmp(a, "--clip-locks") != 0)
+		return FALSE;
+	g_locks = TRUE;
+	return TRUE;
+}
+
 const rtModule rt_clip_module = {
 	.name = "clip",
 	.words = "clip",
+	.option = clip_option,
 	.init = clip_init,
 	.post_connect = clip_post_connect,
 	.command = clip_command,

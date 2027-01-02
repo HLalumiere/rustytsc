@@ -6,192 +6,286 @@
 //!   reads them; a WinPR clipboard converts the list into a `text/uri-list` of those
 //!   paths, which local file managers paste. Where the mount can't be made (the Flatpak
 //!   sandbox), the files are copied from the server when pasted instead
-//!   ([`crate::clipcopy`]): our FileContents requests share the channel's response
-//!   callback with the helper's, told apart by stream id.
+//!   ([`crate::clipcopy`]), by FileContents requests of our own.
 //! * **Local to remote:** a local `text/uri-list` becomes the packed list the server asks
 //!   for; the helper then answers the server's FileContents requests from the local files.
+//! * **Both at once, and after something else is copied:** where the server has the
+//!   clipboard's locks, a paste under way goes on, either way ([`crate::clipheld`]): each
+//!   copy that is held has a helper of its own ([`crate::cliphelper`]), or its copying
+//!   goes on. Where it has none, the server's next list ends it.
 //!
-//! One [`Files`] lives in the session state; it holds the helper and a WinPR clipboard
-//! while the channel is connected. [`ClipFiles`] is a cloneable handle for the front end's
-//! helper threads; every use holds the helper (a read lock), so the channel can't go away
-//! mid-call, and only the channel's end waits for them all. The helper's calls on the
-//! remote files are made one at a time, as FreeRDP's own clients make them on the channel
-//! thread; a local folder walk (its tables are its own, locked by FreeRDP) runs beside
-//! them, so a large paste to the server holds up neither the channel nor the session.
+//! One [`Files`] lives in the session state; it holds the helpers while the channel is
+//! connected. [`ClipFiles`] is a cloneable handle for the front end's helper threads;
+//! every use holds them (a read lock), so the channel can't go away mid-call, and only the
+//! channel's end waits for them all. The helpers' calls on the remote files are made one
+//! at a time, as FreeRDP's own clients make them on the channel thread; a local folder
+//! walk (its tables are its own, locked by FreeRDP) runs beside them, so a large paste to
+//! the server holds up neither the channel nor the session.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use crate::clipcopy::{self, Ask};
-use crate::session::guard;
+use crate::clipheld::{Copied, Made, Ours, Place, Theirs, KEEP, KEEP_OURS, MOST_HELD};
+use crate::cliphelper::{Helper, Part, Wire, SLOTS};
 use crate::sys;
 
 pub use remote::{Copying, FILE_LIST_FORMAT};
 
 /// Largest file list accepted (descriptors are 592 bytes; that is over 100,000 files).
 const MAX_LIST: usize = 64 << 20;
-
-struct Inner {
-    file: *mut sys::CliprdrFileContext,
-    clip: *mut sys::wClipboard,
-    cliprdr: *mut sys::CliprdrClientContext,
-}
-
-/// Our FileContents requests waiting for the server, by stream id (`None` back: the
-/// server said no).
-type Waiting = HashMap<u32, SyncSender<Option<Vec<u8>>>>;
-static PENDING: Mutex<Option<Waiting>> = Mutex::new(None);
-/// Our stream ids, far from the helper's (which count from 0).
-static NEXT_STREAM: AtomicU32 = AtomicU32::new(0x4000_0000);
-/// The helper's FileContents response callback, for the responses that aren't ours.
-static HELPER_RESPONSE: Mutex<sys::pcCliprdrServerFileContentsResponse> = Mutex::new(None);
 /// How long one request may wait for the server.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// A paste folder without its lock file is taken for one being made this long.
 const MAKING: Duration = Duration::from_secs(3600);
+/// How often what is held is looked at ([`Files::look_later`]).
+const LOOK: Duration = Duration::from_secs(5);
+/// How long a new helper's mount may take.
+const MOUNTING: Duration = Duration::from_secs(3);
+/// How long the channel's end waits for copies under way to stop and take their folders
+/// away.
+const STOPPING: Duration = Duration::from_secs(3);
 
-fn pending<T>(f: impl FnOnce(&mut Waiting) -> T) -> T {
-    f(PENDING.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new))
+/// The channel, while it is connected.
+struct Inner {
+    wire: Arc<Wire>,
+    /// Made as they are needed, and kept. The first is there from the start, and answers
+    /// the server's reads of our files.
+    helpers: [OnceLock<Helper>; SLOTS],
 }
 
-// Freed only under the write lock. Under the read lock, the helper's calls on the remote
-// files and the WinPR clipboard are made under `remote` (one at a time, as FreeRDP's own
-// clients make them on one thread), its local walks under `local`; the two touch
-// different tables of the helper, each locked by FreeRDP itself (and FreeRDP's own
-// threads lock what they share).
-unsafe impl Send for Inner {}
-unsafe impl Sync for Inner {}
+impl Inner {
+    /// The helper in that place, made if there is none.
+    fn helper(&self, slot: usize, flags: u32) -> Option<&Helper> {
+        let place = self.helpers.get(slot)?;
+        if place.get().is_none() {
+            let h = Helper::new(&self.wire, slot)?;
+            h.set_remote_flags(flags);
+            let _ = place.set(h);
+        }
+        place.get()
+    }
 
-/// The file helper for one session (see the module docs).
+    fn first(&self) -> Option<&Helper> {
+        self.helpers[0].get()
+    }
+
+    /// The places whose helpers can show files. New ones aren't tried once a mount
+    /// couldn't be made.
+    fn usable(&self) -> impl Iterator<Item = usize> + '_ {
+        let more = self.helpers.iter().filter_map(OnceLock::get).all(Helper::mounts);
+        (0..SLOTS).filter(move |&slot| self.helpers[slot].get().map_or(more, Helper::mounts))
+    }
+}
+
+/// Files that a helper shows in its mount: its place, whose they are, WinPR's list of them,
+/// and the folder in front of each name there.
+struct Shown {
+    slot: usize,
+    copied: Arc<Copied>,
+    winpr: Vec<u8>,
+    base: Option<Vec<u8>>,
+}
+
+/// A folder of files copied here for a paste, and how long it stays once other files are
+/// copied (a local program may still be at it); `None` until then.
+struct Pasted {
+    _folder: clipcopy::Folder,
+    until: Option<Instant>,
+}
+
+/// The copies under way that are made here first ([`ClipFiles::copy_from_server`]).
+#[derive(Default)]
+struct UnderWay {
+    count: Mutex<usize>,
+    fewer: Condvar,
+}
+
+/// One of them, until this goes.
+struct Counted<'a>(&'a UnderWay);
+
+impl UnderWay {
+    fn one_more(&self) -> Counted<'_> {
+        *held(&self.count) += 1;
+        Counted(self)
+    }
+
+    /// Wait until there are none, for `limit` at the most.
+    fn wait(&self, limit: Duration) {
+        let _ = self.fewer.wait_timeout_while(held(&self.count), limit, |n| *n > 0);
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        *held(&self.0.count) -= 1;
+        self.0.fewer.notify_all();
+    }
+}
+
+/// The file copy of one session (see the module docs).
 #[derive(Default)]
 pub(crate) struct Files {
     inner: RwLock<Option<Inner>>,
-    /// Held for the helper's calls on the server's files and lists (and its flags).
-    remote: Mutex<()>,
-    /// Held for the helper's calls on the local files (a walk of the folders copied).
+    /// The server's copies. Held for the helpers' calls on the server's files and lists.
+    theirs: Mutex<Theirs>,
+    /// Our copies, as the server may ask for them (held for a moment only).
+    ours: Mutex<Ours>,
+    /// Keys of ours the first helper may forget, once `local` is free.
+    loose: Mutex<Vec<u32>>,
+    /// Held for the first helper's calls on the local files (a walk of the folders copied).
     local: Mutex<()>,
     /// The capability flags to announce, 0 without the helper (read without a lock).
     flags: AtomicU32,
     /// The server's general capability flags.
     remote_flags: AtomicU32,
-    /// The folder of the last paste copied here (removed at the next, and when the
-    /// channel goes).
-    last_paste: Mutex<Option<clipcopy::Folder>>,
-    /// Counts the server's format lists: a copy under way stops when it moves on.
+    /// The flags it was told of ours.
+    announced: AtomicU32,
+    /// The folders of pastes copied here, the newest last (they go a while after the next,
+    /// and with the channel).
+    pasted: Mutex<Vec<Pasted>>,
+    copying: UnderWay,
+    /// Held while files are shown, until their mount is there: libfuse tells `fusermount3`
+    /// where to send a mount by the process's environment, and two made at once could each
+    /// get the other's, and so the other copy's files.
+    mounting: Mutex<()>,
+    /// The id our last format list gave a list of files (0: it has none).
+    list_format: AtomicU32,
+    /// Counts the server's format lists: without a lock, a copy under way stops when it
+    /// moves on.
     lists: AtomicU64,
-    /// The server's format list the helper holds a place for, the one a list of its files
-    /// can go in: its count in `lists` plus one, 0 for none (before the first, and once we
-    /// sent a list of ours, which drops it: FreeRDP's helper would then fail an assertion
-    /// on the server's files, which ends the process). Changed and read under `remote`.
-    ready: AtomicU64,
+    /// A thread looks at what is held now and then.
+    looking: AtomicBool,
+    /// Where a test has its pastes copied to.
+    #[cfg(test)]
+    root: Mutex<Option<std::path::PathBuf>>,
+}
+
+/// `time` ([`KEEP`], [`KEEP_OURS`]), or what a test sets for both
+/// (`RUSTYTSC_TEST_CLIP_KEEP`, in seconds).
+fn keep(time: Duration) -> Duration {
+    static SET: OnceLock<Option<Duration>> = OnceLock::new();
+    SET.get_or_init(|| std::env::var("RUSTYTSC_TEST_CLIP_KEEP").ok().and_then(|s| s.parse().ok()).map(Duration::from_secs)).unwrap_or(time)
+}
+
+/// Take out the folders whose time is up at `now`. They are deleted as they are dropped,
+/// which is for after the lock on `pasted`.
+fn take_old(pasted: &mut Vec<Pasted>, now: Instant) -> Vec<Pasted> {
+    let (old, kept) = std::mem::take(pasted).into_iter().partition(|p| p.until.is_some_and(|until| now >= until));
+    *pasted = kept;
+    old
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Files {
-    /// The helper, held (shared) for a call.
+    /// The channel, held (shared) for a call.
     fn lock(&self) -> RwLockReadGuard<'_, Option<Inner>> {
         self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Held for a call of the helper on the server's files (see `remote`).
-    fn remote(&self) -> MutexGuard<'_, ()> {
-        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The channel connected: make the helper and hook it into `cliprdr` (which takes
-    /// `custom` and the file-contents and lock callbacks). False if FreeRDP couldn't, and
-    /// then `custom` is untouched.
+    /// The channel connected: make the first helper. False if FreeRDP couldn't.
     ///
     /// # Safety
-    /// `ctx` is the live context, `cliprdr` its connected clipboard channel.
-    pub(crate) unsafe fn attach(&self, ctx: *mut sys::rdpContext, cliprdr: *mut sys::CliprdrClientContext) -> bool {
-        let file = sys::cliprdr_file_context_new(ctx.cast());
-        if file.is_null() {
-            return false;
-        }
-        let clip = sys::ClipboardCreate();
-        if clip.is_null() || sys::cliprdr_file_context_set_locally_available(file, 1) == 0 || sys::cliprdr_file_context_init(file, cliprdr) == 0 {
-            if !clip.is_null() {
-                sys::ClipboardDestroy(clip);
-            }
-            sys::cliprdr_file_context_free(file);
-            return false;
-        }
-        // The helper's response callback, behind ours (see the module docs).
-        *HELPER_RESPONSE.lock().unwrap_or_else(PoisonError::into_inner) = (*cliprdr).ServerFileContentsResponse;
-        (*cliprdr).ServerFileContentsResponse = Some(file_contents_response);
+    /// `cliprdr` is a connected clipboard channel, which stays until [`detach`](Self::detach).
+    pub(crate) unsafe fn attach(&self, cliprdr: *mut sys::CliprdrClientContext) -> bool {
+        let inner = Inner { wire: Wire::new(cliprdr), helpers: [const { OnceLock::new() }; SLOTS] };
+        let Some(first) = inner.helper(0, 0) else { return false };
+        let flags = first.flags();
         let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         self.remote_flags.store(0, Ordering::Release);
-        self.ready.store(0, Ordering::Release);
-        self.flags.store(sys::cliprdr_file_context_current_flags(file), Ordering::Release);
-        *g = Some(Inner { file, clip, cliprdr });
+        self.announced.store(0, Ordering::Release);
+        self.flags.store(flags, Ordering::Release);
+        *held(&self.ours) = Ours::default();
+        held(&self.loose).clear();
+        *g = Some(inner);
         true
     }
 
-    /// The channel is going away: unhook and free the helper.
-    ///
-    /// # Safety
-    /// `cliprdr` is the channel [`attach`](Self::attach) hooked.
-    pub(crate) unsafe fn detach(&self, cliprdr: *mut sys::CliprdrClientContext) {
-        // A copy under way stops at once (its requests fail), then the helper goes; the
-        // copy's thread holds the last copy's folder until it stops, and takes the
-        // helper's lock for each request, so neither lock is held while waiting for it.
+    /// The channel is going away: what is under way stops, and the helpers go.
+    pub(crate) fn detach(&self) {
+        // A copy under way stops at once (its requests fail), then the helpers go; the
+        // copy's thread takes the channel's lock for each request only, and the mounts'
+        // threads, which the helpers' end waits for, take none of ours.
         self.lists.fetch_add(1, Ordering::AcqRel);
-        pending(|p| p.clear());
+        for p in held(&self.theirs).end() {
+            p.copied.end();
+        }
+        if let Some(i) = self.lock().as_ref() {
+            i.wire.close();
+        }
         self.flags.store(0, Ordering::Release);
         let taken = self.inner.write().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(i) = taken {
-            // The helper tells the server to unlock each copy it still has. The channel is
-            // closed already, and its locks went with it: FreeRDP could only log an error
-            // at the end of any session a remote copy was made in (U17).
-            let unlock = (*cliprdr).ClientUnlockClipboardData.replace(unlocked_with_the_channel);
-            sys::cliprdr_file_context_uninit(i.file, cliprdr);
-            (*cliprdr).ClientUnlockClipboardData = unlock;
-            sys::cliprdr_file_context_free(i.file);
-            sys::ClipboardDestroy(i.clip);
-        }
-        // The last copy goes.
-        self.last_paste.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(taken);
+        // The copies go, those under way by their own threads: the process may end next.
+        self.copying.wait(STOPPING);
+        let pasted = std::mem::take(&mut *held(&self.pasted));
+        drop(pasted);
     }
 
-    /// Capability flags to announce (stream file clipping and friends), 0 without files.
+    /// Capability flags for the server (stream file clipping and friends), 0 without files.
     pub(crate) fn flags(&self) -> u32 {
         self.flags.load(Ordering::Acquire)
+    }
+
+    /// The server is ready, for the first time or anew: the flags to announce. What it had
+    /// asked for isn't answered any more.
+    pub(crate) fn announces(&self) -> u32 {
+        let flags = self.flags();
+        self.announced.store(flags, Ordering::Release);
+        let gone = held(&self.ours).starts();
+        if let Some(i) = self.lock().as_ref() {
+            self.forget_ours(i, gone);
+        }
+        flags
+    }
+
+    /// Both sides do the clipboard's locks: the server says so, and was told that we do (it
+    /// may say what it can again, and isn't told again then).
+    fn locks(&self) -> bool {
+        self.flags() & self.announced.load(Ordering::Acquire) & sys::CB_CAN_LOCK_CLIPDATA != 0
     }
 
     /// The server's general capability flags.
     pub(crate) fn set_remote_flags(&self, flags: u32) {
         if let Some(i) = self.lock().as_ref() {
-            let _r = self.remote();
-            unsafe {
-                let _ = sys::cliprdr_file_context_remote_set_flags(i.file, flags);
-                self.remote_flags.store(flags, Ordering::Release);
-                self.flags.store(sys::cliprdr_file_context_current_flags(i.file), Ordering::Release);
+            // (Not while a helper takes a list: it asks for them more than once.)
+            let _t = held(&self.theirs);
+            self.remote_flags.store(flags, Ordering::Release);
+            for h in i.helpers.iter().filter_map(OnceLock::get) {
+                h.set_remote_flags(flags);
             }
+            let ours = i.first().map_or(0, Helper::flags);
+            // FreeRDP leaves the locks out, as its helper can't keep what they keep; what
+            // is missing there is in `clipheld` and `cliphelper`. No files, no locks.
+            let locks = if ours != 0 { flags & sys::CB_CAN_LOCK_CLIPDATA } else { 0 };
+            self.flags.store(ours | locks, Ordering::Release);
         }
     }
 
-    /// The server sent a new format list (forget the old remote files; a copy of them
-    /// under way stops).
-    pub(crate) fn server_list_changed(&self) {
-        self.lists.fetch_add(1, Ordering::AcqRel);
-        pending(|p| p.clear());
-        if let Some(i) = self.lock().as_ref() {
-            let _r = self.remote();
-            // Counted before the lock: the latest list, if two raced to it.
-            let now = self.list();
-            let made = unsafe { sys::cliprdr_file_context_notify_new_server_format_list(i.file) } == sys::CHANNEL_RC_OK;
-            self.ready.store(if made { now + 1 } else { 0 }, Ordering::Release);
+    /// The server sent a new format list, with files in it or not. Files of its last copy
+    /// that are being pasted are held by their lock; without one they are forgotten, and a
+    /// copy of them under way stops.
+    pub(crate) fn server_list_changed(self: &Arc<Self>, files: bool) {
+        let list = self.lists.fetch_add(1, Ordering::AcqRel) + 1;
+        let g = self.lock();
+        let Some(i) = g.as_ref() else { return };
+        // Locked as soon as it is known, as Windows' client does: the server's clipboard
+        // may move on before anything is pasted of it. A copy that can't be locked is
+        // taken as from a server without locks.
+        let next = files.then(|| Copied::new(list, self.locks().then(|| i.wire.lock()).flatten()));
+        let mut t = held(&self.theirs);
+        for p in t.turn(next) {
+            self.let_go(i, p);
         }
-    }
-
-    /// The helper holds a place for the files of the server's list `of` (call under
-    /// `remote`; see `ready`).
-    fn ready_for(&self, of: u64) -> bool {
-        self.ready.load(Ordering::Acquire) == of.wrapping_add(1)
+        i.wire.forget_gone(list);
+        self.look_later(&t);
     }
 
     /// The count of the server's format lists (see [`Files::server_list_changed`]): read
@@ -200,25 +294,183 @@ impl Files {
         self.lists.load(Ordering::Acquire)
     }
 
-    /// We sent a new format list (forget the old local files).
-    pub(crate) fn client_list_changed(&self) {
-        // It clears the helper's entries for the server's files (its remote side), not
-        // the list of local files a walk may be filling. They aren't made again until the
-        // server's next list, so its files can't go in them until then.
+    /// We send a new format list (told before, as the server may lock what is in it at
+    /// once), which gives a list of files the id `files`, if it has one: the server's
+    /// clipboard is ours then, and its last copy held or forgotten as when something is
+    /// copied there.
+    pub(crate) fn client_list_changed(self: &Arc<Self>, files: Option<u32>) {
         let g = self.lock();
-        let _r = self.remote();
-        self.ready.store(0, Ordering::Release);
-        if let Some(i) = g.as_ref() {
-            unsafe {
-                let _ = sys::cliprdr_file_context_notify_new_client_format_list(i.file);
+        let Some(i) = g.as_ref() else { return };
+        self.list_format.store(files.unwrap_or(0), Ordering::Release);
+        let mut t = held(&self.theirs);
+        for p in t.turn(None) {
+            self.let_go(i, p);
+        }
+        let gone = held(&self.ours).turn(Instant::now());
+        self.look_later(&t);
+        drop(t);
+        self.forget_ours(i, gone);
+    }
+
+    /// The server asks for our clipboard's data in the format `format`.
+    pub(crate) fn server_asks(&self, format: u32) {
+        let list = self.list_format.load(Ordering::Acquire);
+        held(&self.ours).asks(list != 0 && format == list);
+    }
+
+    /// The session answers the oldest of the server's requests for data.
+    pub(crate) fn server_answered(&self) {
+        let gone = held(&self.ours).answered();
+        if let Some(i) = self.lock().as_ref() {
+            self.forget_ours(i, gone);
+        }
+    }
+
+    /// Let go of a copy of the server's (`theirs` is held): what reads it fails, and its
+    /// lock is given back.
+    fn let_go(&self, i: &Inner, p: Place) {
+        if let Some(h) = p.slot.and_then(|s| i.helpers[s].get()) {
+            h.hide();
+        }
+        let Some(lock) = p.copied.lock else { return };
+        p.copied.end();
+        i.wire.forget_gone(self.list());
+        i.wire.unlock(lock);
+    }
+
+    /// Where files go that are copied here for a paste.
+    fn root(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = held(&self.root).clone() {
+            return Some(root);
+        }
+        clipcopy::root()
+    }
+
+    /// Whether anything is kept that goes with time.
+    fn holds(&self, theirs: &Theirs) -> bool {
+        theirs.holds() || held(&self.pasted).iter().any(|p| p.until.is_some()) || held(&self.ours).holds()
+    }
+
+    /// See that what is held goes once it has been quiet for long enough, by a thread that
+    /// runs as long as anything is.
+    fn look_later(self: &Arc<Self>, theirs: &Theirs) {
+        if !self.holds(theirs) || self.looking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let files = Arc::downgrade(self);
+        let looks = std::thread::Builder::new().name("clip-held".into()).spawn(move || loop {
+            std::thread::sleep(LOOK.min(keep(KEEP)));
+            let Some(files) = files.upgrade() else { return };
+            if !files.look() {
+                return;
             }
+        });
+        if looks.is_err() {
+            self.looking.store(false, Ordering::Release);
+        }
+    }
+
+    /// Let go of what has been quiet for long enough. False once nothing is held.
+    fn look(&self) -> bool {
+        let g = self.lock();
+        let Some(i) = g.as_ref() else {
+            // (A channel that comes starts a thread again when it holds something.)
+            self.looking.store(false, Ordering::Release);
+            return false;
+        };
+        // (The channel's end waits for the folders that go here, as the process may end next.)
+        let _one = self.copying.one_more();
+        let now = Instant::now();
+        let mut t = held(&self.theirs);
+        for p in t.quiet(now, keep(KEEP)) {
+            self.let_go(i, p);
+        }
+        let old = take_old(&mut held(&self.pasted), now);
+        let gone = held(&self.ours).quiet(now, keep(KEEP_OURS));
+        let any = self.holds(&t);
+        if !any {
+            // (With `theirs` held, as where a thread is started.)
+            self.looking.store(false, Ordering::Release);
+        }
+        drop(t);
+        self.forget_ours(i, gone);
+        // (Deleting a folder can take long: nobody waits for it.)
+        drop((g, old));
+        any
+    }
+
+    /// The server locks what we hold on the clipboard, or is done with what it locked.
+    pub(crate) fn server_locks(&self, id: u32, on: bool) {
+        if let Some(i) = self.lock().as_ref().filter(|_| self.locks()) {
+            let gone = {
+                let mut ours = held(&self.ours);
+                if on { ours.lock(id) } else { ours.unlock(id) }
+            };
+            self.forget_ours(i, gone);
+        }
+    }
+
+    /// Have the first helper forget our files kept by these keys: now, or when the walk
+    /// under way is done (the channel's thread doesn't wait for it).
+    fn forget_ours(&self, i: &Inner, keys: Vec<u32>) {
+        held(&self.loose).extend(keys);
+        loop {
+            {
+                let Ok(_l) = self.local.try_lock() else { return };
+                let loose = std::mem::take(&mut *held(&self.loose));
+                for key in loose {
+                    if let Some(h) = i.first() {
+                        h.forget_ours(key);
+                    }
+                }
+            }
+            // One that came while `local` was held here is this thread's too.
+            if held(&self.loose).is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// The server reads one of our files: of the copy it names by its lock, or of those it
+    /// last asked for.
+    ///
+    /// # Safety
+    /// `r` is a request of the channel attached, on its thread.
+    pub(crate) unsafe fn server_reads(&self, c: *mut sys::CliprdrClientContext, r: &sys::CLIPRDR_FILE_CONTENTS_REQUEST) -> u32 {
+        let g = self.lock();
+        let Some(i) = g.as_ref() else { return sys::CHANNEL_RC_OK };
+        // (A lock means nothing where there are none.)
+        let lock = (r.haveClipDataId != 0 && self.locks()).then_some(r.clipDataId);
+        let key = held(&self.ours).read(lock, Instant::now());
+        if let (Some(key), Some(h)) = (key, i.first()) {
+            return h.read_ours(key, r);
+        }
+        let mut no: sys::CLIPRDR_FILE_CONTENTS_RESPONSE = std::mem::zeroed();
+        no.common.msgType = sys::CliprdrMsgType::CB_FILECONTENTS_RESPONSE as u16;
+        no.common.msgFlags = sys::CB_RESPONSE_FAIL as u16;
+        no.streamId = r.streamId;
+        (*c).ClientFileContentsResponse.map_or(sys::CHANNEL_RC_OK, |f| f(c, &no))
+    }
+
+    /// The server's FileContents response: to the request waiting for it, ours or a
+    /// helper's.
+    ///
+    /// # Safety
+    /// `r` is a response as FreeRDP gives it, its data `cbRequested` bytes.
+    pub(crate) unsafe fn server_answers(&self, r: &sys::CLIPRDR_FILE_CONTENTS_RESPONSE) -> u32 {
+        let g = self.lock();
+        let Some(i) = g.as_ref() else { return sys::CHANNEL_RC_OK };
+        match i.wire.answer(r) {
+            Some((slot, stream)) => i.helpers[slot].get().map_or(sys::CHANNEL_RC_OK, |h| h.answer(stream, r)),
+            None => sys::CHANNEL_RC_OK,
         }
     }
 }
 
 /// The session's file helper, for the front end (any thread).
 #[derive(Clone)]
-pub struct ClipFiles(pub(crate) Arc<Files>);
+pub struct ClipFiles(pub(crate) Arc<Files>, Option<u64>);
 
 /// RDP's file copy as the session's shared code uses it.
 impl remote::FileCopy for ClipFiles {
@@ -226,7 +478,7 @@ impl remote::FileCopy for ClipFiles {
         ClipFiles::available(self)
     }
 
-    fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
+    fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying) -> bool) -> Option<Vec<u8>> {
         ClipFiles::uris_from_server(self, list, of, progress)
     }
 
@@ -236,6 +488,14 @@ impl remote::FileCopy for ClipFiles {
 }
 
 impl ClipFiles {
+    /// To be had as one of the server's requests is served: a list made with it
+    /// ([`files_for_server`](Self::files_for_server)) is for that one, the oldest that
+    /// waits for its answer.
+    pub(crate) fn new(files: &Arc<Files>) -> Self {
+        let request = held(&files.ours).next_request();
+        Self(files.clone(), request)
+    }
+
     /// Files can be pasted locally: the channel is up and both sides do file copy
     /// (through FreeRDP's FUSE mount, or copied when pasted where it can't be made).
     pub fn available(&self) -> bool {
@@ -244,8 +504,8 @@ impl ClipFiles {
 
     /// The server's file list (its "FileGroupDescriptorW" data) as a local
     /// `text/uri-list`: of files under FreeRDP's FUSE mount, or, where it can't be made,
-    /// of copies fetched now (this waits for them, telling `progress` how it goes).
-    /// `None` if it isn't a valid list or the files can't be had.
+    /// of copies fetched now (this waits for them, telling `progress` how it goes, which
+    /// says whether to go on). `None` if it isn't a valid list or the files can't be had.
     ///
     /// Every name is checked before FreeRDP sees the list, whichever way it is pasted:
     /// the server's names become local paths, and FreeRDP's FUSE path takes `..`, `/` and
@@ -255,8 +515,9 @@ impl ClipFiles {
     /// `of` is the server's format list the data belongs to, as
     /// [`ClipboardEvent::RemoteData`](crate::ClipboardEvent::RemoteData) gave it: files
     /// are asked for by their place in that list, so once the remote clipboard has moved
-    /// on, nothing is asked (another list's files would come under these names).
-    pub fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
+    /// on, nothing is begun (another list's files would come under these names). What was
+    /// begun before goes on if the server has locks.
+    pub fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying) -> bool) -> Option<Vec<u8>> {
         if list.len() < 4 || list.len() > MAX_LIST {
             return None;
         }
@@ -267,60 +528,120 @@ impl ClipFiles {
         if self.0.list() != of {
             return None; // the remote clipboard changed since
         }
-        let fuse = self.0.lock().as_ref().is_some_and(|i| unsafe { sys::cliprdr_file_context_has_local_support(i.file) != 0 });
-        if !fuse {
-            return self.copy_from_server(listed.into_iter().map(|l| l.entry).collect(), of, progress);
-        }
-        if !fuse_tree_ok(&listed) {
+        let fuse = self.0.lock().as_ref().and_then(Inner::first).is_some_and(Helper::mounts);
+        if fuse && !fuse_tree_ok(&listed) {
             eprintln!("clipboard: the remote file list isn't a tree of folders and files; not pasted");
             return None;
         }
-        // The names WinPR's list must give, in order: the top-level entries'.
-        let names: Vec<&str> = listed.iter().filter(|l| l.entry.parts.len() == 1).map(|l| l.entry.parts[0].as_str()).collect();
-        let g = self.0.lock();
+        if fuse {
+            // The names WinPR's list must give, in order: the top-level entries'.
+            let names: Vec<&str> = listed.iter().filter(|l| l.entry.parts.len() == 1).map(|l| l.entry.parts[0].as_str()).collect();
+            let _alone = held(&self.0.mounting);
+            if let Some(shown) = self.show(list, of)? {
+                let uris = clean_fuse_list(&shown.winpr, shown.base.as_deref(), &names)?;
+                if self.appears(&shown)? {
+                    return Some(uris);
+                }
+                eprintln!("clipboard: one more FUSE mount can't be made; copying the files instead");
+                self.hide(shown.slot, of);
+            }
+        }
+        self.copy_from_server(listed.into_iter().map(|l| l.entry).collect(), of, progress)
+    }
+
+    /// Have a helper show the files of the server's list `of` (`list`, checked).
+    /// `Some(None)` if no helper is free that could: others may show copies that are held,
+    /// and more may not be had.
+    fn show(&self, list: &[u8], of: u64) -> Option<Option<Shown>> {
+        let f = &self.0;
+        let g = f.lock();
         let i = g.as_ref()?;
-        let _r = self.0.remote();
-        // Checked again under the lock: a new list counted after this is told to the
-        // helper only once the lock is free, and then drops what is set here. A list of
-        // ours sent since the server's dropped the helper's place for its files.
-        if self.0.list() != of || !self.0.ready_for(of) {
+        let mut t = held(&f.theirs);
+        // Looked up under the lock: a list counted after this finds these files in their
+        // place. There is none once the server's clipboard moved on, or a list of ours
+        // was sent.
+        if f.list() != of {
             return None;
         }
-        unsafe {
-            sys::ClipboardLock(i.clip);
-            let out = (|| {
-                if sys::cliprdr_file_context_update_server_data(i.file, i.clip, list.as_ptr().cast(), list.len()) == 0 {
-                    return None;
-                }
-                let from = sys::ClipboardRegisterFormat(i.clip, c"FileGroupDescriptorW".as_ptr());
-                let to = sys::ClipboardRegisterFormat(i.clip, c"text/uri-list".as_ptr());
-                if sys::ClipboardSetData(i.clip, from, list.as_ptr().cast(), list.len() as u32) == 0 {
-                    return None;
-                }
-                let winpr = take(i.clip, to)?;
-                // The folder WinPR put in front of each name, as long as the lock is held.
-                let delegate = sys::ClipboardGetDelegate(i.clip);
-                let base = if delegate.is_null() || (*delegate).basePath.is_null() {
-                    None
-                } else {
-                    Some(std::ffi::CStr::from_ptr((*delegate).basePath).to_bytes().to_vec())
-                };
-                clean_fuse_list(&winpr, base.as_deref(), &names)
-            })();
-            sys::ClipboardEmpty(i.clip);
-            sys::ClipboardUnlock(i.clip);
-            out
+        let last = t.of(of)?.slot.filter(|slot| i.usable().any(|s| s == *slot));
+        let Some(slot) = last.or_else(|| t.free_slot(i.usable())) else { return Some(None) };
+        let Some(h) = i.helper(slot, f.remote_flags.load(Ordering::Acquire)) else { return Some(None) };
+        let place = t.of(of)?;
+        let Some((winpr, base)) = h.show(&place.copied, list) else {
+            // (A new helper's mount may fail before it has the list.)
+            place.slot = None;
+            h.hide();
+            return if h.mounts() { None } else { Some(None) };
+        };
+        place.slot = Some(slot);
+        place.copied.set_pasted(true);
+        Some(Some(Shown { slot, copied: place.copied.clone(), winpr, base }))
+    }
+
+    /// The helper at `slot` shows nothing of the server's list `of` after all.
+    fn hide(&self, slot: usize, of: u64) {
+        let g = self.0.lock();
+        let mut t = held(&self.0.theirs);
+        if let (Some(i), Some(place)) = (g.as_ref(), t.of(of).filter(|p| p.slot == Some(slot))) {
+            place.slot = None;
+            if let Some(h) = i.helpers[slot].get() {
+                h.hide();
+            }
         }
     }
 
-    /// Copy the listed files (of the server's format list `list_now`) from the server
-    /// into a new folder and name them (see [`crate::clipcopy`]).
-    fn copy_from_server(&self, entries: Vec<clipcopy::Entry>, list_now: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
-        let root = clipcopy::root()?;
-        let mut last = self.0.last_paste.lock().unwrap_or_else(PoisonError::into_inner);
-        // The last copy goes (its folder with it), and those of sessions that are gone.
-        last.take();
-        clipcopy::clean(&root, MAKING);
+    /// Wait until the files `shown` can be seen: a new helper's mount takes a moment. False
+    /// if it can't be made, `None` if they aren't shown any more.
+    fn appears(&self, shown: &Shown) -> Option<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let base = Path::new(std::ffi::OsStr::from_bytes(shown.base.as_deref()?));
+        let started = Instant::now();
+        loop {
+            // (A folder of the mount: asking for it asks the server nothing.)
+            if base.symlink_metadata().is_ok() {
+                return Some(true);
+            }
+            {
+                let g = self.0.lock();
+                let helper = g.as_ref()?.helpers[shown.slot].get()?;
+                if !helper.shows(&shown.copied) {
+                    return None;
+                }
+                if !helper.mounts() || started.elapsed() > MOUNTING {
+                    return Some(false);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Copy the listed files (of the server's format list `of`) from the server into a
+    /// new folder and name them (see [`crate::clipcopy`]).
+    fn copy_from_server(&self, entries: Vec<clipcopy::Entry>, of: u64, progress: &mut dyn FnMut(Copying) -> bool) -> Option<Vec<u8>> {
+        let copied = {
+            let mut t = held(&self.0.theirs);
+            let copied = t.of(of)?.copied.clone();
+            copied.set_pasted(true);
+            copied
+        };
+        let _one = self.0.copying.one_more();
+        let uris = self.copy_files(&copied, entries, progress);
+        // Nothing more will be asked of it: if something else was copied meanwhile, its
+        // lock goes back now.
+        if let Some(i) = self.0.lock().as_ref() {
+            let mut t = held(&self.0.theirs);
+            if let Some(p) = t.done(&copied) {
+                self.0.let_go(i, p);
+            }
+        }
+        uris
+    }
+
+    fn copy_files(&self, copied: &Arc<Copied>, entries: Vec<clipcopy::Entry>, progress: &mut dyn FnMut(Copying) -> bool) -> Option<Vec<u8>> {
+        let root = self.0.root()?;
+        // Sizes are the server's: any u64, so the sum saturates.
+        let known: u64 = entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add);
+        self.make_room(&root, known);
         let dest = match clipcopy::new_folder(&root) {
             Ok(d) => d,
             Err(e) => {
@@ -329,24 +650,30 @@ impl ClipFiles {
                 return None;
             }
         };
-        // Sizes are the server's: any u64, so the sum saturates.
-        let known: u64 = entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add);
         let files = entries.iter().filter(|e| !e.dir).count();
         let first = entries[0].parts.join("/");
         eprintln!("clipboard: copying {files} file(s), {:.1} MB, from the remote computer to paste them (no FUSE mount here)", known as f64 / 1e6);
         progress(Copying::Started { files, bytes: known, first });
         let started = Instant::now();
-        let current = || self.0.lists.load(Ordering::Acquire) == list_now;
-        let send = |i, ask| if current() { self.ask(i, ask, list_now) } else { None };
+        let wanted = std::cell::Cell::new(true);
+        let there = || copied.there(self.0.list());
+        let send = |i, ask| if wanted.get() && there() { self.ask(copied, i, ask) } else { None };
         let free = || clipcopy::free_space(&dest.path);
-        match clipcopy::copy(&entries, &dest.path, send, Asked::answer, free, |done| progress(Copying::Progress { done })) {
+        match clipcopy::copy(&entries, &dest.path, send, Asked::answer, free, |done| wanted.set(wanted.get() && progress(Copying::Progress { done }))) {
             Ok(top) => {
                 eprintln!("clipboard: copied in {:.1} s", started.elapsed().as_secs_f64());
-                *last = Some(dest);
+                let mut pasted = held(&self.0.pasted);
+                pasted.push(Pasted { _folder: dest, until: None });
+                // (As many as copies are held beside the newest: each is an open file, and
+                // what it holds.)
+                let most = pasted.len().saturating_sub(MOST_HELD + 1);
+                let old: Vec<_> = pasted.drain(..most).collect();
+                drop(pasted);
+                drop(old);
                 progress(Copying::Done);
                 Some(clipcopy::uri_list(&top))
             }
-            Err(_) if !current() => {
+            Err(_) if !wanted.get() || !there() => {
                 eprintln!("clipboard: copying files stopped: the remote clipboard changed");
                 progress(Copying::Stopped);
                 None
@@ -359,42 +686,47 @@ impl ClipFiles {
         }
     }
 
-    /// Ask the server for part of entry `index` of its file list (the format list
-    /// `list_now` counted); [`Asked::answer`] waits for it. None at once if the list moved
-    /// on or the channel went: registered first, then checked, so a `detach` in between
-    /// either is seen here or drops the request with the rest.
-    fn ask(&self, index: u32, ask: Ask, list_now: u64) -> Option<Asked> {
-        let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = sync_channel(1);
-        pending(|p| p.insert(id, tx));
-        let asked = Asked { id, rx };
-        if self.0.lists.load(Ordering::Acquire) != list_now {
-            return None;
+    /// Before `bytes` more are copied under `root`: the last copies go after a while (a
+    /// local program may be at them still), or now where there isn't room for both; those
+    /// of sessions that are gone go too.
+    fn make_room(&self, root: &Path, bytes: u64) {
+        let now = Instant::now();
+        let old = take_old(&mut held(&self.0.pasted), now);
+        drop(old);
+        for p in held(&self.0.pasted).iter_mut() {
+            p.until.get_or_insert(now + keep(KEEP));
         }
+        // (Before the first paste the folder isn't there: nothing to make room of.)
+        if clipcopy::free_space(root).is_some_and(|free| free < bytes.saturating_add(clipcopy::RESERVE)) {
+            let all = std::mem::take(&mut *held(&self.0.pasted));
+            drop(all);
+        }
+        self.0.look_later(&held(&self.0.theirs));
+        clipcopy::clean(root, MAKING);
+    }
+
+    /// Ask the server for part of entry `index` of the files `copied`; [`Asked::answer`]
+    /// waits for it. None at once if they can't be asked for any more or the channel went:
+    /// registered first, then checked, so that their end in between either is seen here
+    /// or drops the request with the rest.
+    fn ask(&self, copied: &Arc<Copied>, index: u32, ask: Ask) -> Option<Asked> {
         let (flags, at, len) = match ask {
             Ask::Size => (sys::FILECONTENTS_SIZE, 0, 8),
             Ask::Range { at, len } => (sys::FILECONTENTS_RANGE, at, len),
         };
-        let sent = {
-            let g = self.0.lock();
-            g.as_ref().is_some_and(|i| unsafe {
-                let mut r: sys::CLIPRDR_FILE_CONTENTS_REQUEST = std::mem::zeroed();
-                r.streamId = id;
-                r.listIndex = index;
-                r.dwFlags = flags;
-                r.nPositionLow = at as u32;
-                r.nPositionHigh = (at >> 32) as u32;
-                r.cbRequested = len;
-                (*i.cliprdr).ClientFileContentsRequest.is_some_and(|f| f(i.cliprdr, &r) == sys::CHANNEL_RC_OK)
-            })
-        };
-        sent.then_some(asked)
+        let (tx, rx) = sync_channel(1);
+        let g = self.0.lock();
+        let wire = &g.as_ref()?.wire;
+        let id = wire.ask(copied, &Part { index, flags, at, len }, tx)?;
+        let asked = Asked { wire: wire.clone(), id, rx };
+        copied.there(self.0.list()).then_some(asked)
     }
 
     /// A local `text/uri-list` as the packed file list the server asks for; the helper
-    /// keeps the files to answer the server's reads. `None` if no local file converts.
-    /// Both walk the folders listed, which can take long: neither holds up the helper's
-    /// other calls (see the module docs).
+    /// keeps the files to answer the server's reads. `None` if no local file converts, or
+    /// the server's request it is for was answered without it (another copy since): then
+    /// it must not take the place of the next one's. Both walk the folders listed, which
+    /// can take long: neither holds up the helper's other calls (see the module docs).
     pub fn files_for_server(&self, uri_list: &[u8]) -> Option<Vec<u8>> {
         if uri_list.is_empty() || uri_list.len() > MAX_LIST {
             return None;
@@ -402,8 +734,25 @@ impl ClipFiles {
         {
             let g = self.0.lock();
             let i = g.as_ref()?;
-            let _l = self.0.local.lock().unwrap_or_else(PoisonError::into_inner);
-            if unsafe { sys::cliprdr_file_context_update_client_data(i.file, uri_list.as_ptr().cast(), uri_list.len()) } == 0 {
+            let helper = i.first()?;
+            // The keys to forget, and whether the list is wanted.
+            let (gone, wanted) = {
+                let _l = held(&self.0.local);
+                let made = held(&self.0.ours).begin(self.1?, uri_list);
+                match made {
+                    Made::Known => (Vec::new(), true),
+                    Made::Late => (Vec::new(), false),
+                    Made::New(asked) if !helper.keep_ours(asked.key, uri_list) => (vec![asked.key], false),
+                    Made::New(asked) => match held(&self.0.ours).known(asked, uri_list, Instant::now()) {
+                        Ok(gone) => (gone, true),
+                        Err(key) => (vec![key], false),
+                    },
+                }
+            };
+            // (They may be of a copy that something took the place of meanwhile.)
+            self.0.look_later(&held(&self.0.theirs));
+            self.0.forget_ours(i, gone);
+            if !wanted {
                 return None;
             }
         }
@@ -451,15 +800,16 @@ fn packed_list(uri_list: &[u8], flags: u32) -> Option<Vec<u8>> {
 
 /// One of our FileContents requests, sent: its answer comes on `rx`. Dropped unanswered
 /// (a copy that failed or stopped with requests in flight), it is forgotten, and a late
-/// answer goes to the helper, which ignores a stream id it didn't ask for.
+/// answer goes nowhere.
 struct Asked {
+    wire: Arc<Wire>,
     id: u32,
     rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>,
 }
 
 impl Asked {
     /// Wait for the answer (`None`: the server said no, didn't answer in time, or the
-    /// list moved on or the channel went, which drops every request).
+    /// files were let go of or the channel went, which drops every request).
     fn answer(self) -> Option<Vec<u8>> {
         self.rx.recv_timeout(ANSWER_WAIT).ok().flatten()
     }
@@ -467,29 +817,8 @@ impl Asked {
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        pending(|p| p.remove(&self.id));
+        self.wire.forget(self.id);
     }
-}
-
-/// In place of the clipboard channel's unlock request once the channel is closed.
-unsafe extern "C" fn unlocked_with_the_channel(_: *mut sys::CliprdrClientContext, _: *const sys::CLIPRDR_UNLOCK_CLIPBOARD_DATA) -> u32 {
-    sys::CHANNEL_RC_OK
-}
-
-/// The server's FileContents responses: ours to the request waiting for it, the rest
-/// to FreeRDP's helper.
-unsafe extern "C" fn file_contents_response(c: *mut sys::CliprdrClientContext, r: *const sys::CLIPRDR_FILE_CONTENTS_RESPONSE) -> u32 {
-    guard(sys::ERROR_INTERNAL_ERROR, || {
-        let Some(resp) = r.as_ref() else { return sys::ERROR_INVALID_PARAMETER };
-        if let Some(tx) = pending(|p| p.remove(&resp.streamId)) {
-            let ok = u32::from(resp.common.msgFlags) & sys::CB_RESPONSE_OK != 0;
-            let data = ok.then(|| if resp.requestedData.is_null() || resp.cbRequested == 0 { Vec::new() } else { std::slice::from_raw_parts(resp.requestedData, resp.cbRequested as usize).to_vec() });
-            let _ = tx.try_send(data);
-            return sys::CHANNEL_RC_OK;
-        }
-        let helper = *HELPER_RESPONSE.lock().unwrap_or_else(PoisonError::into_inner);
-        helper.map_or(sys::CHANNEL_RC_OK, |f| f(c, r))
-    })
 }
 
 /// One entry of a server's file list, checked ([`clipcopy::entry`]).
@@ -611,7 +940,7 @@ fn fuse_paths(text: &[u8], base: &[u8], names: &[&str]) -> Option<Vec<std::path:
 }
 
 /// `clip`'s data in format `id`, copied out (and WinPR's buffer freed).
-unsafe fn take(clip: *mut sys::wClipboard, id: u32) -> Option<Vec<u8>> {
+pub(crate) unsafe fn take(clip: *mut sys::wClipboard, id: u32) -> Option<Vec<u8>> {
     let mut len = 0u32;
     let p = sys::ClipboardGetData(clip, id, &mut len) as *mut u8;
     if p.is_null() {
@@ -627,15 +956,20 @@ extern "C" {
     fn libc_free(p: *mut c_void);
 }
 
+/// With a clipboard channel made up, and FreeRDP's helper on it.
+#[cfg(test)]
+#[path = "clipfiles_tests.rs"]
+mod on_a_channel;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn without_a_channel_nothing_converts() {
-        let f = ClipFiles(Arc::default());
+        let f = ClipFiles::new(&Arc::default());
         assert!(!f.available());
-        assert_eq!(f.uris_from_server(&[1, 0, 0, 0], 0, &mut |_| {}), None);
+        assert_eq!(f.uris_from_server(&[1, 0, 0, 0], 0, &mut |_| true), None);
         assert_eq!(f.files_for_server(b"file:///etc/hostname\r\n"), None);
         assert_eq!(f.0.flags(), 0);
     }
@@ -710,7 +1044,7 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
     }
 
     /// A server's list, packed as on the wire: (name, attributes) of each entry.
-    fn packed(entries: &[(&str, u32)]) -> Vec<u8> {
+    pub(super) fn packed(entries: &[(&str, u32)]) -> Vec<u8> {
         let ds: Vec<sys::FILEDESCRIPTORW> = entries
             .iter()
             .map(|(name, attributes)| {
@@ -762,8 +1096,8 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
             }
         }
         // Without a channel nothing converts either way.
-        let f = ClipFiles(Arc::default());
-        assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| {}), None);
+        let f = ClipFiles::new(&Arc::default());
+        assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| true), None);
     }
 
     /// Review 2026-12-20 #17 (fix review): names Linux allows and Windows doesn't (from a
@@ -803,8 +1137,8 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(packed_list(b"file:///nonexistent-rustytsc/x\r\n", sys::CB_STREAM_FILECLIP_ENABLED), None);
         // Flags come from what the helper said last, not from it.
-        let f = ClipFiles(Arc::default());
-        let _r = f.0.remote();
+        let f = ClipFiles::new(&Arc::default());
+        let _t = f.0.theirs.lock().unwrap();
         let _l = f.0.local.lock().unwrap();
         assert!(!f.available());
         assert_eq!(f.0.flags(), 0);
@@ -814,29 +1148,17 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
     /// copy (it would ask the new clipboard for its files by the old list's places).
     #[test]
     fn a_list_of_an_older_clipboard_copies_nothing() {
-        let f = ClipFiles(Arc::default());
+        let f = ClipFiles::new(&Arc::default());
         let of = f.0.list();
-        f.0.server_list_changed();
+        f.0.server_list_changed(true);
         assert_eq!(f.0.list(), of + 1);
         let mut told = Vec::new();
-        assert_eq!(f.uris_from_server(&packed(&[("a.txt", 0)]), of, &mut |c| told.push(c)), None);
+        let mut tell = |c| {
+            told.push(c);
+            true
+        };
+        assert_eq!(f.uris_from_server(&packed(&[("a.txt", 0)]), of, &mut tell), None);
         assert_eq!(told, []);
-    }
-
-    /// Review 2026-12-20 #65 (fix review): a list of ours, sent after the server's, drops
-    /// the helper's place for the server's files until its next list; the server's list
-    /// isn't handed to the helper meanwhile (FreeRDP would end the process on an assertion).
-    #[test]
-    fn a_list_of_ours_stops_the_servers_files_going_to_the_helper() {
-        let f = ClipFiles(Arc::default());
-        assert!(!f.0.ready_for(f.0.list()), "nothing before the server's first list");
-        // As the server's list sets it with the helper there.
-        let of = f.0.list();
-        f.0.ready.store(of + 1, Ordering::Release);
-        assert!(f.0.ready_for(of) && !f.0.ready_for(of + 1));
-        f.0.client_list_changed();
-        assert_eq!(f.0.list(), of, "the server's list is still the same");
-        assert!(!f.0.ready_for(of));
     }
 
     /// Review 2026-12-20 #17: lists FreeRDP's FUSE helper can't place every entry of

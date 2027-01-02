@@ -246,6 +246,7 @@ expect = [
     { see = "The picture arrives whole each way, in its colours, the right way up.", do = ["Win+Shift+S on the remote, paste in an image app here; copy one here, paste it in Paint."] },
     { see = "The formatting survives each way (remote HTML only if the host allows it).", do = ["A Word table to LibreOffice; then into Word:", "$ wl-copy -t text/html '<b>bold</b> <i>italic</i>'"] },
     { see = "Both files arrive here whole, with their names; yours arrives on the remote desktop.", do = ["Copy two files in remote Explorer, paste them in your file manager; one back."] },
+    { see = "The large file arrives whole each way, whatever was copied meanwhile.", do = ["Copy a file of 1 GB or more in remote Explorer, paste it here.", "While it copies, copy some text there, then some here.", "The same the other way."] },
     { see = "Your home folder and removable media are drives, never the whole file system.", do = ["On the remote, open This PC; copy a file onto the home drive."] },
     { see = "The music never skipped; the overlay says 0 underruns.", then = ["Stop the music."] },
 ]

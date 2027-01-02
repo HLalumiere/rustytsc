@@ -59,8 +59,11 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, cliprdr: *mut sys::Cli
     c.ServerFormatListResponse = Some(server_format_list_response);
     c.ServerFormatDataRequest = Some(server_format_data_request);
     c.ServerFormatDataResponse = Some(server_format_data_response);
-    // File copy: FreeRDP's helper takes `custom` and the file-contents callbacks.
-    if !state(ctx).files.attach(ctx, cliprdr) {
+    c.ServerLockClipboardData = Some(server_lock);
+    c.ServerUnlockClipboardData = Some(server_unlock);
+    c.ServerFileContentsRequest = Some(server_file_contents_request);
+    c.ServerFileContentsResponse = Some(server_file_contents_response);
+    if !state(ctx).files.attach(cliprdr) {
         eprintln!("clipboard: file copy unavailable");
     }
     state(ctx).cliprdr.ptr.store(cliprdr, Ordering::Release);
@@ -72,7 +75,7 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, cliprdr: *mut sys::Cli
 /// As for [`connected`].
 pub(crate) unsafe fn disconnected(ctx: *mut sys::rdpContext, cliprdr: *mut sys::CliprdrClientContext) {
     let _ = state(ctx).cliprdr.ptr.compare_exchange(cliprdr, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
-    state(ctx).files.detach(cliprdr);
+    state(ctx).files.detach();
     register(cliprdr, None);
 }
 
@@ -88,8 +91,9 @@ pub(crate) unsafe fn send(ctx: *mut sys::rdpContext, cmd: ClipCommand) {
     }
     match cmd {
         ClipCommand::Offer(formats) => {
+            let files = formats.iter().find(|f| f.name.as_deref() == Some(remote::FILE_LIST_FORMAT)).map(|f| f.id);
+            state(ctx).files.client_list_changed(files);
             let _ = send_format_list(c, &formats);
-            state(ctx).files.client_list_changed();
         }
         ClipCommand::Request(format) => {
             let mut req: sys::CLIPRDR_FORMAT_DATA_REQUEST = std::mem::zeroed();
@@ -138,8 +142,8 @@ unsafe fn send_format_list(c: *mut sys::CliprdrClientContext, formats: &[ClipFor
     }
 }
 
-/// Connected channels and their contexts. FreeRDP's file helper owns the channel's
-/// `custom`, so the context is looked up here instead.
+/// Connected channels and their contexts, looked up here: a callback that comes late finds
+/// none.
 static CHANNELS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Remember (`Some`) or forget (`None`) the context of channel `c`.
@@ -166,7 +170,7 @@ unsafe extern "C" fn monitor_ready(c: *mut sys::CliprdrClientContext, _: *const 
         general.capabilitySetType = sys::CB_CAPSTYPE_GENERAL as u16;
         general.capabilitySetLength = sys::CB_CAPSTYPE_GENERAL_LEN as u16;
         general.version = sys::CB_CAPS_VERSION_2;
-        general.generalFlags = sys::CB_USE_LONG_FORMAT_NAMES | state(ctx).files.flags();
+        general.generalFlags = sys::CB_USE_LONG_FORMAT_NAMES | state(ctx).files.announces();
         let mut caps: sys::CLIPRDR_CAPABILITIES = std::mem::zeroed();
         caps.cCapabilitiesSets = 1;
         caps.capabilitySets = &mut general as *mut _ as *mut sys::CLIPRDR_CAPABILITY_SET;
@@ -223,7 +227,8 @@ unsafe extern "C" fn server_format_list(c: *mut sys::CliprdrClientContext, list:
         if let Some(f) = (*c).ClientFormatListResponse {
             f(c, &resp);
         }
-        state(ctx).files.server_list_changed();
+        let files = formats.iter().any(|f| f.name.as_deref() == Some(remote::FILE_LIST_FORMAT));
+        state(ctx).files.server_list_changed(files);
         state(ctx).handler().clipboard(ClipboardEvent::RemoteFormats(&formats));
         sys::CHANNEL_RC_OK
     })
@@ -244,6 +249,7 @@ unsafe extern "C" fn server_format_data_request(
 ) -> u32 {
     guard(sys::ERROR_INTERNAL_ERROR, || {
         let Some(ctx) = ctx_of(c) else { return sys::CHANNEL_RC_OK };
+        state(ctx).files.server_asks((*req).requestedFormatId);
         state(ctx).handler().clipboard(ClipboardEvent::DataRequest { format: (*req).requestedFormatId });
         sys::CHANNEL_RC_OK
     })
@@ -264,5 +270,41 @@ unsafe extern "C" fn server_format_data_response(
         let list = state(ctx).files.list();
         state(ctx).handler().clipboard(ClipboardEvent::RemoteData { format, data, list });
         sys::CHANNEL_RC_OK
+    })
+}
+
+/// The server locks the files on our clipboard (it is about to paste them, or may).
+unsafe extern "C" fn server_lock(c: *mut sys::CliprdrClientContext, l: *const sys::CLIPRDR_LOCK_CLIPBOARD_DATA) -> u32 {
+    guard(sys::ERROR_INTERNAL_ERROR, || {
+        if let Some(ctx) = ctx_of(c) {
+            state(ctx).files.server_locks((*l).clipDataId, true);
+        }
+        sys::CHANNEL_RC_OK
+    })
+}
+
+/// The server is done with files it locked.
+unsafe extern "C" fn server_unlock(c: *mut sys::CliprdrClientContext, l: *const sys::CLIPRDR_UNLOCK_CLIPBOARD_DATA) -> u32 {
+    guard(sys::ERROR_INTERNAL_ERROR, || {
+        if let Some(ctx) = ctx_of(c) {
+            state(ctx).files.server_locks((*l).clipDataId, false);
+        }
+        sys::CHANNEL_RC_OK
+    })
+}
+
+/// The server reads one of our files.
+unsafe extern "C" fn server_file_contents_request(c: *mut sys::CliprdrClientContext, r: *const sys::CLIPRDR_FILE_CONTENTS_REQUEST) -> u32 {
+    guard(sys::ERROR_INTERNAL_ERROR, || match ctx_of(c) {
+        Some(ctx) => state(ctx).files.server_reads(c, &*r),
+        None => sys::CHANNEL_RC_OK,
+    })
+}
+
+/// The server answers a read of one of its files.
+unsafe extern "C" fn server_file_contents_response(c: *mut sys::CliprdrClientContext, r: *const sys::CLIPRDR_FILE_CONTENTS_RESPONSE) -> u32 {
+    guard(sys::ERROR_INTERNAL_ERROR, || match ctx_of(c) {
+        Some(ctx) => state(ctx).files.server_answers(&*r),
+        None => sys::CHANNEL_RC_OK,
     })
 }

@@ -139,6 +139,13 @@ fn wait(fd: &impl AsFd, events: i16, deadline: Instant) -> io::Result<()> {
     }
 }
 
+/// Whether anyone can still read from the pipe whose writing end `w` is.
+pub fn has_reader(w: &impl AsFd) -> bool {
+    let mut p = libc::pollfd { fd: w.as_fd().as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: one valid pollfd for the duration of the call, which doesn't wait.
+    unsafe { libc::poll(&mut p, 1, 0) <= 0 || p.revents & libc::POLLERR == 0 }
+}
+
 /// Read until EOF, at most `limit` bytes (more is an `InvalidData` error), giving up
 /// with `TimedOut` after `timeout` in total, or with `ConnectionAborted` soon after
 /// `stop` says the data is no longer wanted.
@@ -263,6 +270,16 @@ mod tests {
         let e = read_all(&mut r, 100, Duration::from_secs(60), stop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
         assert!(t.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_closed_reader_is_noticed() {
+        let (r, mut w) = io::pipe().unwrap();
+        assert!(has_reader(&w));
+        w.write_all(b"unread").unwrap();
+        assert!(has_reader(&w));
+        drop(r);
+        assert!(!has_reader(&w));
     }
 
     #[test]

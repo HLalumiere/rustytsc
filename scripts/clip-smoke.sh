@@ -29,6 +29,17 @@
 #        fusermount3 can't mount, as in the Flatpak's sandbox), where a notice pops up
 #        once while they copy and goes; two local files reach the server's
 #        FileGroupDescriptorW and are read whole from it; the mount goes with the session;
+#   F7   (the clipboard's locks; rt-server started again with them) a paste of files that
+#        is under way goes on when something else is copied, and the file arrives whole: a
+#        remote file read slowly through FUSE while text, then another file, then something
+#        local is copied; one copied first where there is no FUSE; a local file the server
+#        reads while others are copied here. The same local files copied twice are read
+#        both times. The locks go back: at once for what was never pasted, and for the rest
+#        once nothing has been read for RUSTYTSC_TEST_CLIP_KEEP seconds (three here, five
+#        minutes as shipped, ten for ours). With a server without locks: a remote file
+#        being read ends with an error, and never with another file's bytes; the server
+#        reads a local one on while text is copied here, or the same is offered again as the
+#        focus comes back;
 #   A11  --trust-file: the file's redirectclipboard works without --allow, and no
 #        "redirections from this file are off";
 #   R3   (review finding 32) two session processes on two connections, both running: text
@@ -95,7 +106,7 @@ skip() { echo "SKIP: $*"; }
 # skip_unless VAR WHAT: a SKIP, or a FAIL where VAR (SMOKE_REQUIRE_...) is 1.
 skip_unless() { if [ "${!1:-}" = 1 ]; then fail "$2 ($1=1)"; else skip "$2"; fi; }
 want() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
-ALL_CASES="F1 F2 F3 F4 F5 F6 A11 R3 R4 U17"
+ALL_CASES="F1 F2 F3 F4 F5 F6 F7 A11 R3 R4 U17"
 for c in ${CASES:-}; do
     [[ " $ALL_CASES " == *" $c "* ]] || { echo "CASES: no case $c here (these are: $ALL_CASES)"; exit 2; }
 done
@@ -342,6 +353,7 @@ get() {
     cmd "$1" "clip get $2" "clip data " "${3:-10}" || return 1
     GOT=$(srv_line "$m" "^rt-server: connection $1: clip data ")
 }
+GOT=
 got_has() { grep -qF -- "$1" <<< "$GOT"; }
 # sha FILE
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -440,6 +452,40 @@ local_files() {
         fail "F6: local files aren't offered to the server as FileGroupDescriptorW"
     fi
 }
+# --- F7's: a remote file "file-N.bin" (rt-server's kind file=N:BYTES), pasted and read.
+
+# remote_file N BYTES FILE: the server's clipboard holds it; FILE gets its bytes.
+remote_file() { $DATA content "$1" "$2" "$3" && remote_copy "$CONN" offer "file=$1:$2"; }
+# path_of URIS: the path of the list's first file.
+path_of() { [ -s "$1" ] && python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(open(sys.argv[1]).readline().strip())[7:])' "$1"; }
+# begun MARK N: the client has read into the remote file since MARK (past its start).
+begun() { srv_wait "$1" "^rt-server: connection $CONN: clip client reads file 0 range at=[1-9]" 20; }
+# arrived WHAT FILE WANT RC: FILE is the bytes WANT has, and what read it ended with RC 0.
+arrived() {
+    if [ "$4" = 0 ] && cmp -s "$2" "$3"; then pass "F7: $1 ($(stat -c %s "$3") bytes, as sent)"
+    else fail "F7: $1: exit $4, $(stat -c %s "$2" 2> /dev/null || echo 0) bytes (want $(stat -c %s "$3")): $(cmp "$2" "$3" 2>&1 | head -1)"; fi
+}
+# Two local files, each copied by itself.
+mkdir -p "$SEEN/up7"
+$DATA content 7 3000000 "$SEEN/up7/seven.bin"
+$DATA content 8 700000 "$SEEN/up7/eight.bin"
+# local_file NAME: that file is copied here; the server is offered it and has its list.
+local_file() {
+    printf 'file://%s\r\n' "$SEEN/up7/$1" | local_copy "$CONN" '.*0xc0f3 "FileGroupDescriptorW"' -t text/uri-list \
+        && get "$CONN" FileGroupDescriptorW && got_has "\"$1\""
+}
+# server_read NAME MARK: what the server had of it by the end is the file.
+server_read() {
+    local l
+    srv_wait "$2" "^rt-server: connection $CONN: clip file 0 \"$1\": .*(sha256=|at [0-9]+ of)" 30
+    l=$(srv_line "$2" "^rt-server: connection $CONN: clip file 0 \"$1\": ")
+    grep -qE "bytes sha256=$(sha "$SEEN/up7/$1")$" <<< "$l"
+}
+# reading NAME: the file is copied here, and the server has read the start of it and waits
+# ("clip pause off" has it go on).
+reading() {
+    cmd "$CONN" "clip pause on" "clip pause on" && local_file "$1" && cmd "$CONN" "clip read 0" "clip file 0 waits at" 10
+}
 mounted() { awk -v w="$W/tmp/" 'index($2, w) == 1' /proc/mounts | grep -q .; }
 # fuse_state: whether the session's FUSE mount was made: "yes" (mounted in $W/tmp), "no"
 # (FreeRDP said "cannot mount", from its own thread, so it is waited for), "none" (neither
@@ -456,10 +502,10 @@ fuse_state() {
 
 # --- F1 F2 F4 F5 F6 (FUSE) R4 (FUSE): one session; the file untrusted, --allow=clipboard
 
-if [ -z "${CLIP_FLATPAK:-}" ] && { want F1 || want F2 || want F4 || want F5 || want F6 || want R4; }; then
+if [ -z "${CLIP_FLATPAK:-}" ] && { want F1 || want F2 || want F4 || want F5 || want F6 || want F7 || want R4; }; then
     session F "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
     # Its checks are labelled with the cases run.
-    CASE=$(for c in F1 F2 F4 F5 F6 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
+    CASE=$(for c in F1 F2 F4 F5 F6 F7 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
     if signed_in; then
         breakit "$CONN"
         expect "$CASE: the clipboard channel opens (the client's capabilities: long names, files)" \
@@ -653,6 +699,63 @@ if [ -z "${CLIP_FLATPAK:-}" ] && { want F1 || want F2 || want F4 || want F5 || w
             for l in "remote Files data:" "server pastes format 0xc0f3"; do
                 expect "F6: the session logs \"$l\"" has "$l"
             done
+        fi
+
+        if want F7 && [ "$FUSE" = yes ]; then
+            # This server has no locks.
+            m=$(mark "$W/rt-server.log")
+            cmd "$CONN" "clip delay 150" "clip delay 150"
+            if remote_file 2 3000000 "$W/data/file-2" && paste text/uri-list "$W/F7u.uris"; then
+                cat "$(path_of "$W/F7u.uris")" > "$W/F7u.got" 2> "$W/F7u.err" &
+                reader=$!
+                begun "$m"
+                remote_file 3 3000000 "$W/data/file-3"
+                wait "$reader"; rc=$?
+                n=$(stat -c %s "$W/F7u.got")
+                if [ "$rc" != 0 ] && [ "$n" -lt 3000000 ] && cmp -s -n "$n" "$W/F7u.got" "$W/data/file-2"; then
+                    pass "F7: without locks, a file being read ends with an error when another is copied ($n bytes of it, none of the other's)"
+                else
+                    fail "F7: without locks, a file being read when another was copied: exit $rc, $n bytes, $(cmp "$W/F7u.got" "$W/data/file-2" 2>&1 | head -1)"
+                fi
+            else
+                fail "F7: the remote file didn't paste ($(cat "$W/F7u.uris.err" 2> /dev/null))"
+            fi
+            cmd "$CONN" "clip delay 0" "clip delay 0"
+            # (FreeRDP's helper by itself locks each list of a server that has locks, whether or
+            # not it announced them.)
+            n=$(srv_count "$m" "clip client reads file 0 range")
+            [ "$n" -gt 0 ] && [ "$(srv_count "$m" "clip client (un)?locks|of lock")" = 0 ] && pass "F7: no lock is asked of a server without them, in $n reads" \
+                || fail "F7: a server without locks, $n reads: $(srv_line "$m" "clip client (un)?locks|of lock")"
+        fi
+        if want F7; then
+            # Nor has it a lock on ours: it reads a local file on, whatever is offered since,
+            # until it asks for the list of others.
+            # goes_on WHAT: the server's read, which waited while WHAT happened.
+            goes_on() {
+                cmd "$CONN" "clip pause off" "clip pause off"
+                server_read seven.bin "$m" && pass "F7: without locks, the server reads a local file on while $1" \
+                    || fail "F7: without locks, a local file the server was reading while $1: $(srv_line "$m" "clip file 0 ")"
+            }
+            focus
+            m=$(mark "$W/rt-server.log")
+            if reading seven.bin; then
+                printf 'text in between' | local_copy "$CONN" "0xd" && get "$CONN" 13
+                got_has 'text="text in between"' || fail "F7: without locks, text copied here meanwhile: ${GOT:-not offered}"
+                goes_on "text is copied here"
+            else
+                fail "F7: without locks, the local file isn't offered to the server: $GOT"
+            fi
+            m=$(mark "$W/rt-server.log")
+            if reading seven.bin; then
+                m2=$(mark "$W/rt-server.log")
+                swaymsg workspace 2 > /dev/null; sleep 0.5; swaymsg workspace 1 > /dev/null
+                focus
+                srv_wait "$m2" "^rt-server: connection $CONN: clip client formats: .*FileGroupDescriptorW" 10 \
+                    || fail "F7: the same isn't offered again as the focus comes back: this checks nothing"
+                goes_on "the same is offered again"
+            else
+                fail "F7: without locks, the local file isn't offered to the server again: $GOT"
+            fi
         fi
 
         if want R4 && [ "$FUSE" = yes ]; then
@@ -956,127 +1059,326 @@ app_text() {
     fi
 }
 
-if want U17; then
-    U=$W/U17
+# app_tab ID [--nofuse]: the app's manager with the server's connection open in a tab
+# (--nofuse: with no new privileges, as in `session`), its config and data in $W/ID. Sets
+# CASE, LOG, APP_LOG, APP (to be ended by end_app) and T_CONN, the tab's connection.
+MANAGER="rustytsc - Connection Manager"
+manager() { smoke_windows | grep -qxF "$MANAGER"; }
+in_app() { env XDG_CONFIG_HOME="$U/config" XDG_DATA_HOME="$U/data" TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" GDK_BACKEND=wayland "$@"; }
+app_tab() {
+    local pre=()
+    [ "${2:-}" = --nofuse ] && pre=(setpriv --no-new-privs)
+    U=$W/$1 APP=
+    CASE=${1%-*}
     mkdir -p "$U/config/freerdp/server" "$U/data"
     cp "$W/rt.crt" "$U/config/freerdp/server/127.0.0.1_$RT_PORT.pem"
-    rt_rdp "$U/U17.rdp" "redirectclipboard:i:1"
-    in_u17() { env XDG_CONFIG_HOME="$U/config" XDG_DATA_HOME="$U/data" TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" GDK_BACKEND=wayland "$@"; }
-    MANAGER="rustytsc - Connection Manager"
+    rt_rdp "$U/$1.rdp" "redirectclipboard:i:1"
     if [ ! -x "$BIN/rustytsc" ]; then
-        skip_unless SMOKE_REQUIRE_APP "U17: $BIN/rustytsc isn't built (scripts/cargo.sh build -p rustytsc)"
-    elif ! in_u17 timeout 20 "$BIN/rustytsc" --import="$U/U17.rdp" --allow=clipboard < /dev/null > "$U/import.log" 2>&1 \
+        skip_unless SMOKE_REQUIRE_APP "$CASE: $BIN/rustytsc isn't built (scripts/cargo.sh build -p rustytsc)"
+        return 1
+    elif ! in_app timeout 20 "$BIN/rustytsc" --import="$U/$1.rdp" --allow=clipboard < /dev/null > "$U/import.log" 2>&1 \
         || ! grep -aq "1 connection added." "$U/import.log"; then
-        fail "U17: the import: $(tr '\n' ';' < "$U/import.log")"
-    else
-        CASE=U17 LOG=$U/app.log SMARK=$(mark "$W/rt-server.log")
-        APP_LOG=$LOG
-        in_u17 "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit --manager \
-            --credentials-fd=3 3< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") > "$LOG" 2>&1 < /dev/null &
-        APP=$!
-        manager() { smoke_windows | grep -qxF "$MANAGER"; }
-        for _ in $(seq 75); do manager && break; sleep 0.2; done
-        if ! manager; then
-            fail "U17: no manager"
-        else
-            sleep 1
-            click 100 114 2
-            # The tab asks for the password (the file has the user name), as in
-            # launcher-smoke's R7.
-            rt_wait "$LOG" "session 1: asks for credentials|session 1: connected" 30
-            if ! grep -aq "session 1: connected" "$LOG" && grep -aq "session 1: asks for credentials" "$LOG"; then
-                sleep 0.5; type_text "$RT_PASSWORD"; key 28
-            fi
-            if ! rt_wait "$LOG" "session 1: connected" 40; then
-                fail "U17: the tab's session didn't connect ($(tail -3 "$LOG" | tr '\n' ';'))"
-            elif ! srv_wait "$SMARK" "^rt-server: connection [0-9]+: clip client formats: " 15; then
-                fail "U17: the tab's session didn't start the clipboard channel"
-            else
-                T_CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: from " | head -1 | grep -oE "[0-9]+")
-                breakit "$T_CONN"
-                pass "U17: the connection opens in the manager's tab, with the clipboard"
-                # The tab's content, right of the tree, while the manager fills the output.
-                TAB_XY="800 600"
-                app_text tab "$T_CONN" "$TAB_XY"
+        fail "$CASE: the import: $(tr '\n' ';' < "$U/import.log")"
+        return 1
+    fi
+    LOG=$U/app.log SMARK=$(mark "$W/rt-server.log")
+    APP_LOG=$LOG
+    in_app "${pre[@]}" "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit --manager \
+        --credentials-fd=3 3< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") > "$LOG" 2>&1 < /dev/null &
+    APP=$!
+    for _ in $(seq 75); do manager && break; sleep 0.2; done
+    manager || { fail "$CASE: no manager"; return 1; }
+    sleep 1
+    click 100 114 2
+    # The tab asks for the password (the file has the user name), as in
+    # launcher-smoke's R7.
+    rt_wait "$LOG" "session 1: asks for credentials|session 1: connected" 30
+    if ! grep -aq "session 1: connected" "$LOG" && grep -aq "session 1: asks for credentials" "$LOG"; then
+        sleep 0.5; type_text "$RT_PASSWORD"; key 28
+    fi
+    if ! rt_wait "$LOG" "session 1: connected" 40; then
+        fail "$CASE: the tab's session didn't connect ($(tail -3 "$LOG" | tr '\n' ';'))"
+        return 1
+    elif ! srv_wait "$SMARK" "^rt-server: connection [0-9]+: clip client formats: " 15; then
+        fail "$CASE: the tab's session didn't start the clipboard channel"
+        return 1
+    fi
+    T_CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: from " | head -1 | grep -oE "[0-9]+")
+    breakit "$T_CONN"
+    pass "$CASE: the connection opens in the manager's tab, with the clipboard"
+}
+end_app() {
+    [ -n "$APP" ] || return 0
+    no_panic
+    kill "$APP" 2> /dev/null; sleep 1
+    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_kill KILL "^$BIN/rustytsc( |-session )"
+    wait "$APP" 2> /dev/null
+    unmount_ours
+}
 
-                if want R3; then
-                    # A session of its own, on workspace 2 (the manager keeps its size).
-                    swaymsg workspace 2 > /dev/null
-                    session R3d "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
-                    if signed_in; then
-                        D_CONN=$CONN
-                        breakit "$D_CONN"
-                        # Its copy: the app, focused, passes it on to its tab.
-                        if remote_copy "$D_CONN" text from the session of its own; then
-                            m=$(mark "$W/rt-server.log")
-                            swaymsg workspace 1 > /dev/null
-                            # shellcheck disable=SC2086
-                            click $TAB_XY
-                            GOT=
-                            if srv_wait "$m" "^rt-server: connection $T_CONN: clip client formats: 0xd" 10 && get "$T_CONN" 13 \
-                                && got_has 'text="from the session of its own"'; then
-                                pass "R3: text copied in a session of its own pastes in the manager's tab (connection $D_CONN to $T_CONN)"
-                            else
-                                fail "R3: the tab didn't get the copy of the session of its own: ${GOT:-no format list}"
-                            fi
-                        else
-                            fail "R3: the session of its own didn't take its server's copy"
-                        fi
-                        # The tab's copy: the session of its own, focused, takes it.
-                        swaymsg workspace 1 > /dev/null
-                        # shellcheck disable=SC2086
-                        click $TAB_XY
-                        m=$(mark "$W/rt-server.log")
-                        if cmd "$T_CONN" "clip text from the tab" "clip offered 1 formats" \
-                            && srv_wait "$m" "^rt-server: connection $T_CONN: clip client took our formats$" 10; then
-                            pastes "from the tab"
-                            m=$(mark "$W/rt-server.log")
-                            swaymsg workspace 2 > /dev/null
-                            focus
-                            GOT=
-                            if srv_wait "$m" "^rt-server: connection $D_CONN: clip client formats: 0xd" 10 && get "$D_CONN" 13 \
-                                && got_has 'text="from the tab"'; then
-                                pass "R3: text copied in the manager's tab pastes in a session of its own (connection $T_CONN to $D_CONN)"
-                            else
-                                fail "R3: the session of its own didn't get the tab's copy: ${GOT:-no format list}"
-                            fi
-                        else
-                            fail "R3: the tab's session didn't take its server's copy"
-                        fi
-                        no_panic; end_session
-                    fi
+if want U17; then
+    if app_tab U17; then
+        # The tab's content, right of the tree, while the manager fills the output.
+        TAB_XY="800 600"
+        app_text tab "$T_CONN" "$TAB_XY"
+
+        if want R3; then
+            # A session of its own, on workspace 2 (the manager keeps its size).
+            swaymsg workspace 2 > /dev/null
+            session R3d "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+            if signed_in; then
+                D_CONN=$CONN
+                breakit "$D_CONN"
+                # Its copy: the app, focused, passes it on to its tab.
+                if remote_copy "$D_CONN" text from the session of its own; then
+                    m=$(mark "$W/rt-server.log")
                     swaymsg workspace 1 > /dev/null
-                    CASE=U17 LOG=$APP_LOG
-                    sleep 0.5
-                fi
-
-                # The manager closed with Move to Windows: the session goes on in a window
-                # of its own (the app's), with the same clipboard.
-                am=$(mark "$LOG")
-                click "$(( SWAY_W - 24 ))" 22
-                if ! since "$LOG" "$am" | grep -aq "manager: closing with 1 tab(s) open asks first"; then
-                    fail "U17: closing the manager didn't ask (its close button at $(( SWAY_W - 24 )),22)"
-                else
-                    alt 50
-                    sleep 1
-                    title=$(smoke_windows | grep -E " - rustytsc$" | grep -vxF "$MANAGER" | head -1)
-                    if ! since "$LOG" "$am" | grep -aq "manager: closing answered: windows" || manager || [ -z "$title" ]; then
-                        fail "U17: Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
+                    # shellcheck disable=SC2086
+                    click $TAB_XY
+                    GOT=
+                    if srv_wait "$m" "^rt-server: connection $T_CONN: clip client formats: 0xd" 10 && get "$T_CONN" 13 \
+                        && got_has 'text="from the session of its own"'; then
+                        pass "R3: text copied in a session of its own pastes in the manager's tab (connection $D_CONN to $T_CONN)"
                     else
-                        pass "U17: Move to Windows: the session goes on in its own window (\"$title\")"
-                        WIN_XY=$(centre_of "$title")
-                        app_text window "$T_CONN" "$WIN_XY"
+                        fail "R3: the tab didn't get the copy of the session of its own: ${GOT:-no format list}"
                     fi
+                else
+                    fail "R3: the session of its own didn't take its server's copy"
                 fi
+                # The tab's copy: the session of its own, focused, takes it.
+                swaymsg workspace 1 > /dev/null
+                # shellcheck disable=SC2086
+                click $TAB_XY
+                m=$(mark "$W/rt-server.log")
+                if cmd "$T_CONN" "clip text from the tab" "clip offered 1 formats" \
+                    && srv_wait "$m" "^rt-server: connection $T_CONN: clip client took our formats$" 10; then
+                    pastes "from the tab"
+                    m=$(mark "$W/rt-server.log")
+                    swaymsg workspace 2 > /dev/null
+                    focus
+                    GOT=
+                    if srv_wait "$m" "^rt-server: connection $D_CONN: clip client formats: 0xd" 10 && get "$D_CONN" 13 \
+                        && got_has 'text="from the tab"'; then
+                        pass "R3: text copied in the manager's tab pastes in a session of its own (connection $T_CONN to $D_CONN)"
+                    else
+                        fail "R3: the session of its own didn't get the tab's copy: ${GOT:-no format list}"
+                    fi
+                else
+                    fail "R3: the tab's session didn't take its server's copy"
+                fi
+                no_panic; end_session
+            fi
+            swaymsg workspace 1 > /dev/null
+            CASE=U17 LOG=$APP_LOG
+            sleep 0.5
+        fi
+
+        # The manager closed with Move to Windows: the session goes on in a window
+        # of its own (the app's), with the same clipboard.
+        am=$(mark "$LOG")
+        click "$(( SWAY_W - 24 ))" 22
+        if ! since "$LOG" "$am" | grep -aq "manager: closing with 1 tab(s) open asks first"; then
+            fail "U17: closing the manager didn't ask (its close button at $(( SWAY_W - 24 )),22)"
+        else
+            alt 50
+            sleep 1
+            title=$(smoke_windows | grep -E " - rustytsc$" | grep -vxF "$MANAGER" | head -1)
+            if ! since "$LOG" "$am" | grep -aq "manager: closing answered: windows" || manager || [ -z "$title" ]; then
+                fail "U17: Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
+            else
+                pass "U17: Move to Windows: the session goes on in its own window (\"$title\")"
+                WIN_XY=$(centre_of "$title")
+                app_text window "$T_CONN" "$WIN_XY"
             fi
         fi
-        no_panic
-        kill "$APP" 2> /dev/null; sleep 1
-        smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
-        smoke_kill KILL "^$BIN/rustytsc( |-session )"
-        wait "$APP" 2> /dev/null
-        unmount_ours
     fi
+    end_app
+fi
+
+# --- F7: a server with the clipboard's locks ----------------------------------------------
+
+if [ -z "${CLIP_FLATPAK:-}" ] && want F7; then
+    export RUSTYTSC_TEST_CLIP_KEEP=3
+    smoke_end "$RT_PID"; RT_PID=
+    rt_start_server --nla --clip-locks || { stop; exit 2; }
+    rt_rdp "$SEEN/rt.rdp" "redirectclipboard:i:1"
+
+    session L "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+    CASE=F7
+    if signed_in; then
+        breakit "$CONN"
+        expect "F7: the client announces the locks to a server that has them" \
+            grep -aqE "^rt-server: connection $CONN: clip client capabilities .*lock=yes" "$W/rt-server.log"
+        FUSE=$(fuse_state)
+        if [ "$FUSE" = yes ]; then
+            # A file read slowly, as a file manager copies it, and meanwhile: text is copied
+            # there, another file, which is pasted and read as well, and something here.
+            m=$(mark "$W/rt-server.log")
+            cmd "$CONN" "clip delay 150" "clip delay 150"
+            if remote_file 2 9000000 "$W/data/file-2" && paste text/uri-list "$W/F7a.uris"; then
+                cat "$(path_of "$W/F7a.uris")" > "$W/F7a.got" 2> "$W/F7a.err" &
+                reader=$!
+                begun "$m"
+                remote_copy "$CONN" text "something else"
+                pastes "something else" && pass "F7: text copied there meanwhile pastes" || fail "F7: text copied there meanwhile pastes as \"$PASTED\""
+                if remote_file 3 400000 "$W/data/file-3" && paste text/uri-list "$W/F7b.uris"; then
+                    cat "$(path_of "$W/F7b.uris")" > "$W/F7b.got" 2> "$W/F7b.err"
+                    arrived "another file copied there meanwhile arrives whole" "$W/F7b.got" "$W/data/file-3" $?
+                else
+                    fail "F7: another file copied there meanwhile didn't paste"
+                fi
+                printf 'here' | local_copy "$CONN" "0xd"
+                kill -0 "$reader" 2> /dev/null && pass "F7: the first file is still being read by then" || fail "F7: the first file was read before the copies were made"
+                wait "$reader"
+                arrived "a remote file being read arrives whole, whatever is copied meanwhile" "$W/F7a.got" "$W/data/file-2" $?
+            else
+                fail "F7: the remote file didn't paste ($(cat "$W/F7a.uris.err" 2> /dev/null))"
+            fi
+            n=$(srv_count "$m" "clip client reads file")
+            [ "$n" -gt 0 ] && [ "$(srv_count "$m" "clip client reads file .*of lock")" = "$n" ] && pass "F7: each of $n reads names its lock" \
+                || fail "F7: of $n reads, $(srv_count "$m" "clip client reads file .*of lock") name a lock"
+            srv_wait "$m" "clip client unlocks clip data [0-9]+ \(0 locked\)$" 20 \
+                && pass "F7: both locks go back once nothing is read any more" || fail "F7: locks stay: $(srv_line "$m" "clip client (un)?locks")"
+            cmd "$CONN" "clip delay 0" "clip delay 0"
+            # More copies than are held, one pasted after the other, and some never pasted.
+            m=$(mark "$W/rt-server.log")
+            for n in 11 12 13 14 15 16 17; do remote_file $n 1000 "$W/data/file-n" && paste text/uri-list "$W/F7n.uris"; done
+            cat "$(path_of "$W/F7n.uris")" > "$W/F7n.got"
+            arrived "the last of seven files copied one after the other" "$W/F7n.got" "$W/data/file-n" $?
+            most=$(srv "$m" | grep -aoE "\([0-9]+ locked\)" | tr -dc '0-9\n' | sort -n | tail -1)
+            [ "${most:-0}" -gt 1 ] && [ "$most" -le 6 ] && pass "F7: no more than five of them are held ($most locks at the most, one on its way back)" || fail "F7: ${most:-no} locks at once"
+            remote_copy "$CONN" text "something else"
+            srv_wait "$m" "clip client unlocks clip data [0-9]+ \(0 locked\)$" 20 || fail "F7: their locks stay: $(srv_line "$m" "clip client (un)?locks")"
+            m=$(mark "$W/rt-server.log")
+            for n in 21 22 23; do remote_file $n 1000 "$W/data/file-n"; done
+            remote_copy "$CONN" text "the end"
+            srv_wait "$m" "clip client unlocks clip data [0-9]+ \(0 locked\)$" 1
+            # (The next one is locked before the last is let go of.)
+            [ "$(srv "$m" | grep -aoE "client (un)?locks clip data [0-9]+ \([0-9]" | sed 's/.*(//' | tr -d '\n')" = 121210 ] \
+                && pass "F7: what is never pasted is let go of as soon as something else is copied" \
+                || fail "F7: files never pasted: $(srv "$m" | grep -aoE "client (un)?locks clip data .*" | tr '\n' ';')"
+        else
+            skip_unless SMOKE_REQUIRE_FUSE "F7: no FUSE mount here: only the copy without it is checked"
+        fi
+
+        # The server reads a local file; while it waits with more to read, text is copied
+        # here, then another file.
+        focus
+        m=$(mark "$W/rt-server.log")
+        if reading seven.bin; then
+            printf 'text in between' | local_copy "$CONN" "0xd" && get "$CONN" 13
+            expect "F7: text copied here meanwhile reaches the server" got_has 'text="text in between"'
+            local_file eight.bin || fail "F7: another local file isn't offered: $GOT"
+            cmd "$CONN" "clip pause off" "clip pause off"
+            expect "F7: a local file the server is reading arrives whole, whatever is copied meanwhile" server_read seven.bin "$m"
+            srv_wait "$m" "clip we unlock clip data" 5 || fail "F7: the test server kept its lock"
+            cmd "$CONN" "clip read 0" "clip reading file 0"
+            expect "F7: and the file copied after it" server_read eight.bin "$m"
+            # The same file again, by another lock.
+            m=$(mark "$W/rt-server.log")
+            printf 'text' | local_copy "$CONN" "0xd"
+            if local_file eight.bin && cmd "$CONN" "clip read 0" "clip reading file 0"; then
+                expect "F7: the same local file copied again is read again" server_read eight.bin "$m"
+            else
+                fail "F7: the same local file isn't offered again: $GOT"
+            fi
+            # A server that keeps its lock and reads nothing doesn't keep the file for ever.
+            m=$(mark "$W/rt-server.log")
+            if reading seven.bin; then
+                printf 'text' | local_copy "$CONN" "0xd"
+                sleep 8
+                cmd "$CONN" "clip pause off" "clip pause off"
+                srv_wait "$m" "clip file 0 \"seven.bin\": failed at" 10 \
+                    && pass "F7: a local file not on the clipboard any more goes once nothing is read of it" \
+                    || fail "F7: a local file nobody read for 8 s: $(srv_line "$m" "clip file 0 ")"
+            else
+                fail "F7: the local file isn't offered once more: $GOT"
+            fi
+        else
+            fail "F7: the local file isn't offered to the server: $GOT"
+        fi
+        no_panic
+        end_session
+        mounted && { fail "F7: a FUSE mount stays after the session"; unmount_ours; } || pass "F7: the FUSE mounts go with the session"
+    fi
+
+    session M "$SEEN/rt.rdp" --nofuse --connect-untrusted --allow=clipboard --debug=clip
+    CASE=F7
+    if signed_in; then
+        breakit "$CONN"
+        if [ "$(fuse_state)" != no ]; then
+            skip_unless SMOKE_REQUIRE_NOFUSE "F7: no copy without FUSE to check here"
+        else
+            m=$(mark "$W/rt-server.log")
+            cmd "$CONN" "clip delay 500" "clip delay 500"
+            if remote_file 2 14000000 "$W/data/file-2"; then
+                paste text/uri-list "$W/F7c.uris" 40 &
+                paster=$!
+                begun "$m"
+                remote_copy "$CONN" text "something else"
+                pastes "something else" && pass "F7: no FUSE: text copied there meanwhile pastes" || fail "F7: no FUSE: text copied there meanwhile pastes as \"$PASTED\""
+                kill -0 "$paster" 2> /dev/null && pass "F7: no FUSE: the file is still on its way by then" || fail "F7: no FUSE: the paste ended before the other copy"
+                wait "$paster"; rc=$?
+                [ "$rc" = 0 ] && cp "$(path_of "$W/F7c.uris")" "$W/F7c.got" 2> /dev/null
+                arrived "no FUSE: a remote file being copied for a paste arrives whole, whatever is copied meanwhile" "$W/F7c.got" "$W/data/file-2" "$rc"
+                srv_wait "$m" "clip client unlocks clip data [0-9]+ \(0 locked\)$" 5 \
+                    && pass "F7: no FUSE: its lock goes back once it is here" || fail "F7: no FUSE: its lock stays: $(srv_line "$m" "clip client (un)?locks")"
+            else
+                fail "F7: no FUSE: the session didn't take the remote file"
+            fi
+            # Who asked for the files has gone when something else is copied: nobody wants
+            # the rest.
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG")
+            remote_file 3 9000000 "$W/data/file-3"
+            paste text/uri-list "$W/F7d.uris" 1
+            begun "$m"
+            remote_copy "$CONN" text "the end"
+            log_wait "$lm" "clipboard: copying files stopped" 10 && srv_wait "$m" "clip client unlocks clip data [0-9]+ \(0 locked\)$" 5 \
+                && pass "F7: no FUSE: a copy nobody waits for stops when something else is copied" \
+                || fail "F7: no FUSE: a copy nobody waits for goes on ($(srv_line "$m" "clip client"))"
+        fi
+        no_panic
+        end_session
+    fi
+
+    # In the app's tab (the app passes pastes on, and by their numbers it knows which an
+    # answer is for): a file on its way, something else copied, and a second file, which is
+    # there before the first.
+    if app_tab F7-tab --nofuse; then
+        CONN=$T_CONN
+        if ! has "cannot mount"; then
+            skip_unless SMOKE_REQUIRE_NOFUSE "F7: no copy without FUSE in the tab to check here"
+        else
+            m=$(mark "$W/rt-server.log")
+            cmd "$CONN" "clip delay 250" "clip delay 250"
+            # tab_file N BYTES: as remote_file, with the click in the tab.
+            tab_file() {
+                local m
+                $DATA content "$1" "$2" "$W/data/file-$1"
+                click 800 600
+                m=$(mark "$W/rt-server.log")
+                cmd "$CONN" "clip offer file=$1:$2" "clip offered " && srv_wait "$m" "clip client took our formats$" 20
+            }
+            tab_file 2 32000000
+            for _ in $(seq 25); do wl-paste -l 2> /dev/null | grep -qx "text/uri-list" && break; sleep 0.2; done
+            paste text/uri-list "$W/F7e.uris" 40 &
+            paster=$!
+            begun "$m"
+            tab_file 3 600000
+            # (The first file's list is offered until the app has the second's.)
+            sleep 1
+            paste text/uri-list "$W/F7f.uris" 20; rc=$?
+            [ "$rc" = 0 ] && cp "$(path_of "$W/F7f.uris")" "$W/F7f.got" 2> /dev/null
+            arrived "in the app's tab: a second file pastes while the first is on its way" "$W/F7f.got" "$W/data/file-3" "$rc"
+            kill -0 "$paster" 2> /dev/null && pass "F7: in the app's tab: which it still is by then" || fail "F7: in the app's tab: the first paste ended before the second"
+            wait "$paster"; rc=$?
+            [ "$rc" = 0 ] && cp "$(path_of "$W/F7e.uris")" "$W/F7e.got" 2> /dev/null
+            arrived "in the app's tab: and the first arrives whole" "$W/F7e.got" "$W/data/file-2" "$rc"
+        fi
+    fi
+    end_app
+    unset RUSTYTSC_TEST_CLIP_KEEP
 fi
 
 # --- The end ------------------------------------------------------------------------------

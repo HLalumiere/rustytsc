@@ -59,7 +59,7 @@ impl remote::FileCopy for Files {
         false
     }
 
-    fn uris_from_server(&self, _: &[u8], _: u64, _: &mut dyn FnMut(remote::Copying)) -> Option<Vec<u8>> {
+    fn uris_from_server(&self, _: &[u8], _: u64, _: &mut dyn FnMut(remote::Copying) -> bool) -> Option<Vec<u8>> {
         None
     }
 

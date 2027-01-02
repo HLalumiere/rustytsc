@@ -16,6 +16,9 @@ fn main() {
     if std::env::var_os("DEP_FREERDP3_HEVC").is_some() {
         println!("cargo:rustc-cfg=freerdp_hevc");
     }
+    // `freerdp_3_34`: each file helper has a mount of its own, so a session can have
+    // several (src/cliphelper.rs).
+    println!("cargo::rustc-check-cfg=cfg(freerdp_3_34)");
     if let Ok(dir) = std::env::var("DEP_FREERDP3_LIBDIR") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }
@@ -25,5 +28,8 @@ fn main() {
     }
     if minor >= 33 {
         println!("cargo:rustc-cfg=freerdp_3_33");
+    }
+    if minor >= 34 {
+        println!("cargo:rustc-cfg=freerdp_3_34");
     }
 }
