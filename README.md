@@ -237,6 +237,10 @@ Version **1.15.0** is the latest release ([release notes](https://github.com/HLa
 
 What is new, by the version it came in:
 
+### 1.16.2 (2027-01-02, not released yet)
+
+- **Fixed:** HEVC video encoded by an NVIDIA card was decoded on the processor at many sizes, 3840×2160 among them. It stays on the graphics card now. The statistics name HEVC, where they said H.264.
+
 ### 1.16.1 (2027-01-02, not released yet)
 
 - **HEVC is agreed on in a way of rustytsc's own.** Turned on, it no longer offers a remote computer the versions of the graphics pipeline that Microsoft doesn't document, which were never tried with Windows: only a server that knows rustytsc's own way sends HEVC, and none is out yet. Others send H.264 as always.

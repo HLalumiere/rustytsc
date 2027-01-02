@@ -75,6 +75,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.16.2" date="2027-01-02" type="stable">
+      <description>
+        <p>A fix for HEVC video.</p>
+        <ul>
+          <li>HEVC video encoded by an NVIDIA card stays on the graphics card at every size. It was decoded on the processor at many, 3840×2160 among them.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.16.1" date="2027-01-02" type="stable">
       <description>
         <p>HEVC video agreed on in a way of its own.</p>

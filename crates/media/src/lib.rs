@@ -251,17 +251,30 @@ pub fn available() -> Result<(), String> {
         .clone()
 }
 
-/// The backend of the latest decoded picture (0: none yet), for the overlay.
+/// What the latest decoded picture came from, for the overlay ([`set_active`]; 0: none yet).
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
+/// Beside the backend's number: the stream is HEVC's.
+const ACTIVE_HEVC: u8 = 0x10;
 
-/// The backend that decoded the latest picture, if any.
-pub fn active_backend() -> Option<Backend> {
-    match ACTIVE.load(Ordering::Relaxed) {
-        1 => Some(Backend::Software),
-        2 => Some(Backend::Cuda),
-        3 => Some(Backend::Vaapi),
-        _ => None,
-    }
+fn set_active(codec: Codec, backend: Backend) {
+    let backend = match backend {
+        Backend::Software => 1,
+        Backend::Cuda => 2,
+        Backend::Vaapi => 3,
+    };
+    ACTIVE.store(backend | if codec == Codec::Hevc { ACTIVE_HEVC } else { 0 }, Ordering::Relaxed);
+}
+
+/// What the latest picture was coded with, and the backend that decoded it, if any.
+pub fn active() -> Option<(Codec, Backend)> {
+    let active = ACTIVE.load(Ordering::Relaxed);
+    let backend = match active & !ACTIVE_HEVC {
+        1 => Backend::Software,
+        2 => Backend::Cuda,
+        3 => Backend::Vaapi,
+        _ => return None,
+    };
+    Some((if active & ACTIVE_HEVC != 0 { Codec::Hevc } else { Codec::H264 }, backend))
 }
 
 /// One decoded picture: 4:2:0 planes Y, U, V. U and V are half size, rounded up. Valid
@@ -356,6 +369,8 @@ fn preference() -> Vec<Backend> {
 unsafe extern "C" fn get_format(ctx: *mut sys::AVCodecContext, fmts: *const P) -> P {
     let coded = i64::from(at!(ctx, ctx, coded_width).max(0)) * i64::from(at!(ctx, ctx, coded_height).max(0));
     if at!(ctx, ctx, max_pixels) > 0 && coded > at!(ctx, ctx, max_pixels) {
+        // (Said here: libavcodec makes "Operation not permitted" of it.)
+        eprintln!("video: a stream of {}×{} pictures is larger than the surface it is for", at!(ctx, ctx, coded_width), at!(ctx, ctx, coded_height));
         return P::AV_PIX_FMT_NONE;
     }
     let want = at!(ctx, ctx, opaque) as usize as i32;
@@ -374,9 +389,14 @@ unsafe extern "C" fn get_format(ctx: *mut sys::AVCodecContext, fmts: *const P) -
 /// The most pixels a decoder for a `width`×`height` surface may allocate a picture of.
 /// libavcodec checks its pictures' width aligned to its SIMD stride alignment (up to 64)
 /// against the limit, so an exact `width`×`height` would refuse an honest stream whose
-/// width isn't a multiple of 64.
-pub fn max_pixels(width: u32, height: u32) -> u64 {
-    u64::from(width).div_ceil(64) * 64 * (u64::from(height).div_ceil(16) * 16)
+/// width isn't a multiple of 64. And its height goes up to whole blocks: 16 rows in H.264, and up
+/// to 64 in HEVC, where NVIDIA's encoder takes 32 (1000 rows are 1024 then, and 2160 are 2176).
+pub fn max_pixels(codec: Codec, width: u32, height: u32) -> u64 {
+    let block = match codec {
+        Codec::H264 => 16,
+        Codec::Hevc => 64,
+    };
+    u64::from(width).div_ceil(64) * 64 * (u64::from(height).div_ceil(block) * block)
 }
 
 impl VideoDecoder {
@@ -397,7 +417,7 @@ impl VideoDecoder {
 
     fn first(codec: Codec, width: u32, height: u32, spare: usize) -> Result<Self, String> {
         sys::ready()?;
-        let limit = i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1);
+        let limit = i64::try_from(max_pixels(codec, width, height)).unwrap_or(i64::MAX).max(1);
         let mut why = String::new();
         for b in preference() {
             match Self::open_limited(codec, b, limit, spare) {
@@ -422,7 +442,7 @@ impl VideoDecoder {
     /// A decoder on `backend` for the pictures of a `width`×`height` surface, as
     /// [`new`](Self::new) limits them: for a test that needs one backend.
     pub fn open_for(backend: Backend, width: u32, height: u32) -> Result<Self, String> {
-        Self::open_limited(Codec::H264, backend, i64::try_from(max_pixels(width, height)).unwrap_or(i64::MAX).max(1), 0)
+        Self::open_limited(Codec::H264, backend, i64::try_from(max_pixels(Codec::H264, width, height)).unwrap_or(i64::MAX).max(1), 0)
     }
 
     /// A decoder on `backend` for pictures of at most `max_pixels` (0: no limit), with
@@ -552,14 +572,7 @@ impl VideoDecoder {
         if !got {
             return Ok(false);
         }
-        ACTIVE.store(
-            match self.decoded_by() {
-                Backend::Software => 1,
-                Backend::Cuda => 2,
-                Backend::Vaapi => 3,
-            },
-            Ordering::Relaxed,
-        );
+        set_active(self.codec, self.decoded_by());
         Ok(true)
     }
 
@@ -596,7 +609,7 @@ impl VideoDecoder {
         let name = self.codec.name();
         let history = std::mem::replace(&mut self.history, History::new(self.codec, false));
         *self = Self::open_limited(self.codec, Backend::Software, self.max_pixels, self.spare)?;
-        ACTIVE.store(1, Ordering::Relaxed);
+        set_active(self.codec, Backend::Software);
         if !history.complete() {
             eprintln!("{name}: the stream since its last keyframe wasn't kept; asking for a fresh picture");
             // The next keyframe may come without parameter sets, if the server sent them
@@ -1296,8 +1309,9 @@ mod tests {
     /// one that fits.
     #[test]
     fn pictures_larger_than_the_surface_are_refused() {
-        assert_eq!(max_pixels(1366, 768), 1408 * 768);
-        assert_eq!(max_pixels(16, 16), 64 * 16);
+        assert_eq!(max_pixels(Codec::H264, 1366, 768), 1408 * 768);
+        assert_eq!(max_pixels(Codec::H264, 16, 16), 64 * 16);
+        assert_eq!(max_pixels(Codec::Hevc, 3840, 2160), 3840 * 2176);
         let idr = units()[0];
         let mut small = VideoDecoder::new(16, 16).unwrap();
         assert!(!matches!(small.decode(idr), Ok(Some(_))));
@@ -1305,6 +1319,20 @@ mod tests {
         assert!(matches!(fits.decode(idr), Ok(Some(_))));
         let mut wide = VideoDecoder::new(40, 64).unwrap();
         assert!(matches!(wide.decode(idr), Ok(Some(_))), "64 wide fits a 40-wide surface's aligned limit");
+    }
+
+    /// HEVC's pictures go up to whole blocks of up to 64 rows, more than H.264's: a stream with
+    /// 192 is for a surface of 170 too, and stays on the GPU where there is one that decodes it.
+    #[test]
+    fn hevc_may_have_the_rows_of_its_blocks_more_than_the_surface() {
+        let unit = hevc_pictures(include_bytes!("../testdata/halved.hevc"))[0];
+        for b in [Backend::Cuda, Backend::Vaapi, Backend::Software] {
+            let open = |height| VideoDecoder::open_limited(Codec::Hevc, b, max_pixels(Codec::Hevc, 256, height) as i64, 0);
+            let (Ok(mut fits), Ok(mut small)) = (open(170), open(128)) else { continue };
+            assert!(matches!(fits.decode(unit), Ok(Some(_))), "{}", b.name());
+            assert_eq!(fits.backend(), b, "it didn't fall back");
+            assert!(!matches!(small.decode(unit), Ok(Some(_))), "{}: one that is too large", b.name());
+        }
     }
 
     /// A decoder that falls back to software mid-stream gives the next P-frame's picture,

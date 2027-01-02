@@ -285,12 +285,12 @@ impl App {
             None => "shm (CPU copy)".into(),
         };
         let codec = net.codec;
-        // H.264 decoding: ours on the GPU path (once a picture came), else FreeRDP's.
+        // Video decoding: ours on the GPU path (once a picture came), else FreeRDP's.
         let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
-        let decode = match self.h264_way() {
+        let decode = match self.video_way() {
             Some(way) => way,
             None if pipeline => match media::available() {
-                Ok(()) => "GPU graphics pipeline (no H.264 yet)".into(),
+                Ok(()) => "GPU graphics pipeline (no video yet)".into(),
                 Err(why) => format!("GPU graphics pipeline, without H.264: {}", crate::prompt::clean(&why, false)),
             },
             None => "FreeRDP on the CPU (GDI)".into(),
@@ -424,17 +424,17 @@ impl App {
         });
     }
 
-    /// How our own H.264 decoding goes, once a picture came: what decodes it and how it
+    /// How our own decoding of video goes, once a picture came: what decodes it and how it
     /// gets drawn.
-    fn h264_way(&self) -> Option<String> {
+    fn video_way(&self) -> Option<String> {
         let gpu = self.gpu.as_ref().filter(|g| g.pipeline_active())?;
-        let backend = media::active_backend()?;
+        let (codec, backend) = media::active()?;
         // Just after a fall back to software, the last picture drawn is still the GPU's.
         let way = match gpu.video_in_place() {
             Some(true) if backend != media::Backend::Software => "drawn from the decoder's memory",
             _ => "copied to the GPU, YUV to RGB there",
         };
-        Some(format!("H.264 {}, {way}", backend.name()))
+        Some(format!("{} {}, {way}", codec.name(), backend.name()))
     }
 
     fn log_perf(&mut self) {
@@ -457,7 +457,7 @@ impl App {
             self.pending_acks.len()
         );
         line += &format!(", {}", self.pace.take());
-        if let Some(way) = self.h264_way() {
+        if let Some(way) = self.video_way() {
             line += &format!(", {way}");
         }
         let t = &self.shared.times;

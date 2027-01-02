@@ -50,7 +50,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "audio"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "libloading",
 ]
@@ -118,7 +118,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bundle"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "libloading",
 ]
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "directory"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "argon2",
  "libc",
@@ -428,7 +428,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "freerdp"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "freerdp-sys",
  "layout",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "freerdp-sys"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "bindgen",
  "cmake",
@@ -843,7 +843,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hostproto"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "libc",
  "remote",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "thiserror",
 ]
@@ -957,7 +957,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "livetest"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "directory",
  "libc",
@@ -978,7 +978,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "media"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "bindgen",
  "libc",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "panelproto"
-version = "1.16.1"
+version = "1.16.2"
 
 [[package]]
 name = "pango"
@@ -1229,14 +1229,14 @@ dependencies = [
 
 [[package]]
 name = "promptproto"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "proxmox"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "libc",
  "openssl",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "rdpfile"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "openssl",
  "thiserror",
@@ -1324,7 +1324,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "layout",
  "zeroize",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "rfb"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "flate2",
  "layout",
@@ -1382,7 +1382,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustytsc"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "bundle",
  "directory",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "rustytsc-session"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "audio",
  "bundle",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "spice"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "gio",
  "glib",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "spice-sys"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "gio",
  "glib",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "tls"
-version = "1.16.1"
+version = "1.16.2"
 dependencies = [
  "openssl",
  "thiserror",
