@@ -76,9 +76,11 @@ impl Inner {
 
     /// The places whose helpers can show files. New ones aren't tried once a mount
     /// couldn't be made.
-    fn usable(&self) -> impl Iterator<Item = usize> + '_ {
-        let more = self.helpers.iter().filter_map(OnceLock::get).all(Helper::mounts);
-        (0..SLOTS).filter(move |&slot| self.helpers[slot].get().map_or(more, Helper::mounts))
+    fn usable(&self) -> impl Iterator<Item = usize> {
+        // (Each is asked once: a mount that fails between two looks would have a new one tried.)
+        let mounts: [Option<bool>; SLOTS] = std::array::from_fn(|slot| self.helpers[slot].get().map(Helper::mounts));
+        let more = !mounts.contains(&Some(false));
+        (0..SLOTS).filter(move |&slot| mounts[slot].unwrap_or(more))
     }
 }
 
