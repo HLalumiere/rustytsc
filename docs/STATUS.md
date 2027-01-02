@@ -5,6 +5,16 @@
 ## Where it stands
 Main is at 1.15.0 (2027-01-01), the latest release and the twenty-fifth: the consoles of Proxmox VE's machines over VNC, and HEVC (both below). 1.14.2 (2026-12-31) passed Alt and a letter on from a tab (below). 1.14.1, the same day, mended a sign-in through a gateway that stalled now and then (below). 1.14.0, that day too, brought Kerberos through the SSH tunnel (below), and 1.13.0, that day too, brought RDP through an SSH tunnel, `rdp://`, and `/v:`'s protocol (below). 1.12.1 (2026-12-30) brought back into a session left open, and windows at the size asked for. 1.12.0, the same day, brought a restart waited for, a sign-in without the domain, local text, and RemoteApp's choices (below). Before it came 1.0.0 and 1.0.2 (both 2026-12-21), 1.5.1 (2026-12-24; 1.5.0 was out for a few hours before 1.5.1 replaced it), 1.6.1 to 1.6.4, 1.7.0, 1.8.0 to 1.8.3, 1.8.6 (1.8.4 and 1.8.5 were its pre-releases), 1.9.0 (each RemoteApp window at its screen's own scale), 1.10.0 (several RemoteApp programs in one session), 1.10.1 (Word's Find and Replace, a refused reconnect, FreeRDP 3.35.1), 1.10.2 (Dependabot's updates) and 1.11.0 (SPICE, and SSH tunnels for it and VNC). Versions are semantic: PLAN.md, "Versions". M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
+## Fewer dependencies (2027-01-02, after 1.15.0)
+- **Dropped:** `async-channel` and the five crates it brought (`futures-channel`, which GTK's crates use already, does the same), and the four that drew the title bar's text, one unmaintained and one withdrawn; `skrifa` does that, with three more crates. 188 are compiled instead of 194.
+- **Looked at, and they stay:**
+  - `argon2`: OpenSSL has Argon2 from 3.2, and Ubuntu 24.04 has 3.0.
+  - `quick-xml` twice: ours is 0.43, and `wayland-scanner` wants 0.41, only while building.
+  - `xkbcommon` stays at 0.8 as long as `smithay-client-toolkit` does: 0.9 would be a second one.
+  - `miniz_oxide` twice, and `flate2`'s two zlibs: `png` brings them, and has no setting for it. `rfb` needs `zlib-rs` for its speed.
+  - `zune-jpeg` and `png` beside FFmpeg and cairo: they read what a server sends, in safe Rust.
+  - `wayland-backend` is named nowhere in our code, but what `wayland-scanner` generates uses it.
+
 ## The clipboard's locks (2027-01-01, after 1.15.0)
 - **What it is:** a paste of files that is under way goes on when something else is copied, either way, as with Windows' own client. Before, a remote file being read here ended with an error at the next copy, on either side; a local one being read by the server, once the server asked for the list of other files.
 - **How RDP does it:** each side can lock what the other's clipboard holds (MS-RDPECLIP, `CB_CAN_LOCK_CLIPDATA`); requests for files then name the lock. The session announces it only to a server that has it.
@@ -438,7 +448,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - **UDP, upstream FreeRDP.** Out-of-order chunks are buffered whatever the datagram size: up to 32767 slots of up to 64 KB, about 2 GB, for up to 16 s.
   - Who can trigger it: the server, or someone on the path who spoofs the server's address and guesses our port. The injected data then fails TLS, which ends the tunnel anyway.
   - The fix: dropping datagrams larger than the negotiated MTU would cap it at about 40 MB. Reported to FreeRDP as a private security advisory (2026-12-02); the maintainers closed it as normal behaviour (by 2026-12-19). Left as it is.
-- **Rust dependency advisories** (`cargo audit`, in CI each week): no vulnerabilities. One warning remains, behind `sctk-adwaita`: `ttf-parser` 0.25.1 (RUSTSEC-2026-0192, unmaintained) parses only the local font the title bar is drawn with, never server data. The other one, `memmap2` 0.8.0 (RUSTSEC-2026-0186), went with `smithay-client-toolkit` 0.21.
+- **Rust dependency advisories** (`cargo audit`, in `scripts/check.sh`): no vulnerabilities, and nothing unmaintained since 2027-01-02, when the title bar's text went from `ttf-parser` (RUSTSEC-2026-0192) to `skrifa`, a feature of `sctk-adwaita`. One crate of ours was withdrawn by its author with no newer one: `field-offset` 0.3.6, which `gtk4` uses.
 
 ### A Windows Server VM for the gateway, Kerberos and a feed (planned 2026-12-24; after V7 and SPICE)
 

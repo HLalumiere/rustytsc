@@ -67,7 +67,8 @@ pangocairo = "0.22"
 gio = "0.22"
 # GNOME's saved monitor arrangement (monitors.xml), where its D-Bus service is out of reach.
 quick-xml = "0.43"
-sctk-adwaita = "0.12"
+# (Its title by skrifa: what its default uses, ttf-parser, is unmaintained, RUSTSEC-2026-0192.)
+sctk-adwaita = { version = "0.12", default-features = false, features = ["skrifa"] }
 
 [dev-dependencies]
 # Certificates for the tests.

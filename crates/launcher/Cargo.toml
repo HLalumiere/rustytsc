@@ -35,7 +35,7 @@ glib-unix = "0.22"
 # The pointer lock (relative mouse in a tab), which GTK has no call for, on its connection.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
-# Lines from session sockets, read on threads, to the GTK main loop.
-async-channel = "2"
+# Lines from session sockets, read on threads, to the GTK main loop (GTK's crates have it too).
+futures-channel = "0.3.34"
 # The app's preferences (app.toml).
 toml = "1"

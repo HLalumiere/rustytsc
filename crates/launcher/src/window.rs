@@ -1075,14 +1075,14 @@ impl Dialog {
             Widget::Devices(DeviceKind::Usb) | Widget::Monitors => {
                 // The session lists them (it reads USB and the display); off the main thread.
                 let Some(binary) = self.launcher.upgrade().map(|l| l.session_binary().to_path_buf()) else { return };
-                let (tx, rx) = async_channel::bounded(1);
+                let (tx, rx) = futures_channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send_blocking(Devices::list(&binary));
+                    let _ = tx.send(Devices::list(&binary));
                 });
                 let me = Rc::downgrade(self);
                 let widget = field.setting.widget;
                 glib::spawn_future_local(async move {
-                    let Ok(res) = rx.recv().await else { return };
+                    let Ok(res) = rx.await else { return };
                     let Some(d) = me.upgrade() else { return };
                     match res {
                         Ok(list) if widget == Widget::Monitors => d.pick_monitors(key, &list),

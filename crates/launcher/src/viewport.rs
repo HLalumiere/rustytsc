@@ -15,6 +15,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::rc::{Rc, Weak};
 
+use futures_channel::oneshot;
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -155,7 +156,7 @@ struct ClipWait {
     paste: u32,
     /// What came so far; `None`: too much, and the rest is dropped.
     data: Option<Vec<u8>>,
-    done: async_channel::Sender<Option<Vec<u8>>>,
+    done: oneshot::Sender<Option<Vec<u8>>>,
 }
 
 impl ClipWait {
@@ -691,8 +692,8 @@ impl Viewport {
 
     /// Ask the session for its remote clipboard as `mime`: the data comes on the channel
     /// (`None`, or the channel closed: it failed).
-    pub fn request_clip(&self, mime: &str) -> async_channel::Receiver<Option<Vec<u8>>> {
-        let (done, rx) = async_channel::bounded(1);
+    pub fn request_clip(&self, mime: &str) -> oneshot::Receiver<Option<Vec<u8>>> {
+        let (done, rx) = oneshot::channel();
         if !self.is_closed() {
             let paste = self.inner.last_paste.get().wrapping_add(1);
             self.inner.last_paste.set(paste);
@@ -708,7 +709,7 @@ impl Viewport {
         let Some(i) = waits.iter().position(|w| w.paste == paste) else { return };
         if waits[i].part(data, more, ClipWait::MAX) {
             let w = waits.remove(i);
-            let _ = w.done.try_send(w.data);
+            let _ = w.done.send(w.data);
         }
     }
 
@@ -1985,7 +1986,7 @@ mod tests {
         // Review 2026-12-24 R35: the paste went at the part that was one too many, and the
         // parts after it were taken for the next paste.
         let wait = || {
-            let (done, _) = async_channel::bounded(1);
+            let (done, _) = oneshot::channel();
             ClipWait { paste: 1, data: Some(Vec::new()), done }
         };
         let mut w = wait();

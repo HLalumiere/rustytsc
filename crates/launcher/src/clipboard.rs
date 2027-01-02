@@ -265,7 +265,7 @@ mod imp {
             Box::pin(async move {
                 let failed = || glib::Error::new(gio::IOErrorEnum::Failed, "the remote clipboard didn't give it");
                 let v = owner.and_then(|o| o.upgrade()).ok_or_else(failed)?;
-                let Ok(Some(data)) = v.request_clip(&mime).recv().await else { return Err(failed()) };
+                let Ok(Some(data)) = v.request_clip(&mime).await else { return Err(failed()) };
                 stream.write_all_future(data, io_priority).await.map_err(|(_, e)| e)?;
                 stream.close_future(io_priority).await
             })

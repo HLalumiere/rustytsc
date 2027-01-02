@@ -798,7 +798,7 @@ impl Launcher {
         );
         // Lines from the session, read on a thread and handled here. (None: it is of
         // another version, and nothing more is read.)
-        let (tx, rx) = async_channel::unbounded::<Option<ToLauncher>>();
+        let (tx, mut rx) = futures_channel::mpsc::unbounded::<Option<ToLauncher>>();
         std::thread::spawn(move || {
             let mut r = LineReader::new(reader);
             loop {
@@ -812,7 +812,7 @@ impl Launcher {
                 };
                 match promptproto::from_session(&line) {
                     Ok(Some(m)) => {
-                        if tx.send_blocking(Some(m)).is_err() {
+                        if tx.unbounded_send(Some(m)).is_err() {
                             break;
                         }
                     }
@@ -820,7 +820,7 @@ impl Launcher {
                     Err(e) => {
                         eprintln!("session {id}: {e}; its prompts are closed");
                         if promptproto::hello_version(&line).is_some() {
-                            let _ = tx.send_blocking(None);
+                            let _ = tx.unbounded_send(None);
                         }
                         break;
                     }
