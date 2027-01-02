@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a command on a desktop of its own, with nothing of yours: the smoke tests' and CI's
-# environment (docs/SMOKE-PLAN.md).
+# environment (docs/archive/SMOKE-PLAN.md).
 #
 #   tests/smoke/headless-env.sh [--keep] COMMAND [ARGS...]
 #

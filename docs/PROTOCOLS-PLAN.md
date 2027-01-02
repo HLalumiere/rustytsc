@@ -1,4 +1,9 @@
-# Plan: protocols other than RDP (2026-12-20, draft)
+# Plan: protocols other than RDP (2026-12-20)
+
+**Built:** VNC since 1.1.0 (V1 to V6; V7's SSH tunnels came in 1.11.0 and Proxmox's consoles
+in 1.15.0), and SPICE since 1.11.0 (S1 to S6). **Left:** SPICE machines with 3D acceleration,
+and smart cards once RDP has them. What follows is the plan as it was made, with what came of
+it under each "Progress"; code comments cite its sections.
 
 What it would take for rustytsc to connect with VNC and then SPICE. Decided (the user,
 2026-12-20):
@@ -21,14 +26,14 @@ Then the work in phases, each with its size, its tests and what it leaves out.
   small and fully written down, and rustytsc's pieces around the protocol (the Wayland
   windows, the GPU compositor, full screen on several monitors, tabs, the directory, the
   keyring, the prompts) can serve it nearly unchanged. Most of the work is one new crate
-  (an RFB client in Rust) and one seam: today the session process uses the `freerdp`
-  crate's types everywhere.
+  (an RFB client in Rust) and one seam: before V1 the session process used the
+  `freerdp` crate's types everywhere.
 - **SPICE comes after VNC**, through spice-client-glib, for libvirt, Proxmox and oVirt
   VMs.
 - **SSH and other terminals are not a fit.** They are text in a terminal widget, not a
   desktop in a Wayland window: a different product.
-- **VNC is testable without Windows**, so it can have more of its checks in CI than RDP
-  has: TigerVNC's `Xvnc` runs on GitHub's runner.
+- **VNC is testable without Windows**, so more of its checks can run by themselves than
+  RDP's: TigerVNC's `Xvnc` runs beside them (`scripts/vnc-smoke.sh`).
 
 ## Decisions
 
@@ -196,8 +201,8 @@ protocols' own options used to the full. None of it at the cost of the specifica
 | Where | What | Within the spec through |
 |---|---|---|
 | Graphics | The library's invalidated rectangles uploaded to the GPU and composed there, pixel-exact at any scale, instead of a full repaint | the display channel's primary surface |
-| Graphics | Video streams decoded on the GPU (VA-API, NVDEC) by giving GStreamer's hardware decoders the first rank | the library's GStreamer decoding |
-| Graphics | Local VMs with 3D (virgl): the guest's frames imported as dmabufs, never copied (bare metal, with P7's dmabuf work) | the display channel's GL scanout, over `spice+unix` |
+| Graphics | Video streams decoded on the GPU (VA-API, NVDEC) by giving GStreamer's hardware decoders the first rank (measured and left out, 2026-12-30: see S6) | the library's GStreamer decoding |
+| Graphics | Local VMs with 3D (virgl): the guest's frames imported as dmabufs, never copied | the display channel's GL scanout, over `spice+unix` |
 | Sound | Playback and the microphone through our jitter buffer, drift correction and PipeWire, the measured device delay reported to the guest for lip sync | the playback channel's data and delay signals |
 | Input | Relative mouse with the pointer locked in server mouse mode; shortcuts captured; smooth scrolling | the inputs channel, both mouse modes |
 | Clipboard | Rich formats, and files pasted into the guest as RDP's file paste does | the agent's clipboard and file transfer |
@@ -2456,7 +2461,7 @@ on a thread of its own, as FreeRDP runs on its own.
   Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
   and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
 
-**Progress (2026-12-30, branch `spice`):** the module is built, and the packages bring the
+**Progress (2026-12-30, branch `spice`, merged that day as 1.11.0):** the module is built, and the packages bring the
 library.
 - **`crates/spice-sys`** declares the two dozen functions used, by hand, and nothing is needed
   to build: the rest of the library is GObject's properties and signals, which the `glib`
@@ -2820,7 +2825,8 @@ The rest of "SPICE: what we add": GPU video decoding through GStreamer's hardwar
 decoders, relative mouse in server mode, file paste through the agent (done, see S4),
 auto-reconnect (done),
 `scripts/compare-spice.sh` against remote-viewer and Remmina. The dmabuf scanout for local
-3D VMs waits for bare metal, as P7 does.
+3D VMs is left: on this computer's NVIDIA card QEMU hands over no picture, so it needs an
+Intel or AMD one.
 
 **Progress (2026-12-30): decoding on the graphics card, and the comparison.** S6 is done, but
 for the dmabuf scanout.

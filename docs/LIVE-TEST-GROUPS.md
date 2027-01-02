@@ -143,13 +143,13 @@ The whole live test in run order: 66 groups, one connection each. **36 cases nee
 - Without anyone, in part: scripts/qemu-heads.sh: a real QEMU and a guest that is one program.
 - Needs you: **V32** A QEMU machine's two screens as one desktop
 
-# The automatic groups
-
 ## 24. `remoteapp-shared`: two programs in one session
 - The app's manager with a throwaway directory: Notepad's entry, and a copy of it for Paint.
 - Needs you: **K18** Two programs in one RemoteApp session, then a connection of its own
-- Needs you: **K19** Reconnect to the same session, then to a new one with each RemoteApp restore setting (use a disposable account).
+- By hand, not in the runner: **K19** Reconnect to the same session, then to a new one with each RemoteApp restore setting (use a disposable account).
 - Without anyone, in part: scripts/rail-smoke.sh.
+
+# The automatic groups
 
 ## 25. `wrong-password`: a wrong password, then the right one
 - Automatic: the runner gives a wrong password, then yours.

@@ -180,7 +180,7 @@ jobs:
           cargo test -p media --features system-ffmpeg --locked
           cargo clippy --no-deps -p media --features system-ffmpeg --all-targets --locked -- -D warnings
 
-  # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
+  # The smoke tests (docs/archive/SMOKE-PLAN.md), each on a headless sway with a private bus,
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
   # the manager's tabs and the app's preferences with fake sessions, the session's window,
   # the app's dialogs and questions, shortcuts, input, several outputs, sign-in, the

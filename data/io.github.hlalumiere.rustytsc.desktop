@@ -2,11 +2,11 @@
 Type=Application
 Name=rustytsc Remote Desktop
 GenericName=Remote Desktop Connection
-Comment=Connect to another computer's desktop over RDP or VNC
+Comment=Connect to another computer's desktop over RDP, VNC or SPICE
 Exec=rustytsc %u
 Icon=io.github.hlalumiere.rustytsc
 Terminal=false
 Categories=Network;RemoteAccess;
 MimeType=application/x-rdp;application/x-rustytsc;application/x-virt-viewer;x-scheme-handler/rdp;x-scheme-handler/vnc;x-scheme-handler/spice;x-scheme-handler/spice+unix;
-Keywords=RDP;VNC;mstsc;remote;desktop;Windows;
+Keywords=RDP;VNC;SPICE;mstsc;remote;desktop;Windows;
 StartupWMClass=io.github.hlalumiere.rustytsc

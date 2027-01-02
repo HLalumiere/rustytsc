@@ -4,7 +4,7 @@
 #
 #   scripts/live-smoke.sh [--results-dir DIR] [--only IDS] [--area AREA]
 #
-# Runs the automatic cases that need no remote computer and no hands (docs/SMOKE-PLAN.md),
+# Runs the automatic cases that need no remote computer and no hands (docs/archive/SMOKE-PLAN.md),
 # each judged from its log; exits 1 if one failed. Results go to DIR (default
 # local/livetest), the logs to local/livetest/logs. Build first:
 # scripts/cargo.sh build -p rustytsc-session -p rustytsc -p livetest.

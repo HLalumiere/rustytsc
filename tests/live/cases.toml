@@ -36,7 +36,7 @@
 # there: no graphics pipeline, clipboard, drives, printers, USB, RemoteApp or UDP, and a
 # grey desktop. `answers = [["Password:", "test-server"]]` has the runner type a reply to
 # each of the session's terminal questions (test server only).
-# `after = ["A25"]` names cases whose effect a case needs (credentials A25 saved): they
+# `after = ["A33"]` names cases whose effect a case needs (the answer A33 kept): they
 # come earlier in the run order, and the runner adds them when you pick this one alone.
 # `kill = "app"` or `"session"` (an automatic launcher case alone): once the connection is
 # signed in, the runner kills that part and checks the other carries on.

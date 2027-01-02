@@ -1,6 +1,6 @@
 # RemoteApp windows at each screen's own scale: the plan
 
-Asked for on 2026-12-28 and built that day (branch `remoteapp-own-scale`), after a probe with
+Asked for on 2026-12-28 and built that day (branch `remoteapp-own-scale`, released as 1.9.0), after a probe with
 Word. **All steps are done**, the last, with Word on Windows, in four tries that day. What is marked
 *assumed* was not tried. The next two parts tell how it was before.
 

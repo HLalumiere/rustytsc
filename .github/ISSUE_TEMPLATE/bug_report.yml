@@ -6,8 +6,8 @@ body:
     attributes:
       value: |
         Thanks for trying rustytsc. A few details about your system help a lot: it is tested
-        on GNOME with an NVIDIA GPU, and on WSLg, so another desktop or GPU may behave
-        differently.
+        on GNOME and KDE Plasma with an NVIDIA GPU, and earlier on WSLg, so another desktop or
+        GPU may behave differently.
 
         **Security problems:** please don't open an issue; see [SECURITY.md](https://github.com/HLalumiere/rustytsc/blob/main/SECURITY.md).
         **Before posting a log:** it can hold host names, user names and IP addresses. Replace
@@ -28,7 +28,7 @@ body:
     attributes:
       label: rustytsc version
       description: "`rustytsc-session --version` (it also prints FreeRDP's version)"
-      placeholder: "rustytsc-session 0.86.0 (FreeRDP 3.35.1)"
+      placeholder: "rustytsc-session 1.15.0 (FreeRDP 3.35.1)"
     validations:
       required: true
   - type: dropdown
@@ -36,9 +36,11 @@ body:
     attributes:
       label: Installed from
       options:
-        - .deb (GitHub release)
-        - .rpm (GitHub release)
-        - Flatpak (GitHub release)
+        - .deb (the apt repository, or a GitHub release)
+        - .rpm (the dnf repository, or a GitHub release)
+        - Flatpak (its repository, or a GitHub release)
+        - AppImage
+        - Arch's recipe
         - Built from source
         - Other (say below)
     validations:
@@ -74,7 +76,7 @@ body:
     id: server
     attributes:
       label: Remote computer
-      description: Windows edition and version (or other RDP server), and whether you go through an RD Gateway.
+      description: Windows edition and version (or other RDP, VNC or SPICE server), and whether you go through an RD Gateway.
       placeholder: "Windows 11 24H2 Pro, Windows Server 2022 RDS, xrdp 0.10, ..."
     validations:
       required: true

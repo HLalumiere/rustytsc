@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test the package repositories that scripts/package-repos.sh made, served from this
-# machine, with the package manager they are for. CI runs it on every merge, in a clean
-# container of each release, on repositories signed with a key made for the run.
+# machine, with the package manager they are for. CI runs it when started by hand
+# with its tests, in a clean container of each release, on repositories signed with a key made for the run.
 #
 #   scripts/repos-test.sh apt|dnf SITE     as root in a container only: it installs packages
 #   scripts/repos-test.sh flatpak SITE     anywhere: it uses folders of its own

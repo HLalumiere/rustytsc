@@ -33,7 +33,7 @@
 #        comes back on motion;
 #   U14S the same tab on a scaled output, at 200 % and then at 125 %: the desktop at the
 #        tab's size in device pixels, 1:1, and the server's 32x32 shape as large on the
-#        output as in the desktop, 32 device pixels (docs/REVIEW-2026-12-26.md, 42: twice
+#        output as in the desktop, 32 device pixels (docs/archive/REVIEW-2026-12-26.md, 42: twice
 #        that at 200 %); the picture is sharp at both, and the server is told the scale.
 #        GTK before 4.16 can only make it soft, not the wrong size: the
 #        GTK in use is printed (CI's Ubuntu 24.04 has 4.14);

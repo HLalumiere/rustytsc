@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Every smoke test, from the one list below (docs/SMOKE-PLAN.md): each script on a
+# Every smoke test, from the one list below (docs/archive/SMOKE-PLAN.md): each script on a
 # headless desktop of its own (tests/smoke/headless-env.sh), then a table of what each
-# did. CI runs the list in parallel jobs, one per shard; here --jobs runs several scripts
-# at once.
+# did. CI, when started by hand with its tests, runs the list in parallel jobs, one per
+# shard; here --jobs runs several scripts at once.
 #
 #   scripts/smoke.sh [--jobs N] [--ci] [--no-build] [--shard NAME] [--logs DIR] [NAME...]
 #   scripts/smoke.sh --list | --shards | --check
@@ -70,7 +70,7 @@ outputs       servers   GPU             outputs-smoke.sh          120
 '
 # Smoke scripts that aren't in the list, each with its reason.
 LEFT_OUT='
-flatpak-smoke.sh   needs the Flatpak installed: CI runs it in the job that builds the bundle
+flatpak-smoke.sh   needs the Flatpak installed: CI runs it, when started with its tests, in the job that builds the bundle
 spice-smoke.sh     needs QEMU with its SPICE module, which the CI jobs lack so far
 '
 

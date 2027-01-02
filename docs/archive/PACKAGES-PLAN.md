@@ -1,5 +1,9 @@
 # More packages: the plan
 
+(Archived 2027-01-02: all is done but the AUR, which takes no new accounts. Since that day CI
+only builds the packages by itself; it installs and tries them when started by hand with its
+tests.)
+
 Asked for on 2026-12-27, in this order: the `.deb`s for Ubuntu 26.04 and Debian 13, the
 apt and dnf repositories, the AppImage, then Arch's AUR. **Steps 1 and 2 are done, in
 1.7.0, and step 3 in 1.8.0; step 4 is ready in 1.8.1, and not in the AUR yet.** What is marked *assumed* was

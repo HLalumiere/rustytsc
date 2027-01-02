@@ -1202,7 +1202,7 @@ if command -v ffplay > /dev/null; then
             || { fail "the quality didn't go down through 4 Mbit/s"; grep -a "vnc: " "$LOG" | tail -4; }
         # The window made larger, and put back while the server's word on that is still on
         # its way (the link holds what the server sends): the desktop ends at the window's
-        # size, not at the size in between (docs/REVIEW-2026-12-26.md, 15). The picture
+        # size, not at the size in between (docs/archive/REVIEW-2026-12-26.md, 15). The picture
         # stands still first, and what was on the link arrives: the session is then free to
         # ask at once, on a slow machine too.
         window_box
@@ -1315,7 +1315,7 @@ if start_head; then
     # sessions through it, to wait once: one with the first screen alone, whose password is
     # typed again; and one with both screens, where a screen's sign-in asks and the other
     # one's waits its turn. That one's window is closed then: the session ends, its
-    # question with it, and the other screen asks nothing (docs/REVIEW-2026-12-26.md, 39).
+    # question with it, and the other screen asks nothing (docs/archive/REVIEW-2026-12-26.md, 39).
     RP=$(( SLOW_PORT + 1 ))
     mkfifo "$W/relay-in"
     python3 "$ROOT/tests/smoke/ses-relay.py" "$RP" "$VNC_PORT" $(( RP + 1 )) "$HEAD_PORT" < "$W/relay-in" > "$W/relay.log" 2>&1 &
@@ -1518,7 +1518,7 @@ if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
                 || { fail "no ButtonPress at 120,120 on the second screen's server"; since "$W/xevhead.log" "$XM" | grep -A3 "^Button" | head -8; }
             # A key held while the pointer goes to the other monitor, and the keyboard with
             # it: the server that has the press gets the release, the other one hears
-            # nothing of the key (docs/REVIEW-2026-12-26.md, 38). Then the other way.
+            # nothing of the key (docs/archive/REVIEW-2026-12-26.md, 38). Then the other way.
             crossed() {
                 local what=$1 from=$2 to=$3 key=$4 letter=$5 x=$6 y=$7 mf mt i got=
                 mf=$(mark "$from") mt=$(mark "$to")

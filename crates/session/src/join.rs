@@ -1,4 +1,4 @@
-//! Several RemoteApp programs in one session (docs/REMOTEAPP-SHARING-PLAN.md): the question
+//! Several RemoteApp programs in one session (docs/archive/REMOTEAPP-SHARING-PLAN.md): the question
 //! a session puts to the app before it connects, whether one that is open can start its
 //! program, over the same connection to the same account.
 //!

@@ -26,7 +26,7 @@
 #   G3   --audio-latency=400: "buffer up to 400 ms", the overlay's buffer at 400 ms first
 #        and lower later, the server's delay that high at first (150 ms more than G1's),
 #        no underrun (and no gap heard as it comes down, with PipeWire);
-#   G5   long playback (90 s, SMOKE_SOAK=600 for the nightly 10 minutes) with the server's
+#   G5   long playback (90 s, SMOKE_SOAK=600 for ten minutes, as CI's `long_sound`) with the server's
 #        clock 0.3 % fast and 0.3 % slow in turn (SMOKE_SOAK_PERIOD, 30 s each): no
 #        underrun, no overflow, the client's drift correction following the server's
 #        clock (the fast turns' average against the slow ones'), every block played (none
@@ -67,7 +67,7 @@
 #   (WSL: PULSE_SERVER is WSLg's), the server sends only zeros and nothing is recorded:
 #   the protocol, the player and its figures are still checked, playing silence; the
 #   checks that need PipeWire are skipped, or fail where SMOKE_REQUIRE_PIPEWIRE is set
-#   (CI). G5 plays SMOKE_SOAK seconds (90; 600 for the nightly 10 minutes) in turns of
+#   (CI). G5 plays SMOKE_SOAK seconds (90; 600 for ten minutes, as CI's `long_sound`) in turns of
 #   SMOKE_SOAK_PERIOD (30): a turn much longer than 70 s takes the server's clock so far
 #   ahead that FreeRDP's client drops blocks (the control for that check).
 #   Interrupted (INT, TERM, a hangup), past 6 minutes (plus the soak), or ended

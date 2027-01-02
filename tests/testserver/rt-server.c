@@ -1,5 +1,5 @@
 /**
- * rt-server: rustytsc's own test server (docs/SMOKE-PLAN.md).
+ * rt-server: rustytsc's own test server (docs/archive/SMOKE-PLAN.md).
  *
  * Derived from FreeRDP's Test Server, vendor/FreeRDP/server/Sample/sfreerdp.c:
  *

@@ -297,11 +297,11 @@ What is new, by the version it came in:
 <details>
 <summary>1.9.0 to 1.6.1</summary>
 
-### 1.9.0 (2026-12-29)
+### 1.9.0 (2026-12-28)
 
 - **RemoteApp windows at each screen's own scale**: moved between screens with different scales, a window is drawn anew for the one it is on, sharp and at the same size.
 
-### 1.8.6 (2026-12-29)
+### 1.8.6 (2026-12-28)
 
 - **Office as RemoteApp**: Word, Excel and other programs behave much more like local ones. Dialogs have windows of their own that stay on top and keep the clicks and the typing, menus stay whole on your screen, and a click lands on the window you clicked. Much of it was found and fixed by [@Scarpy19](https://github.com/Scarpy19).
 
@@ -325,7 +325,7 @@ What is new, by the version it came in:
 
 ### 1.6.3 (2026-12-26)
 
-- **A full review of the code**: 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/REVIEW-2026-12-26.md) are listed.
+- **A full review of the code**: 58 findings, all fixed. Among them: a file from someone else no longer gets your saved gateway password without asking, and changes to your connections are no longer lost when they can't be saved. [The findings](docs/archive/REVIEW-2026-12-26.md) are listed.
 
 ### 1.6.2 (2026-12-26)
 
@@ -418,7 +418,7 @@ Local text takes the symbols of the local layout, in windows and tabs, and combi
 The [wiki](https://github.com/HLalumiere/rustytsc/wiki) is the manual:
 - **The app:** [Connection Dialog](https://github.com/HLalumiere/rustytsc/wiki/Connection-Dialog), [Connection Manager](https://github.com/HLalumiere/rustytsc/wiki/Connection-Manager), [Tabs and Windows](https://github.com/HLalumiere/rustytsc/wiki/Tabs-and-Windows), [Preferences](https://github.com/HLalumiere/rustytsc/wiki/Preferences).
 - **Sessions:** [Display and Full Screen](https://github.com/HLalumiere/rustytsc/wiki/Display-and-Full-Screen), [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance), [Input and Keyboard](https://github.com/HLalumiere/rustytsc/wiki/Input-and-Keyboard), [Redirection](https://github.com/HLalumiere/rustytsc/wiki/Redirection), [RemoteApp](https://github.com/HLalumiere/rustytsc/wiki/RemoteApp).
-- **Connections:** [Connection Options](https://github.com/HLalumiere/rustytsc/wiki/Connection-Options) (every setting, page by page), [Connection and Security](https://github.com/HLalumiere/rustytsc/wiki/Connection-and-Security), [RDP Files](https://github.com/HLalumiere/rustytsc/wiki/RDP-Files), [Command Line](https://github.com/HLalumiere/rustytsc/wiki/Command-Line).
+- **Connections:** [Connection Options](https://github.com/HLalumiere/rustytsc/wiki/Connection-Options) (every setting, page by page), [Connection and Security](https://github.com/HLalumiere/rustytsc/wiki/Connection-and-Security), [RDP Files](https://github.com/HLalumiere/rustytsc/wiki/RDP-Files), [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections), [SPICE Connections](https://github.com/HLalumiere/rustytsc/wiki/SPICE-Connections), [Command Line](https://github.com/HLalumiere/rustytsc/wiki/Command-Line).
 - **Help:** [Troubleshooting](https://github.com/HLalumiere/rustytsc/wiki/Troubleshooting), [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap).
 - **Project:** [Development](https://github.com/HLalumiere/rustytsc/wiki/Development), [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits).
 

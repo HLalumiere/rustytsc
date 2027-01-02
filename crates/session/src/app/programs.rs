@@ -1,7 +1,7 @@
 //! The programs of a RemoteApp session. The first is the connection's own; the app has more
 //! of them started here, over the same connection (`ToSession::StartProgram`), as mstsc
 //! does: Windows allows one session per user on its client editions, where a second
-//! connection for a second program would end the first. (docs/REMOTEAPP-SHARING-PLAN.md;
+//! connection for a second program would end the first. (docs/archive/REMOTEAPP-SHARING-PLAN.md;
 //! the queue, what holds the logoff and what a break loses are from Scarpy19's
 //! `--app-control`, pull request 50.)
 //!

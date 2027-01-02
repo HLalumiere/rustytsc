@@ -259,6 +259,11 @@ fn unsupported() -> String {
     for (k, why) in catalog::LEFT_OUT {
         let _ = writeln!(t, "| `{k}` | {} |", sentence(why));
     }
+    for s in catalog::SETTINGS.iter().filter(|s| !shown(s)) {
+        if let Applies::Ignored(why) = s.applies {
+            let _ = writeln!(t, "| `{}` | {} |", s.key, sentence(why));
+        }
+    }
     t.push_str("\n## In the dialog, with no effect here\n\nThese show in the dialog with \"no effect here\" and the reason in their tooltip.\n\n| Setting | Page | Key | Why |\n|---|---|---|---|\n");
     for s in catalog::SETTINGS.iter().filter(|s| shown(s)) {
         if let Applies::Ignored(why) = s.applies {

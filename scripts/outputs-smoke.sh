@@ -13,7 +13,7 @@
 #   C2   multi-monitor full screen: a window per output, each showing its own monitor,
 #        seamless across the edge, the pointer mapped on both;
 #   R6   Ctrl held while clicking into the other monitor's window stays down at the
-#        server until after the click (docs/REVIEW-2026-12-19.md, finding 25: it was
+#        server until after the click (docs/archive/REVIEW-2026-12-19.md, finding 25: it was
 #        released when focus left);
 #   C5   windowed multi-monitor: one monitor, named in the title; Ctrl+Alt+PgDn/PgUp
 #        switch; Ctrl+Alt+Enter brings both back. The window is made floating at
@@ -406,7 +406,7 @@ if WINS=$TWO start_session c2 "$W/c2.rdp" --debug=window --log-filter=com.freerd
 
         # R6: Ctrl held from the first output's window into the second's, then a click:
         # Ctrl stays down at the server until after the click (it was released when
-        # keyboard focus left the first window: docs/REVIEW-2026-12-19.md, finding 25).
+        # keyboard focus left the first window: docs/archive/REVIEW-2026-12-19.md, finding 25).
         section R6
         C_MAIN=$(field "$(win_on HEADLESS-1)" 7)
         hover 800 500; sleep 0.3

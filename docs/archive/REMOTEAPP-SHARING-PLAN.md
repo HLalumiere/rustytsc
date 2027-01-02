@@ -11,7 +11,7 @@ session. rustytsc makes a connection for each. The goal is mstsc's behaviour: th
 program opens in the session that is there, with no second sign-in, and neither program
 disturbs the other.
 
-## Today
+## Before 1.10.0
 - Every start is a `rustytsc-session` process with a connection of its own;
   `disableconnectionsharing` is read and ignored for that reason (`catalog.rs`).
 - Where Windows allows one session per user (desktop Windows always, Windows Server by

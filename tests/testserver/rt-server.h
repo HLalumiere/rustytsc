@@ -1,5 +1,5 @@
 /**
- * rt-server's parts (docs/SMOKE-PLAN.md): the connection's context, the log, and the
+ * rt-server's parts (docs/archive/SMOKE-PLAN.md): the connection's context, the log, and the
  * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c,
  * rt-classic.c for classic drawing, and rt-rail.c for RemoteApp), each its own file.
  * Licensed as rt-server.c (Apache-2.0).

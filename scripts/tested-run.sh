@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The CI run that already built and tested exactly these files: passed whole, on main or
+# The CI run that already built the packages of exactly these files: passed whole, on main or
 # started by hand on a branch, with all of its packages still kept. Files are compared by
 # git's tree, so a merge that changed nothing on the way counts as the branch it merged.
 #
@@ -13,7 +13,7 @@ commit=${1:?usage: tested-run.sh COMMIT}
 repo=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
 tree=$(gh api "repos/$repo/commits/$commit" --jq .commit.tree.sha) || { echo "$commit: no such commit in $repo" >&2; exit 1; }
 why="no CI run of the same files passed"
-# Newest first. A tag's run and the weekly one pass without building packages: they fall out below.
+# Newest first. A tag's run passes without building packages: it falls out below.
 # Our own pushes and runs started by hand only, never a pull request's.
 runs=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?status=success&per_page=100" --jq ".workflow_runs[]
     | select(.head_commit.tree_id == \"$tree\" and .head_repository.full_name == \"$repo\"

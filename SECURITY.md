@@ -36,7 +36,7 @@ affects rustytsc.
   a connection you started, after its file's own question. The settings of the two are compared
   first, as they apply: a program never gets a redirection its own file wasn't allowed. Nothing
   the remote computer sends can start one.
-- **SSH tunnels** (VNC and SPICE): made by your system's `ssh`, so its checks of keys and known
+- **SSH tunnels** (RDP, VNC and SPICE): made by your system's `ssh`, so its checks of keys and known
   computers hold. The ports are sockets that only your user can open. A connection file from
   someone else can't name an SSH computer, nor turn on the helper that runs a script there
   ([what it does](docs/SSH-HELPER.md)).

@@ -23,9 +23,9 @@ Open an issue with the **Bug report** form. It asks for:
 - how you installed rustytsc;
 - a log.
 
-It is tested on GNOME with an NVIDIA GPU and several monitors, and earlier on WSLg
-(Windows' Linux GUI layer); the automated tests run in a sway without a screen. So reports
-from KDE Plasma, sway, Hyprland and others, and from Intel and AMD GPUs, are especially
+It is tested on GNOME and KDE Plasma with an NVIDIA GPU and several monitors, and earlier
+on WSLg (Windows' Linux GUI layer); the automated tests run in a sway without a screen. So
+reports from sway, Hyprland and others, and from Intel and AMD GPUs, are especially
 valuable.
 
 Security problems go privately, not in issues: see [SECURITY.md](SECURITY.md).
@@ -56,8 +56,9 @@ What helps a change go in:
 - **Tests:**
   - a unit test where the logic allows it;
   - a smoke test (`scripts/*-smoke.sh`) for what our own test servers can show;
-  - for something only a live session shows, a case in `docs/LIVE-TESTS.md` (the live test
-    suite, run against a real host) and in `docs/LIVE-TEST-GROUPS.md`.
+  - for something only a live session shows, a case in `tests/live/cases.toml` (the live
+    test suite, run against a real host), and in `docs/LIVE-TESTS.md` and
+    `docs/LIVE-TEST-GROUPS.md`.
 - **Docs with the change.** The [wiki](https://github.com/HLalumiere/rustytsc/wiki) describes
   what works today, and the README gives the overview. A feature, switch or behaviour change
   says in its pull request what the wiki needs, since pull requests can't change the wiki.

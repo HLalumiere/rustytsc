@@ -1,4 +1,4 @@
-//! Several RemoteApp programs in one session (docs/REMOTEAPP-SHARING-PLAN.md). A session
+//! Several RemoteApp programs in one session (docs/archive/REMOTEAPP-SHARING-PLAN.md). A session
 //! asks, before it connects, whether one that is open can start its program
 //! (`ToLauncher::Join`): that is decided here, where every session is known. Also what a
 //! `rustytsc --wait` waits for: the program it started, in whichever session it runs.

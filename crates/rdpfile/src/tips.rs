@@ -64,20 +64,20 @@ const TIPS: &[(&str, &str)] = &[
     ("disableclipboardredirection", "On: the clipboard is never shared, whatever the Clipboard switch says.\nOff: the Clipboard switch decides."),
     ("redirectsmartcards", "On: a smart card in a reader here can be used to sign in and sign things on the remote computer."),
     ("redirectwebauthn", "On: websites and programs on the remote computer can use your security key or passkey here to sign you in."),
-    ("drivestoredirect", "Pick folders or drives here that the remote computer can open, shown there under This PC.\nNone chosen: nothing is shared. All drives: everything you can reach here.\nA virtual machine (SPICE) needs the program spice-webdavd in it, and shows them as a network folder."),
+    ("drivestoredirect", "Pick folders or drives here that the remote computer can open, shown there under This PC.\nNone chosen: nothing is shared. All drives: your home folder and removable drives.\nA virtual machine (SPICE) needs the program spice-webdavd in it, and shows them as a network folder."),
     ("redirectdrives", "On: every drive is shared (from older connection files).\nOff: only the drives chosen above are shared."),
     ("camerastoredirect", "Pick cameras here that programs on the remote computer can use, for video calls.\nNone chosen: the remote computer sees no camera from here."),
     ("usbdevicestoredirect", "Pick USB devices here to hand over to the remote computer, which then uses them as if plugged into it.\nWhile handed over, this computer can't use them.\nA virtual machine (SPICE) needs a USB redirection channel for each."),
-    ("devicestoredirect", "Pick media players, phones and similar devices the remote computer can use.\nNone chosen: none are shared."),
+    ("devicestoredirect", "In mstsc, media players, phones and similar devices the remote computer can use."),
     ("redirectcomports", "On: serial (COM) ports here are usable from the remote computer, for older devices and adapters."),
     ("redirectposdevices", "On: barcode scanners, receipt printers and cash drawers here are usable from the remote computer."),
     ("redirectlocation", "On: the remote computer learns where you are, for maps and other location-aware programs. Your position comes from this computer's location service, and is sent again as you move."),
     ("rustytsc location", "A position to report instead of the real one when Location is on, as latitude,longitude (and altitude if you like), such as 45.5,-73.6.\nLeave empty to report where this computer is."),
     ("redirectdirectx", "On: the remote computer may hand some DirectX graphics work to this computer.\nOff: it does all its graphics itself."),
-    ("encode redirected video capture", "On: camera video is compressed before it is sent, which uses much less bandwidth.\nOff: it is sent uncompressed, sharper but very heavy."),
-    ("redirected video capture encoding quality", "High compression: the lightest video, softer picture.\nHigh quality: the sharpest video, using the most bandwidth."),
+    ("encode redirected video capture", "In mstsc, whether camera video is compressed before it is sent."),
+    ("redirected video capture encoding quality", "In mstsc, how much camera video is compressed."),
     // Experience.
-    ("connection type", "Detect connection quality automatically: the visual effects follow how fast the connection turns out to be.\nModem (56 kbps): almost all effects off, for the slowest links.\nLow-speed broadband (256 kbps - 2 Mbps): most effects off.\nSatellite (2 Mbps - 16 Mbps with high latency): fewer effects, tuned for slow round trips.\nHigh-speed broadband (2 Mbps - 10 Mbps): most effects on.\nWAN (10 Mbps or higher with high latency): all effects on, tuned for slow round trips.\nLAN (10 Mbps or higher): all effects on."),
+    ("connection type", "Detect connection quality automatically: the visual effects follow how fast the connection turns out to be.\nModem (56 kbps): almost all effects off, for the slowest links.\nLow-speed broadband (256 kbps - 2 Mbps): most effects off.\nSatellite (2 Mbps - 16 Mbps with high latency): fewer effects, tuned for slow round trips.\nHigh-speed broadband (2 Mbps - 10 Mbps): about half the effects on.\nWAN (10 Mbps or higher with high latency): all effects on, tuned for slow round trips.\nLAN (10 Mbps or higher): all effects on."),
     ("disable wallpaper", "On: you see the remote desktop's background picture.\nOff: a plain colour instead, which redraws faster on slow connections."),
     ("allow font smoothing", "On: text on the remote computer has smooth edges.\nOff: text edges look jagged, but use a little less bandwidth."),
     ("allow desktop composition", "On: transparent windows, shadows and other effects on the remote computer.\nOff: a plainer look that is lighter on the connection."),
@@ -85,12 +85,12 @@ const TIPS: &[(&str, &str)] = &[
     ("disable menu anims", "On: menus and windows fade and slide as they open and close.\nOff: they appear at once, which feels quicker on slow connections."),
     ("disable themes", "On: windows and buttons look as they normally do on the remote computer.\nOff: a plain classic look that redraws faster."),
     ("disable cursor setting", "On: the remote pointer has its shadow and the text cursor blinks.\nOff: no shadow and a steady text cursor, slightly lighter on the connection."),
-    ("bitmapcachepersistenable", "On: pictures the remote computer sent are kept on this computer, so later sessions redraw faster.\nOff: nothing is kept between sessions."),
+    ("bitmapcachepersistenable", "In mstsc, pictures the remote computer sent are kept between sessions, to redraw faster."),
     ("bitmapcachesize", "How much memory may hold pictures the remote computer already sent, in kilobytes.\nMore can redraw faster; the default suits almost everyone."),
-    ("networkautodetect", "On: the connection is measured and the visual effects adjust to it.\nOff: the connection speed chosen above is used as given."),
-    ("bandwidthautodetect", "On: bandwidth is measured while connecting, which helps the remote computer pick its picture quality."),
+    ("networkautodetect", "On: the connection is measured and the visual effects adjust to it.\nIt is measured unless this and \"Detect bandwidth\" are both off."),
+    ("bandwidthautodetect", "On: bandwidth is measured while connecting, which helps the remote computer pick its picture quality.\nIt is measured unless this and \"Detect network quality\" are both off."),
     ("compression", "Off: data is sent as is, which can be quicker on fast networks.\nOn: data is compressed, using less bandwidth on slow ones."),
-    ("videoplaybackmode", "On: videos playing on the remote computer are sent as video, which is smoother and lighter.\nOff: they are sent as a stream of redrawn pictures."),
+    ("videoplaybackmode", "On: videos playing on the remote computer are sent apart from the rest of the picture. It works only with the renderer on \"CPU (shared memory)\": with the graphics card drawing, videos come with the rest of the picture.\nOff: they always do."),
     ("autoreconnection enabled", "On: if the network drops briefly, the session tries to reconnect by itself and you carry on where you were.\nOff: the session ends when the connection drops."),
     ("autoreconnect max retries", "How many times to try reconnecting after a drop before giving up.\nEach try takes a few seconds."),
     ("enableworkspacereconnect", "On: reconnecting brings back all the RemoteApp programs from the same workspace together.\nOff: each reconnects on its own."),
@@ -108,9 +108,9 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc kerberos start time", "When a new Kerberos ticket starts being valid, if not right away.\nLeave empty for now."),
     ("rustytsc kerberos renewable lifetime", "How long a Kerberos ticket can keep being renewed without signing in again, such as 7d.\nLeave empty for the domain's usual length."),
     // RD Gateway.
-    ("gatewayusagemethod", "Don't use an RD Gateway server: connect straight to the computer.\nAlways use this RD Gateway server: always go through the gateway below, as needed from outside a company network.\nUse it if a direct connection fails: try directly first, then the gateway. Choose this to reach computers on your own network without it.\nDetect the settings automatically: use the gateway your company's settings name.\nDon't use an RD Gateway server (bypass for local addresses): connect straight to the computer too. Windows writes this when no gateway is used and its box for local addresses is ticked."),
+    ("gatewayusagemethod", "Don't use an RD Gateway server: connect straight to the computer.\nAlways use this RD Gateway server: always go through the gateway below, as needed from outside a company network.\nUse it if a direct connection fails: try directly first, then the gateway. Choose this to reach computers on your own network without it.\nDetect the settings automatically: for Windows' company settings, which Linux doesn't have, so no gateway is used.\nDon't use an RD Gateway server (bypass for local addresses): connect straight to the computer too. Windows writes this when no gateway is used and its box for local addresses is ticked."),
     ("gatewayhostname", "The name of the RD Gateway server your company gives you, such as gateway.example.com.\nAll the connection's traffic passes through it."),
-    ("gatewaycredentialssource", "Allow me to select later: you are asked when connecting.\nAsk for password (NTLM): sign in to the gateway with a user name and password.\nUse my local credentials: use the account you are signed in with here.\nBasic: a user name and password sent in the simplest way; only over encrypted links.\nCookie: a token your company's sign-in page provides."),
+    ("gatewaycredentialssource", "In mstsc, how to sign in to the gateway. You are asked for a user name and password here, unless they are saved."),
     ("gatewayprofileusagemethod", "Use the default settings: the gateway settings your company provides.\nUse these settings: the gateway settings on this page."),
     ("promptcredentialonce", "On: the password you give the gateway also signs you in to the computer, so you type it once.\nOff: you sign in to each separately."),
     ("use redirection server name", "On: when a connection broker sends you to another computer, connect to it by name.\nOff: connect by the address the broker gives."),
@@ -118,7 +118,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc gateway http", "On: reach the gateway over HTTPS, as almost all gateways expect."),
     ("rustytsc gateway websocket", "On: reach the gateway through a WebSocket, which some gateways and proxies prefer."),
     ("rustytsc gateway rpc", "On: reach very old gateways (Windows Server 2008 era) their way.\nOff: don't; newer gateways don't need it."),
-    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one. This is new and hasn't been tried with a real gateway yet.\nOff: everything goes over the regular connection."),
+    ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one. It hasn't been tried with a real gateway yet.\nOff: everything goes over the regular connection."),
     ("gatewaybrokeringtype", "On: the gateway's broker picks which computer you land on.\nOff: you connect to the computer named on the General page. Leave it as your connection file has it."),
     // RemoteApp.
     ("remoteapplicationmode", "On: only one program runs, in its own windows on your desktop, as if it were installed here.\nOff: the whole remote desktop is shown."),
@@ -127,8 +127,8 @@ const TIPS: &[(&str, &str)] = &[
     ("remoteapplicationcmdline", "Extra words passed to the program when it starts, such as a file name or an option.\nLeave empty for none."),
     ("remoteapplicationname", "A friendly name shown while the program starts.\nIt doesn't change which program runs."),
     ("remoteapplicationfile", "A file on the remote computer the program opens as it starts.\nLeave empty to just start the program."),
-    ("remoteapplicationexpandcmdline", "On: %VARIABLES% in the arguments are filled in on the remote computer, such as %USERPROFILE% becoming your folder there.\nOff: they are filled in here, or not at all."),
-    ("remoteapplicationexpandworkingdir", "On: %VARIABLES% in the working folder are filled in on the remote computer.\nOff: they are filled in here, or not at all."),
+    ("remoteapplicationexpandcmdline", "In mstsc, whether %VARIABLES% in the arguments are filled in on the remote computer or on this one."),
+    ("remoteapplicationexpandworkingdir", "In mstsc, whether %VARIABLES% in the working folder are filled in on the remote computer or on this one."),
     ("remoteapplicationguid", "The published program's ID, from your company's RemoteApp list.\nUsually filled in for you."),
     ("rustytsc enlarge filter", "Windows draws a program's windows at the scale of the screen they are on. One that it doesn't draw at a larger scale is enlarged here, as is any window for a moment after you take it to such a screen; on the others this changes nothing.\nCrisp: keeps edges and thin lines as hard as they can be. Small letters can look a little uneven.\nSmooth: keeps the strokes of letters evenly thick and takes away the coloured fringes Windows draws around them, with slightly softer edges. It might help where small text looks uneven or coloured at its edges, as at 125 % or 150 %."),
     ("rustytsc sharpen", "Makes text in enlarged windows stand out more, with either way of enlarging. 0 is not at all; about 18 % goes well with Smooth. High values can make letters look jagged, and with Crisp they make coloured fringes stronger.\nOn screens where windows aren't enlarged this changes nothing."),
@@ -186,8 +186,8 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc frame acknowledge", "How many screen updates the remote computer may send before this computer has shown them.\nLower keeps the picture more up to date on slow computers; 0 means no limit."),
     ("rustytsc suppress output", "On: while the window is minimized or hidden, or its tab isn't shown, the remote computer stops sending the picture, saving bandwidth."),
     // Diagnostics.
-    ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames, rail, host, cursor or vnc, separated by commas.\nLeave empty for normal logging."),
-    ("rustytsc log level", "FreeRDP's default: warnings and errors.\nTrace: everything, very large logs."),
+    ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames, rail, host, cursor, vnc or spice, separated by commas.\nLeave empty for normal logging."),
+    ("rustytsc log level", "FreeRDP's default: messages, warnings and errors, as Info.\nTrace: everything, very large logs."),
     ("rustytsc log filter", "Turns up the detail for chosen parts of FreeRDP only, such as com.freerdp.channels.rdpsnd.*:DEBUG for sound.\nLeave empty for none."),
     // VNC's picture and sign-in.
     ("vnc proxmox machine", "Shows the console of a virtual machine or container of Proxmox VE. Type its number, such as 100, or its name; the computer is then the Proxmox server, as in your browser (port 8006 unless you give another).\nYou sign in with your Proxmox account, such as root@pam, or with an API token: its name, such as me@pve!laptop, and its secret as the password.\nLeave empty for any other VNC server."),
@@ -234,7 +234,6 @@ const RISKS: &[(&str, &str)] = &[
     ("vnc allow none", "On: nothing checks who connects, so anyone who can reach the server can use it, and nothing is encrypted unless the server uses TLS. Only for a server on a network you trust."),
     // Your password.
     ("prompt for credentials", "Off: a saved password signs in by itself, so anyone using this computer as you can open the session."),
-    ("gatewaycredentialssource", "\"Basic\" sends the gateway your password in a simple form; safe only over the encrypted connection to a gateway you trust."),
     ("promptcredentialonce", "On: the gateway's password is also sent to the computer, so both must be trusted with it."),
     ("rustytsc kerberos keytab", "A keytab signs in without a password: anyone who can read the file can sign in as you. Keep it private."),
     ("public mode", "Off: passwords and certificate decisions are kept on this computer; turn it on when others use this computer."),
@@ -268,6 +267,10 @@ mod tests {
             };
             if t.trim() == s.help.trim() {
                 problems.push(format!("{}: the tip repeats the help", s.key));
+            }
+            // (One that does nothing here has no choices to explain.)
+            if matches!(s.applies, crate::catalog::Applies::Ignored(_)) {
+                continue;
             }
             // A line per choice only where it says more than the choice's name, but at
             // least one, and each names a real choice.
