@@ -42,13 +42,13 @@ The wiki's [Development](https://github.com/HLalumiere/rustytsc/wiki/Development
 the target directory on the Linux file system. Before sending a change:
 
 ```sh
-bash scripts/cargo.sh test --workspace
-bash scripts/cargo.sh clippy --no-deps --workspace --all-targets -- -D warnings
+bash scripts/check.sh
 ```
 
-Run both yourself: on a pull request GitHub only runs CodeQL, which looks for security
-flaws. The full CI (both commands, `cargo audit`, the smoke tests and the packages) runs
-once the change is merged into main, or when a maintainer starts it on a branch.
+It runs the unit tests, clippy and the smoke tests on headless desktops, and says what
+couldn't run on your computer. `bash scripts/check.sh test clippy` is the least. **GitHub runs
+none of it for a pull request:** it does CodeQL, which looks for security flaws, and the
+packages, once the change is merged into main.
 
 What helps a change go in:
 
