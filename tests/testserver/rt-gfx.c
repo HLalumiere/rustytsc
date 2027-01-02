@@ -249,6 +249,8 @@ static const char* version_name(UINT32 v)
 			return "11.3";
 		case 0x000B0500u:
 			return "11.5";
+		case 0x00005254u: /* the client's own, for HEVC */
+			return "rustytsc's own";
 		case 0x00010000u: /* FreeRDP's own */
 			return "FreeRDP 1";
 		default:

@@ -36,6 +36,10 @@
 #   D12  a graphics message that can't be followed ("gfx bad"), with the GPU and with
 #        FreeRDP's own drawing: connected again once, the desktop shown; the second time
 #        the session ends, saying that the picture stopped;
+#   D13  HEVC turned on: this server, which knows nothing of it, is offered our own
+#        capability for it and none of Microsoft's (11.1 to 11.5), takes the version it
+#        knows, and its desktop shows. The control: HEVC off, as it is at first: neither.
+#        Needs a GPU that decodes HEVC (a SKIP without);
 #   D6   frame pacing: 30 frames a second for 34 s; the client acknowledges them, 3 at
 #        most in flight, none held, its own queues ("waiting", "unacknowledged" in --debug=stats) near 0; the
 #        window hidden 5 s (sway's scratchpad): the client sends Suppress Output within
@@ -561,6 +565,33 @@ d12() {
 if want D12; then
     if [ -n "$GPU" ]; then d12 D12 "" || stop_session; else required SMOKE_REQUIRE_GPU D12 "$NO_GPU"; fi
     d12 D12-shm --renderer=shm || stop_session
+fi
+
+# --- D13: HEVC is offered by our own capability alone ----------------------------------------
+if want D13; then
+    if [ -z "$GPU" ]; then
+        skip "D13 ($NO_GPU)"
+    else
+        offers() { mine | grep -a '^graphics: the client advertises ' | tail -1; }
+        session D13 "screen mode id:i:1" "rustytsc hevc:i:1"
+        if connected && gfx_up resize; then
+            if grep -q ' 11\.[1-5] ' <<< "$(offers)"; then
+                fail "D13: one of Microsoft's versions is offered: $(offers)"
+            elif grep -q "rustytsc's own (flags 0x[0-9a-f]*4[0-9a-f][0-9a-f])" <<< "$(offers)"; then
+                pass "D13: HEVC is offered by our own capability alone: $(offers | grep -o "rustytsc's own ([^)]*)")"
+                srv_wait "^graphics: version 10\.7 confirmed" 2 && pass "D13: a server that doesn't know it takes 10.7" || fail "D13: $(mine | grep -a confirmed)"
+                same "D13: and its desktop shows" hevc
+            else
+                skip "D13 (no GPU that decodes HEVC here)"
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+        session D13b "screen mode id:i:1"
+        if connected && gfx_up; then
+            grep -qE " 11\.[1-5] |rustytsc's own" <<< "$(offers)" && fail "D13 (control): HEVC off: $(offers)" || pass "D13 (control): HEVC off: nothing of it is offered"
+        fi
+        [ -n "$CONN" ] && end_session
+    fi
 fi
 
 # --- D6: frame pacing ---------------------------------------------------------------------

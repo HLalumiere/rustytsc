@@ -5,10 +5,9 @@
 
 use crate::sys;
 
-/// The versions of the graphics pipeline that Microsoft hasn't written down. The second is the
-/// first with HEVC, the last the one with full colour in it.
+/// The versions of the graphics pipeline that Microsoft hasn't written down, which no server is
+/// told of (`gfx::OURS`): the first of them, and the one with full colour in HEVC.
 pub const VERSION_111: u32 = 0x000B_0101;
-pub const VERSION_112: u32 = 0x000B_0200;
 pub const VERSION_115: u32 = 0x000B_0500;
 /// Their places in `GfxCapsFilter`, counted as rdpgfx does (`GFX_CAPS_FROM_10`).
 #[cfg(freerdp_hevc)]
@@ -118,7 +117,7 @@ mod tests {
     #[test]
     fn the_names_are_freerdps() {
         use sys::{FreeRDP_CodecFlags as D, RDPGFX_CAPS_FLAG as F, RDPGFX_CAPVERSION as V, RDPGFX_CODECID as C};
-        assert_eq!((VERSION_111, VERSION_112, VERSION_115), (V::RDPGFX_CAPVERSION_111, V::RDPGFX_CAPVERSION_112, V::RDPGFX_CAPVERSION_115));
+        assert_eq!((VERSION_111, VERSION_115), (V::RDPGFX_CAPVERSION_111, V::RDPGFX_CAPVERSION_115));
         assert_eq!((ENABLE, FULL_COLOUR), (F::RDPGFX_CAPS_FLAG_HEVC_ENABLE, F::RDPGFX_CAPS_FLAG_HEVC_I444));
         assert_eq!((HEVC420, HEVC444), (C::RDPGFX_CODECID_HEVC420, C::RDPGFX_CODECID_HEVC444));
         assert_eq!(DECODERS, D::FREERDP_CODEC_HEVC_I420 | D::FREERDP_CODEC_HEVC_I444);

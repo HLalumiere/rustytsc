@@ -100,9 +100,11 @@ pub(crate) struct Pipeline {
     caps: Vec<u8>,
     /// The capability version the server confirmed.
     version: u32,
-    /// The server knows [`OURS`], which was offered, and sends HEVC in two pictures.
+    /// [`OURS`] was offered, and the message that comes is the answer with it.
+    ours_offered: bool,
+    ours_answered: bool,
+    /// HEVC comes in two pictures.
     split: bool,
-    split_offered: bool,
     restarting: Restarting,
     recovery: Recovery,
 }
@@ -723,41 +725,56 @@ fn offer_h264(sets: &mut [sys::RDPGFX_CAPSET]) {
     }
 }
 
-/// Say in `sets` what is taken of HEVC: none, or with halved colours, or with `full` ones too.
-/// Its versions, 11.1 and on, aren't written down by Microsoft and offer nothing else that is
-/// used here, so without it a server isn't told of them.
-fn offer_hevc(sets: &mut Vec<sys::RDPGFX_CAPSET>, taken: Option<bool>) {
-    let Some(full) = taken else { return sets.retain(|s| s.version < hevc::VERSION_111) };
-    for s in sets.iter_mut().filter(|s| s.version >= hevc::VERSION_112) {
-        s.flags &= !hevc::FULL_COLOUR;
-        s.flags |= hevc::ENABLE;
-        if full && s.version >= hevc::VERSION_115 {
-            s.flags |= hevc::FULL_COLOUR;
-        }
-    }
-}
-
-/// A capability set of our own, for a server that knows it: that HEVC is taken in two 4:2:0 pictures which
-/// together have all the colour, from a graphics card that has no 4:4:4 in HEVC (AMD's). Others
-/// leave out what they don't know, as they do with FreeRDP's own sets, which have such small
-/// numbers too. The server's answer says with [`SPLIT_COMES`] that it does so. Then the messages of
-/// AVC444v2 carry them, with the same layout but for one thing: the main picture has the colour
-/// of the first of each four pixels and not their mean, so there is nothing to undo.
+/// A capability set of our own, for a server that knows it: HEVC is agreed on by it alone. Microsoft's
+/// servers have versions of theirs for it (11.1 to 11.5), which aren't written down. What comes
+/// with those is as FreeRDP found it out, and was never tried with such a server: so none is told
+/// of them, and none can choose them. Others leave out a set they don't know, as they do with
+/// FreeRDP's own, whose numbers are as small: one that takes the highest it is offered, or any
+/// from 10 on, doesn't come upon it either.
+///
+/// Its flags are 11.5's: HEVC, full colour in one picture, and what a client asks to be spared.
+/// And [`SPLIT`]: that full colour is taken in two 4:2:0 pictures too, from a graphics card that
+/// has no 4:4:4 in HEVC (AMD's). The server's answer says with [`SPLIT_COMES`] that it does so.
+/// Then the messages of AVC444v2 carry them, with the same layout but for one thing: the main
+/// picture has the colour of the first of each four pixels and not their mean, so there is nothing
+/// to undo.
 const OURS: u32 = 0x0000_5254;
 const SPLIT: u32 = 1;
 const SPLIT_COMES: u32 = 0x8000_0000;
 
-/// Say that, if it is `wanted` and HEVC is offered at all.
-fn offer_split(sets: &mut Vec<sys::RDPGFX_CAPSET>, wanted: bool) {
-    if wanted && sets.iter().any(|s| s.version >= hevc::VERSION_112) {
-        sets.insert(0, sys::RDPGFX_CAPSET { version: OURS, length: 4, flags: SPLIT });
-    }
+/// Say in `sets` what is taken of HEVC: none, or with halved colours, or with `full` ones too, and
+/// whether in two pictures (`split`). True if [`OURS`] is among them then.
+fn offer_hevc(sets: &mut Vec<sys::RDPGFX_CAPSET>, taken: Option<bool>, split: bool) -> bool {
+    use sys::RDPGFX_CAPS_FLAG as F;
+    // (rdpgfx leaves it out where it wouldn't take the answer, see `answered_as_rdpgfx_knows`.)
+    let newest = sets.iter().find(|s| s.version == hevc::VERSION_115).map(|s| s.flags);
+    sets.retain(|s| s.version < hevc::VERSION_111);
+    let (Some(full), Some(flags)) = (taken, newest.filter(|f| f & F::RDPGFX_CAPS_FLAG_AVC_DISABLED == 0)) else { return false };
+    let spared = flags & (F::RDPGFX_CAPS_FLAG_SMALL_CACHE | F::RDPGFX_CAPS_FLAG_AVC_THINCLIENT | F::RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE);
+    let says = hevc::ENABLE | if full { hevc::FULL_COLOUR } else { 0 } | if split { SPLIT } else { 0 };
+    sets.insert(0, sys::RDPGFX_CAPSET { version: OURS, length: 4, flags: spared | says });
+    true
 }
 
-/// Whether the set a server confirmed says that it does so. Only where HEVC was agreed on.
+/// rdpgfx gives up at an answer with a version it doesn't know. Where `message` is a server's answer
+/// with [`OURS`], it says 11.5 from here on, whose flags and messages are the same. (It has to come
+/// uncompressed, to be read here.)
+fn answered_as_rdpgfx_knows(message: &mut [u8]) -> bool {
+    // One segment (MS-RDPEGFX 2.2.5.1) that isn't compressed, and RDPGFX_CAPS_CONFIRM_PDU (2.2.2.19).
+    const COMPRESSED: u8 = 0x20;
+    let [0xE0, how, 0x13, 0, _, _, 20, 0, 0, 0, version @ ..] = message else { return false };
+    let Some(version) = version.first_chunk_mut::<4>().filter(|v| how.to_owned() & COMPRESSED == 0 && **v == OURS.to_le_bytes()) else { return false };
+    *version = hevc::VERSION_115.to_le_bytes();
+    true
+}
+
+/// How long an answer is, in its segment.
+const ANSWER_LENGTH: usize = 2 + 20;
+
+/// Whether the set of ours that a server confirmed says that HEVC comes in two pictures.
 fn split_comes(confirmed: &sys::RDPGFX_CAPSET) -> bool {
     let both = hevc::ENABLE | SPLIT_COMES;
-    confirmed.version >= hevc::VERSION_112 && confirmed.flags & both == both
+    confirmed.flags & both == both
 }
 
 /// What of HEVC the settings want and the GPU decodes ([`offer_hevc`]). Left to the
@@ -780,9 +797,8 @@ unsafe extern "C" fn caps_advertise(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         if taken.is_none() {
             hevc::refuse((*ctx).settings);
         }
-        offer_hevc(&mut sets, taken);
-        // Full colour is what it is about.
-        offer_split(&mut sets, hevc::wanted((*ctx).settings).1);
+        // (Two pictures are about full colour.)
+        offer_hevc(&mut sets, taken, hevc::wanted((*ctx).settings).1);
         ours = Some(sets);
     }
     // (rdpgfx only reads them.)
@@ -792,7 +808,7 @@ unsafe extern "C" fn caps_advertise(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         let sets = std::slice::from_raw_parts((*pdu).capsSets, (*pdu).capsSetCount as usize);
         let (bytes, offered) = (caps_pdu(sets), sets.iter().any(|s| s.version == OURS));
         with_pipeline(gfx, |p| {
-            (p.caps, p.split_offered) = (bytes, offered);
+            (p.caps, p.ours_offered) = (bytes, offered);
             OK
         });
     }
@@ -825,8 +841,14 @@ unsafe extern "C" fn caps_confirm(gfx: *mut sys::RdpgfxClientContext, pdu: *cons
     with_pipeline(gfx, |p| {
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
         let set = pdu.as_ref().and_then(|c| c.capsSet.as_ref());
+        let ours = std::mem::take(&mut p.ours_answered);
         p.version = set.map_or(0, |s| s.version);
-        p.split = p.split_offered && set.is_some_and(split_comes);
+        // (rdpgfx compares the answer with what it would have offered itself.)
+        if p.version >= hevc::VERSION_111 && !ours {
+            eprintln!("graphics: the server chose a version it wasn't offered ({:#x})", p.version);
+            return ERROR_INVALID_DATA;
+        }
+        p.split = ours && set.is_some_and(split_comes);
         p.restarting.confirmed();
         state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acked = 0;
         OK
@@ -950,6 +972,18 @@ unsafe fn gfx_of(callback: *mut sys::IWTSVirtualChannelCallback) -> Option<*mut 
 /// server asks for, or the session's end, doesn't come through here; nor does a connection
 /// that is going count, see [`connection_gone`].)
 unsafe extern "C" fn on_data(callback: *mut sys::IWTSVirtualChannelCallback, data: *mut sys::wStream) -> u32 {
+    guard((), || {
+        if let (Some(gfx), Some(data)) = (gfx_of(callback), data.as_mut().filter(|d| !d.pointer.is_null())) {
+            let left = data.length.saturating_sub(data.pointer.offset_from(data.buffer) as usize);
+            // (An answer is 22 bytes long. Nothing else is looked at.)
+            if left == ANSWER_LENGTH {
+                with_pipeline(gfx, |p| {
+                    p.ours_answered = p.ours_offered && answered_as_rdpgfx_knows(std::slice::from_raw_parts_mut(data.pointer, left));
+                    OK
+                });
+            }
+        }
+    });
     let receive = *DATA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let rc = receive.map_or(OK, |f| f(callback, data));
     if rc != OK && !connection_gone(rc) {
@@ -2296,35 +2330,45 @@ mod tests {
         assert_eq!(sets.map(|s| s.flags), [small, small | sys::RDPGFX_CAPS_FLAG::RDPGFX_CAPS_FLAG_AVC420_ENABLED, small, 0, 0]);
     }
 
+    /// By our own set alone: whatever is taken, no server is told of Microsoft's versions for it.
     #[test]
-    fn hevc_is_offered_as_far_as_it_is_taken() {
+    fn hevc_is_offered_by_our_own_set_alone() {
         let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
-        let offered = |hevc| {
+        let offered = |taken, split, newest| {
             // (As rdpgfx leaves them, with what its own decoder can.)
-            let mut sets = vec![set(0x0008_0105, 0x10), set(0x000A_0701, 2), set(0x000B_0101, 2), set(0x000B_0200, 2), set(0x000B_0300, 0x402), set(0x000B_0500, 0x2402)];
-            offer_hevc(&mut sets, hevc);
-            sets.iter().map(|s| (s.version, s.flags)).collect::<Vec<_>>()
+            let mut sets = vec![set(0x0008_0105, 0x10), set(0x000A_0701, 2), set(0x000B_0101, 2), set(0x000B_0200, 2), set(0x000B_0300, 0xC02), set(0x000B_0500, newest)];
+            let ours = offer_hevc(&mut sets, taken, split);
+            let sets: Vec<_> = sets.iter().map(|s| (s.version, s.flags)).collect();
+            assert_eq!(ours, sets.iter().any(|s| s.0 == OURS));
+            sets
         };
-        // (As before there was HEVC here: what a server gets where it is off, as it is at first.)
         let old = [(0x0008_0105, 0x10), (0x000A_0701, 2)];
-        assert_eq!(offered(None), old, "none of its versions either");
-        let halved = [(0x000B_0101, 2), (0x000B_0200, 0x402), (0x000B_0300, 0x402), (0x000B_0500, 0x402)];
-        assert_eq!(offered(Some(false)), [&old[..], &halved].concat());
-        let full = [&halved[..3], &[(0x000B_0500, 0x2402)]].concat();
-        assert_eq!(offered(Some(true)), [&old[..], &full].concat());
+        let with = |flags| [&[(OURS, flags)][..], &old].concat();
+        assert_eq!(offered(None, true, 0x2C02), old);
+        assert_eq!(offered(Some(false), false, 0x2C02), with(0x402));
+        assert_eq!(offered(Some(false), true, 0x2C02), with(0x403));
+        assert_eq!(offered(Some(true), true, 0x0802), with(0x2403), "what rdpgfx itself decodes doesn't count");
+        assert_eq!(offered(Some(true), false, 0xC2), with(0x24C2), "what is to be spared is said");
+        assert_eq!(offered(Some(true), true, 0x22), old, "without H.264 there is none");
+        // A FreeRDP built without it.
+        let mut sets = vec![set(0x000A_0701, 2)];
+        assert!(!offer_hevc(&mut sets, Some(true), true) && sets.len() == 1);
     }
 
+    /// An answer with our own set reads as 11.5 to rdpgfx. Nothing else is touched.
     #[test]
-    fn two_pictures_of_hevc_are_offered_with_it_and_come_only_when_the_server_says_so() {
-        let set = |version, flags| sys::RDPGFX_CAPSET { version, length: 4, flags };
-        for (wanted, newest, offered) in [(true, 0x000B_0500, true), (false, 0x000B_0500, false), (true, 0x000A_0701, false)] {
-            let mut sets = vec![set(0x000A_0301, 0), set(newest, 0x400)];
-            offer_split(&mut sets, wanted);
-            assert_eq!((sets.len(), sets[0].version == OURS), (if offered { 3 } else { 2 }, offered));
+    fn an_answer_with_our_set_is_one_rdpgfx_knows() {
+        let message = |how: u8, kind: u8, version: u32| [&[0xE0, how, kind, 0, 0, 0, 20, 0, 0, 0][..], &version.to_le_bytes(), &[4, 0, 0, 0], &0x8000_0402u32.to_le_bytes()].concat();
+        let mut answer = message(4, 0x13, OURS);
+        assert_eq!(answer.len(), ANSWER_LENGTH);
+        assert!(answered_as_rdpgfx_knows(&mut answer));
+        assert_eq!(answer, message(4, 0x13, hevc::VERSION_115));
+        for other in [message(4, 0x13, 0x000A_0701), message(4, 0x13, hevc::VERSION_115), message(4, 0x12, OURS), message(0x24, 0x13, OURS), message(4, 0x13, OURS)[..13].to_vec(), Vec::new()] {
+            let mut same = other.clone();
+            assert!(!answered_as_rdpgfx_knows(&mut same) && same == other, "{other:?}");
         }
-        for (version, flags, comes) in [(0x000B_0500, 0x8000_0400, true), (0x000B_0200, 0x8000_0400, true), (0x000B_0500, 0x2402, false), (0x000B_0500, 0x8000_0000, false), (0x000A_0701, 0x8000_0400, false)] {
-            assert_eq!(split_comes(&set(version, flags)), comes, "{version:x} {flags:x}");
-        }
+        let set = |flags| sys::RDPGFX_CAPSET { version: hevc::VERSION_115, length: 4, flags };
+        assert_eq!([0x8000_0400, 0x2402, 0x8000_0000].map(|flags| split_comes(&set(flags))), [true, false, false]);
     }
 
     /// A surface's stream may go over from one codec to the other: it has one decoder.

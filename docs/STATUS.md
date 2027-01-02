@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md); by version, [0.82.0 to 1.5.1](archive/STATUS-0.82-1.5.md) and [1.6.0 to 1.14.2](archive/STATUS-1.6-1.14.md). Finished plans are there too ([packages](archive/PACKAGES-PLAN.md), RemoteApp's [scales](archive/REMOTEAPP-SCALE-PLAN.md) and [sharing](archive/REMOTEAPP-SHARING-PLAN.md), the [smoke tests](archive/SMOKE-PLAN.md)), and the three full code reviews ([2026-12-19](archive/REVIEW-2026-12-19.md), [20](archive/REVIEW-2026-12-20.md), [26](archive/REVIEW-2026-12-26.md)).
 
 ## Where it stands
-The latest release is 1.15.0 (2027-01-01), the twenty-fifth: the consoles of Proxmox VE's machines over VNC, and HEVC (both below). Main is at 1.16.0, not released: pastes of files that go on, fewer dependencies, and the checks run here (below). What each earlier release brought is in the README's "What's new", and how, in the [archive](archive/STATUS-1.6-1.14.md).
+The latest release is 1.15.0 (2027-01-01), the twenty-fifth: the consoles of Proxmox VE's machines over VNC, and HEVC (both below). Main is at 1.16.1, not released: pastes of files that go on, fewer dependencies, the checks run here, and HEVC agreed on in our own way (below). What each earlier release brought is in the README's "What's new", and how, in the [archive](archive/STATUS-1.6-1.14.md).
 
 M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app is done (P1 to P7), and so are VNC and SPICE. Versions are semantic: PLAN.md, "Versions".
 
@@ -39,10 +39,13 @@ M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers
 - **A release trusts that:** it publishes the packages of main's run on its commit, and still waits for that run and for CodeQL.
 - **What is left out unless one asks for it:** each package and the package repositories installed in clean containers, and the oldest Rust. `gh workflow run ci.yml -f tests=true` has them, with all tests, before a release that changes the packaging.
 
-## HEVC through the graphics pipeline (2026-12-31, 1.15.0)
-- **What it is:** HEVC in 4:2:0 and 4:4:4 from a server that sends it, decoded by NVDEC or VA-API and drawn from there, and full colour in two 4:2:0 pictures by a capability set of our own (`freerdp/src/gfx.rs`, `OURS`). Off by default (the user, 2027-01-01, as no Windows had been tried); offered only where the graphics card decodes it. https://github.com/HLalumiere/rustytsc/pull/81 has its checks.
-- **Where it is turned on,** the capability versions 11.1 to 11.5 are offered, which Microsoft hasn't written down. Off, a server gets the offer of 1.14.2. To turn it on for all: a session with Windows that looks right first.
-- **Not tried:** Windows or Azure as the server, Intel's graphics.
+## HEVC through the graphics pipeline (2026-12-31, 1.15.0; agreed on anew in 1.16.1)
+- **What it is:** HEVC in 4:2:0 and 4:4:4 from a server that sends it, decoded by NVDEC or VA-API and drawn from there, and full colour in two 4:2:0 pictures. Off by default, and offered only where the graphics card decodes it. https://github.com/HLalumiere/rustytsc/pull/81 has its checks.
+- **How it is agreed on** (the user, 2027-01-02): by a capability set of our own alone, `0x5254` (`freerdp/src/gfx.rs`, `OURS`). Up to 1.16.0 the versions 11.1 to 11.5 were offered, which Microsoft hasn't written down: a server of theirs could have chosen one, and sent what was never tried. Its number is a small one, as FreeRDP's own are: a server that takes the highest, or anything from 10 on, doesn't come upon it. FreeRDP is unchanged: the answer reads as 11.5 to it.
+- **Checks:** unit tests; `gfx-smoke.sh` D13, a server that doesn't know it; real sessions with one that does, encoded by NVIDIA's and AMD's cards, and with an older client or server on the other side, which go on in H.264.
+- **To turn it on for all:** one session with Windows where it is turned on, which shows that it takes no notice of our number.
+- **A fault, there since 1.15.0:** HEVC that NVIDIA's card encoded fails in NVDEC after a moment here ("avcodec_send_packet: Operation not permitted"), and goes on in software, the picture right. AMD's goes on in NVDEC.
+- **Not tried:** Intel's graphics.
 
 ## Proxmox's consoles over VNC (2027-01-01, 1.15.0)
 - **What it is:** "Proxmox machine" (`vnc proxmox machine`, General page, VNC): the computer is a Proxmox VE server, and the session the console of one of its machines, by number or name. For machines with the standard display, which have no SPICE, and for containers and serial consoles. How it is built: PROTOCOLS-PLAN.md, V7.

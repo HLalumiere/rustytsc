@@ -25,7 +25,7 @@ everything around them is rustytsc as it runs.</sub>
     files and Remmina profiles, and exported with a password.
 - **Drawn on the GPU, without copies:**
   - the graphics pipeline runs in OpenGL ES;
-  - H.264 video (and HEVC, where you turn it on) is decoded by NVDEC or VA-API and drawn straight from the decoder's
+  - H.264 video (and HEVC, where you turn it on and the server has it) is decoded by NVDEC or VA-API and drawn straight from the decoder's
     memory, with a software fallback;
   - a tab shares its picture with the app on the GPU, so it costs little more than a
     window (where the driver can; otherwise it is copied);
@@ -236,6 +236,10 @@ mind, and please report bugs, especially security ones.
 Version **1.15.0** is the latest release ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.15.0)); the first, 1.0.0, came out 2026-12-21.
 
 What is new, by the version it came in:
+
+### 1.16.1 (2027-01-02, not released yet)
+
+- **HEVC is agreed on in a way of rustytsc's own.** Turned on, it no longer offers a remote computer the versions of the graphics pipeline that Microsoft doesn't document, which were never tried with Windows: only a server that knows rustytsc's own way sends HEVC, and none is out yet. Others send H.264 as always.
 
 ### 1.16.0 (2027-01-02, not released yet)
 

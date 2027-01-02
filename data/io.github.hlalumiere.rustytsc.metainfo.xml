@@ -75,6 +75,14 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.16.1" date="2027-01-02" type="stable">
+      <description>
+        <p>HEVC video agreed on in a way of its own.</p>
+        <ul>
+          <li>With HEVC turned on, Microsoft's undocumented versions of the graphics pipeline are no longer offered: only a server that knows rustytsc's own way sends HEVC, and others send H.264 as always.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.16.0" date="2027-01-02" type="stable">
       <description>
         <p>Pastes of files that go on, and clearer settings.</p>

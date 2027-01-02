@@ -435,9 +435,9 @@ impl SettingsRef {
         self.set_bool(B::FreeRDP_GfxH264, true)?;
         self.set_bool(B::FreeRDP_GfxAVC444, true)?;
         self.set_bool(B::FreeRDP_GfxAVC444v2, true)?;
-        // HEVC only where it is asked for: a server is then offered versions of the graphics
-        // pipeline that Microsoft hasn't written down, which was never tried with Windows. (And
-        // as far as the GPU decodes it: `gfx::hevc_taken`.)
+        // HEVC only where it is asked for: a server is then offered a capability set of our own
+        // (`gfx::OURS`), which was never tried with Windows. (And as far as the GPU decodes it:
+        // `gfx::hevc_taken`.)
         self.want_hevc(false, true)?;
         self.set_bool(B::FreeRDP_GfxProgressive, true)?;
         self.set_bool(B::FreeRDP_GfxProgressiveV2, true)?;
