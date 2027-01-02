@@ -11,7 +11,8 @@
 #   --jobs N      N scripts at once (1: one after another, its output shown as it goes).
 #                 Each has its own desktop, bus, keyring, scratch folder and port, so they
 #                 don't meet; what they share is the machine, and a check that times
-#                 something can fail on a busy one. Run such a script again alone.
+#                 something can fail on a busy one. Run such a script again alone. The
+#                 longest start first, so that none is left running by itself at the end.
 #   --ci          what CI's runner has is required, script by script (SMOKE_REQUIRE_*):
 #                 a check that would skip for want of it fails instead
 #   SMOKE_SOUND_SOAK=600  remote sound plays that many seconds (90), as SMOKE_SOAK does
@@ -256,9 +257,12 @@ pass_on() {
     exit 130
 }
 trap pass_on INT TERM HUP
+# Several at once: by the list's seconds, the longest first (the table keeps the list's order).
+ORDER=("${TODO[@]}")
+[ "$JOBS" = 1 ] || mapfile -t ORDER < <(for name in "${TODO[@]}"; do echo "$(field "$name" 5) $name"; done | sort -s -k1,1nr | cut -d' ' -f2)
 # In the background and waited for, also one at a time: a wait is what a trap can break.
 running=0
-for name in "${TODO[@]}"; do
+for name in "${ORDER[@]}"; do
     while [ "$running" -ge "$JOBS" ]; do
         wait -n
         running=$((running - 1))

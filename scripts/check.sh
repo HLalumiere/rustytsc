@@ -6,7 +6,8 @@
 #
 #   test      the unit tests, and the decoder's with the system's FFmpeg too
 #   clippy    clippy, whose warnings are errors, both ways
-#   smoke     every smoke test (scripts/smoke.sh), JOBS at once (4)
+#   smoke     every smoke test (scripts/smoke.sh), JOBS at once: as many as GitHub had
+#             jobs for them (the shards), or one for two processors where those are fewer
 #   audit     known flaws in the crates we use (needs cargo-audit)
 #   newer     whether FreeRDP has a newer release than ours (asks its repository)
 #
@@ -29,14 +30,25 @@ clippy() {
         cargo clippy --no-deps -p media --features system-ffmpeg --all-targets --locked -- -D warnings
 }
 smoke() {
-    local name failed=0
+    local name how failed=0 again=() jobs=${JOBS:-} most=$(($(nproc) / 2))
     bash scripts/smoke.sh --check || return 1
-    bash scripts/smoke.sh --jobs "${JOBS:-4}" --logs "$LOGS/smoke" && return
-    # (By the table at its end: a line for each, with what became of it.)
-    while read -r name; do
+    if [ -z "$jobs" ]; then
+        jobs=$(bash scripts/smoke.sh --shards | grep -o '"[^"]*"' | wc -l)
+        [ "$jobs" -le "$most" ] || jobs=$((most > 0 ? most : 1))
+    fi
+    bash scripts/smoke.sh --jobs "$jobs" --logs "$LOGS/smoke"
+    how=$?
+    # (1: a script failed. Anything else: they weren't run, as when the build failed.)
+    [ "$how" = 1 ] || return "$how"
+    # By each script's result, before the next run takes them away: one that crashed has no
+    # line that says FAIL.
+    for name in $(bash scripts/smoke.sh --list | awk '{ print $1 }'); do
+        [ "$(cut -d' ' -f1 "$LOGS/smoke/$name.result" 2> /dev/null)" = 0 ] || again+=("$name")
+    done
+    for name in "${again[@]}"; do
         echo "again, alone: $name"
         bash scripts/smoke.sh --no-build --logs "$LOGS/smoke" "$name" || failed=1
-    done < <(grep -lE '^(FAIL|FAILED)' "$LOGS"/smoke/*.log | xargs -rn1 basename -s .log)
+    done
     return "$failed"
 }
 audit() { command -v cargo-audit > /dev/null || { echo "cargo-audit isn't installed: cargo install --locked cargo-audit" > "$LOGS/audit.why"; return 77; }; cargo audit; }
